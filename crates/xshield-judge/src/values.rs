@@ -388,13 +388,13 @@ pub fn extract_request(
     let mut unnamed_method = false;
     let read = match kind.as_str() {
         // Every multipart type with a boundary is read by its parts: form-data, mixed, related, ...
-        kind if kind.starts_with("multipart/") => content_type
-            .and_then(boundary_of)
-            .is_some_and(|boundary| {
+        kind if kind.starts_with("multipart/") => {
+            content_type.and_then(boundary_of).is_some_and(|boundary| {
                 let (parsed, unnamed) = multipart_body(&mut out, body, &boundary);
                 unnamed_method = unnamed;
                 parsed
-            }),
+            })
+        }
         kind if is_json_media(kind) => walk_json(&mut out, body, "body", None),
         _ => false,
     };
