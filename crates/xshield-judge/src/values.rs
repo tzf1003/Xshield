@@ -6,10 +6,11 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use crate::state::is_secret_name;
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
-use xshield_core::context::{SHAPE_FIELDS_MAX, ShapeField};
+use xshield_core::context::{SHAPE_FIELDS_MAX, SessionCredential, ShapeField};
 use xshield_core::hex::hex_digit;
 use xshield_core::kind::kind_words;
 
@@ -106,7 +107,8 @@ pub struct ResponseFacts {
 /// The longest response position kept, in bytes.
 const AT_MAX: usize = 128;
 
-/// What a request value is for the access question: `reference` where an
+/// What a request value is for the access question: `header` for a request header or cookie, never
+/// an object selector; `reference` where an
 /// object reference would sit (an id-like path segment, or a field whose name
 /// reads like an id, an owner or a file), `route` for a plain-word path
 /// segment (a collection name such as `Addresss`, or occasionally a person's
@@ -115,6 +117,9 @@ const AT_MAX: usize = 128;
 /// too: the name typed into a new record, not a pointer to an existing one.
 #[must_use]
 pub fn value_kind(at: &str, key: Option<&str>, value: &str) -> &'static str {
+    if is_header_at(at) {
+        return "header";
+    }
     if at.starts_with("path[") {
         return if value.bytes().all(|byte| byte.is_ascii_alphabetic()) {
             "route"
@@ -330,6 +335,111 @@ fn push(out: &mut ExtractedRequest, at: String, key: Option<String>, value: Stri
         key,
         inert,
     });
+}
+
+/// The longest header or cookie name kept in a position, in characters. A longer name is cut, so a
+/// payload cannot hide behind a name that is never read.
+const HEADER_NAME_CHARS_MAX: usize = 64;
+
+/// Headers that are never request values: they carry credentials, or validators and types that
+/// the client takes from earlier responses (docs/01 section 1.3). `cookie` is read cookie by cookie.
+const HEADERS_UNREAD: [&str; 6] = [
+    "authorization",
+    "proxy-authorization",
+    "if-none-match",
+    "if-match",
+    "if-range",
+    "content-type",
+];
+
+/// Whether a text holds a character that carries syntax in an injection: a quote, a bracket of a
+/// template or a script, a shell or pipe character, a backslash, a control character other than a
+/// tab, or two dots in a row.
+fn has_special(text: &str) -> bool {
+    text.contains("..")
+        || text.chars().any(|c| {
+            matches!(
+                c,
+                '\'' | '"' | '<' | '>' | '`' | '$' | '{' | '}' | '|' | '\\'
+            ) || (c.is_control() && c != '\t')
+        })
+}
+
+/// Whether a header or cookie value holds a special character, as sent or once percent-decoded.
+fn is_special(value: &str) -> bool {
+    has_special(value) || {
+        let decoded = percent_decode(value, false);
+        decoded != value && has_special(&decoded)
+    }
+}
+
+/// The request headers whose values become request values (docs/01 section 1.3). `headers` are
+/// the request's header names (lower case) and values; `credential` is where the site keeps the
+/// session credential, whose header or cookie is never read.
+///
+/// Only a value with a special character (see [`is_special`]) is returned, at `header.<name>`, or
+/// at `cookie.<name>` for each cookie of a `Cookie` header. A header or cookie whose name is a
+/// secret word, an `authorization`, `sec-` or validator header, or the credential's own, is
+/// skipped whatever it holds.
+#[must_use]
+pub fn extract_headers(
+    headers: &[(String, String)],
+    credential: &SessionCredential,
+    secret_words: &[String],
+) -> Vec<RequestValue> {
+    let mut out = Vec::new();
+    let mut add = |kind: &str, name: &str, value: &str| {
+        let value = value.trim();
+        if value.is_empty() || !is_special(value) {
+            return;
+        }
+        let name: String = name.chars().take(HEADER_NAME_CHARS_MAX).collect();
+        out.push(RequestValue {
+            at: format!("{kind}.{name}"),
+            value: value.to_owned(),
+            key: None,
+            inert: false,
+        });
+    };
+    for (name, value) in headers {
+        let name = name.to_ascii_lowercase();
+        if name == "cookie" {
+            for pair in value.split(';') {
+                let Some((cookie, text)) = pair.trim().split_once('=') else {
+                    continue;
+                };
+                let cookie = cookie.trim();
+                let credential_cookie = matches!(
+                    credential,
+                    SessionCredential::Cookie(own) if own.eq_ignore_ascii_case(cookie)
+                );
+                if !cookie.is_empty() && !credential_cookie && !is_secret_name(cookie, secret_words)
+                {
+                    add("cookie", cookie, text);
+                }
+            }
+            continue;
+        }
+        let credential_header = matches!(
+            credential,
+            SessionCredential::Header(own) if own.eq_ignore_ascii_case(&name)
+        );
+        if credential_header
+            || name.starts_with("sec-")
+            || HEADERS_UNREAD.contains(&name.as_str())
+            || is_secret_name(&name, secret_words)
+        {
+            continue;
+        }
+        add("header", &name, value);
+    }
+    out
+}
+
+/// Whether a position is a request header or a cookie, as [`extract_headers`] names it.
+#[must_use]
+pub fn is_header_at(at: &str) -> bool {
+    at.starts_with("header.") || at.starts_with("cookie.")
 }
 
 /// The media type of a `Content-Type` header value: the part before the parameters,
