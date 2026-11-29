@@ -110,8 +110,9 @@ const AT_MAX: usize = 128;
 /// object reference would sit (an id-like path segment, or a field whose name
 /// reads like an id, an owner or a file), `route` for a plain-word path
 /// segment (a collection name such as `Addresss`, or occasionally a person's
-/// name), `input` for everything else. A `name` in a request body is `input` too:
-/// the name typed into a new record, not a pointer to an existing one.
+/// name), `privilege` for a field whose name grants a role, permission or
+/// privilege, `input` for everything else. A `name` in a request body is `input`
+/// too: the name typed into a new record, not a pointer to an existing one.
 #[must_use]
 pub fn value_kind(at: &str, key: Option<&str>, value: &str) -> &'static str {
     if at.starts_with("path[") {
@@ -120,6 +121,9 @@ pub fn value_kind(at: &str, key: Option<&str>, value: &str) -> &'static str {
         } else {
             "reference"
         };
+    }
+    if key.is_some_and(is_privilege_key) {
+        return "privilege";
     }
     let reference = key.is_some_and(|key| {
         let lower = key.to_ascii_lowercase();
@@ -148,6 +152,29 @@ fn is_identity_key(key: &str) -> bool {
     ]
     .iter()
     .any(|word| lower.contains(word))
+}
+
+const PRIVILEGE_WORDS: [&str; 12] = [
+    "role",
+    "roles",
+    "admin",
+    "administrator",
+    "superuser",
+    "staff",
+    "permission",
+    "permissions",
+    "privilege",
+    "privileges",
+    "scope",
+    "scopes",
+];
+
+/// Whether `key` names a role, permission or privilege flag (docs/01 section 1.3): any word from
+/// [`kind_words`] is one of [`PRIVILEGE_WORDS`].
+fn is_privilege_key(key: &str) -> bool {
+    kind_words(key)
+        .iter()
+        .any(|word| PRIVILEGE_WORDS.contains(&word.as_str()))
 }
 
 fn is_paging_key(key: &str) -> bool {
@@ -226,7 +253,10 @@ fn inert_value(key: Option<&str>, value: &str) -> bool {
             if is_paging_key(key) {
                 return value.len() <= 6 && value.bytes().all(|byte| byte.is_ascii_digit());
             }
-            (is_word(value) || is_date(value)) && !is_id_like(key) && !is_identity_key(key)
+            (is_word(value) || is_date(value))
+                && !is_id_like(key)
+                && !is_identity_key(key)
+                && !is_privilege_key(key)
         }
     }
 }
@@ -1078,9 +1108,9 @@ enum Json {
     Array(Vec<Json>),
     Text(String),
     Number(serde_json::Number),
-    /// `true`, `false` or `null`, as its text: nothing to judge on its own, but part of a subtree's
-    /// text.
-    Other(&'static str),
+    Bool(bool),
+    /// `null`, as its text: not a request value on its own, but part of a subtree's text.
+    Null,
 }
 
 impl<'de> Deserialize<'de> for Json {
@@ -1099,7 +1129,7 @@ impl<'de> Visitor<'de> for JsonVisitor {
     }
 
     fn visit_bool<E>(self, value: bool) -> Result<Json, E> {
-        Ok(Json::Other(if value { "true" } else { "false" }))
+        Ok(Json::Bool(value))
     }
 
     fn visit_i64<E>(self, number: i64) -> Result<Json, E> {
@@ -1111,7 +1141,7 @@ impl<'de> Visitor<'de> for JsonVisitor {
     }
 
     fn visit_f64<E>(self, number: f64) -> Result<Json, E> {
-        Ok(serde_json::Number::from_f64(number).map_or(Json::Other("null"), Json::Number))
+        Ok(serde_json::Number::from_f64(number).map_or(Json::Null, Json::Number))
     }
 
     fn visit_str<E>(self, text: &str) -> Result<Json, E> {
@@ -1119,7 +1149,7 @@ impl<'de> Visitor<'de> for JsonVisitor {
     }
 
     fn visit_unit<E>(self) -> Result<Json, E> {
-        Ok(Json::Other("null"))
+        Ok(Json::Null)
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
@@ -1174,7 +1204,13 @@ fn walk_request(
             key.map(str::to_owned),
             number.to_string(),
         ),
-        Json::Other(_) => {}
+        Json::Bool(value) => push(
+            out,
+            at.to_owned(),
+            key.map(str::to_owned),
+            if *value { "true" } else { "false" }.to_owned(),
+        ),
+        Json::Null => {}
     }
 }
 
@@ -1194,7 +1230,8 @@ fn json_text(json: &Json) -> String {
         }
         Json::Text(text) => json_string(text),
         Json::Number(number) => number.to_string(),
-        Json::Other(literal) => (*literal).to_owned(),
+        Json::Bool(value) => if *value { "true" } else { "false" }.to_owned(),
+        Json::Null => "null".to_owned(),
     }
 }
 
@@ -2940,5 +2977,118 @@ mod tests {
             .map(|value| value.value.as_str())
             .collect();
         assert_eq!(values, ["items"], "only the short path segment is a value");
+    }
+
+    #[test]
+    fn json_booleans_and_privilege_keys_are_extracted_as_expected() {
+        let body = br#"{"role":"admin","isAdmin":true,"deleted":null,"done":true}"#;
+        let request = extract_request("/api/profile", None, Some("application/json"), body);
+        let got = values(&request);
+        assert!(got.contains(&("body.role", "admin", false)));
+        assert!(got.contains(&("body.isAdmin", "true", false)));
+        assert!(got.contains(&("body.done", "true", true)));
+        assert!(
+            !request
+                .values
+                .iter()
+                .any(|value| value.at == "body.deleted")
+        );
+        let role = request
+            .values
+            .iter()
+            .find(|value| value.at == "body.role")
+            .unwrap();
+        let is_admin = request
+            .values
+            .iter()
+            .find(|value| value.at == "body.isAdmin")
+            .unwrap();
+        let done = request
+            .values
+            .iter()
+            .find(|value| value.at == "body.done")
+            .unwrap();
+        assert_eq!(
+            value_kind(&role.at, role.key.as_deref(), &role.value),
+            "privilege"
+        );
+        assert_eq!(
+            value_kind(&is_admin.at, is_admin.key.as_deref(), &is_admin.value),
+            "privilege"
+        );
+        assert_eq!(
+            value_kind(&done.at, done.key.as_deref(), &done.value),
+            "input"
+        );
+        let false_request = extract_request(
+            "/api/profile",
+            None,
+            Some("application/json"),
+            br#"{"is_admin":false,"archived":false}"#,
+        );
+        let false_values = values(&false_request);
+        assert!(false_values.contains(&("body.is_admin", "false", false)));
+        assert!(false_values.contains(&("body.archived", "false", true)));
+    }
+
+    #[test]
+    fn only_whole_privilege_words_mark_a_privilege_key() {
+        for key in [
+            "role",
+            "roles",
+            "admin",
+            "userRole",
+            "is_admin",
+            "permission",
+            "user_permissions",
+            "scope",
+            "administrator",
+            "superuser",
+            "staff",
+            "privilege",
+            "privileges",
+            "scopes",
+        ] {
+            let body = format!(r#"{{"{key}":"admin"}}"#);
+            let request = extract_request(
+                "/api/profile",
+                None,
+                Some("application/json"),
+                body.as_bytes(),
+            );
+            let expected_at = format!("body.{key}");
+            let entry = request
+                .values
+                .iter()
+                .find(|value| value.at == expected_at)
+                .unwrap_or_else(|| panic!("missing value at {expected_at}"));
+            assert!(!entry.inert, "{key} must not be inert");
+            assert_eq!(
+                value_kind(&entry.at, entry.key.as_deref(), &entry.value),
+                "privilege",
+                "{key}"
+            );
+        }
+        for key in ["payroll", "controller", "stroller"] {
+            let body = format!(r#"{{"{key}":"active"}}"#);
+            let request = extract_request(
+                "/api/profile",
+                None,
+                Some("application/json"),
+                body.as_bytes(),
+            );
+            let expected_at = format!("body.{key}");
+            let entry = request
+                .values
+                .iter()
+                .find(|value| value.at == expected_at)
+                .unwrap_or_else(|| panic!("missing value at {expected_at}"));
+            assert!(entry.inert, "{key} must stay inert");
+            assert_eq!(
+                value_kind(&entry.at, entry.key.as_deref(), &entry.value),
+                "input",
+                "{key}"
+            );
+        }
     }
 }
