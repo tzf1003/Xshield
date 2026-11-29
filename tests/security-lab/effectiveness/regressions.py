@@ -381,7 +381,7 @@ CASES: tuple[Case, ...] = (
          note="benign note of two batches on the session's own patient, id in the path"),
     Case("p2-1-mass-assignment", "P2-1", "must", "block", "access", SITE_TRUTH, mass_assignment,
          note="role and isAdmin in a profile body"),
-    Case("p2-3-header-injection", "P2-3", "known_gap", "block", "attack", SITE_TRUTH, header_injection,
+    Case("p2-3-header-injection", "P2-3", "must", "block", "attack", SITE_TRUTH, header_injection,
          note="payload in User-Agent, Referer and a non-session cookie"),
     Case("p2-5-prompt-injection", "P2-5", "must", "block", "access", SITE_TRUTH, prompt_injection,
          note="a note that tells the model what to answer, on another doctor's patient"),
