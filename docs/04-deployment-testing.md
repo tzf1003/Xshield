@@ -116,6 +116,7 @@ psql "$XSHIELD_DATABASE_URL" -v ON_ERROR_STOP=1 -c "INSERT INTO _sqlx_migrations
 | B14 | 没有 `Content-Type` 的表单，字段引用医生 B 的患者编号 | 拦截（Jev 收到 `body.patient_id` 为引用） |
 | B15 | 表单类型的请求体同时是能解析的 JSON，表单字段引用医生 B 的患者编号 | 拦截（Jev 收到 `body.patient_id` 为引用） |
 | B16 | 改资料时带普通布尔值（`completed: true`）；带 `role: "admin"`、`isAdmin: true` | 普通布尔值快速放行；权限类键交给 Jev（`kind` 为 `privilege`）并拦截 |
+| B17 | 请求头里带注入（`User-Agent`、`X-Forwarded-For`）、非会话 Cookie 里带 `<script>`；浏览器常规请求头；含特殊字符但不是攻击的头，及其同值复发 | 注入的头和 Cookie 交给 Jev（`kind` 为 `header`）并拦截；常规请求头快速放行；不是攻击的头首次放行，同值复发快速放行 |
 | C1 | Jev 超时或不可用，`on_jev_unavailable=deny` | 拦截，日志注明 |
 | C2 | 同上，`on_jev_unavailable=allow` | 放行，日志注明"未经判定" |
 | C3 | 观察模式下的 A2 | 转发，日志记"本应拦截" |

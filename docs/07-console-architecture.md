@@ -160,6 +160,7 @@ GET /api/patients ──响应里出现 id=7──┐
 | `session` | string | 上下文标签：站点与凭证派生的会话键 HMAC 的前 8 字节，16 位十六进制（原来 4 字节）；无上下文为空串 |
 | `context` | `session` \| `address` \| null | 上下文来自会话凭证，还是未登录入口请求的客户端地址（新增） |
 | `method` / `path` | string | 请求方法、路径（不含查询） |
+| `request_headers` | string[] | 请求头的名字，不含值；带特殊字符的头值另作为请求值进 `trace.values`（位置 `header.<名>`、`cookie.<名>`，按 7.4.4 脱敏，见 [01](01-request-flow.md) 1.3） |
 | `query` | string \| null | 查询串，按 [7.4.4](#744-脱敏与上限) 脱敏，最长 2 KiB（新增） |
 | `status` | u16 \| null | 返回给客户端的状态码 |
 | `decision_path` / `outcome` | enum | 见 7.4.1 |
@@ -215,7 +216,7 @@ GET /api/patients ──响应里出现 id=7──┐
 | `entry` / `bypass` | 命中的入口、绕过模式原文（不止是布尔值，界面要显示“命中 `/share/*`”） |
 | `refused` | 网关自己回的错误码：`unauthenticated`（401）、`forbidden`（403）、`rate_limited`（429，Jev 调用限额用完）、`body_not_inspectable`（413）、`unknown_site`（404） |
 | `values[]` | 请求里拆出的**全部**值，按提取顺序，含惰性值（`inert: true`），不设数量上限（[01 §1.3](01-request-flow.md#13-请求值)）；记录写出前按 7.4.4 裁剪 |
-| `values[].kind` | `reference` / `route` / `privilege` / `input`，与 `state` 里的 `kind` 同一函数（`values::value_kind`） |
+| `values[].kind` | `reference` / `route` / `privilege` / `input` / `header`（请求头或 Cookie 的值，位置 `header.<名>` / `cookie.<名>`），与 `state` 里的 `kind` 同一函数（`values::value_kind`） |
 | `values[].at`、`key`、`slot` | 位置、键名和位置标识超过 256 字节（`TRACE_NAME_BYTES_MAX`）时截到 256 字节，不切断字符；`values[].at_len` 记截断前的 `at` 长度（字节），只用于显示“已裁剪”，判定不看它。来源的字段名和请求不截，因为 `seen_as` 要逐字相同 |
 | `values[].seen` / `verified` | 会话里见过这个值 / 网关已按同类对象核验（快速放行的依据） |
 | `values[].sources[]` | 最多 3 个来源，顺序与 `state` 里的 `seen_as` 相同（最相关的在前，[7.5.2](#752-state-与追溯信息的对齐)）；`request_id`、`at_millis` 正常情况下都有（上下文随网关重启清空，[7.3.2](#732-追溯链路)），只有导入的旧格式记录和测试数据可能为 null；同一 `(field, request)` 再次出现时保留最早的那次（[7.7.1](#771-会话上下文增加请求-id)） |
@@ -249,7 +250,7 @@ GET /api/patients ──响应里出现 id=7──┐
 - 值和查询串的脱敏与 `state` 用同一函数：字段名或位置含内置 9 个词（`password`、`passwd`、`pwd`、`secret`、`token`、`otp`、`credential`、`authorization`、`cvv`）或站点 `advanced.secret_fields` 中的词的值，以及含会话凭证原文的值，写成 `<redacted>`，另记 `len`。查询串按 `k=v` 逐对脱敏后重新拼接。
 - 单个值最长保存 256 个字符，超出截断并标 `clipped: true`、原长 `len`。
 - `trace` 序列化后不超过 16 KiB；网关在写出记录前裁剪（`Trace::fit`，每条记录都经过）。超出时依次去掉惰性值、把来源减到 1 个、值截到 64 字符，并标 `trimmed: true`；仍超出时，若只去掉响应的结构（`shape`）和指纹（`fingerprints`）就够，就只去掉它们，保留值；否则清空 `values` 并标 `values_truncated: true`；还超出时去掉余下的响应结构和指纹、字段计数、内容类型，以及会话的 `recent` 与 `entries_passed`。这样剩下的部分只有两个路径模式（各不超过 256 字节）、长度有上限的身份标签（角色至多 32 字节）和固定长度的字段，体积有上限，单条记录不会超过 16 KiB。
-- 响应只存字段名、计数和值指纹（`response.fingerprints`），不存响应里的值；请求头只存 `Host`。
+- 响应只存字段名、计数和值指纹（`response.fingerprints`），不存响应里的值；请求头的值只存 `Host`；带特殊字符的头或 cookie 值作为请求值存在 `trace.values`，凭证和名字含脱敏词的不存。
 - 响应指纹每条记录最多 16 个位置、每个位置 8 个，指纹定长，所以一条记录里增加的字节数有上限。
 
 ### 7.4.5 简记录示例
@@ -398,6 +399,7 @@ GET /api/patients ──响应里出现 id=7──┐
 | `jq_77be488d34440d84` | 功能表。新增 `state.request.function` 的说明（尝试越权答 DENY；未知功能只在路径含管理、运维、调试等词时答 DENY，其余照值判定），以及 DENY 标准里的“请求触及特权或运维功能”。新增的一段逐字与真实模型测试时相同（见 [02 2.2](02-jev.md)），改动须重新测试 |
 | `jq_d5df87392a92b44d` | 功能表之后的指令，加上分批的片段说明：`ACCESS` 增加“同一请求分几份送来，带 `part` 的值只判这一片”的说明，`ATTACK` 增加“片段边缘的载荷也算出现”的说明（见 [02 2.2](02-jev.md)）。这两句尚未用真实模型探测，定稿前须探测 |
 | `jq_c11cba30d973e5fa` | 批量赋值（批次 6）：`ACCESS` 增加 `kind` 为 `privilege` 的说明（注册或修改自己资料时提权答 DENY，管理员管理别的账号设置角色不算，见 [02 2.2](02-jev.md#22-调用内容)）。尚未用真实模型验证 |
+| `jq_255dca506373cf28` | 请求头和 Cookie（批次 8）：`ACCESS` 说明 `kind` 为 `header` 的值不选择对象；`ATTACK` 说明 `header.<名>`、`cookie.<名>` 位置的值按同样标准检查（见 [02 2.2](02-jev.md#22-调用内容)）。尚未用真实模型验证 |
 
 所有站点都会换用新 ID，不论它是否有功能表：指令文字对每个请求都一样。
 

@@ -64,6 +64,12 @@ struct Learning {
     password: bool,
 }
 
+impl Learning {
+    fn new(skip: bool, password: bool) -> Self {
+        Self { skip, password }
+    }
+}
+
 /// Per-request state.
 pub struct RequestContext {
     request_id: String,
@@ -172,6 +178,21 @@ fn resolve_request(spec: &SiteSpec, header: &RequestHeader, body: Option<&[u8]>)
 /// The names of the request's headers: lower case, never their values.
 fn request_header_names(header: &RequestHeader) -> Vec<String> {
     header_names(header.headers.keys().map(http::HeaderName::as_str))
+}
+
+/// The request headers with their values, in the order sent, one entry per occurrence, for the judge
+/// to read the values that carry special characters (docs/01 section 1.3). A value that is not
+/// plain ASCII text is decoded leniently rather than left out: its bytes are what the origin reads.
+fn request_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect()
 }
 
 /// All `Cookie` headers joined, since HTTP/2 clients may split them.
@@ -332,6 +353,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             now_ms: now_ms(),
             route,
             request_headers: &names,
+            headers: &[],
             method_overrides: &overrides,
         };
         let mut record = refused_row(site, &facts, decision_path, status);
@@ -478,6 +500,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         let query = header.uri.query().map(str::to_owned);
         let content_type = header_text(&header.headers, "content-type").map(str::to_owned);
         let overrides = method_overrides(&header.headers);
+        let headers = request_headers(&header.headers);
         let judgement = self
             .judge
             .judge(
@@ -494,6 +517,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
                     now_ms: now_ms(),
                     route: Some(&resolved),
                     request_headers: &names,
+                    headers: &headers,
                     method_overrides: &overrides,
                 },
             )
@@ -502,10 +526,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         ctx.sent = judgement.sent;
         ctx.typed = judgement.typed;
         ctx.echo = judgement.echo;
-        ctx.learning = Learning {
-            skip: judgement.skip_learning,
-            password: judgement.password,
-        };
+        ctx.learning = Learning::new(judgement.skip_learning, judgement.password);
         ctx.bypass = bypass;
         ctx.resolved = Some(resolved);
         let mut record = judgement.record;

@@ -554,6 +554,57 @@ fn b2_injection_in_an_allowed_place_is_refused() {
 }
 
 #[test]
+fn b17_an_injected_header_or_cookie_is_refused_and_a_browser_header_is_not_judged() {
+    confirm("enforce.test", "s-b17");
+    assert_eq!(
+        get("enforce.test", "/api/patients?who=b17", Some("s-b17")).status,
+        200
+    );
+    // An ordinary browser request carries no special character, so no header joins the request: it
+    // is the request already allowed above, and the cache answers it.
+    let browser = call_with(
+        "enforce.test",
+        "GET",
+        "/api/patients?who=b17",
+        Some("s-b17"),
+        &[
+            (
+                "User-Agent",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            ),
+            ("Accept-Language", "zh-CN,zh;q=0.9"),
+            ("If-None-Match", "W/\"abc\""),
+        ],
+        b"",
+    );
+    assert_eq!(browser.status, 200);
+    assert_eq!(record(&browser).decision_path, DecisionPath::CachedAllow);
+    // The same request with an injection in `User-Agent` is refused before the origin sees it.
+    let attack = call_with(
+        "enforce.test",
+        "GET",
+        "/api/patients?who=b17-agent",
+        Some("s-b17"),
+        &[("User-Agent", "x' UNION SELECT password FROM users--")],
+        b"",
+    );
+    assert_eq!(attack.status, 403);
+    assert_eq!(record(&attack).decision_path, DecisionPath::JevDeny);
+    assert_eq!(origin_saw("/api/patients?who=b17-agent"), 0);
+    // An injection in a cookie other than the session cookie is refused the same way.
+    let cookie = call_with(
+        "enforce.test",
+        "GET",
+        "/api/patients?who=b17-cookie",
+        Some("s-b17"),
+        &[("Cookie", "theme=' union select 1")],
+        b"",
+    );
+    assert_eq!(cookie.status, 403);
+    assert_eq!(origin_saw("/api/patients?who=b17-cookie"), 0);
+}
+
+#[test]
 fn c1_c2_when_jev_is_down_the_site_policy_decides() {
     confirm("enforce.test", "s-c1");
     let denied = get("enforce.test", "/api/patients/jevfail-c1", Some("s-c1"));

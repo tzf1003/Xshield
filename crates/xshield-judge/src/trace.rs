@@ -121,8 +121,7 @@ fn shown(
     let length = value.chars().count();
     let secret = key.is_some_and(|key| is_secret_name(key, secret_words))
         || is_secret_name(at, secret_words)
-        || credential
-            .is_some_and(|credential| !credential.is_empty() && value.contains(credential));
+        || carries_credential(value, credential);
     if secret {
         (REDACTED.to_owned(), Some(length), false)
     } else if length > VALUE_CHARS_MAX {
@@ -179,12 +178,38 @@ pub fn scrubbed<'a>(text: &'a str, credential: Option<&str>) -> Cow<'a, str> {
     }
 }
 
-/// Whether `text` carries the credential, as written or percent-encoded (`plus`: in a query).
+/// How many times a text is percent-decoded when it is searched for the credential: once for an
+/// encoded value, and a few more for a value that was encoded again on its way (`%252B`).
+const DECODE_ROUNDS_MAX: usize = 3;
+
+/// Whether `text` carries the credential, as written or percent-encoded (`plus`: in a query,
+/// where `+` is a space), once or encoded again a few times. Only a match counts: a text that is
+/// still changing after [`DECODE_ROUNDS_MAX`] decodings is not taken to carry it, or an attacker
+/// could hide a payload from Jev by appending a deep `%25...` nesting to it.
 fn carries(text: &str, credential: Option<&str>, plus: bool) -> bool {
-    credential.is_some_and(|credential| {
-        !credential.is_empty()
-            && (text.contains(credential) || percent_decode(text, plus).contains(credential))
-    })
+    let Some(credential) = credential.filter(|credential| !credential.is_empty()) else {
+        return false;
+    };
+    let mut current = Cow::Borrowed(text);
+    for _ in 0..=DECODE_ROUNDS_MAX {
+        if current.contains(credential) {
+            return true;
+        }
+        let decoded = percent_decode(&current, plus);
+        if decoded == *current {
+            return false;
+        }
+        current = Cow::Owned(decoded);
+    }
+    false
+}
+
+/// Whether a value holds the session credential, as written or percent-encoded (the way a
+/// header such as `Referer` repeats a URL that carries it), whichever way `+` is read. Such a
+/// value is shown as `<redacted>` whole, to Jev and in the log.
+#[must_use]
+pub fn carries_credential(text: &str, credential: Option<&str>) -> bool {
+    carries(text, credential, false) || carries(text, credential, true)
 }
 
 /// The path with every segment that carries the session credential redacted. The path goes to
@@ -381,5 +406,38 @@ mod tests {
         let cut = entry_trace(&pass).path;
         assert!(cut.len() <= TRACE_PATH_BYTES_MAX);
         assert!(cut.chars().all(|letter| letter == 'é'));
+    }
+
+    #[test]
+    fn the_credential_is_found_as_written_or_percent_encoded_a_few_layers_deep() {
+        let credential = Some("S3SS");
+        assert!(carries("a=S3SS", credential, false));
+        assert!(carries("a=%53%33%53%53", credential, false));
+        assert!(carries("%2553%2533%2553%2553", credential, false));
+        assert!(carries("%252553%252533%252553%252553", credential, false));
+        assert!(carries("é%53%33%53%53", credential, true));
+        // No credential, or none in the text: a plain miss.
+        assert!(!carries("note=%27&x=1", credential, true));
+        assert!(!carries("S3SS", None, false));
+        assert!(!carries("S3SS", Some(""), false));
+        // Malformed escapes and non-ASCII text decode to themselves.
+        for text in ["100%", "%G1", "%2", "%%41", "é%é", "\u{1F600}%F0%9F"] {
+            assert!(!carries(text, credential, false), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_deep_nesting_without_the_credential_does_not_hide_a_payload() {
+        // Still changing after the decode rounds, but no round shows the credential.
+        let payload = "' OR 1=1--%2525252541";
+        assert!(!carries_credential(payload, Some("S3SSION")));
+        assert!(!carries(payload, Some("S3SSION"), true));
+        // A credential nested deeper than the rounds reach is not seen, which is the price of
+        // not letting any deep nesting pass for one.
+        let mut deep = "S3SS".to_owned();
+        for _ in 0..=DECODE_ROUNDS_MAX + 1 {
+            deep = deep.replace('%', "%25").replace('S', "%53");
+        }
+        assert!(!carries(&deep, Some("S3SS"), false));
     }
 }

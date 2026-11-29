@@ -244,4 +244,9 @@ test("the reading of a value follows the verified and seen flags", () => {
     tone: "warn",
     text: "权限类字段",
   });
+  // A header or cookie value selects no object, so an empty seen_as is no "never seen".
+  assert.deepEqual(valueHint({ kind: "header", seen_as: [] }), {
+    tone: "none",
+    text: "请求头或 Cookie 值",
+  });
 });
