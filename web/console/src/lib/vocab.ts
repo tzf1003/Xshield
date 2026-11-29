@@ -747,8 +747,11 @@ export const OBJECT_JUDGEMENT = {
     public: { name: "公共", desc: "许多用户都能看到的对象，例如搜索结果、商品目录、评论作者" },
   },
   reliability: {
-    high: { name: "高", desc: "证据充分、几乎所有单位一致。只有“高”的判断会让判定收紧" },
-    medium: { name: "中", desc: "证据足够提议，但不够让判定收紧" },
+    high: { name: "高", desc: "证据充分、几乎所有单位一致。高可靠性的判断会让判定收紧" },
+    medium: {
+      name: "中",
+      desc: "证据足够提议；无身份站点的 DELETE/PUT 在“中”时也会交 Jev，其余仅“高”收紧",
+    },
     low: { name: "低", desc: "证据不足，不提议；未填写可靠性按低处理" },
   },
   accepts: {

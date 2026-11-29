@@ -103,6 +103,7 @@ psql "$XSHIELD_DATABASE_URL" -v ON_ERROR_STOP=1 -c "INSERT INTO _sqlx_migrations
 | A10 | 医生 A 搜到医生 B 的患者后，在它的备注接口上写入 | 放行（备注位置接受公共来源） |
 | A11 | 没有标注档位的站点，同样的搜索后删除 | 与标注前相同（放行） |
 | A12 | 医生 A 搜到医生 B 的患者 D（慢速 id `PT-7004`）后按这个 id 删除 | 拦截（尝试越权，交 Jev 判 DENY） |
+| A14 | 无身份站点（`unauth-medium.lab`）的 `medium` 可靠性：搜到医生 B 的患者后分别 `DELETE`、`PUT`、`GET`；己方患者 `PUT`/`DELETE`；有身份站点 `medium` 对照 `DELETE` | 搜到的 `DELETE`/`PUT`：拦截（尝试越权，交 Jev 判 DENY）；搜到的 `GET`、己方 `PUT`/`DELETE` 与有身份站点对照：快速放行 |
 | B1 | 搜索框、表单里输入正常中文和英文文本 | 放行 |
 | B2 | 参数里带注入、命令执行、路径穿越类内容 | 拦截 |
 | B3 | 医生 A 在搜到的自己新建患者上提交两批以上的长备注（路径里带编号） | 放行，判定记录 `batches` 不少于 2 |

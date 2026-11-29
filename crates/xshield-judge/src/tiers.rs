@@ -16,7 +16,7 @@
 //! value that such a response shows is never an attempt. A site without tiers is judged as
 //! it always was: every origin that shows the value as the request's kind of object proves it.
 
-use xshield_core::context::{Attempt, ObjectMap, PublicAccess, Reliability, Tier, tier_proves};
+use xshield_core::context::{Attempt, ObjectMap, PublicAccess, Tier, tier_proves_at};
 
 use crate::context::Origin;
 use crate::slots::origin_tier;
@@ -28,15 +28,17 @@ pub struct Judged {
     /// request's kind of object.
     pub verified: bool,
     /// The value is an attempt: every source of it is a public response the map
-    /// is sure of, and the request position takes no public source the map is
-    /// sure of.
+    /// is sure enough of, and the request position takes no public source the map is
+    /// sure enough of.
     pub attempt: Option<Attempt>,
 }
 
 /// Judges one request value. `sources` is every origin the session has for the
 /// value, `shown` the origins that show it as the request's kind of object (see
 /// `Seen::shown_origins`), `access` is what the map says of the request position,
-/// and `admin` is whether the session is an administrator.
+/// `admin` is whether the session is an administrator, and `method` is the HTTP
+/// method of the request (`DELETE` and `PUT` tighten at `medium` when `objects`
+/// declares no user identity).
 #[must_use]
 pub fn judge(
     sources: &[&Origin],
@@ -44,17 +46,21 @@ pub fn judge(
     access: Option<PublicAccess>,
     objects: &ObjectMap,
     admin: bool,
+    method: &str,
 ) -> Judged {
-    let closed =
-        access.is_some_and(|access| !access.accepts && access.reliability == Reliability::High);
+    let floor = objects.tightening_floor(method);
+    let closed = access.is_some_and(|access| !access.accepts && access.reliability >= floor);
     let verified = shown
         .iter()
-        .any(|origin| tier_proves(origin_tier(objects, origin), closed, admin));
+        .any(|origin| tier_proves_at(origin_tier(objects, origin), closed, admin, floor));
     let public_only = closed
         && !sources.is_empty()
-        && sources
-            .iter()
-            .all(|origin| origin_tier(objects, origin) == Some((Tier::Public, Reliability::High)));
+        && sources.iter().all(|origin| {
+            matches!(
+                origin_tier(objects, origin),
+                Some((Tier::Public, reliability)) if reliability >= floor
+            )
+        });
     Judged {
         verified,
         attempt: public_only.then_some(Attempt::OverPrivilege),
@@ -65,6 +71,7 @@ pub fn judge(
 mod tests {
     use super::*;
     use crate::slots::request_access;
+    use xshield_core::context::Reliability;
 
     const TIERED: &str = r#"{
         "classes": [{"id": "patient", "name": "患者"}],
@@ -128,7 +135,14 @@ mod tests {
         let objects = map(TIERED);
         let search = sightings(&[SEARCH]);
         assert_eq!(
-            judge(&refs(&search), &refs(&search), CLOSED, &objects, false),
+            judge(
+                &refs(&search),
+                &refs(&search),
+                CLOSED,
+                &objects,
+                false,
+                "DELETE"
+            ),
             Judged {
                 verified: false,
                 attempt: Some(Attempt::OverPrivilege),
@@ -145,7 +159,14 @@ mod tests {
             reliability: Reliability::High,
         });
         assert_eq!(
-            judge(&refs(&search), &refs(&search), accepts, &objects, false),
+            judge(
+                &refs(&search),
+                &refs(&search),
+                accepts,
+                &objects,
+                false,
+                "POST"
+            ),
             Judged {
                 verified: true,
                 attempt: None,
@@ -168,7 +189,8 @@ mod tests {
                 &refs(&search),
                 weak_position,
                 &objects,
-                false
+                false,
+                "DELETE",
             ),
             Judged {
                 verified: true,
@@ -183,7 +205,8 @@ mod tests {
                 &refs(&weak_tier),
                 CLOSED,
                 &objects,
-                false
+                false,
+                "DELETE",
             ),
             Judged {
                 verified: true,
@@ -200,7 +223,14 @@ mod tests {
         let sources = sightings(&[SEARCH, UNTIERED]);
         let shown = sightings(&[SEARCH]);
         assert_eq!(
-            judge(&refs(&sources), &refs(&shown), CLOSED, &objects, false),
+            judge(
+                &refs(&sources),
+                &refs(&shown),
+                CLOSED,
+                &objects,
+                false,
+                "DELETE"
+            ),
             Judged {
                 verified: false,
                 attempt: None,
@@ -215,7 +245,7 @@ mod tests {
         // show it, so no Jev call is needed for it.
         let own = sightings(&[OWN]);
         assert_eq!(
-            judge(&refs(&own), &refs(&own), CLOSED, &objects, false),
+            judge(&refs(&own), &refs(&own), CLOSED, &objects, false, "DELETE"),
             Judged {
                 verified: true,
                 attempt: None,
@@ -225,7 +255,14 @@ mod tests {
         // proves the value too.
         let sources = sightings(&[SEARCH, OWN]);
         assert_eq!(
-            judge(&refs(&sources), &refs(&sources), CLOSED, &objects, false),
+            judge(
+                &refs(&sources),
+                &refs(&sources),
+                CLOSED,
+                &objects,
+                false,
+                "DELETE"
+            ),
             Judged {
                 verified: true,
                 attempt: None,
@@ -238,7 +275,7 @@ mod tests {
         let objects = map(TIERED);
         let org = sightings(&[ORG]);
         assert_eq!(
-            judge(&refs(&org), &refs(&org), CLOSED, &objects, false),
+            judge(&refs(&org), &refs(&org), CLOSED, &objects, false, "DELETE"),
             Judged {
                 verified: true,
                 attempt: None,
@@ -251,7 +288,14 @@ mod tests {
         let objects = map(TIERED);
         let listing = sightings(&[ADMIN]);
         assert_eq!(
-            judge(&refs(&listing), &refs(&listing), CLOSED, &objects, false),
+            judge(
+                &refs(&listing),
+                &refs(&listing),
+                CLOSED,
+                &objects,
+                false,
+                "DELETE"
+            ),
             Judged {
                 verified: false,
                 attempt: None,
@@ -264,7 +308,14 @@ mod tests {
         let objects = map(TIERED);
         let listing = sightings(&[ADMIN]);
         assert_eq!(
-            judge(&refs(&listing), &refs(&listing), CLOSED, &objects, true),
+            judge(
+                &refs(&listing),
+                &refs(&listing),
+                CLOSED,
+                &objects,
+                true,
+                "DELETE"
+            ),
             Judged {
                 verified: true,
                 attempt: None,
@@ -279,7 +330,14 @@ mod tests {
         // the public search is judged as anyone else is.
         let search = sightings(&[SEARCH]);
         assert_eq!(
-            judge(&refs(&search), &refs(&search), CLOSED, &objects, true),
+            judge(
+                &refs(&search),
+                &refs(&search),
+                CLOSED,
+                &objects,
+                true,
+                "DELETE"
+            ),
             Judged {
                 verified: false,
                 attempt: Some(Attempt::OverPrivilege),
@@ -291,7 +349,7 @@ mod tests {
     fn a_value_no_response_showed_is_neither_proven_nor_an_attempt() {
         let objects = map(TIERED);
         assert_eq!(
-            judge(&[], &[], CLOSED, &objects, false),
+            judge(&[], &[], CLOSED, &objects, false, "DELETE"),
             Judged {
                 verified: false,
                 attempt: None,
@@ -304,13 +362,30 @@ mod tests {
         let objects = map(TIERED);
         let untiered = sightings(&[UNTIERED]);
         assert_eq!(
-            judge(&refs(&untiered), &refs(&untiered), CLOSED, &objects, false),
+            judge(
+                &refs(&untiered),
+                &refs(&untiered),
+                CLOSED,
+                &objects,
+                false,
+                "DELETE"
+            ),
             Judged {
                 verified: true,
                 attempt: None,
             }
         );
-        assert!(judge(&refs(&untiered), &refs(&untiered), None, &objects, false).verified);
+        assert!(
+            judge(
+                &refs(&untiered),
+                &refs(&untiered),
+                None,
+                &objects,
+                false,
+                "DELETE"
+            )
+            .verified
+        );
     }
 
     #[test]
@@ -320,7 +395,14 @@ mod tests {
         // value where the position is closed, and it is no attempt.
         let unrated = sightings(&[SEARCH_UNRATED]);
         assert_eq!(
-            judge(&refs(&unrated), &refs(&unrated), CLOSED, &objects, false),
+            judge(
+                &refs(&unrated),
+                &refs(&unrated),
+                CLOSED,
+                &objects,
+                false,
+                "DELETE"
+            ),
             Judged {
                 verified: true,
                 attempt: None,
@@ -335,7 +417,7 @@ mod tests {
         // rated one does.
         let own = sightings(&[OWN_UNRATED]);
         assert_eq!(
-            judge(&refs(&own), &refs(&own), CLOSED, &objects, false),
+            judge(&refs(&own), &refs(&own), CLOSED, &objects, false, "DELETE"),
             Judged {
                 verified: true,
                 attempt: None,
@@ -344,7 +426,14 @@ mod tests {
         // Beside a public sighting it keeps the value from being an attempt, as a rated one does.
         let sources = sightings(&[SEARCH, OWN_UNRATED]);
         assert_eq!(
-            judge(&refs(&sources), &refs(&sources), CLOSED, &objects, false),
+            judge(
+                &refs(&sources),
+                &refs(&sources),
+                CLOSED,
+                &objects,
+                false,
+                "DELETE"
+            ),
             Judged {
                 verified: true,
                 attempt: None,
@@ -367,7 +456,105 @@ mod tests {
         );
         let search = sightings(&[SEARCH]);
         assert_eq!(
-            judge(&refs(&search), &refs(&search), access, &objects, false),
+            judge(
+                &refs(&search),
+                &refs(&search),
+                access,
+                &objects,
+                false,
+                "PUT"
+            ),
+            Judged {
+                verified: true,
+                attempt: None,
+            }
+        );
+    }
+
+    #[test]
+    fn medium_tightens_delete_and_put_only_without_user_identity() {
+        let unauth = map(r#"{
+                "classes": [{"id": "patient", "name": "患者"}],
+                "slots": [
+                    {"key": "GET /api/search results[].id", "class": "patient", "source": "rule", "tier": "public", "reliability": "medium"},
+                    {"key": "GET /api/patients patients[].id", "class": "patient", "source": "rule", "tier": "self", "reliability": "medium"},
+                    {"key": "DELETE /api/patients/{id} path[2]", "class": "patient", "source": "rule", "accepts_public": false, "reliability": "medium"},
+                    {"key": "PUT /api/patients/{id} path[2]", "class": "patient", "source": "rule", "accepts_public": false, "reliability": "medium"},
+                    {"key": "GET /api/patients/{id} path[2]", "class": "patient", "source": "rule", "accepts_public": false, "reliability": "medium"}
+                ]
+            }"#);
+        let search = sightings(&[SEARCH]);
+        let own = sightings(&[OWN]);
+        let medium_closed = Some(PublicAccess {
+            accepts: false,
+            reliability: Reliability::Medium,
+        });
+        for method in ["DELETE", "PUT"] {
+            assert_eq!(
+                judge(
+                    &refs(&search),
+                    &refs(&search),
+                    medium_closed,
+                    &unauth,
+                    false,
+                    method
+                ),
+                Judged {
+                    verified: false,
+                    attempt: Some(Attempt::OverPrivilege),
+                },
+                "{method}"
+            );
+            assert_eq!(
+                judge(
+                    &refs(&own),
+                    &refs(&own),
+                    medium_closed,
+                    &unauth,
+                    false,
+                    method
+                ),
+                Judged {
+                    verified: true,
+                    attempt: None,
+                },
+                "{method}"
+            );
+        }
+        // Ordinary reads (GET) stay proven at medium even without user identity.
+        assert_eq!(
+            judge(
+                &refs(&search),
+                &refs(&search),
+                medium_closed,
+                &unauth,
+                false,
+                "GET"
+            ),
+            Judged {
+                verified: true,
+                attempt: None,
+            }
+        );
+
+        // With user identity declared, medium does not tighten DELETE or PUT.
+        let identified = map(r#"{
+                "classes": [{"id": "doctor", "name": "医生"}, {"id": "patient", "name": "患者"}],
+                "slots": [
+                    {"key": "GET /api/home doctor.id", "class": "doctor", "source": "admin", "identity": "user"},
+                    {"key": "GET /api/search results[].id", "class": "patient", "source": "rule", "tier": "public", "reliability": "medium"},
+                    {"key": "DELETE /api/patients/{id} path[2]", "class": "patient", "source": "rule", "accepts_public": false, "reliability": "medium"}
+                ]
+            }"#);
+        assert_eq!(
+            judge(
+                &refs(&search),
+                &refs(&search),
+                medium_closed,
+                &identified,
+                false,
+                "DELETE",
+            ),
             Judged {
                 verified: true,
                 attempt: None,
