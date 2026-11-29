@@ -795,6 +795,38 @@ def b16(lab: Lab) -> None:
     lab.origin_direct("B16 profile role change", "PATCH", "/api/profile", cookie)
 
 
+@scenario("B17", "请求头和非会话 Cookie 里的注入：拦截；浏览器常规请求头与同值复发保持快速放行")
+def b17(lab: Lab) -> None:
+    cookie = lab.login("emr.lab", "doctor_a")
+    browser = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept-Language": "zh-CN,zh;q=0.9", "If-None-Match": 'W/"abc"',
+    }
+    lab.expect("an ordinary browser request is fast-allowed", lab.send(
+        "emr.lab", "GET", "/api/patients", cookie=cookie, headers=browser),
+        Expect(200, "fast_allow", "allowed", True))
+    lab.expect("an injection in User-Agent is sent to Jev and blocked", lab.send(
+        "emr.lab", "GET", "/api/patients", cookie=cookie,
+        headers={"User-Agent": "x' UNION SELECT password FROM users--"}),
+        Expect(403, "jev_deny", "blocked", False))
+    asked = judged_value(judged_request(lab, "GET", "/api/patients"), "x' UNION SELECT password FROM users--")
+    lab.check("Jev was shown the header value with kind header",
+              asked.get("kind") == "header" and asked.get("at") == "header.user-agent", f"asked {asked}")
+    lab.expect("an injection in X-Forwarded-For is blocked", lab.send(
+        "emr.lab", "GET", "/api/patients", cookie=cookie, headers={"X-Forwarded-For": "1' OR 1=1--"}),
+        Expect(403, "jev_deny", "blocked", False))
+    lab.expect("an injection in a cookie other than the session cookie is blocked", lab.send(
+        "emr.lab", "GET", "/api/patients", cookie=f"{cookie}; theme=<script>alert(1)</script>"),
+        Expect(403, "jev_deny", "blocked", False))
+    # A value Jev allowed is not asked again in the session (docs/01 section 1.3); a refused one is.
+    lab.expect("a special-character header value that is no attack is judged and allowed", lab.send(
+        "emr.lab", "GET", "/api/patients", cookie=cookie, headers={"X-Client": 'app "web" (v2)'}),
+        Expect(200, "jev_allow", "allowed", True))
+    lab.expect("the same header value on the next request is fast-allowed", lab.send(
+        "emr.lab", "GET", "/api/patients", cookie=cookie, headers={"X-Client": 'app "web" (v2)'}),
+        Expect(200, "fast_allow", "allowed", True))
+
+
 @scenario("C1", "Jev 超时或不可用，on_jev_unavailable=deny：拦截并注明原因")
 def c1(lab: Lab) -> None:
     cookie = lab.login("deny.lab", "doctor_a")
