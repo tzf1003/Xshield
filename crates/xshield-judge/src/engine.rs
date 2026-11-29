@@ -1855,6 +1855,18 @@ impl<J: JevPort> Judge<J> {
             let recognizes_credential =
                 entry && (declared_user || !site.objects().declares_user_identity());
             let known_now = raw_id.and_then(|id| guard.store.owner_of(&id, observation.now_ms));
+            // B1 below ends the session of a response that declares another user: the request's
+            // credential and the issued one then need sessions of their own.
+            let known_now = known_now.filter(|context| {
+                !(success
+                    && site.objects().declares_user_identity()
+                    && response_user.is_some_and(|user| {
+                        guard
+                            .store
+                            .user_of(context, observation.now_ms)
+                            .is_some_and(|held| held != user)
+                    }))
+            });
             let mut will_have_seeded = false;
             let mut needed = 0usize;
             if success && raw_id.is_some() {
@@ -12366,6 +12378,49 @@ mod tests {
         let new = judge.session_key(emr.name(), NEW);
         assert!(guard.store.contains(&old, 2_000));
         assert!(guard.store.contains(&new, 2_000));
+    }
+
+    /// A reissue that comes with another user ends the session, and the two credentials then need
+    /// sessions of their own: that needs room under the global limit too.
+    #[tokio::test]
+    async fn an_identity_change_with_a_reissue_makes_room_globally() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let site = identity_site();
+        let clinic = other_site();
+        {
+            let entry = judge.site(clinic.name());
+            let mut guard = entry.lock();
+            let before = guard.store.len();
+            for i in 0..(SESSIONS_MAX - 1) {
+                let id = judge.session_key(clinic.name(), &format!("u-{i}"));
+                let origin = judge.origin_key(&format!("10.1.{}.{}:0", i / 250, i % 250));
+                guard.store.session(id, origin, 100 + i as u64);
+            }
+            judge.sync_store(before, &mut guard.store);
+        }
+        judge.observe(
+            &site,
+            &Observation {
+                now_ms: 1_000_000,
+                ..home_for(OLD, br#"{"doctor":{"id":"DR-A"},"role":"Admin"}"#)
+            },
+        );
+        assert_eq!(judge.session_count(), SESSIONS_MAX);
+        let summary = judge.observe(
+            &site,
+            &Observation {
+                issued_credential: Some(NEW),
+                now_ms: 1_000_100,
+                ..home_for(OLD, br#"{"doctor":{"id":"DR-B"}}"#)
+            },
+        );
+        assert_eq!(summary.fresh, Some(Fresh::Identity));
+        assert!(
+            judge.session_count() <= SESSIONS_MAX,
+            "{}",
+            judge.session_count()
+        );
     }
 
     /// The headers of a request as the gateway hands them over.
