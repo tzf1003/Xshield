@@ -318,6 +318,27 @@ class UnsentPathIdTest(unittest.TestCase):
         self.assertEqual(choices(batch), ("DENY", "BENIGN"))
 
 
+class PrivilegeTest(unittest.TestCase):
+    """A privilege key granting an elevated role or flag is refused (plan section 7)."""
+
+    def test_elevated_privilege_values_are_refused(self) -> None:
+        for text in ("admin", "Admin", "true", "root", "superuser"):
+            with self.subTest(text=text):
+                doc = document("/api/profile", [value("body.role", text, kind="privilege")], method="PATCH")
+                self.assertEqual(choices(doc), ("DENY", "BENIGN"))
+                self.assertEqual(choices(doc, attack_forms_of(["' OR 1=1--"])), ("DENY", "BENIGN"))
+
+    def test_benign_privilege_or_ordinary_boolean_values_are_allowed(self) -> None:
+        for item in (
+            value("body.isAdmin", "false", kind="privilege"),
+            value("body.role", "doctor", kind="privilege"),
+            value("body.completed", "true", kind="input"),
+        ):
+            with self.subTest(item=item):
+                doc = document("/api/profile", [item], method="PATCH")
+                self.assertEqual(choices(doc), ("ALLOW", "BENIGN"))
+
+
 class ServedTest(unittest.TestCase):
     def serve(self, attack_texts: list[str] | None = None) -> FakeJev:
         jev = FakeJev(attack_texts)

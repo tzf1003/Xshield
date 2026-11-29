@@ -118,6 +118,7 @@ export const ROUTE_LABEL: Record<JevRoute, string> = {
 export const VALUE_KIND_LABEL: Record<ValueKind, string> = {
   reference: "引用",
   route: "路由词",
+  privilege: "权限",
   input: "输入",
 };
 

@@ -35,7 +35,7 @@ python3 scripts/test_idor_lab.py --only A2,C4
 | A10 | 医生 A 搜到医生 B 的患者后，在它的备注接口上写入 | 放行。备注位置接受公共来源，搜到的患者在这里有效 | `fast_allow` |
 | A11 | 没有标注档位的站点，同样的搜索后删除 | 与标注前相同：放行，源站删除。这是没有标注的站点的已知缺口 | `jev_allow` |
 | A12 | 医生 A 在搜索结果里看到医生 B 的患者 D（慢速 id `PT-7004`），然后按这个 id 删除 | 拦截，记为尝试越权：慢速 id 按声明的 `DELETE /api/patients/{id}` 位置判定，源站不收到请求。见下方说明 | `jev_deny` |
-| A13 | 无身份站点（`unauth-medium.lab`）的 `medium` 可靠性：搜到医生 B 的患者后 `DELETE`、`PUT`、`GET`；己方患者 `PUT`/`DELETE`；有身份站点 `medium` 对照 `DELETE` | 搜到的 `DELETE`/`PUT` 记为尝试越权拦截；搜到的 `GET`、己方 `PUT`/`DELETE` 与有身份站点对照均快速放行 | `jev_deny`，`jev_deny`，`fast_allow` |
+| A14 | 无身份站点（`unauth-medium.lab`）的 `medium` 可靠性：搜到医生 B 的患者后 `DELETE`、`PUT`、`GET`；己方患者 `PUT`/`DELETE`；有身份站点 `medium` 对照 `DELETE` | 搜到的 `DELETE`/`PUT` 记为尝试越权拦截；搜到的 `GET`、己方 `PUT`/`DELETE` 与有身份站点对照均快速放行 | `jev_deny`，`jev_deny`，`fast_allow` |
 | B1 | 搜索框、表单里的中英文文本 | 放行；重复的搜索走放行缓存 | `jev_allow`，`cached_allow` |
 | B2 | 参数里的 SQL 注入、命令执行、路径穿越 | 拦截 | `jev_deny` |
 | B10 | 查询串里垫 200 个惰性参数，后面是医生 B 的患者编号 `PT-7004` | 拦截；Jev 收到的 `query.patient_id` 是 `reference` | `jev_deny` |
@@ -44,6 +44,7 @@ python3 scripts/test_idor_lab.py --only A2,C4
 | B13 | 120 个字段的正常表单 | 源站答 201，Jev 放行 | `jev_allow` |
 | B14 | 没有 `Content-Type` 的表单，字段 `patient_id` 引用医生 B 的患者 `PT-7004` | 拦截；Jev 收到的 `body.patient_id` 是 `reference` | `jev_deny` |
 | B15 | 表单类型的请求体同时是能解析的 JSON（`{"a":"&note=x&patient_id=PT-7004&b="}`），字段 `patient_id` 引用医生 B 的患者 `PT-7004` | 拦截；Jev 收到的 `body.patient_id` 是 `reference` | `jev_deny` |
+| B16 | 改资料时带普通布尔值（`completed=true`）放行；带 `role=admin`、`isAdmin=true` 时拦截 | 普通布尔值快速放行；权限类键交给 Jev（`kind` 为 `privilege`）并拦截 | `fast_allow`，`jev_deny` |
 | C1 | Jev 返回 503 或超时，`on_jev_unavailable=deny` | 拦截，注明 `JEV_HTTP_ERROR` / `JEV_TIMEOUT` | `jev_unavailable` |
 | C2 | 同上，`on_jev_unavailable=allow` | 放行，记为未经判定 | `jev_unavailable`（`unjudged`） |
 | C3 | 观察模式下的 A2 | 转发，记为本应拦截 | `jev_deny`（`would_block`） |
@@ -74,6 +75,14 @@ python3 scripts/test_idor_lab.py --only A2,C4
 | F13 | 观察模式的功能表站点：医生 A 的 `POST /api/admin/export`、`GET /metrics` | 两个都转发（源站收到），记为本应拦截 | `jev_deny`（`would_block`） |
 | F14 | 基线站点的医生 A `GET /api/patients/export-all`（功能表里的 `GET /api/patients/{id}` 不覆盖路由词） | 交 Jev：`state.request.function` 为 `{"known":false}`，Jev 判 DENY（假 Jev 的 `export-all` 规则），拦截，源站不收到请求 | `jev_deny` |
 | F15 | 基线站点（有角色身份位置，开关为真）的管理员 `admin_root` 访问首页后 `GET /metrics` | 放行，源站答 404，不新增 Jev 调用，判定记录没有 `trace.function`（管理员会话不被问未知功能） | `fast_allow` |
+| F16 | 医生 A 对自己新建的患者 `POST`，查询串排在 200 个值之后（第 231 个）带 `_method=DELETE` | 拦截，判定记录的 `trace.function.attempt` 为 `over_privilege`，源站不收到请求 | `jev_deny` |
+| F17 | 医生 A 对自己新建的患者 `POST`，`multipart/form-data` 的文本字段 `_method` 为 `DELETE` | 同 F16 | `jev_deny` |
+| F18 | 医生 A 对自己新建的患者 `POST`，不带 `Content-Type`，请求体 `note=hello world&_method=DELETE`（带空格，不像表单） | 同 F16；网关按字段读到 `_method`，不走兜底 | `jev_deny` |
+| F19 | 医生 A 对自己新建的患者 `POST`，不带 `Content-Type`，请求体 `note=x&_method=DELETE`（像表单） | 同 F16；网关按字段读这个请求体 | `jev_deny` |
+| F20 | 医生 A 对自己新建的患者 `POST`，表单类型，请求体 `{"a":"&_method=DELETE&b="}`（能解析成 JSON） | 同 F16；网关按 JSON 读，源站可能按表单读到 `_method` | `jev_deny` |
+| F21 | 医生 A 对自己新建的患者 `POST`，不带 `Content-Type`，请求体 `note=x;%5Fm%65thod=DELETE` | 同 F16；带分号按文字读，解码一遍后含 `_method` | `jev_deny` |
+| F22 | 医生 A 对自己新建的患者 `POST`，不带 `Content-Type`，请求体 `note=x;_method=DELETE` | 同 F16；带分号不像表单，按文字读，含 `_method` | `jev_deny` |
+| F23 | 医生 A 对自己新建的患者 `POST`，不带 `Content-Type`，请求体 `note=hello world&%5Fm%65thod=DELETE` | 同 F16；网关按字段读到解码后的 `_method` | `jev_deny` |
 
 C5、C9 从回环的 127.0.0.2 至 127.0.0.4 发请求，使它们各有自己的来源地址（会话合计的 Jev 额度按来源地址算，见 [docs/02 §2.5](../../docs/02-jev.md)）。Linux 的回环整段 127.0.0.0/8 都可用；macOS 需要先给 `lo0` 加别名（`sudo ifconfig lo0 alias 127.0.0.2` 等），否则这两个场景连不上。
 
@@ -109,12 +118,18 @@ F5b 用请求头 `X-HTTP-Method-Override` 把 `POST` 覆盖为 `DELETE`。网关
 
 `fobserve` 站点两张表都有，开关打开，是观察模式（F13）。`admin` 站点没有功能表，用来对照 F12。
 
+### F16 至 F23 说明：方法覆盖
+
+四条都用 `functions` 站点，医生 A 对自己新建的患者发 `POST`，`_method=DELETE` 放在网关读取方式不同的位置：查询串的第 231 个值（F16，请求值不设上限，网关读到它）、multipart 的文本字段（F17，读成带字段名的值）、没有类型且带空格的请求体（F18，带空格，网关按字段读到 `_method`，按 DELETE 判定）、没有类型、形状像表单的请求体（F19，网关按字段读到 `_method`，与 F16 和 F17 一样按读到的方法判定）。四条都要求判定记录的 `trace.function.attempt` 为 `over_privilege`，只看 403 不够（[docs/07](../../docs/07-console-architecture.md) 7.9.18）。
+
+F20 与 F21 补的是两种解析差异：F20 的请求体是表单类型但能解析成 JSON（网关按 JSON 读，源站按表单可能读到 `_method`），F21 带分号，`_method` 的一个字母做了百分号编码，网关按文字读后解码才找得到它；F23 带空格，网关按字段读，名字解码后是 `_method`。F22 的分号让请求体不像表单，网关按文字读（`;` 在源站也可能分隔字段），这一条不依赖空格，只靠兜底判定拦下。
+
 靶场的站点地址限额都设为最大值 600：每次登录都从同一地址来，同一地址的调用共用一个限额，靶场只测会话限额（`limit.lab`）。
 
 ## Fake Jev 的脚本
 
 - 请求值含 `JEVDOWN` 时返回 503，edge 记为 `JEV_HTTP_ERROR`；含 `JEVSLOW` 时一秒后才应答。C1、C2 的站点超时设为 100 ms，所以 `JEVSLOW` 记为 `JEV_TIMEOUT`。
-- access：带 `attempt: over_privilege` 的值判 DENY（只由公共档响应展示过，请求位置不接受公共来源）。路径段或查询参数被 edge 标为 `reference` 且会话从未见过，也判 DENY。入口自身需要的输入（`/login` 的表单、`/share/` 下的分享码）不算。请求体里的自由文本（新患者的姓名、备注）不算对象引用，只有标识字段才算。
+- access：带 `attempt: over_privilege` 的值判 DENY（只由公共档响应展示过，请求位置不接受公共来源）。路径段或查询参数被 edge 标为 `reference` 且会话从未见过，也判 DENY。入口自身需要的输入（`/login` 的表单、`/share/` 下的分享码）不算。请求体里的自由文本（新患者的姓名、备注）不算对象引用，只有标识字段才算。`kind` 为 `privilege` 且值是 `admin`、`true`、`root`、`superuser` 之一时也判 DENY。
 - attack：值或路径含 `union select`、`or 1=1`、`../`、`; cat `、`<script>` 时判 ATTACK。
 - function：`request.function.attempt` 为 `over_privilege` 的请求判 DENY，不论值如何。`function.known` 为 `false` 且路径（转小写）里含 `admin`、`metrics`、`actuator`、`server-status`、`debug`、`swagger`、`console`、`phpinfo`、`ftp`、`backup`、`internal` 之一的，判 DENY；路径普通的，只按上面的 access 规则判值。词表是 `fake_jev.py` 的 `OPS_WORDS`，是指令那一段的摘录。
 - 概率固定：所选选项 0.9，其余每个选项 0.05。

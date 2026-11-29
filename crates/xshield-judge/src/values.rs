@@ -77,6 +77,10 @@ pub struct ExtractedRequest {
     /// multipart part carries a file whose content is not extracted, or a part could not be read
     /// into its parts. The values then do not cover every byte the origin may echo.
     pub truncated: bool,
+    /// The body, or a part of it, was read as one text, or as JSON under a type that is not JSON, and its
+    /// bytes hold `_method` once percent-decoded: the request may name a method this reader did not read
+    /// (docs/07 section 7.9.18).
+    pub method_field_unread: bool,
 }
 
 /// What a successful response teaches: its scalars with their positions, and
@@ -106,8 +110,9 @@ const AT_MAX: usize = 128;
 /// object reference would sit (an id-like path segment, or a field whose name
 /// reads like an id, an owner or a file), `route` for a plain-word path
 /// segment (a collection name such as `Addresss`, or occasionally a person's
-/// name), `input` for everything else. A `name` in a request body is `input` too:
-/// the name typed into a new record, not a pointer to an existing one.
+/// name), `privilege` for a field whose name grants a role, permission or
+/// privilege, `input` for everything else. A `name` in a request body is `input`
+/// too: the name typed into a new record, not a pointer to an existing one.
 #[must_use]
 pub fn value_kind(at: &str, key: Option<&str>, value: &str) -> &'static str {
     if at.starts_with("path[") {
@@ -116,6 +121,9 @@ pub fn value_kind(at: &str, key: Option<&str>, value: &str) -> &'static str {
         } else {
             "reference"
         };
+    }
+    if key.is_some_and(is_privilege_key) {
+        return "privilege";
     }
     let reference = key.is_some_and(|key| {
         let lower = key.to_ascii_lowercase();
@@ -144,6 +152,29 @@ fn is_identity_key(key: &str) -> bool {
     ]
     .iter()
     .any(|word| lower.contains(word))
+}
+
+const PRIVILEGE_WORDS: [&str; 12] = [
+    "role",
+    "roles",
+    "admin",
+    "administrator",
+    "superuser",
+    "staff",
+    "permission",
+    "permissions",
+    "privilege",
+    "privileges",
+    "scope",
+    "scopes",
+];
+
+/// Whether `key` names a role, permission or privilege flag (docs/01 section 1.3): any word from
+/// [`kind_words`] is one of [`PRIVILEGE_WORDS`].
+fn is_privilege_key(key: &str) -> bool {
+    kind_words(key)
+        .iter()
+        .any(|word| PRIVILEGE_WORDS.contains(&word.as_str()))
 }
 
 fn is_paging_key(key: &str) -> bool {
@@ -222,7 +253,10 @@ fn inert_value(key: Option<&str>, value: &str) -> bool {
             if is_paging_key(key) {
                 return value.len() <= 6 && value.bytes().all(|byte| byte.is_ascii_digit());
             }
-            (is_word(value) || is_date(value)) && !is_id_like(key) && !is_identity_key(key)
+            (is_word(value) || is_date(value))
+                && !is_id_like(key)
+                && !is_identity_key(key)
+                && !is_privilege_key(key)
         }
     }
 }
@@ -342,15 +376,18 @@ pub fn extract_request(
         return out;
     }
     let kind = content_type.map(media_kind).unwrap_or_default();
-    // A body whose text starts like a JSON object or array, and parses as one, is read as JSON
-    // whatever its type. It is also read as its type says, so one body can be both (docs/01 section
-    // 1.3).
+    // A body whose text starts like a JSON object or array, and parses as one, is read as JSON whatever
+    // its type. It is also read as its type says, so one body can be both (docs/01 section 1.3).
     let text = body.trim_ascii();
     let json = matches!(text.first(), Some(b'{' | b'[')) && walk_json(&mut out, text, "body", None);
+    // JSON read under a type that is not JSON: the origin may read the same bytes as its own type
+    // says, so they are checked for `_method` (docs/07 section 7.9.18).
+    let json_only = json && !is_json_media(&kind);
     let lossy = String::from_utf8_lossy(body);
     if kind == "application/x-www-form-urlencoded" {
         // A form-typed body is read as its fields, every one of them.
         pairs(&mut out, "body", &lossy);
+        out.method_field_unread = unread_method(&out, body, json_only);
         return out;
     }
     if kind.is_empty() {
@@ -365,28 +402,61 @@ pub fn extract_request(
         } else {
             loose_pairs(&mut out, &lossy);
         }
-        if !json && !form {
+        let text_read = !json && !form;
+        if text_read {
             whole_body(&mut out, body);
         }
+        out.method_field_unread = unread_method(&out, body, text_read || json_only);
         return out;
     }
     if json {
+        out.method_field_unread = unread_method(&out, body, json_only);
         return out;
     }
     // The body is read as its media type says (docs/01 section 1.3). A body that does not read as
     // structured data is judged as one text.
+    let mut unnamed_method = false;
     let read = match kind.as_str() {
         // Every multipart type with a boundary is read by its parts: form-data, mixed, related, ...
-        kind if kind.starts_with("multipart/") => content_type
-            .and_then(boundary_of)
-            .is_some_and(|boundary| multipart_body(&mut out, body, &boundary)),
+        kind if kind.starts_with("multipart/") => {
+            content_type.and_then(boundary_of).is_some_and(|boundary| {
+                let (parsed, unnamed) = multipart_body(&mut out, body, &boundary);
+                unnamed_method = unnamed;
+                parsed
+            })
+        }
         kind if is_json_media(kind) => walk_json(&mut out, body, "body", None),
         _ => false,
     };
+    // A body of a type this reader does not read as data (`text/plain`, ...) is one text.
     if !read {
         whole_body(&mut out, body);
     }
+    // A multipart part without a field name is read as one text as well. The origin may read a `_method`
+    // in that part's content bytes as a field, unless a named `_method` field was already read
+    // (docs/07 section 7.9.18).
+    out.method_field_unread =
+        (!has_named_method(&out) && unnamed_method) || unread_method(&out, body, !read);
     out
+}
+
+/// Whether a body's bytes name `_method` once they are percent-decoded, one time: a field name may spell
+/// any of its letters as `%XX`, and the origin decodes it. The decoding is not repeated, so `%255Fmethod`
+/// does not name it (docs/07 section 7.9.18).
+fn names_method_field(body: &[u8]) -> bool {
+    percent_decode(&String::from_utf8_lossy(body), false).contains("_method")
+}
+
+/// Whether the reader already read a top-level `body._method` field from the request body.
+fn has_named_method(out: &ExtractedRequest) -> bool {
+    out.values.iter().any(|value| value.at == "body._method")
+}
+
+/// Whether a body read as text (or as JSON under a type that is not JSON) names `_method` in its bytes
+/// and the reader did not read a `_method` as a named field: the origin may then read it as a field, which
+/// the table judges by the method it names only when the reader read it (docs/07 section 7.9.18).
+fn unread_method(out: &ExtractedRequest, body: &[u8], as_text: bool) -> bool {
+    as_text && !has_named_method(out) && names_method_field(body)
 }
 
 /// A body read as one text: its bytes decoded leniently, as one value at `body` with no key. The
@@ -652,17 +722,20 @@ fn header_lines(head: &str) -> Vec<String> {
     lines
 }
 
-/// Reads a multipart body part by part (docs/01 section 1.3). Returns false, having read nothing,
-/// when the body has no part, so that it is read as one text.
-fn multipart_body(out: &mut ExtractedRequest, body: &[u8], boundary: &str) -> bool {
+/// Reads a multipart body part by part (docs/01 section 1.3). Returns `(read, unnamed_method)`: `read`
+/// is false, having read nothing, when the body has no part, so that it is read as one text;
+/// `unnamed_method` is true when at least one part read as an unnamed text holds `_method` in its raw
+/// content bytes.
+fn multipart_body(out: &mut ExtractedRequest, body: &[u8], boundary: &str) -> (bool, bool) {
     let parts = multipart_parts(body, boundary);
     if parts.is_empty() {
-        return false;
+        return (false, false);
     }
+    let mut unnamed_method = false;
     for part in parts {
-        multipart_part(out, part);
+        unnamed_method |= multipart_part(out, part);
     }
-    true
+    (true, unnamed_method)
 }
 
 /// Reads one part of a multipart body (docs/01 section 1.3). A file part, one with a non-empty file
@@ -671,8 +744,9 @@ fn multipart_body(out: &mut ExtractedRequest, body: &[u8], boundary: &str) -> bo
 /// field does, or as the JSON it holds when its own type says JSON. A part whose transfer encoding
 /// is base64 or quoted-printable is read decoded as well. A part with more than [`PART_NAMES_MAX`]
 /// field names is read under the names of its first and last headers (see [`reduced_names`]), and
-/// flagged. A part whose headers never end is one text at `body`.
-fn multipart_part(out: &mut ExtractedRequest, block: &[u8]) {
+/// flagged. A part whose headers never end is one text at `body`. Returns true when the part was
+/// read as an unnamed text and its raw content bytes name `_method`.
+fn multipart_part(out: &mut ExtractedRequest, block: &[u8]) -> bool {
     let Some((head, content)) = split_headers(block) else {
         out.truncated = true;
         push(
@@ -681,7 +755,7 @@ fn multipart_part(out: &mut ExtractedRequest, block: &[u8]) {
             None,
             String::from_utf8_lossy(block).into_owned(),
         );
-        return;
+        return names_method_field(block);
     };
     let head = String::from_utf8_lossy(head);
     let mut dispositions = Vec::new();
@@ -756,17 +830,19 @@ fn multipart_part(out: &mut ExtractedRequest, block: &[u8]) {
                 push(out, format!("{at}#filename"), None, (*file_name).to_owned());
             }
         }
-        return;
+        return false;
     }
     let is_json =
         content_type.is_some_and(|content_type| is_json_media(&media_kind(&content_type)));
-    read_text(out, content, is_json, &places);
+    let as_text = read_text(out, content, is_json, &places);
     // Content that decodes to something else is read decoded too (docs/01 section 1.3).
     for decoding in &decodings {
         if let Some(decoded) = transfer_decoded(decoding, content) {
             read_text(out, &decoded, is_json, &places);
         }
     }
+    let has_unnamed = places.iter().any(|(at, key)| at == "body" && key.is_none());
+    as_text && has_unnamed && names_method_field(content)
 }
 
 /// The field names read from a part with more than [`PART_NAMES_MAX`] of them (docs/01 section 1.3):
@@ -793,19 +869,20 @@ fn reduced_names(dispositions: &[String]) -> Vec<String> {
 }
 
 /// Reads the content of a text part under each of its places (docs/01 section 1.3): as the JSON it
-/// holds when its own type says JSON and it parses, else as one text, decoded leniently.
+/// holds when its own type says JSON and it parses, else as one text, decoded leniently. Returns
+/// true when the content was read as one text rather than parsed as JSON.
 fn read_text(
     out: &mut ExtractedRequest,
     content: &[u8],
     is_json: bool,
     places: &[(String, Option<String>)],
-) {
+) -> bool {
     if is_json
         && places
             .iter()
             .all(|(at, key)| walk_json(out, content, at, key.as_deref()))
     {
-        return;
+        return false;
     }
     for (at, key) in places {
         push(
@@ -815,6 +892,7 @@ fn read_text(
             String::from_utf8_lossy(content).into_owned(),
         );
     }
+    true
 }
 
 /// The content decoded by a transfer encoding that is base64 or quoted-printable, the encoding given
@@ -1030,9 +1108,9 @@ enum Json {
     Array(Vec<Json>),
     Text(String),
     Number(serde_json::Number),
-    /// `true`, `false` or `null`, as its text: nothing to judge on its own, but part of a subtree's
-    /// text.
-    Other(&'static str),
+    Bool(bool),
+    /// `null`, as its text: not a request value on its own, but part of a subtree's text.
+    Null,
 }
 
 impl<'de> Deserialize<'de> for Json {
@@ -1051,7 +1129,7 @@ impl<'de> Visitor<'de> for JsonVisitor {
     }
 
     fn visit_bool<E>(self, value: bool) -> Result<Json, E> {
-        Ok(Json::Other(if value { "true" } else { "false" }))
+        Ok(Json::Bool(value))
     }
 
     fn visit_i64<E>(self, number: i64) -> Result<Json, E> {
@@ -1063,7 +1141,7 @@ impl<'de> Visitor<'de> for JsonVisitor {
     }
 
     fn visit_f64<E>(self, number: f64) -> Result<Json, E> {
-        Ok(serde_json::Number::from_f64(number).map_or(Json::Other("null"), Json::Number))
+        Ok(serde_json::Number::from_f64(number).map_or(Json::Null, Json::Number))
     }
 
     fn visit_str<E>(self, text: &str) -> Result<Json, E> {
@@ -1071,7 +1149,7 @@ impl<'de> Visitor<'de> for JsonVisitor {
     }
 
     fn visit_unit<E>(self) -> Result<Json, E> {
-        Ok(Json::Other("null"))
+        Ok(Json::Null)
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
@@ -1126,7 +1204,13 @@ fn walk_request(
             key.map(str::to_owned),
             number.to_string(),
         ),
-        Json::Other(_) => {}
+        Json::Bool(value) => push(
+            out,
+            at.to_owned(),
+            key.map(str::to_owned),
+            if *value { "true" } else { "false" }.to_owned(),
+        ),
+        Json::Null => {}
     }
 }
 
@@ -1146,7 +1230,8 @@ fn json_text(json: &Json) -> String {
         }
         Json::Text(text) => json_string(text),
         Json::Number(number) => number.to_string(),
-        Json::Other(literal) => (*literal).to_owned(),
+        Json::Bool(value) => if *value { "true" } else { "false" }.to_owned(),
+        Json::Null => "null".to_owned(),
     }
 }
 
@@ -2285,6 +2370,261 @@ mod tests {
     }
 
     #[test]
+    fn a_body_read_as_one_text_that_names_a_method_field_is_flagged() {
+        // A body read as one text (no type and not the shape of a form: a `;` may split its fields at
+        // the origin too), a part without a field name, and a type the reader does not read as data: the
+        // origin may read a `_method` in those bytes, so they are flagged.
+        let semicolon: &[u8] = b"note=x;_method=DELETE";
+        assert!(extract_request("/api/users/5", None, None, semicolon).method_field_unread);
+        // A letter of the name spelled as `%XX` is decoded by the origin, so the name is `_method`. The
+        // decoding is made once: a doubly encoded underscore is not.
+        let spelled: &[u8] = b"note=x;%5Fm%65thod=DELETE";
+        assert!(extract_request("/api/users/5", None, None, spelled).method_field_unread);
+        let doubled: &[u8] = b"note=x;%255Fmethod=DELETE";
+        assert!(!extract_request("/api/users/5", None, None, doubled).method_field_unread);
+        let encoded: &[u8] = b"%5Fmethod=DELETE";
+        assert!(
+            extract_request("/api/users/5", None, Some("text/plain"), encoded).method_field_unread
+        );
+        let plain_text: &[u8] = b"a=1&_method=DELETE";
+        assert!(
+            extract_request("/api/users/5", None, Some("text/plain"), plain_text)
+                .method_field_unread
+        );
+        let mixed: &[u8] = b"--b\r\nContent-Type: text/plain\r\n\r\n_method=DELETE\r\n--b--\r\n";
+        assert!(
+            extract_request(
+                "/api/users/5",
+                None,
+                Some("multipart/mixed; boundary=b"),
+                mixed
+            )
+            .method_field_unread
+        );
+        let unnamed: &[u8] =
+            b"--b\r\nContent-Disposition: form-data\r\n\r\n_method=DELETE\r\n--b--\r\n";
+        assert!(
+            extract_request(
+                "/api/users/5",
+                None,
+                Some("multipart/form-data; boundary=b"),
+                unnamed
+            )
+            .method_field_unread
+        );
+        // Without `_method` in its bytes, the same text is not flagged.
+        let plain: &[u8] = b"a=1;b=2";
+        assert!(!extract_request("/api/users/5", None, None, plain).method_field_unread);
+    }
+
+    #[test]
+    fn a_method_field_read_as_a_named_field_is_not_flagged() {
+        // A `_method` the reader reads as a named field is judged by the method it names, not by the table:
+        // an untyped body with a raw space, an empty segment or a trailing `&` is read by its fields, and so
+        // are an escaped name and an RFC 2231 name in a multipart part.
+        for body in [
+            &b"note=hello world&_method=DELETE"[..],
+            &b"a=1&&_method=DELETE"[..],
+            &b"_method=DELETE&"[..],
+            &b"note=hello world&%5Fm%65thod=DELETE"[..],
+        ] {
+            let read = extract_request("/api/users/5", None, None, body);
+            assert!(
+                !read.method_field_unread,
+                "{:?}",
+                String::from_utf8_lossy(body)
+            );
+            assert!(
+                read.values
+                    .iter()
+                    .any(|value| value.at == "body._method" && value.value == "DELETE")
+            );
+        }
+        let star: &[u8] =
+            b"--b\r\nContent-Disposition: form-data; name*=utf-8''_method\r\n\r\nDELETE\r\n--b--\r\n";
+        let read = extract_request(
+            "/api/users/5",
+            None,
+            Some("multipart/form-data; boundary=b"),
+            star,
+        );
+        assert!(!read.method_field_unread);
+        assert!(
+            read.values
+                .iter()
+                .any(|value| value.at == "body._method" && value.value == "DELETE")
+        );
+    }
+
+    #[test]
+    fn a_json_looking_body_of_a_type_that_is_not_json_names_a_method_field() {
+        // A body that parses as JSON is read as JSON whatever its type, and the origin may read the same
+        // bytes as a form. A form-typed or untyped body that names `_method` there is read as its field, so
+        // it is judged by the method it names. A text type keeps only the JSON reading, so it is flagged.
+        let form = extract_request(
+            "/api/users/5",
+            None,
+            Some("application/x-www-form-urlencoded"),
+            br#"{"a":"&_method=DELETE&b="}"#,
+        );
+        assert!(!form.method_field_unread);
+        assert!(
+            form.values
+                .iter()
+                .any(|value| value.at == "body._method" && value.value == "DELETE")
+        );
+        // A form-typed body that parses as JSON, whose form reading does not name `_method` (the `;` keeps it
+        // inside a value), still holds `_method` in its bytes: it is flagged, and nothing is read as a field.
+        let form_semicolon = extract_request(
+            "/api/users/5",
+            None,
+            Some("application/x-www-form-urlencoded"),
+            br#"{"a":"x;_method=DELETE"}"#,
+        );
+        assert!(form_semicolon.method_field_unread);
+        assert!(
+            !form_semicolon
+                .values
+                .iter()
+                .any(|value| value.at == "body._method")
+        );
+        let untyped = extract_request(
+            "/api/users/5",
+            None,
+            None,
+            br#"{"a=":"&_method=DELETE&b="}"#,
+        );
+        assert!(!untyped.method_field_unread);
+        assert!(
+            untyped
+                .values
+                .iter()
+                .any(|value| value.at == "body._method" && value.value == "DELETE")
+        );
+        let spaced = extract_request(
+            "/api/users/5",
+            None,
+            None,
+            br#"{"a": "x y&_method=DELETE&b="}"#,
+        );
+        assert!(!spaced.method_field_unread);
+        assert!(
+            spaced
+                .values
+                .iter()
+                .any(|value| value.at == "body._method" && value.value == "DELETE")
+        );
+        let text = extract_request(
+            "/api/users/5",
+            None,
+            Some("text/plain"),
+            br#"{"a":"&_method=DELETE&b="}"#,
+        );
+        assert!(text.method_field_unread);
+        // Under a JSON type the origin reads the same JSON, so nothing is flagged.
+        let json = extract_request(
+            "/",
+            None,
+            Some("application/json"),
+            br#"{"note":"about _method"}"#,
+        );
+        assert!(!json.method_field_unread);
+        // A nested `_method` key is not read by `override_methods` (which only reads top-level
+        // `body._method`), so under a non-JSON type it must still trigger `method_field_unread`.
+        let nested_text = extract_request(
+            "/api/users/5",
+            None,
+            Some("text/plain"),
+            br#"{"nested":{"_method":"1"},"a":"&_method=DELETE&b="}"#,
+        );
+        assert!(nested_text.method_field_unread);
+        let nested_form = extract_request(
+            "/api/users/5",
+            None,
+            Some("application/x-www-form-urlencoded"),
+            br#"{"nested":{"_method":"1"},"a":"x;_method=DELETE"}"#,
+        );
+        assert!(nested_form.method_field_unread);
+        let nested_json = extract_request(
+            "/",
+            None,
+            Some("application/json"),
+            br#"{"nested":{"_method":"1"}}"#,
+        );
+        assert!(!nested_json.method_field_unread);
+    }
+
+    #[test]
+    fn a_method_field_read_from_a_body_read_as_fields_is_not_flagged() {
+        // A body with no type that is the shape of a form is read as its fields: its `_method` is a value,
+        // and a field the reader read is judged by the method it names, not by the function table's.
+        let form = extract_request("/api/users/5", None, None, b"_method=PUT&a=1");
+        assert!(!form.method_field_unread);
+        assert!(
+            form.values
+                .iter()
+                .any(|value| value.at == "body._method" && value.value == "PUT")
+        );
+        // A named part of a multipart type other than form-data is read by its parts, so it is not flagged.
+        let mixed: &[u8] =
+            b"--b\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\nPUT\r\n--b--\r\n";
+        let read = extract_request(
+            "/api/users/5",
+            None,
+            Some("multipart/mixed; boundary=b"),
+            mixed,
+        );
+        assert!(!read.method_field_unread);
+        assert!(
+            read.values
+                .iter()
+                .any(|value| value.at == "body._method" && value.value == "PUT")
+        );
+    }
+
+    #[test]
+    fn a_named_method_field_with_an_unnamed_part_is_not_flagged() {
+        // A named `_method=PUT` part paired with an unrelated unnamed plain-text part must not
+        // trigger the unread fallback just because the raw body contains `name="_method"`.
+        let mixed: &[u8] =
+            b"--b\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\nPUT\r\n--b\r\nContent-Type: text/plain\r\n\r\nplain note\r\n--b--\r\n";
+        let read = extract_request(
+            "/api/users/5",
+            None,
+            Some("multipart/form-data; boundary=b"),
+            mixed,
+        );
+        assert!(!read.method_field_unread);
+        assert!(
+            read.values
+                .iter()
+                .any(|value| value.at == "body._method" && value.value == "PUT")
+        );
+        // A named `note` part mentioning `_method` with an unrelated unnamed part is not flagged either.
+        let note_and_unnamed: &[u8] =
+            b"--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nabout _method\r\n--b\r\nContent-Type: text/plain\r\n\r\nplain note\r\n--b--\r\n";
+        let read_note = extract_request(
+            "/api/users/5",
+            None,
+            Some("multipart/form-data; boundary=b"),
+            note_and_unnamed,
+        );
+        assert!(!read_note.method_field_unread);
+        // A multipart body with only an unnamed part whose content names `_method` is still flagged.
+        let unnamed_only: &[u8] =
+            b"--b\r\nContent-Disposition: form-data\r\n\r\n_method=DELETE\r\n--b--\r\n";
+        assert!(
+            extract_request(
+                "/api/users/5",
+                None,
+                Some("multipart/form-data; boundary=b"),
+                unnamed_only,
+            )
+            .method_field_unread
+        );
+    }
+
+    #[test]
     fn id_like_fields() {
         for field in [
             "id",
@@ -2637,5 +2977,118 @@ mod tests {
             .map(|value| value.value.as_str())
             .collect();
         assert_eq!(values, ["items"], "only the short path segment is a value");
+    }
+
+    #[test]
+    fn json_booleans_and_privilege_keys_are_extracted_as_expected() {
+        let body = br#"{"role":"admin","isAdmin":true,"deleted":null,"done":true}"#;
+        let request = extract_request("/api/profile", None, Some("application/json"), body);
+        let got = values(&request);
+        assert!(got.contains(&("body.role", "admin", false)));
+        assert!(got.contains(&("body.isAdmin", "true", false)));
+        assert!(got.contains(&("body.done", "true", true)));
+        assert!(
+            !request
+                .values
+                .iter()
+                .any(|value| value.at == "body.deleted")
+        );
+        let role = request
+            .values
+            .iter()
+            .find(|value| value.at == "body.role")
+            .unwrap();
+        let is_admin = request
+            .values
+            .iter()
+            .find(|value| value.at == "body.isAdmin")
+            .unwrap();
+        let done = request
+            .values
+            .iter()
+            .find(|value| value.at == "body.done")
+            .unwrap();
+        assert_eq!(
+            value_kind(&role.at, role.key.as_deref(), &role.value),
+            "privilege"
+        );
+        assert_eq!(
+            value_kind(&is_admin.at, is_admin.key.as_deref(), &is_admin.value),
+            "privilege"
+        );
+        assert_eq!(
+            value_kind(&done.at, done.key.as_deref(), &done.value),
+            "input"
+        );
+        let false_request = extract_request(
+            "/api/profile",
+            None,
+            Some("application/json"),
+            br#"{"is_admin":false,"archived":false}"#,
+        );
+        let false_values = values(&false_request);
+        assert!(false_values.contains(&("body.is_admin", "false", false)));
+        assert!(false_values.contains(&("body.archived", "false", true)));
+    }
+
+    #[test]
+    fn only_whole_privilege_words_mark_a_privilege_key() {
+        for key in [
+            "role",
+            "roles",
+            "admin",
+            "userRole",
+            "is_admin",
+            "permission",
+            "user_permissions",
+            "scope",
+            "administrator",
+            "superuser",
+            "staff",
+            "privilege",
+            "privileges",
+            "scopes",
+        ] {
+            let body = format!(r#"{{"{key}":"admin"}}"#);
+            let request = extract_request(
+                "/api/profile",
+                None,
+                Some("application/json"),
+                body.as_bytes(),
+            );
+            let expected_at = format!("body.{key}");
+            let entry = request
+                .values
+                .iter()
+                .find(|value| value.at == expected_at)
+                .unwrap_or_else(|| panic!("missing value at {expected_at}"));
+            assert!(!entry.inert, "{key} must not be inert");
+            assert_eq!(
+                value_kind(&entry.at, entry.key.as_deref(), &entry.value),
+                "privilege",
+                "{key}"
+            );
+        }
+        for key in ["payroll", "controller", "stroller"] {
+            let body = format!(r#"{{"{key}":"active"}}"#);
+            let request = extract_request(
+                "/api/profile",
+                None,
+                Some("application/json"),
+                body.as_bytes(),
+            );
+            let expected_at = format!("body.{key}");
+            let entry = request
+                .values
+                .iter()
+                .find(|value| value.at == expected_at)
+                .unwrap_or_else(|| panic!("missing value at {expected_at}"));
+            assert!(entry.inert, "{key} must stay inert");
+            assert_eq!(
+                value_kind(&entry.at, entry.key.as_deref(), &entry.value),
+                "input",
+                "{key}"
+            );
+        }
     }
 }

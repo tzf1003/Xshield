@@ -355,6 +355,8 @@ export function readingOf(value: {
 }): Reading {
   if (value.verified) return { mark: "✓", tone: "ok", text: "已核验" };
   if (value.kind === "route") return { mark: "–", tone: "none", text: "路由词" };
+  if (value.kind === "privilege")
+    return { mark: "!", tone: "warn", text: "权限类字段，需交 Jev 判定" };
   if (value.kind === "input") return { mark: "–", tone: "none", text: "输入内容，不需要见过" };
   if (value.inert === true) return { mark: "–", tone: "none", text: "惰性值，不触发判定" };
   if (value.seen) return { mark: "!", tone: "warn", text: "见过，但不是同类对象" };
@@ -369,14 +371,14 @@ export function isReadable(row: { split: SplitInfo | null; traceIndex: number | 
   return row.split === null || row.traceIndex !== null;
 }
 
-/** A value that still needs evidence: a reference that Jev has to judge (its card opens by default). */
+/** A value that still needs evidence: a reference or privilege field that Jev has to judge (its card opens by default). */
 export function needsEvidence(row: {
   kind: ValueKind;
   verified: boolean;
   split: SplitInfo | null;
   traceIndex: number | null;
 }): boolean {
-  return isReadable(row) && !row.verified && row.kind === "reference";
+  return isReadable(row) && !row.verified && (row.kind === "reference" || row.kind === "privilege");
 }
 
 export type SecretMatch = { word: string; builtin: boolean };

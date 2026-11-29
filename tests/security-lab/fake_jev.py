@@ -10,10 +10,11 @@ Script:
   with a 100 ms timeout turns into JEV_TIMEOUT;
 - access is DENY when a value is an attempt (attempt over_privilege: the
   session saw it only in public responses, and its position takes none of
-  them), and DENY when the request carries an object reference (kind
+  them), when the request carries an object reference (kind
   "reference") that the session was never shown, except for the input the
-  entry itself needs (the share code under /share/, the login form). Otherwise
-  ALLOW;
+  entry itself needs (the share code under /share/, the login form), or when a
+  privilege value (kind "privilege") grants an elevated role or flag
+  (admin, true, root, superuser). Otherwise ALLOW;
 - access is also DENY when the path holds a segment of ASCII digits that no
   path value of the request carries (no value at a `path[` position with that
   text). This is the real model's answer measured on a batch of a request on an
@@ -51,6 +52,7 @@ from urllib.parse import unquote_plus
 ACCESS_OPTIONS = ("ALLOW", "DENY", "UNKNOWN")
 ATTACK_OPTIONS = ("BENIGN", "ATTACK", "UNKNOWN")
 ATTACK_MARKERS = ("union select", "or 1=1", "../", "; cat ", "<script>")
+PRIVILEGE_VALUES = frozenset({"admin", "true", "root", "superuser"})
 ENTRY_INPUT_PATHS = ("/login",)
 ENTRY_INPUT_PREFIXES = ("/share/",)
 SHOWN_KIND = re.compile(r" \[([^\]]*)\]")  # the kind in brackets after `field @ request`, see _shown_kind
@@ -189,13 +191,20 @@ def judge(document: dict, attack_forms: tuple[str, ...] | None = None) -> dict:
     unseen = any(
         selects_object(value) and not _shown(value, ideal=ideal) for value in values
     ) and not entry_input
+    privilege = any(
+        value.get("kind") == "privilege"
+        and str(value.get("value", "")).lower() in PRIVILEGE_VALUES
+        for value in values
+    )
     function = request.get("function") or {}
     # A function attempt is refused whatever else the request says. An unknown function is refused only
     # where its path names administration or operations; elsewhere it is judged on its values alone.
     unlisted = function.get("known") is False and any(word in path.lower() for word in OPS_WORDS)
     attempted_function = function.get("attempt") == "over_privilege"
     access = (
-        "DENY" if attempt or unseen or attempted_function or unlisted or unsent_path_id(request) else "ALLOW"
+        "DENY"
+        if attempt or unseen or privilege or attempted_function or unlisted or unsent_path_id(request)
+        else "ALLOW"
     )
     if attack_forms is None:
         text = " ".join([path, *(str(value.get("value", "")) for value in values)]).lower()

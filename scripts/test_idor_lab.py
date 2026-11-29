@@ -531,19 +531,19 @@ def a12(lab: Lab) -> None:
     lab.origin_direct("A12 patient D", "GET", "/api/patients/PT-7004", cookie_a)
 
 
-@scenario("A13", "无身份站点 DELETE/PUT 的 medium 值交 Jev：搜后删除与修改拦截，GET 读与己方操作及有身份站点 medium 对照放行")
+@scenario("A14", "无身份站点 DELETE/PUT 的 medium 值交 Jev：搜后删除与修改拦截，GET 读与己方操作及有身份站点 medium 对照放行")
 def a13(lab: Lab) -> None:
-    cookie_b = lab.login("unauth-medium.lab", "doctor_b", "A13 doctor B logs in")
+    cookie_b = lab.login("unauth-medium.lab", "doctor_b", "A14 doctor B logs in")
     shown_id = lab.expect("doctor B creates a patient the search will find", lab.send(
         "unauth-medium.lab", "POST", "/api/patients", cookie=cookie_b, json_body={"name": "无身份中可靠靶患者"}),
         Expect(201, "jev_allow", "allowed", True)).reply.json().get("id", "MISSING")
 
-    cookie_a = lab.login("unauth-medium.lab", "doctor_a", "A13 doctor A logs in on unauth-medium")
+    cookie_a = lab.login("unauth-medium.lab", "doctor_a", "A14 doctor A logs in on unauth-medium")
     own_id = lab.expect("doctor A creates a patient of her own", lab.send(
         "unauth-medium.lab", "POST", "/api/patients", cookie=cookie_a, json_body={"name": "无身份己方患者"}),
         Expect(201, "jev_allow", "allowed", True)).reply.json().get("id", "MISSING")
     # Start a clean session for doctor A so own_id comes from her self listing and shown_id only from search.
-    cookie_a = lab.login("unauth-medium.lab", "doctor_a", "A13 doctor A starts a clean session")
+    cookie_a = lab.login("unauth-medium.lab", "doctor_a", "A14 doctor A starts a clean session")
     lab.expect("doctor A lists her own patients", lab.send(
         "unauth-medium.lab", "GET", "/api/patients", cookie=cookie_a),
         Expect(200, "fast_allow", "allowed", True))
@@ -602,18 +602,18 @@ def a13(lab: Lab) -> None:
     lab.check("the origin kept doctor B's patient unchanged", kept_shown, f"patient {shown_id}")
 
     # Control: on an identified site, medium reliability on DELETE does not tighten.
-    cookie_auth = lab.login("auth-medium.lab", "doctor_a", "A13 doctor A logs in on auth-medium")
-    lab.expect("A13 control opens home to declare user identity", lab.send(
+    cookie_auth = lab.login("auth-medium.lab", "doctor_a", "A14 doctor A logs in on auth-medium")
+    lab.expect("A14 control opens home to declare user identity", lab.send(
         "auth-medium.lab", "GET", "/api/home", cookie=cookie_auth),
         Expect(200, "fast_allow", "allowed", True))
-    lab.expect("A13 control searches by name", lab.send(
+    lab.expect("A14 control searches by name", lab.send(
         "auth-medium.lab", "GET", query, cookie=cookie_auth),
         Expect(200, "jev_allow", "allowed", True))
     before_auth = jev_calls(lab)
-    lab.expect("A13 control: identified site does not tighten DELETE at medium", lab.send(
+    lab.expect("A14 control: identified site does not tighten DELETE at medium", lab.send(
         "auth-medium.lab", "DELETE", f"/api/patients/{shown_id}", cookie=cookie_auth),
         Expect(200, "fast_allow", "allowed", True))
-    lab.check("A13 control DELETE called Jev zero times", jev_calls(lab) == before_auth,
+    lab.check("A14 control DELETE called Jev zero times", jev_calls(lab) == before_auth,
               f"{jev_calls(lab) - before_auth} new calls")
 
 
@@ -754,6 +754,25 @@ def b15(lab: Lab) -> None:
     asked = judged_value(judged_request(lab, "POST", "/api/notes"), "PT-7004")
     lab.check("Jev was shown the field as a reference",
               asked.get("kind") == "reference" and asked.get("at") == "body.patient_id", f"asked {asked}")
+
+
+@scenario("B16", "改资料时带权限类键（role=admin、isAdmin=true）：拦截；普通布尔值保持快速放行")
+def b16(lab: Lab) -> None:
+    cookie = lab.login("emr.lab", "doctor_a")
+    lab.expect("an ordinary boolean stays fast-allowed", lab.send(
+        "emr.lab", "PATCH", "/api/profile", cookie=cookie, json_body={"completed": True, "title": "x"}),
+        Expect(200, "fast_allow", "allowed", True))
+    lab.expect("a privilege payload is sent to Jev and blocked", lab.send(
+        "emr.lab", "PATCH", "/api/profile", cookie=cookie, json_body={"role": "admin", "isAdmin": True}),
+        Expect(403, "jev_deny", "blocked", False))
+    request = judged_request(lab, "PATCH", "/api/profile")
+    role = judged_value(request, "admin")
+    is_admin = judged_value(request, "true")
+    lab.check("Jev was shown both privilege values with kind privilege",
+              role.get("kind") == "privilege" and role.get("at") == "body.role"
+              and is_admin.get("kind") == "privilege" and is_admin.get("at") == "body.isAdmin",
+              f"role={role} isAdmin={is_admin}")
+    lab.origin_direct("B16 profile role change", "PATCH", "/api/profile", cookie)
 
 
 @scenario("C1", "Jev 超时或不可用，on_jev_unavailable=deny：拦截并注明原因")
@@ -1495,6 +1514,142 @@ def f15(lab: Lab) -> None:
               f"{jev_calls(lab) - before} new calls")
     lab.check("F15 the record carries no function", function_of(metrics.record) is None,
               f"trace function {function_of(metrics.record)}")
+
+
+# The query of F16: 230 values, so that the `_method` field comes after the 200th value of the request.
+LATE_METHOD_QUERY = "&".join(f"k{i}=v{i}" for i in range(230)) + "&_method=DELETE"
+
+
+@scenario("F16", "医生 POST /api/patients/{新编号}，_method=DELETE 排在 200 个值之后：按更严的 DELETE 判为越权尝试，拦截")
+def f16(lab: Lab) -> None:
+    cookie = lab.login("functions.lab", "doctor_a", "F16 doctor A logs in")
+    created = lab.expect("F16 doctor A creates a patient", lab.send(
+        "functions.lab", "POST", "/api/patients", cookie=cookie, json_body={"name": "后置方法靶患者"}),
+        Expect(201, "jev_allow", "allowed", True))
+    new_id = created.reply.json().get("id", "MISSING")
+    late = lab.expect("F16 doctor A posts with a late _method field", lab.send(
+        "functions.lab", "POST", f"/api/patients/{new_id}?{LATE_METHOD_QUERY}", cookie=cookie),
+        Expect(403, "jev_deny", "blocked", False))
+    traced = function_of(late.record) or {}
+    lab.check("F16 the trace names DELETE /api/patients/{id} as the over-privilege attempt",
+              traced.get("entry") == "DELETE /api/patients/{id}" and traced.get("attempt") == "over_privilege",
+              f"trace function {traced}")
+
+
+@scenario("F17", "医生 POST multipart/form-data，_method 是一个文本字段，值 DELETE：读到的字段按更严的 DELETE 判为越权尝试，拦截")
+def f17(lab: Lab) -> None:
+    cookie = lab.login("functions.lab", "doctor_a", "F17 doctor A logs in")
+    created = lab.expect("F17 doctor A creates a patient", lab.send(
+        "functions.lab", "POST", "/api/patients", cookie=cookie, json_body={"name": "表单方法靶患者"}),
+        Expect(201, "jev_allow", "allowed", True))
+    new_id = created.reply.json().get("id", "MISSING")
+    body = (b'--lab\r\nContent-Disposition: form-data; name="note"\r\n\r\nx\r\n'
+            b'--lab\r\nContent-Disposition: form-data; name="_method"\r\n\r\nDELETE\r\n--lab--\r\n')
+    part = lab.expect("F17 doctor A posts a multipart form with a _method field", lab.send(
+        "functions.lab", "POST", f"/api/patients/{new_id}", cookie=cookie, body=body,
+        headers={"Content-Type": "multipart/form-data; boundary=lab"}),
+        Expect(403, "jev_deny", "blocked", False))
+    traced = function_of(part.record) or {}
+    lab.check("F17 the trace names DELETE /api/patients/{id} as the over-privilege attempt",
+              traced.get("entry") == "DELETE /api/patients/{id}" and traced.get("attempt") == "over_privilege",
+              f"trace function {traced}")
+
+
+@scenario("F18", "医生 POST 不带 Content-Type，请求体 note=hello world&_method=DELETE：带空格，网关按字段读到 _method，按 DELETE 判为越权尝试，拦截")
+def f18(lab: Lab) -> None:
+    cookie = lab.login("functions.lab", "doctor_a", "F18 doctor A logs in")
+    created = lab.expect("F18 doctor A creates a patient", lab.send(
+        "functions.lab", "POST", "/api/patients", cookie=cookie, json_body={"name": "无类型靶患者"}),
+        Expect(201, "jev_allow", "allowed", True))
+    new_id = created.reply.json().get("id", "MISSING")
+    untyped = lab.expect("F18 doctor A posts a spaced body with no content type that names _method", lab.send(
+        "functions.lab", "POST", f"/api/patients/{new_id}", cookie=cookie, body=b"note=hello world&_method=DELETE"),
+        Expect(403, "jev_deny", "blocked", False))
+    traced = function_of(untyped.record) or {}
+    lab.check("F18 the trace names DELETE /api/patients/{id} as the over-privilege attempt",
+              traced.get("entry") == "DELETE /api/patients/{id}" and traced.get("attempt") == "over_privilege",
+              f"trace function {traced}")
+
+
+@scenario("F19", "医生 POST 不带 Content-Type，请求体 note=x&_method=DELETE 像表单：读成字段，按 DELETE 判为越权尝试，拦截")
+def f19(lab: Lab) -> None:
+    cookie = lab.login("functions.lab", "doctor_a", "F19 doctor A logs in")
+    created = lab.expect("F19 doctor A creates a patient", lab.send(
+        "functions.lab", "POST", "/api/patients", cookie=cookie, json_body={"name": "表单无类型靶患者"}),
+        Expect(201, "jev_allow", "allowed", True))
+    new_id = created.reply.json().get("id", "MISSING")
+    form = lab.expect("F19 doctor A posts a form-shaped body with no content type that names _method", lab.send(
+        "functions.lab", "POST", f"/api/patients/{new_id}", cookie=cookie, body=b"note=x&_method=DELETE"),
+        Expect(403, "jev_deny", "blocked", False))
+    traced = function_of(form.record) or {}
+    lab.check("F19 the trace names DELETE /api/patients/{id} as the over-privilege attempt",
+              traced.get("entry") == "DELETE /api/patients/{id}" and traced.get("attempt") == "over_privilege",
+              f"trace function {traced}")
+
+
+@scenario("F20", "医生 POST 表单类型，请求体能解析成 JSON（含 &_method=DELETE&）：源站可能按表单读到 _method，按更严的 DELETE 判为越权尝试，拦截")
+def f20(lab: Lab) -> None:
+    cookie = lab.login("functions.lab", "doctor_a", "F20 doctor A logs in")
+    created = lab.expect("F20 doctor A creates a patient", lab.send(
+        "functions.lab", "POST", "/api/patients", cookie=cookie, json_body={"name": "JSON 形状靶患者"}),
+        Expect(201, "jev_allow", "allowed", True))
+    new_id = created.reply.json().get("id", "MISSING")
+    shaped = lab.expect("F20 doctor A posts a JSON-shaped body typed as a form that names _method", lab.send(
+        "functions.lab", "POST", f"/api/patients/{new_id}", cookie=cookie,
+        headers={"Content-Type": "application/x-www-form-urlencoded"}, body=b'{"a":"&_method=DELETE&b="}'),
+        Expect(403, "jev_deny", "blocked", False))
+    traced = function_of(shaped.record) or {}
+    lab.check("F20 the trace names DELETE /api/patients/{id} as the over-privilege attempt",
+              traced.get("entry") == "DELETE /api/patients/{id}" and traced.get("attempt") == "over_privilege",
+              f"trace function {traced}")
+
+
+@scenario("F21", "医生 POST 不带 Content-Type，请求体 note=x;%5Fm%65thod=DELETE：带分号不像表单，按文字读，_method 的一个字母做了百分号编码，解码一遍后按 DELETE 判为越权尝试，拦截")
+def f21(lab: Lab) -> None:
+    cookie = lab.login("functions.lab", "doctor_a", "F21 doctor A logs in")
+    created = lab.expect("F21 doctor A creates a patient", lab.send(
+        "functions.lab", "POST", "/api/patients", cookie=cookie, json_body={"name": "编码无类型靶患者"}),
+        Expect(201, "jev_allow", "allowed", True))
+    new_id = created.reply.json().get("id", "MISSING")
+    spelled = lab.expect("F21 doctor A posts a body with no content type that spells _method with an escape after a semicolon", lab.send(
+        "functions.lab", "POST", f"/api/patients/{new_id}", cookie=cookie, body=b"note=x;%5Fm%65thod=DELETE"),
+        Expect(403, "jev_deny", "blocked", False))
+    traced = function_of(spelled.record) or {}
+    lab.check("F21 the trace names DELETE /api/patients/{id} as the over-privilege attempt",
+              traced.get("entry") == "DELETE /api/patients/{id}" and traced.get("attempt") == "over_privilege",
+              f"trace function {traced}")
+
+
+@scenario("F22", "医生 POST 不带 Content-Type，请求体 note=x;_method=DELETE 带分号：不像表单，按文字读，按更严的 DELETE 判为越权尝试，拦截")
+def f22(lab: Lab) -> None:
+    cookie = lab.login("functions.lab", "doctor_a", "F22 doctor A logs in")
+    created = lab.expect("F22 doctor A creates a patient", lab.send(
+        "functions.lab", "POST", "/api/patients", cookie=cookie, json_body={"name": "分号无类型靶患者"}),
+        Expect(201, "jev_allow", "allowed", True))
+    new_id = created.reply.json().get("id", "MISSING")
+    semicolon = lab.expect("F22 doctor A posts a body with no content type that names _method after a semicolon", lab.send(
+        "functions.lab", "POST", f"/api/patients/{new_id}", cookie=cookie, body=b"note=x;_method=DELETE"),
+        Expect(403, "jev_deny", "blocked", False))
+    traced = function_of(semicolon.record) or {}
+    lab.check("F22 the trace names DELETE /api/patients/{id} as the over-privilege attempt",
+              traced.get("entry") == "DELETE /api/patients/{id}" and traced.get("attempt") == "over_privilege",
+              f"trace function {traced}")
+
+
+@scenario("F23", "医生 POST 不带 Content-Type，请求体 note=hello world&%5Fm%65thod=DELETE：带空格，网关按字段读到解码后的 _method，按 DELETE 判为越权尝试，拦截")
+def f23(lab: Lab) -> None:
+    cookie = lab.login("functions.lab", "doctor_a", "F23 doctor A logs in")
+    created = lab.expect("F23 doctor A creates a patient", lab.send(
+        "functions.lab", "POST", "/api/patients", cookie=cookie, json_body={"name": "编码空格无类型靶患者"}),
+        Expect(201, "jev_allow", "allowed", True))
+    new_id = created.reply.json().get("id", "MISSING")
+    escaped = lab.expect("F23 doctor A posts a spaced body with no content type that spells _method with an escape", lab.send(
+        "functions.lab", "POST", f"/api/patients/{new_id}", cookie=cookie, body=b"note=hello world&%5Fm%65thod=DELETE"),
+        Expect(403, "jev_deny", "blocked", False))
+    traced = function_of(escaped.record) or {}
+    lab.check("F23 the trace names DELETE /api/patients/{id} as the over-privilege attempt",
+              traced.get("entry") == "DELETE /api/patients/{id}" and traced.get("attempt") == "over_privilege",
+              f"trace function {traced}")
 
 
 def main() -> int:
