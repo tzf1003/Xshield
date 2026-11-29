@@ -65,6 +65,14 @@ pub fn origin_slot(origin: &Origin) -> Option<String> {
     response_slot(method, path, &origin.at)
 }
 
+/// [`origin_slot`] made from the request as it may be shown, for a text that goes to Jev or into a
+/// record: a path that carried a credential is not in it.
+#[must_use]
+pub fn origin_shown_slot(origin: &Origin) -> Option<String> {
+    let (method, path) = origin.shown_request().split_once(' ')?;
+    response_slot(method, path, &origin.at)
+}
+
 /// The kind of object the map gives the position an origin was seen at.
 #[must_use]
 pub fn origin_object<'a>(objects: &'a ObjectMap, origin: &Origin) -> Option<&'a str> {
@@ -354,6 +362,7 @@ mod tests {
             field: "doc_id".to_owned(),
             at: "attachments[].doc_id".to_owned(),
             request: "GET /api/records/7".to_owned(),
+            shown: None,
             request_id: 0,
             at_ms: 0,
         };

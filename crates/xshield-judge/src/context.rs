@@ -169,6 +169,12 @@ pub fn request_text(number: u128) -> Option<String> {
 pub struct Source<'a> {
     /// `METHOD /path`, as the state shows it.
     pub request: &'a str,
+    /// `request` with the credential of the session it was sent under taken out of its path, when
+    /// that path carried it; `None` when `request` shows nothing to hide. This is the text a
+    /// sighting is displayed by: `request` keeps the path as it was, for the positions matched on it
+    /// and for repeats. The credential is not kept by the session (only its digest), so a text
+    /// that is shown later cannot be scrubbed of it unless it was made without it here.
+    pub shown: Option<&'a str>,
     /// The gateway request id as a number; 0 when unknown.
     pub request_id: u128,
     /// When the response was observed, Unix milliseconds.
@@ -184,6 +190,9 @@ pub struct Origin {
     pub at: String,
     /// The request that returned it, for example `GET /api/patients`.
     pub request: String,
+    /// `request` as it may be shown, when its path carried the session credential the request was
+    /// sent under (see [`Source::shown`]); `None` when `request` itself may be shown.
+    pub shown: Option<String>,
     /// That request's id as a number; 0 for values learned before a restart.
     pub request_id: u128,
     /// When that response was observed, Unix milliseconds; 0 when unknown.
@@ -202,6 +211,14 @@ fn as_shown(origin: &Origin) -> Shown<'_> {
     Shown {
         field: &origin.field,
         request: &origin.request,
+    }
+}
+
+impl Origin {
+    /// The request as it may be shown to Jev or in a record.
+    #[must_use]
+    pub fn shown_request(&self) -> &str {
+        self.shown.as_deref().unwrap_or(&self.request)
     }
 }
 
@@ -672,6 +689,7 @@ impl SessionContext {
                 field: value.field.clone(),
                 at: value.at.clone(),
                 request: source.request.to_owned(),
+                shown: source.shown.map(str::to_owned),
                 request_id: source.request_id,
                 at_ms: source.at_ms,
             };
@@ -695,6 +713,7 @@ impl SessionContext {
                 field: value.field.clone(),
                 at: value.at.clone(),
                 request: source.request.to_owned(),
+                shown: source.shown.map(str::to_owned),
                 request_id: source.request_id,
                 at_ms: source.at_ms,
             };
@@ -741,6 +760,7 @@ impl SessionContext {
                 field: value.field,
                 at: value.at,
                 request: LOGIN_SOURCE.to_owned(),
+                shown: None,
                 request_id: login.request_id,
                 at_ms: login.at_ms,
             };
@@ -1408,6 +1428,7 @@ mod tests {
     fn at(request: &str) -> Source<'_> {
         Source {
             request,
+            shown: None,
             request_id: 0,
             at_ms: 0,
         }
@@ -1732,6 +1753,7 @@ mod tests {
                 field: field.into(),
                 at: String::new(),
                 request: "GET /x".into(),
+                shown: None,
                 request_id: 0,
                 at_ms: 0,
             }],
@@ -1906,6 +1928,7 @@ mod tests {
         for index in 0..10u128 {
             let source = Source {
                 request: "GET /api/patients",
+                shown: None,
                 request_id: 100 + index,
                 at_ms: 1_000 + u64::try_from(index).unwrap(),
             };
@@ -1920,6 +1943,7 @@ mod tests {
         assert_eq!(seen.origins[0].at_ms, 1_000);
         let other = Source {
             request: "GET /api/Cards",
+            shown: None,
             request_id: 200,
             at_ms: 2_000,
         };

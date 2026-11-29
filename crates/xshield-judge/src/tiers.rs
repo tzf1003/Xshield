@@ -99,6 +99,7 @@ mod tests {
             field: "id".to_owned(),
             at: at.to_owned(),
             request: request.to_owned(),
+            shown: None,
             request_id: 1,
             at_ms: 1,
         }

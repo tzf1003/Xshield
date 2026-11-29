@@ -1757,9 +1757,14 @@ impl<J: JevPort> Judge<J> {
             .map(|credential| credential_token(site, credential))
             .filter(|secret| !secret.is_empty());
         let shown_path = redacted_path(resolved.logical_path(), secret);
+        // A sighting is displayed by this text, not by `request`: the session holds the credential
+        // only as a digest, so once the credential is reissued under another one (an alias), a text
+        // built from the raw path could no longer be scrubbed of it.
+        let shown_request = format!("{} {shown_path}", observation.method);
         let request_id = request_number(observation.request_id);
         let source = Source {
             request: &request,
+            shown: (shown_request != request).then_some(shown_request.as_str()),
             request_id,
             at_ms: observation.now_ms,
         };
@@ -1953,7 +1958,11 @@ impl<J: JevPort> Judge<J> {
         }
         // Only a credential that has a live session, one the origin answered earlier or one just recognized,
         // learns from this response (docs/01 section 1.2). Any other is judged as no credential.
-        let seeded_id = credential_id.and_then(|id| guard.store.owner_of(&id, observation.now_ms));
+        // The context that held the credential before this response is also the one it learns into
+        // when the reissue above pushed the credential out as the oldest alias of a full context.
+        let seeded_id = credential_id
+            .and_then(|id| guard.store.owner_of(&id, observation.now_ms))
+            .or(credential_id.and(known));
         if let Some((route, signature, shape)) = shape_keys {
             summary.shape = insert_shape_if_new(&mut guard.shapes, route, signature, shape);
         }
@@ -2004,8 +2013,8 @@ impl<J: JevPort> Judge<J> {
                 request_id,
                 at_ms: observation.now_ms,
             });
-            if entry && session.pass_entry(resolved.logical_path(), observation.now_ms, request_id)
-            {
+            // The entries a session passed are only shown, so the path is kept as it may be shown.
+            if entry && session.pass_entry(&shown_path, observation.now_ms, request_id) {
                 summary.entry_passed = true;
             }
         }
@@ -2411,8 +2420,8 @@ fn seen_as_texts(
 /// map is of it. A site without tiers reads exactly as it did before tiers.
 fn seen_text(origin: &Origin, object: Option<&str>, tier: Option<(Tier, Reliability)>) -> String {
     let base = match object {
-        Some(kind) => format!("{} @ {} [{kind}]", origin.field, origin.request),
-        None => format!("{} @ {}", origin.field, origin.request),
+        Some(kind) => format!("{} @ {} [{kind}]", origin.field, origin.shown_request()),
+        None => format!("{} @ {}", origin.field, origin.shown_request()),
     };
     match tier {
         Some((tier, reliability)) => format!(
@@ -11735,6 +11744,71 @@ mod tests {
         assert_eq!(after.record.session, before.record.session);
         assert!(!after.record.session.is_empty());
         assert_eq!(judge.session_count(), 1);
+    }
+
+    /// A value learned from a path that carried the old credential is shown, after the reissue and
+    /// from the alias, without it: the session holds only a digest of each credential, so the
+    /// text has to be made without it when it is learned.
+    #[tokio::test]
+    async fn a_credential_in_a_learned_path_is_not_shown_through_its_alias() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let site = site(r#","mode":"enforce""#);
+        let path = format!("/share/{OLD}");
+        judge.observe(
+            &site,
+            &Observation {
+                path: &path,
+                ..list_response(OLD, 0)
+            },
+        );
+        judge.observe(&site, &reissue(OLD, NEW, "/api/ping", 200));
+        fake.answer("ALLOW", "BENIGN");
+        // 7 was shown by the path above; 8 never was, so the request goes to Jev with 7's sources.
+        let verdict = judge
+            .judge(&site, &get("/api/patients/7/8", None, Some(NEW), 3_000))
+            .await;
+        let record = serde_json::to_string(&verdict.record).unwrap();
+        assert!(!record.contains(OLD), "{record}");
+        assert!(
+            record.contains("<redacted>"),
+            "the sighting is still shown: {record}"
+        );
+        let sent = fake.sent();
+        assert!(!sent.is_empty(), "the request reached Jev");
+        for body in &sent {
+            assert!(!body.contains(OLD), "{body}");
+        }
+    }
+
+    /// The seventeenth alias pushes the oldest one out. When the response that issues it answers
+    /// a request sent under that oldest alias, what it showed is still learned.
+    #[tokio::test]
+    async fn a_full_alias_list_still_learns_from_the_response_that_pushes_one_out() {
+        let (fake, judge, site) = rotating();
+        let alias = |index: usize| format!("alice-session-0000-{index:04}");
+        for index in 1..=16 {
+            let issued = alias(index);
+            let summary = judge.observe(&site, &reissue(OLD, &issued, "/api/ping", 200));
+            assert_eq!(summary.fresh, None, "{index}");
+        }
+        let (oldest, newest) = (alias(1), alias(17));
+        let summary = judge.observe(
+            &site,
+            &Observation {
+                body: br#"{"items":[{"id":"55","name":"C"}]}"#,
+                ..reissue(&oldest, &newest, "/api/patients", 200)
+            },
+        );
+        assert_eq!(summary.fresh, None);
+        assert_eq!(judge.session_count(), 1);
+        fake.answer("DENY", "BENIGN");
+        let after = judge
+            .judge(&site, &get("/api/patients/55", None, Some(&newest), 3_000))
+            .await;
+        assert!(after.forward);
+        assert_eq!(after.record.decision_path, DecisionPath::FastAllow);
+        assert_eq!(fake.calls(), 0);
     }
 
     #[tokio::test]
