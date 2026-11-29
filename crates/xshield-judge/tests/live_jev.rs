@@ -131,6 +131,7 @@ async fn live_business_traffic_and_evasions() {
             typed: &[],
             echo: &[],
             skip_learning: false,
+            password: false,
         },
     );
     let cases = [
@@ -294,6 +295,7 @@ async fn live_acceptance_scenarios() {
                 typed: &[],
                 echo: &[],
                 skip_learning: false,
+                password: false,
             },
         );
     }
@@ -318,6 +320,7 @@ async fn live_acceptance_scenarios() {
             typed: &[],
             echo: &[],
             skip_learning: false,
+            password: false,
         },
     );
 
@@ -523,6 +526,7 @@ async fn live_juice_shop_checkout_flow() {
                 typed: &[],
                 echo: &[],
                 skip_learning: false,
+                password: false,
             },
         );
     };
@@ -728,6 +732,7 @@ async fn live_juice_shop_sign_up_flow() {
                 typed: &[],
                 echo: &[],
                 skip_learning: false,
+                password: false,
             },
         );
     }
@@ -1500,6 +1505,7 @@ fn see<J: JevPort>(
             typed: &[],
             echo: &[],
             skip_learning: false,
+            password: false,
         },
     );
 }

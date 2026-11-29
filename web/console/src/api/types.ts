@@ -270,6 +270,11 @@ export interface TraceSession {
    * it took them, or when no credential set the session up.
    */
   login_unbound?: LoginUnbound;
+  /**
+   * The request is the first to arrive under a credential the origin reissued to this session while answering one of
+   * its requests (docs/01 section 1.2). Absent otherwise.
+   */
+  continued?: "issued";
 }
 
 export interface TraceTiming {
@@ -287,7 +292,7 @@ export interface TraceResponse {
   new_values: number;
   /** The 12 most frequent field names with their counts; never the values themselves. */
   fields: Array<{ field: string; count: number }>;
-  /** Label of the session this response created (a login). */
+  /** Label of the session this response created (a login); null when it created none, including a reissue that continued one. */
   issued_session: string | null;
   /** The response made the session pass an entry for the first time. */
   entry_passed: boolean;
@@ -313,6 +318,11 @@ export interface TraceResponse {
    * section 1.7). Absent otherwise.
    */
   pending_values?: number;
+  /**
+   * The response ended the context the request's credential belonged to and the session started over, with why
+   * (docs/01 section 1.2). Absent otherwise.
+   */
+  fresh?: "identity" | "subject" | "login" | "logout" | "shared";
 }
 
 export interface ResponseShapeField {

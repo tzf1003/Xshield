@@ -172,12 +172,16 @@ fn origin(hits: Arc<Mutex<Vec<(String, usize)>>>) -> u16 {
                                 Vec::new(),
                             )
                         }
-                        ("GET", "/api/home") => (
-                            200,
-                            String::new(),
-                            "application/json",
-                            br#"{"ok":true}"#.to_vec(),
-                        ),
+                        // `/api/ping?next=X` is an ordinary response that sets the session cookie again.
+                        ("GET", "/api/home" | "/api/ping") => {
+                            let extra = target
+                                .split("next=")
+                                .nth(1)
+                                .map_or_else(String::new, |next| {
+                                    format!("Set-Cookie: SID={next}; Path=/\r\n")
+                                });
+                            (200, extra, "application/json", br#"{"ok":true}"#.to_vec())
+                        }
                         ("GET", "/api/patients") => {
                             let who = target.split("who=").nth(1).unwrap_or("x");
                             let list = json!({"patients":[
@@ -444,6 +448,35 @@ fn a1_a_patient_from_the_list_is_opened_without_asking_jev() {
     assert_eq!(row.site_version, Some(1));
     assert_eq!(row.edge, "edge-test");
     assert_eq!(row.host, "enforce.test");
+}
+
+#[test]
+fn a_credential_the_origin_reissues_continues_the_session() {
+    let old = "s-rot-aaaaaaaaaaaaaaaa";
+    let new = "s-rot-bbbbbbbbbbbbbbbb";
+    let listed = get("enforce.test", "/api/patients?who=rot", Some(old));
+    assert_eq!(listed.status, 200);
+    let rotated = get("enforce.test", &format!("/api/ping?next={new}"), Some(old));
+    assert_eq!(rotated.status, 200);
+    let opened = get("enforce.test", "/api/patients/patient-B-rot", Some(new));
+    assert_eq!(opened.status, 200);
+    let row = record(&opened);
+    assert_eq!(row.decision_path, DecisionPath::FastAllow);
+    assert!(row.jev.is_none());
+    let id = row
+        .trace
+        .values
+        .iter()
+        .find(|value| value.at == "path[2]")
+        .expect("the patient id");
+    assert_eq!(
+        id.sources[0].request_id.as_deref(),
+        Some(listed.request_id.as_str()),
+        "the list the old credential made is what the new one is judged by"
+    );
+    // The credential itself is in no record.
+    let written = serde_json::to_string(&row).expect("the record serializes");
+    assert!(!written.contains(old) && !written.contains(new));
 }
 
 #[test]

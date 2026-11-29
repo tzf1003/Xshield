@@ -1672,6 +1672,150 @@ def f23(lab: Lab) -> None:
               f"trace function {traced}")
 
 
+def session_cookie(sent: Sent) -> str:
+    """The `SID=...` pair a response sets, or an empty string when it sets none."""
+    for name, value in sent.reply.headers:
+        if name.lower() == "set-cookie" and value.startswith("SID="):
+            return value.split(";", 1)[0]
+    return ""
+
+
+def rotation_trace(sent: Sent) -> tuple[dict, dict]:
+    """The `trace.session` and `trace.response` blocks of a request's decision record."""
+    trace = (sent.record or {}).get("trace") or {}
+    return trace.get("session") or {}, trace.get("response") or {}
+
+
+def jev_calls(lab: Lab) -> int:
+    with lab.jev.lock:
+        return len(lab.jev.bodies)
+
+
+@scenario("K1", "源站在普通响应里换发会话 Cookie：换发后的第一次访问沿用原会话，放行且不新增 Jev 调用；第二次不再记 continued")
+def k1(lab: Lab) -> None:
+    cookie = lab.login("plain.lab", "doctor_a", "K1 doctor A logs in")
+    lab.expect("K1 list my patients", lab.send("plain.lab", "GET", "/api/patients", cookie=cookie),
+               Expect(200, "fast_allow", "allowed", True))
+    before = lab.expect("K1 open my patient before the reissue", lab.send(
+        "plain.lab", "GET", "/api/patients/PT-7002", cookie=cookie), Expect(200, "fast_allow", "allowed", True))
+    rotated = lab.expect("K1 the origin reissues the cookie on an ordinary response", lab.send(
+        "plain.lab", "POST", "/api/session/rotate", cookie=cookie), Expect(200, "fast_allow", "allowed", True))
+    new_cookie = session_cookie(rotated)
+    lab.check("K1 the origin set a new cookie", bool(new_cookie) and new_cookie != cookie, f"cookie {new_cookie!r}")
+    _, response = rotation_trace(rotated)
+    lab.check("K1 the reissue response created no session and cut nothing",
+              response.get("issued_session") is None and response.get("fresh") is None, f"response {response}")
+    calls = jev_calls(lab)
+    first = lab.expect("K1 the new cookie opens the same patient", lab.send(
+        "plain.lab", "GET", "/api/patients/PT-7002", cookie=new_cookie), Expect(200, "fast_allow", "allowed", True))
+    lab.check("K1 the new cookie adds no Jev call", jev_calls(lab) == calls, f"{jev_calls(lab) - calls} new calls")
+    lab.check("K1 the decision record keeps the session label of before the reissue",
+              bool(before.record and before.record.get("session")) and first.record["session"] == before.record["session"],
+              f"{first.record.get('session')!r} vs {(before.record or {}).get('session')!r}")
+    lab.check("K1 the first request under the new cookie is marked continued",
+              rotation_trace(first)[0].get("continued") == "issued", f"session {rotation_trace(first)[0]}")
+    again = lab.expect("K1 the new cookie opens it again", lab.send(
+        "plain.lab", "GET", "/api/patients/PT-7002", cookie=new_cookie), Expect(200, "fast_allow", "allowed", True))
+    lab.check("K1 the second request is not marked continued", "continued" not in rotation_trace(again)[0],
+              f"session {rotation_trace(again)[0]}")
+
+
+@scenario("K2", "换发之后旧 Cookie 仍有效：带旧 Cookie 打开同一个患者，放行，会话标签不变")
+def k2(lab: Lab) -> None:
+    cookie = lab.login("plain.lab", "doctor_a", "K2 doctor A logs in")
+    lab.expect("K2 list my patients", lab.send("plain.lab", "GET", "/api/patients", cookie=cookie),
+               Expect(200, "fast_allow", "allowed", True))
+    rotated = lab.send("plain.lab", "POST", "/api/session/rotate", cookie=cookie)
+    new_cookie = session_cookie(rotated)
+    lab.expect("K2 the new cookie opens my patient", lab.send(
+        "plain.lab", "GET", "/api/patients/PT-7002", cookie=new_cookie), Expect(200, "fast_allow", "allowed", True))
+    old = lab.expect("K2 the old cookie opens the same patient", lab.send(
+        "plain.lab", "GET", "/api/patients/PT-7002", cookie=cookie), Expect(200, "fast_allow", "allowed", True))
+    new = lab.send("plain.lab", "GET", "/api/patients/PT-7002", cookie=new_cookie)
+    lab.check("K2 both cookies carry one session label",
+              bool((old.record or {}).get("session")) and old.record["session"] == (new.record or {}).get("session"),
+              f"{(old.record or {}).get('session')!r} vs {(new.record or {}).get('session')!r}")
+
+
+@scenario("K3", "带着医生甲的 Cookie 提交医生乙的口令登录：新 Cookie 是新会话，打不开甲的患者")
+def k3(lab: Lab) -> None:
+    cookie_a = lab.login("plain.lab", "doctor_a", "K3 doctor A logs in")
+    lab.expect("K3 doctor A lists patients", lab.send("plain.lab", "GET", "/api/patients", cookie=cookie_a),
+               Expect(200, "fast_allow", "allowed", True))
+    swapped = lab.expect("K3 doctor B logs in with doctor A's cookie still sent", lab.send(
+        "plain.lab", "POST", "/login", cookie=cookie_a, json_body=login_form("doctor_b")),
+        Expect(302, "jev_allow", "allowed", True))
+    _, response = rotation_trace(swapped)
+    lab.check("K3 the login response started over for a login", response.get("fresh") == "login",
+              f"response {response}")
+    lab.check("K3 the login response issued a session of its own", bool(response.get("issued_session")),
+              f"response {response}")
+    cookie_b = session_cookie(swapped)
+    taken = lab.send("plain.lab", "GET", "/api/patients/PT-7001", cookie=cookie_b)
+    control_cookie = lab.login("plain.lab", "doctor_b", "K3 control: doctor B logs in on its own")
+    control = lab.send("plain.lab", "GET", "/api/patients/PT-7001", cookie=control_cookie)
+    lab.check("K3 doctor B's cookie does not open doctor A's patient on the strength of A's list",
+              (taken.record or {}).get("decision_path") != "fast_allow",
+              f"decision_path {(taken.record or {}).get('decision_path')}")
+    lab.check("K3 it is judged as a fresh login of doctor B would be",
+              (taken.record or {}).get("decision_path") == (control.record or {}).get("decision_path")
+              and taken.reply.status == control.reply.status,
+              f"{(taken.record or {}).get('decision_path')}/{taken.reply.status} vs "
+              f"{(control.record or {}).get('decision_path')}/{control.reply.status}")
+
+
+@scenario("K4", "退出路径换发不对应任何账号的 Cookie：退出之后是新会话，没有甲看过的值")
+def k4(lab: Lab) -> None:
+    cookie = lab.login("plain.lab", "doctor_a", "K4 doctor A logs in")
+    mine = lab.expect("K4 doctor A lists patients", lab.send("plain.lab", "GET", "/api/patients", cookie=cookie),
+                      Expect(200, "fast_allow", "allowed", True))
+    out = lab.send("plain.lab", "POST", "/logout", cookie=cookie)
+    lab.check("K4 the logout was served", out.reply.status == 200 and out.served, f"status {out.reply.status}")
+    _, response = rotation_trace(out)
+    lab.check("K4 the logout response started over for a logout", response.get("fresh") == "logout",
+              f"response {response}")
+    lab.check("K4 the logout response issued a session of its own", bool(response.get("issued_session")),
+              f"response {response}")
+    cookie_after = session_cookie(out)
+    after = lab.send("plain.lab", "GET", "/api/patients/PT-7001", cookie=cookie_after)
+    lab.check("K4 the cookie after the logout opens nothing on the strength of doctor A's list",
+              (after.record or {}).get("decision_path") != "fast_allow",
+              f"decision_path {(after.record or {}).get('decision_path')}")
+    lab.check("K4 it is another session than doctor A's",
+              (after.record or {}).get("session") != (mine.record or {}).get("session"),
+              f"{(after.record or {}).get('session')!r}")
+    known = rotation_trace(after)[0].get("known_values")
+    lab.check("K4 that session knows no value", not known, f"known_values {known}")
+
+
+@scenario("K5", "声明了身份位置的站点：同一个 Cookie 被改绑成医生乙后，主页响应让上下文从头开始")
+def k5(lab: Lab) -> None:
+    cookie = lab.login("identity.lab", "doctor_a", "K5 doctor A logs in on the identity site")
+    lab.expect("K5 doctor A opens the home page", lab.send("identity.lab", "GET", "/api/home", cookie=cookie),
+               Expect(200, "fast_allow", "allowed", True))
+    lab.expect("K5 doctor A lists patients", lab.send("identity.lab", "GET", "/api/patients", cookie=cookie),
+               Expect(200, "fast_allow", "allowed", True))
+    first_home = lab.send("identity.lab", "GET", "/api/home", cookie=cookie)
+    user_a = (rotation_trace(first_home)[0].get("identity") or {}).get("user")
+    switched = lab.send("identity.lab", "POST", "/api/session/switch", cookie=cookie, json_body={"to": "doctor_b"})
+    lab.check("K5 the origin rebinds the cookie to doctor B", switched.reply.status == 200,
+              f"status {switched.reply.status}")
+    home = lab.send("identity.lab", "GET", "/api/home", cookie=cookie)
+    lab.check("K5 the home page of the switched account is served", home.reply.status == 200,
+              f"status {home.reply.status}")
+    _, response = rotation_trace(home)
+    lab.check("K5 the home response started the context over for the identity",
+              response.get("fresh") == "identity", f"response {response}")
+    after = lab.send("identity.lab", "GET", "/api/home", cookie=cookie)
+    user_b = (rotation_trace(after)[0].get("identity") or {}).get("user")
+    lab.check("K5 the session now carries doctor B's user label", bool(user_b) and user_b != user_a,
+              f"{user_a!r} then {user_b!r}")
+    opened = lab.send("identity.lab", "GET", "/api/patients/PT-7001", cookie=cookie)
+    lab.check("K5 doctor A's patient is not opened on the strength of doctor A's list",
+              (opened.record or {}).get("decision_path") != "fast_allow",
+              f"decision_path {(opened.record or {}).get('decision_path')}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--only", default="", help="comma separated scenario codes, e.g. A2,C4")
