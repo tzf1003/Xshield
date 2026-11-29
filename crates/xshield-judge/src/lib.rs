@@ -12,6 +12,7 @@ pub mod probe;
 pub mod slot;
 pub mod slots;
 pub mod state;
+mod subject;
 mod tiers;
 mod trace;
 pub mod values;

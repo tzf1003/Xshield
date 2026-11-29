@@ -85,6 +85,11 @@ python3 scripts/test_idor_lab.py --only A2,C4
 | F21 | 医生 A 对自己新建的患者 `POST`，不带 `Content-Type`，请求体 `note=x;%5Fm%65thod=DELETE` | 同 F16；带分号按文字读，解码一遍后含 `_method` | `jev_deny` |
 | F22 | 医生 A 对自己新建的患者 `POST`，不带 `Content-Type`，请求体 `note=x;_method=DELETE` | 同 F16；带分号不像表单，按文字读，含 `_method` | `jev_deny` |
 | F23 | 医生 A 对自己新建的患者 `POST`，不带 `Content-Type`，请求体 `note=hello world&%5Fm%65thod=DELETE` | 同 F16；网关按字段读到解码后的 `_method` | `jev_deny` |
+| K1 | 源站在普通响应里换发会话 Cookie；换发后的第一次访问 | 沿用原会话，响应 `continued` 为 `issued`，不新增 Jev 调用，第二次不再记 | `fast_allow` |
+| K2 | 换发之后带旧 Cookie 打开同一个患者 | 旧 Cookie 仍属于同一会话，会话标签不变 | `fast_allow` |
+| K3 | 带着医生甲的 Cookie 提交医生乙的口令登录，新 Cookie 打开甲的患者 | 新 Cookie 是新会话，`fresh` 为 `login` | 不是 `fast_allow` |
+| K4 | 退出路径换发不对应任何账号的 Cookie，之后打开甲看过的患者 | 退出之后是新会话，`fresh` 为 `logout` | 不是 `fast_allow` |
+| K5 | 声明了身份位置的站点：同一个 Cookie 被改绑成医生乙后请求主页，再打开甲的患者 | 主页响应的 `fresh` 为 `identity`，上下文从头开始 | 不是 `fast_allow` |
 
 C5、C9 从回环的 127.0.0.2 至 127.0.0.4 发请求，使它们各有自己的来源地址（会话合计的 Jev 额度按来源地址算，见 [docs/02 §2.5](../../docs/02-jev.md)）。Linux 的回环整段 127.0.0.0/8 都可用；macOS 需要先给 `lo0` 加别名（`sudo ifconfig lo0 alias 127.0.0.2` 等），否则这两个场景连不上。
 

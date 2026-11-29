@@ -162,6 +162,11 @@ class _Handler(BaseHTTPRequestHandler):
             doctor = DOCTORS[user]
             token = origin.issue_token(doctor)
             return 200, {"authentication": {"token": token, "doctor": doctor}}, {}
+        if method == "POST" and url.path == "/logout":
+            # Lab only (docs/04 section 4.3, K4). A logout that answers with a fresh cookie that
+            # belongs to no account, as sites that clear a session by reissuing it do. The old
+            # token stays valid: the lab asks the edge, not the origin, what the visitor is now.
+            return 200, {"ok": True}, {"Set-Cookie": f"SID={secrets.token_urlsafe(18)}; Path=/; HttpOnly"}
         if method == "GET" and url.path == "/login":
             # The login page answers anyone with 200 and names no one. Only the lab asks for it (F2 in
             # docs/04 section 4.3): an entry the origin accepts without a session.
@@ -169,6 +174,24 @@ class _Handler(BaseHTTPRequestHandler):
         doctor = self._caller()
         if doctor is None:
             return 401, {"error": "login_required"}, {}
+        if method == "POST" and url.path == "/api/session/rotate":
+            # Lab only (docs/04 section 4.3, K1, K2). Any ordinary response may reissue the session
+            # cookie: a new one for the same doctor and role, the old one still valid.
+            token = secrets.token_urlsafe(18)
+            origin.sessions[token] = doctor
+            role = self._role()
+            if role is not None:
+                origin.roles[token] = role
+            return 200, {"rotated": True}, {"Set-Cookie": f"SID={token}; Path=/; HttpOnly"}
+        if method == "POST" and url.path == "/api/session/switch":
+            # Lab only (docs/04 section 4.3, K5). Rebinds the cookie in use to another doctor with no
+            # password and no new cookie, as an account switcher does.
+            target = _json(body).get("to")
+            token = self._session_token()
+            if token is None or target not in DOCTORS:
+                return 400, {"error": "unknown_account"}, {}
+            origin.sessions[token] = DOCTORS[target]
+            return 200, {"switched": True}, {}
         if method == "GET" and url.path == "/api/home":
             # An administrator's home page names the role; a doctor's home page does not.
             home: dict[str, object] = {"doctor": {"id": doctor}}

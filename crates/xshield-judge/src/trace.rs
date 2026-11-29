@@ -11,7 +11,7 @@ use xshield_core::context::{
 };
 
 use crate::context::{EntryPass, Origin, Recent, request_text};
-use crate::slots::origin_slot;
+use crate::slots::origin_shown_slot;
 use crate::state::{REDACTED, is_secret_name};
 use crate::values::{RequestValue, percent_decode, value_kind};
 
@@ -81,10 +81,10 @@ pub fn value_entry(
                 let tier = place.origin_tiers.get(index).copied().flatten();
                 TraceSource {
                     field: origin.field.clone(),
-                    request: scrubbed(&origin.request, credential).into_owned(),
+                    request: scrubbed(origin.shown_request(), credential).into_owned(),
                     request_id: request_text(origin.request_id),
                     at_millis: nonzero(origin.at_ms),
-                    slot: origin_slot(origin).map(|slot| {
+                    slot: origin_shown_slot(origin).map(|slot| {
                         cut(
                             scrubbed(&slot, credential).into_owned(),
                             TRACE_NAME_BYTES_MAX,

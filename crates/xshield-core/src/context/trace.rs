@@ -334,6 +334,35 @@ pub struct TraceSession {
     /// (docs/01 section 1.7). Absent when it took them, or when a response set the session up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_unbound: Option<LoginUnbound>,
+    /// The request arrived under a credential the origin reissued to this session, and this is
+    /// the first request to do so (docs/01 section 1.2). Absent otherwise, and for the credential
+    /// that set the session up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continued: Option<Continued>,
+}
+
+/// How a request reached a session it did not found with its credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Continued {
+    /// The credential was issued by a response to a request of the session.
+    Issued,
+}
+
+/// Why a response that issued a credential did not continue the session (docs/01 section 1.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fresh {
+    /// The response declared another user than the session's: the session starts over.
+    Identity,
+    /// The reissued credential names another subject than the one it replaces.
+    Subject,
+    /// The request that got the credential carried a password: a new login.
+    Login,
+    /// The request was a logout.
+    Logout,
+    /// The origin issued the same credential to two sessions, so it belongs to neither.
+    Shared,
 }
 
 /// What the site's function table says about one request (docs/07 section 7.9.18). Written only when
@@ -471,6 +500,10 @@ pub struct ObservationSummary {
     /// how many values it holds. Absent when the response was not held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_values: Option<usize>,
+    /// Why a credential this response issued, or the session it answered, did not carry on as one
+    /// session (docs/01 section 1.2). Absent when nothing was cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh: Option<Fresh>,
 }
 
 impl ObservationSummary {
@@ -492,6 +525,7 @@ impl ObservationSummary {
             fingerprints: BTreeMap::new(),
             exposure: None,
             pending_values: None,
+            fresh: None,
         }
     }
 }
@@ -749,6 +783,7 @@ mod tests {
             identity: None,
             login_request_id: None,
             login_unbound: None,
+            continued: None,
             entries_passed: None,
             recent: Some(vec![TraceRecent {
                 method: "GET".to_owned(),
@@ -776,6 +811,7 @@ mod tests {
             identity: None,
             login_request_id: None,
             login_unbound: None,
+            continued: None,
             entries_passed: Some(
                 (0..16)
                     .map(|index| TraceEntry {
@@ -854,6 +890,7 @@ mod tests {
             }),
             login_request_id: Some(format!("req_{:032x}", u128::MAX)),
             login_unbound: Some(LoginUnbound::Ambiguous),
+            continued: Some(Continued::Issued),
             entries_passed: Some(
                 (0..16)
                     .map(|index| TraceEntry {
@@ -1061,6 +1098,7 @@ mod tests {
             identity: None,
             login_request_id: None,
             login_unbound: None,
+            continued: None,
             entries_passed: None,
             recent: None,
         };

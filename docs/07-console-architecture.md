@@ -98,7 +98,7 @@ AGENTS.md 要求新增配置项、表、依赖之前先确认现有机制不够�
 | 缓存放行 → 原判定 | `trace.cache_source` | 缓存放行复用的是哪一次 Jev 放行 |
 | 最近访问 → 请求 | `trace.session.recent[].request_id` | Jev 看到的“最近访问”逐条可点 |
 | 经过的入口 → 请求 | `trace.session.entries_passed[].request_id` | 会话第一次经过某个入口的请求 |
-| 登录请求 → 新会话 | `trace.response.issued_session` | 登录响应下发了凭证，链接到新会话的时间线 |
+| 登录请求 → 新会话 | `trace.response.issued_session` | 登录响应下发了凭证并开了新会话，链接到新会话的时间线；沿用原会话的换发不写 |
 | 会话 → 登录请求（JSON 凭证站点） | `trace.session.login_request_id` | 会话的已见值来源为“登录响应”，点击打开那次登录，核对记入的值来自哪个响应 |
 | 记录 → 配置版本 | `site_version` | 判定时的站点配置（含 `advanced`），打开该版本的全文和差异 |
 | 记录 → 会话 | `session` | 会话时间线 |
@@ -228,6 +228,7 @@ GET /api/patients ──响应里出现 id=7──┐
 | `session` | 判定记录才有。`recent` 和 `entries_passed` 只在 Jev 记录里写（与 `state` 对应，最多 10 条和 16 条），其中的请求路径超过 256 字节时截到 256 字节（`TRACE_PATH_BYTES_MAX`）；`known_values` 是会话已见值数量 |
 | `session.identity` | 站点声明了身份位置且会话已见身份时才有：`user`、`org` 为键控哈希标签，`role` 为角色标签，规则见 [7.9.15](#7915-对象表的身份位置w1)。没有身份位置的站点不写这一段 |
 | `session.login_request_id` | JSON 凭证站点的会话由哪次登录建立时，那次登录请求的 ID。登录响应暂存的标量在那次绑定时记入会话（[01 1.7](01-request-flow.md#17-网关对请求和响应的处理边界)）。没有时不写 |
+| `session.continued` | 这次请求是第一个带着某个换发凭证来的：该凭证是源站在答复本会话的请求时下发的，已记为本会话的别名（`issued`，[01 1.2](01-request-flow.md#12-会话与上下文)）。同一个别名只写一次，没有时不写 |
 | `session.login_unbound` | 凭证建立会话时没有绑定到登录响应，原因为 `login_ambiguous`（对上多份暂存）、`login_expired`（暂存已过期）或 `login_unmatched`（没有对上）。没有时不写 |
 | `unrecognized_credential` | 请求带了凭证，而源站没有认过它（没有活会话），为真；没有凭证或凭证已被认可时不写。这种请求按没有凭证处理：非入口请求 401，不调用 Jev；入口请求按来源地址判定（[01 1.2](01-request-flow.md#12-会话与上下文)）。`session` 为空串时用它数“带了凭证却没有会话”的请求 |
 | `cache_source` | 缓存放行复用的那次 Jev 放行的请求 ID |
@@ -237,7 +238,8 @@ GET /api/patients ──响应里出现 id=7──┐
 | `response.values` / `new_values` | 从响应里取出的值数、其中会话原先没有的值数 |
 | `response.fields` | 出现次数最多的 12 个字段名及次数，形如 `[{ "field": "id", "count": 3 }]`；不存值本身 |
 | `response.fingerprints` | 按响应位置记的值指纹，键是 `METHOD 路由 位置`（与 `values[].slot` 同格式），值是该位置至多 8 个指纹，取最小的。每个指纹是站点派生的键控哈希的前 8 字节，写成 16 位十六进制：同一站点里同一个值在任何会话里指纹相同，换一个站点就不同。位置至多 16 个，按响应里出现的顺序取前面的。不存值本身；没有可记的值时省略。控制面用它统计同一位置的值被多少用户共享，以学习接口档位 |
-| `response.issued_session` | 响应下发了新凭证（登录）时，新会话的标签 |
+| `response.issued_session` | 响应下发的凭证开了新会话（登录）时，新会话的标签；下发的凭证沿用原会话（别名）时不写 |
+| `response.fresh` | 这个响应让请求所属的上下文从头开始，原因：`identity`（身份响应声明了另一个用户，上下文作废）、`subject`（换发的 JWT 主体不同）、`login`（请求带口令）、`logout`（退出路径）、`shared`（下发的值已是另一个会话的别名）。没有时不写 |
 | `response.pending_values` | JSON 凭证站点的登录响应被暂存为待绑定登录时，暂存的值个数加长候选个数（[01 1.7](01-request-flow.md#17-网关对请求和响应的处理边界)）。没有时不写 |
 | `response.entry_passed` | 这个响应让会话第一次经过某个入口 |
 | `response.after_would_block` | 这次请求是“本应拦截”但在观察模式下被转发。它的响应不学习，`skip` 为 `would_block`（[7.4.6](#746-观察模式下本应拦截请求的响应不学习)） |

@@ -57,6 +57,19 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
     }
 }
 
+/// What the judge said about a request that its response observation needs back.
+#[derive(Default, Clone, Copy)]
+struct Learning {
+    skip: bool,
+    password: bool,
+}
+
+impl Learning {
+    fn new(skip: bool, password: bool) -> Self {
+        Self { skip, password }
+    }
+}
+
 /// Per-request state.
 pub struct RequestContext {
     request_id: String,
@@ -86,8 +99,9 @@ pub struct RequestContext {
     /// with this request's response only (see `Judgement::echo`).
     echo: Vec<Digest16>,
     /// Whether this response must teach nothing because a truncated request had
-    /// more distinct tokens than may be tracked (see `Judgement::skip_learning`).
-    skip_learning: bool,
+    /// more distinct tokens than may be tracked (see `Judgement::skip_learning`), and whether it
+    /// carried a password field (see `Judgement::password`).
+    learning: Learning,
     /// The request's logical path and interface name, once the request is routed.
     resolved: Option<Resolved>,
     /// The request was bypassed: forwarded as it arrived, never judged.
@@ -387,7 +401,8 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
                 sent: &ctx.sent,
                 typed: &ctx.typed,
                 echo: &ctx.echo,
-                skip_learning: ctx.skip_learning,
+                skip_learning: ctx.learning.skip,
+                password: ctx.learning.password,
             },
         ))
     }
@@ -417,7 +432,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             sent: Vec::new(),
             typed: Vec::new(),
             echo: Vec::new(),
-            skip_learning: false,
+            learning: Learning::default(),
             resolved: None,
             bypass: false,
         }
@@ -511,7 +526,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         ctx.sent = judgement.sent;
         ctx.typed = judgement.typed;
         ctx.echo = judgement.echo;
-        ctx.skip_learning = judgement.skip_learning;
+        ctx.learning = Learning::new(judgement.skip_learning, judgement.password);
         ctx.bypass = bypass;
         ctx.resolved = Some(resolved);
         let mut record = judgement.record;
