@@ -1604,6 +1604,65 @@ mod tests {
             .collect()
     }
 
+    fn header_list(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    fn header_values(extracted: &[RequestValue]) -> Vec<(&str, &str)> {
+        extracted
+            .iter()
+            .map(|value| (value.at.as_str(), value.value.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn headers_with_a_special_character_become_values_at_their_names() {
+        let headers = header_list(&[
+            ("User-Agent", "Mozilla/5.0 (X11; Linux x86_64)"),
+            ("X-Probe", "p'q"),
+            ("Referer", "https://app.test/page?note=%27"),
+            ("cookie", "theme=\"dark\"; plain=ok; lang=en%3Cb"),
+        ]);
+        let found = extract_headers(&headers, &SessionCredential::Cookie("SID".into()), &[]);
+        assert_eq!(
+            header_values(&found),
+            [
+                ("header.x-probe", "p'q"),
+                ("header.referer", "https://app.test/page?note=%27"),
+                ("cookie.theme", "\"dark\""),
+                ("cookie.lang", "en%3Cb"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_credential_cookie_and_secret_headers_are_never_read_even_when_special() {
+        let headers = header_list(&[
+            (
+                "Cookie",
+                "sid=al'ice; remember_me=re'm; csrf_token=t'k; theme=\"x\"",
+            ),
+            ("Authorization", "Bearer a'b"),
+            ("X-Api-Token", "tok'en"),
+            ("Sec-Fetch-Site", "a'b"),
+            ("If-Match", "\"e'1\""),
+            ("Content-Type", "text/x'y"),
+        ]);
+        let secret_words = vec!["remember".to_owned()];
+        let found = extract_headers(
+            &headers,
+            &SessionCredential::Cookie("SID".into()),
+            &secret_words,
+        );
+        assert_eq!(header_values(&found), [("cookie.theme", "\"x\"")]);
+        // The site's own credential header is skipped by name, whatever case it is written in.
+        let headers = header_list(&[("X-Auth", "al'ice"), ("X-Probe", "p'q")]);
+        let found = extract_headers(&headers, &SessionCredential::Header("x-auth".into()), &[]);
+        assert_eq!(header_values(&found), [("header.x-probe", "p'q")]);
+    }
+
     #[test]
     fn path_segments_split_and_route_words_are_inert() {
         let request = extract_request("/api/patients/8", None, None, b"");

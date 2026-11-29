@@ -120,6 +120,7 @@ export const VALUE_KIND_LABEL: Record<ValueKind, string> = {
   route: "路由词",
   privilege: "权限",
   input: "输入",
+  header: "请求头/Cookie",
 };
 
 export const HEALTH_LABEL: Record<JevHealth, { name: string; icon: string; tone: Tone }> = {

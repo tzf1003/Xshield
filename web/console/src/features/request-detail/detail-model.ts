@@ -358,6 +358,8 @@ export function readingOf(value: {
   if (value.kind === "privilege")
     return { mark: "!", tone: "warn", text: "权限类字段，需交 Jev 判定" };
   if (value.kind === "input") return { mark: "–", tone: "none", text: "输入内容，不需要见过" };
+  if (value.kind === "header")
+    return { mark: "–", tone: "none", text: "请求头或 Cookie 值，不需要见过" };
   if (value.inert === true) return { mark: "–", tone: "none", text: "惰性值，不触发判定" };
   if (value.seen) return { mark: "!", tone: "warn", text: "见过，但不是同类对象" };
   return { mark: "✕", tone: "bad", text: "从未见过" };

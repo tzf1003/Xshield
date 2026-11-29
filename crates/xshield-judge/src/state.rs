@@ -11,6 +11,7 @@ use xshield_core::context::{Attempt, Conclusion, PublicAccess};
 
 use crate::context::Recent;
 use crate::slots::reliability_name;
+use crate::trace::carries_credential;
 
 /// Largest serialized `state` sent to Jev in one call.
 pub const STATE_BYTES_MAX: usize = 8 * 1024;
@@ -161,9 +162,7 @@ fn is_secret_value(input: &StateInput<'_>, value: &StateValue) -> bool {
         .as_deref()
         .is_some_and(|key| is_secret_name(key, input.secret_words))
         || is_secret_name(&value.at, input.secret_words);
-    let secret_value = input
-        .credential
-        .is_some_and(|credential| !credential.is_empty() && value.value.contains(credential));
+    let secret_value = carries_credential(&value.value, input.credential);
     secret_name || secret_value
 }
 

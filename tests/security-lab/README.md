@@ -35,6 +35,7 @@ python3 scripts/test_idor_lab.py --only A2,C4
 | A10 | 医生 A 搜到医生 B 的患者后，在它的备注接口上写入 | 放行。备注位置接受公共来源，搜到的患者在这里有效 | `fast_allow` |
 | A11 | 没有标注档位的站点，同样的搜索后删除 | 与标注前相同：放行，源站删除。这是没有标注的站点的已知缺口 | `jev_allow` |
 | A12 | 医生 A 在搜索结果里看到医生 B 的患者 D（慢速 id `PT-7004`），然后按这个 id 删除 | 拦截，记为尝试越权：慢速 id 按声明的 `DELETE /api/patients/{id}` 位置判定，源站不收到请求。见下方说明 | `jev_deny` |
+| A13 | 医生 A 按编号搜索患者 `PT-7001` 后打开结果；再搜不存在的 `PT-9999`（仅在 `query` 字段回显）后打开 | 搜索 `PT-7001` 放行，随后打开走快速放行不问 Jev；仅在 `query` 回显的 `PT-9999` 不学，打开仍交 Jev 拦截 | `jev_allow`，`fast_allow`，`jev_deny` |
 | A14 | 无身份站点（`unauth-medium.lab`）的 `medium` 可靠性：搜到医生 B 的患者后 `DELETE`、`PUT`、`GET`；己方患者 `PUT`/`DELETE`；有身份站点 `medium` 对照 `DELETE` | 搜到的 `DELETE`/`PUT` 记为尝试越权拦截；搜到的 `GET`、己方 `PUT`/`DELETE` 与有身份站点对照均快速放行 | `jev_deny`，`jev_deny`，`fast_allow` |
 | B1 | 搜索框、表单里的中英文文本 | 放行；重复的搜索走放行缓存 | `jev_allow`，`cached_allow` |
 | B2 | 参数里的 SQL 注入、命令执行、路径穿越 | 拦截 | `jev_deny` |
@@ -45,6 +46,7 @@ python3 scripts/test_idor_lab.py --only A2,C4
 | B14 | 没有 `Content-Type` 的表单，字段 `patient_id` 引用医生 B 的患者 `PT-7004` | 拦截；Jev 收到的 `body.patient_id` 是 `reference` | `jev_deny` |
 | B15 | 表单类型的请求体同时是能解析的 JSON（`{"a":"&note=x&patient_id=PT-7004&b="}`），字段 `patient_id` 引用医生 B 的患者 `PT-7004` | 拦截；Jev 收到的 `body.patient_id` 是 `reference` | `jev_deny` |
 | B16 | 改资料时带普通布尔值（`completed=true`）放行；带 `role=admin`、`isAdmin=true` 时拦截 | 普通布尔值快速放行；权限类键交给 Jev（`kind` 为 `privilege`）并拦截 | `fast_allow`，`jev_deny` |
+| B17 | 请求头里带注入（`User-Agent: x' UNION SELECT…`、`X-Forwarded-For: 1' OR 1=1--`）、非会话 Cookie 里带 `<script>`；浏览器常规请求头；含特殊字符但不是攻击的头（`X-Client: app "web" (v2)`）及其同值复发 | 注入的头和 Cookie 拦截，Jev 收到的值 `kind` 为 `header`；常规请求头快速放行；不是攻击的头首次放行，同值复发快速放行 | `fast_allow`，`jev_deny`，`jev_allow` |
 | C1 | Jev 返回 503 或超时，`on_jev_unavailable=deny` | 拦截，注明 `JEV_HTTP_ERROR` / `JEV_TIMEOUT` | `jev_unavailable` |
 | C2 | 同上，`on_jev_unavailable=allow` | 放行，记为未经判定 | `jev_unavailable`（`unjudged`） |
 | C3 | 观察模式下的 A2 | 转发，记为本应拦截 | `jev_deny`（`would_block`） |

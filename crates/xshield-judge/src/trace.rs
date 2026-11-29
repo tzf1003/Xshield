@@ -121,8 +121,7 @@ fn shown(
     let length = value.chars().count();
     let secret = key.is_some_and(|key| is_secret_name(key, secret_words))
         || is_secret_name(at, secret_words)
-        || credential
-            .is_some_and(|credential| !credential.is_empty() && value.contains(credential));
+        || carries_credential(value, credential);
     if secret {
         (REDACTED.to_owned(), Some(length), false)
     } else if length > VALUE_CHARS_MAX {
@@ -179,12 +178,36 @@ pub fn scrubbed<'a>(text: &'a str, credential: Option<&str>) -> Cow<'a, str> {
     }
 }
 
-/// Whether `text` carries the credential, as written or percent-encoded (`plus`: in a query).
+/// How many times a text is percent-decoded when it is searched for the credential: once for an
+/// encoded value, and a few more for a value that was encoded again on its way (`%252B`).
+const DECODE_ROUNDS_MAX: usize = 3;
+
+/// Whether `text` carries the credential, as written or percent-encoded (`plus`: in a query,
+/// where `+` is a space), once or encoded again a few times.
 fn carries(text: &str, credential: Option<&str>, plus: bool) -> bool {
-    credential.is_some_and(|credential| {
-        !credential.is_empty()
-            && (text.contains(credential) || percent_decode(text, plus).contains(credential))
-    })
+    let Some(credential) = credential.filter(|credential| !credential.is_empty()) else {
+        return false;
+    };
+    let mut current = Cow::Borrowed(text);
+    for _ in 0..=DECODE_ROUNDS_MAX {
+        if current.contains(credential) {
+            return true;
+        }
+        let decoded = percent_decode(&current, plus);
+        if decoded == *current {
+            return false;
+        }
+        current = Cow::Owned(decoded);
+    }
+    false
+}
+
+/// Whether a value holds the session credential, as written or percent-encoded (the way a
+/// header such as `Referer` repeats a URL that carries it), whichever way `+` is read. Such a
+/// value is shown as `<redacted>` whole, to Jev and in the log.
+#[must_use]
+pub fn carries_credential(text: &str, credential: Option<&str>) -> bool {
+    carries(text, credential, false) || carries(text, credential, true)
 }
 
 /// The path with every segment that carries the session credential redacted. The path goes to

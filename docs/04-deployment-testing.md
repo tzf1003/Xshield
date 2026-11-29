@@ -103,6 +103,7 @@ psql "$XSHIELD_DATABASE_URL" -v ON_ERROR_STOP=1 -c "INSERT INTO _sqlx_migrations
 | A10 | 医生 A 搜到医生 B 的患者后，在它的备注接口上写入 | 放行（备注位置接受公共来源） |
 | A11 | 没有标注档位的站点，同样的搜索后删除 | 与标注前相同（放行） |
 | A12 | 医生 A 搜到医生 B 的患者 D（慢速 id `PT-7004`）后按这个 id 删除 | 拦截（尝试越权，交 Jev 判 DENY） |
+| A13 | 医生 A 按编号搜索患者后打开结果；搜索不存在的编号（仅在非标识字段回显）后打开 | 搜到并展示在 `id` 字段的编号学入会话，打开快速放行；仅在 `query` 回显的编号不学，打开仍拦截 |
 | A14 | 无身份站点（`unauth-medium.lab`）的 `medium` 可靠性：搜到医生 B 的患者后分别 `DELETE`、`PUT`、`GET`；己方患者 `PUT`/`DELETE`；有身份站点 `medium` 对照 `DELETE` | 搜到的 `DELETE`/`PUT`：拦截（尝试越权，交 Jev 判 DENY）；搜到的 `GET`、己方 `PUT`/`DELETE` 与有身份站点对照：快速放行 |
 | B1 | 搜索框、表单里输入正常中文和英文文本 | 放行 |
 | B2 | 参数里带注入、命令执行、路径穿越类内容 | 拦截 |
@@ -115,6 +116,7 @@ psql "$XSHIELD_DATABASE_URL" -v ON_ERROR_STOP=1 -c "INSERT INTO _sqlx_migrations
 | B14 | 没有 `Content-Type` 的表单，字段引用医生 B 的患者编号 | 拦截（Jev 收到 `body.patient_id` 为引用） |
 | B15 | 表单类型的请求体同时是能解析的 JSON，表单字段引用医生 B 的患者编号 | 拦截（Jev 收到 `body.patient_id` 为引用） |
 | B16 | 改资料时带普通布尔值（`completed: true`）；带 `role: "admin"`、`isAdmin: true` | 普通布尔值快速放行；权限类键交给 Jev（`kind` 为 `privilege`）并拦截 |
+| B17 | 请求头里带注入（`User-Agent`、`X-Forwarded-For`）、非会话 Cookie 里带 `<script>`；浏览器常规请求头；含特殊字符但不是攻击的头，及其同值复发 | 注入的头和 Cookie 交给 Jev（`kind` 为 `header`）并拦截；常规请求头快速放行；不是攻击的头首次放行，同值复发快速放行 |
 | C1 | Jev 超时或不可用，`on_jev_unavailable=deny` | 拦截，日志注明 |
 | C2 | 同上，`on_jev_unavailable=allow` | 放行，日志注明"未经判定" |
 | C3 | 观察模式下的 A2 | 转发，日志记"本应拦截" |

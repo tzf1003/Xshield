@@ -45,7 +45,7 @@ export type JevFailure =
   | "JEV_STATE_TOO_LARGE"
   | "JEV_CALL_LIMIT";
 
-export type ValueKind = "reference" | "route" | "privilege" | "input";
+export type ValueKind = "reference" | "route" | "privilege" | "input" | "header";
 
 export type RefusedReason =
   | "unauthenticated"
