@@ -116,6 +116,7 @@ psql "$XSHIELD_DATABASE_URL" -v ON_ERROR_STOP=1 -c "INSERT INTO _sqlx_migrations
 | B14 | 没有 `Content-Type` 的表单，字段引用医生 B 的患者编号 | 拦截（Jev 收到 `body.patient_id` 为引用） |
 | B15 | 表单类型的请求体同时是能解析的 JSON，表单字段引用医生 B 的患者编号 | 拦截（Jev 收到 `body.patient_id` 为引用） |
 | B16 | 改资料时带普通布尔值（`completed: true`）；带 `role: "admin"`、`isAdmin: true` | 普通布尔值快速放行；权限类键交给 Jev（`kind` 为 `privilege`）并拦截 |
+| B17 | 请求头里带注入（`User-Agent`、`X-Forwarded-For`）、非会话 Cookie 里带 `<script>`；浏览器常规请求头；含特殊字符但不是攻击的头，及其同值复发 | 注入的头和 Cookie 交给 Jev（`kind` 为 `header`）并拦截；常规请求头快速放行；不是攻击的头首次放行，同值复发快速放行 |
 | C1 | Jev 超时或不可用，`on_jev_unavailable=deny` | 拦截，日志注明 |
 | C2 | 同上，`on_jev_unavailable=allow` | 放行，日志注明"未经判定" |
 | C3 | 观察模式下的 A2 | 转发，日志记"本应拦截" |
@@ -160,6 +161,11 @@ psql "$XSHIELD_DATABASE_URL" -v ON_ERROR_STOP=1 -c "INSERT INTO _sqlx_migrations
 | F21 | 医生 `POST` 自己新建的患者，不带 `Content-Type`，请求体 `note=x;%5Fm%65thod=DELETE`（带分号，按文字读，`_method` 的一个字母做了百分号编码，解码一遍后是 `_method`） | 同 F16 |
 | F22 | 医生 `POST` 自己新建的患者，不带 `Content-Type`，请求体 `note=x;_method=DELETE`（带分号，不像表单，网关按文字读） | 同 F16 |
 | F23 | 医生 `POST` 自己新建的患者，不带 `Content-Type`，请求体 `note=hello world&%5Fm%65thod=DELETE`（带空格，网关按字段读到解码后的 `_method`） | 同 F16 |
+| K1 | 普通站：医生 A 登录、看列表、打开自己的患者；`POST /api/session/rotate`（源站在普通响应里换发 Cookie）；带新 Cookie 再打开同一个患者两次（[01](01-request-flow.md) 1.2） | 换发后第一次放行：`fast_allow`，没有新增 Jev 调用，`session` 标签与换发前相同，`trace.session.continued` 为 `issued`；第二次没有 `continued`；换发那条记录的 `issued_session` 为空、没有 `fresh` |
+| K2 | 接 K1，带旧 Cookie 打开同一个患者 | `fast_allow`，同一个 `session` 标签 |
+| K3 | 普通站：医生 A 已登录，带着甲的 Cookie `POST /login` 提交医生 B 的口令；带得到的新 Cookie 打开医生 A 的患者 | 登录记录 `trace.response.fresh` 为 `login`，`issued_session` 是另一个标签；打开不是 `fast_allow`，结果与医生 B 全新登录后访问同一个患者相同 |
+| K4 | 普通站：医生 A 已登录；`POST /logout`，源站下发一个不属于任何账号的新 Cookie；带它打开医生 A 的患者 | 退出记录 `fresh` 为 `logout`，`issued_session` 是另一个标签；之后不是 `fast_allow`，`session` 标签与 A 不同，`known_values` 为 0 |
+| K5 | 身份站：医生 A 登录、`GET /api/home`、看列表；`POST /api/session/switch` 把同一个 Cookie 改绑成医生 B（无口令、不换 Cookie）；`GET /api/home`；打开医生 A 的患者 | 第二次 `/api/home` 的记录 `fresh` 为 `identity`；之后 `trace.session.identity.user` 是 B 的标签；打开 A 的患者不是 `fast_allow` |
 
 靶场的站点把地址限额设为最大值 600：每次登录都从同一地址来，同一地址的调用共用一个限额，靶场只测会话限额（`limit.lab`）。会话合计的总额度按来源地址算（[02](02-jev.md) 2.5），所以 `limit.lab` 上的 C5、C9 各自从回环的另一个地址（127.0.0.2、127.0.0.3、127.0.0.4）发请求，其他场景的会话不占它们的总额度。
 

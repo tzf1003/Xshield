@@ -4,12 +4,14 @@
 //! segment, a query or form value, a JSON scalar. Extraction is lossy by
 //! design: it only needs to be deterministic and bounded.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
+use crate::state::{REDACTED, is_secret_name};
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
-use xshield_core::context::{SHAPE_FIELDS_MAX, ShapeField};
+use xshield_core::context::{SHAPE_FIELDS_MAX, SessionCredential, ShapeField};
 use xshield_core::hex::hex_digit;
 use xshield_core::kind::kind_words;
 
@@ -106,7 +108,8 @@ pub struct ResponseFacts {
 /// The longest response position kept, in bytes.
 const AT_MAX: usize = 128;
 
-/// What a request value is for the access question: `reference` where an
+/// What a request value is for the access question: `header` for a request header or cookie, never
+/// an object selector; `reference` where an
 /// object reference would sit (an id-like path segment, or a field whose name
 /// reads like an id, an owner or a file), `route` for a plain-word path
 /// segment (a collection name such as `Addresss`, or occasionally a person's
@@ -115,6 +118,9 @@ const AT_MAX: usize = 128;
 /// too: the name typed into a new record, not a pointer to an existing one.
 #[must_use]
 pub fn value_kind(at: &str, key: Option<&str>, value: &str) -> &'static str {
+    if is_header_at(at) {
+        return "header";
+    }
     if at.starts_with("path[") {
         return if value.bytes().all(|byte| byte.is_ascii_alphabetic()) {
             "route"
@@ -330,6 +336,160 @@ fn push(out: &mut ExtractedRequest, at: String, key: Option<String>, value: Stri
         key,
         inert,
     });
+}
+
+/// The longest header or cookie name kept in a position, in characters. A longer name is cut, so a
+/// payload cannot hide behind a name that is never read.
+const HEADER_NAME_CHARS_MAX: usize = 64;
+
+/// Headers that are never request values: they carry credentials, or validators and types that
+/// the client takes from earlier responses (docs/01 section 1.3). `cookie` is read cookie by cookie.
+const HEADERS_UNREAD: [&str; 6] = [
+    "authorization",
+    "proxy-authorization",
+    "if-none-match",
+    "if-match",
+    "if-range",
+    "content-type",
+];
+
+/// Whether a text holds a character that carries syntax in an injection: a quote, a bracket of a
+/// template or a script, a shell or pipe character, a backslash, a control character other than a
+/// tab, or two dots in a row.
+fn has_special(text: &str) -> bool {
+    text.contains("..")
+        || text.chars().any(|c| {
+            matches!(
+                c,
+                '\'' | '"' | '<' | '>' | '`' | '$' | '{' | '}' | '|' | '\\'
+            ) || (c.is_control() && c != '\t')
+        })
+}
+
+/// Whether a header or cookie value holds a special character, as sent or once percent-decoded.
+fn is_special(value: &str) -> bool {
+    has_special(value) || {
+        let decoded = percent_decode(value, false);
+        decoded != value && has_special(&decoded)
+    }
+}
+
+/// The request headers whose values become request values (docs/01 section 1.3). `headers` are
+/// the request's header names (lower case) and values; `credential` is where the site keeps the
+/// session credential, whose header or cookie is never read.
+///
+/// Only a value with a special character (see [`is_special`]) is returned, at `header.<name>`, or
+/// at `cookie.<name>` for each cookie of a `Cookie` header. A header or cookie whose name is a
+/// secret word, an `authorization`, `sec-` or validator header, or the credential's own, is
+/// skipped whatever it holds.
+#[must_use]
+pub fn extract_headers(
+    headers: &[(String, String)],
+    credential: &SessionCredential,
+    secret_words: &[String],
+) -> Vec<RequestValue> {
+    let mut out = Vec::new();
+    let mut add = |kind: &str, name: &str, value: &str| {
+        // A header that repeats a URL (`Referer`) carries its secret query pairs along: they are
+        // redacted before anything else looks at the value, so neither the state nor the trace
+        // ever holds them. The other pairs stay, for Jev to judge.
+        let value = redact_url_secrets(value.trim(), secret_words);
+        // The marker's own `<` and `>` are not a reason to judge the value.
+        if value.is_empty() || !is_special(&value.replace(REDACTED, "")) {
+            return;
+        }
+        let name: String = name.chars().take(HEADER_NAME_CHARS_MAX).collect();
+        out.push(RequestValue {
+            at: format!("{kind}.{name}"),
+            value: value.into_owned(),
+            key: None,
+            inert: false,
+        });
+    };
+    for (name, value) in headers {
+        let name = name.to_ascii_lowercase();
+        if name == "cookie" {
+            for pair in value.split(';') {
+                let Some((cookie, text)) = pair.trim().split_once('=') else {
+                    continue;
+                };
+                let cookie = cookie.trim();
+                let credential_cookie = matches!(
+                    credential,
+                    SessionCredential::Cookie(own) if own == cookie
+                );
+                if !cookie.is_empty() && !credential_cookie && !is_secret_name(cookie, secret_words)
+                {
+                    add("cookie", cookie, text);
+                }
+            }
+            continue;
+        }
+        let credential_header = matches!(
+            credential,
+            SessionCredential::Header(own) if own.eq_ignore_ascii_case(&name)
+        );
+        if credential_header
+            || name.starts_with("sec-")
+            || HEADERS_UNREAD.contains(&name.as_str())
+            || is_secret_name(&name, secret_words)
+        {
+            continue;
+        }
+        add("header", &name, value);
+    }
+    out
+}
+
+/// `value` with the value of every secret pair in its query string or fragment replaced by
+/// [`REDACTED`] (`Referer: https://app.test/login?password=hunter2&note=%27` keeps `note=%27`). A
+/// pair is secret when its name, once percent-decoded, is a secret word (see [`is_secret_name`]).
+/// A value with no `?` or `#` is returned as it is.
+fn redact_url_secrets<'a>(value: &'a str, secret_words: &[String]) -> Cow<'a, str> {
+    let Some(start) = value.find(['?', '#']) else {
+        return Cow::Borrowed(value);
+    };
+    let (head, tail) = value.split_at(start);
+    let mut out = String::with_capacity(value.len());
+    out.push_str(head);
+    let mut redacted = false;
+    let mut pair_start = 0;
+    let bytes = tail.as_bytes();
+    // `tail` starts with `?` or `#`; each pair runs up to the next `?`, `#` or `&` (also `;`).
+    for end in (1..=bytes.len())
+        .filter(|&end| end == bytes.len() || matches!(bytes[end], b'?' | b'#' | b'&' | b';'))
+    {
+        let (delimiter, pair) = if pair_start == 0 {
+            (&tail[..1], &tail[1..end])
+        } else {
+            (&tail[pair_start..=pair_start], &tail[pair_start + 1..end])
+        };
+        out.push_str(delimiter);
+        match pair.split_once('=') {
+            Some((name, _))
+                if is_secret_name(name, secret_words)
+                    || is_secret_name(&percent_decode(name, true), secret_words) =>
+            {
+                out.push_str(name);
+                out.push('=');
+                out.push_str(REDACTED);
+                redacted = true;
+            }
+            _ => out.push_str(pair),
+        }
+        pair_start = end;
+    }
+    if redacted {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
+/// Whether a position is a request header or a cookie, as [`extract_headers`] names it.
+#[must_use]
+pub fn is_header_at(at: &str) -> bool {
+    at.starts_with("header.") || at.starts_with("cookie.")
 }
 
 /// The media type of a `Content-Type` header value: the part before the parameters,
@@ -1492,6 +1652,111 @@ mod tests {
             .iter()
             .map(|value| (value.at.as_str(), value.value.as_str(), value.inert))
             .collect()
+    }
+
+    fn header_list(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    fn header_values(extracted: &[RequestValue]) -> Vec<(&str, &str)> {
+        extracted
+            .iter()
+            .map(|value| (value.at.as_str(), value.value.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn headers_with_a_special_character_become_values_at_their_names() {
+        let headers = header_list(&[
+            ("User-Agent", "Mozilla/5.0 (X11; Linux x86_64)"),
+            ("X-Probe", "p'q"),
+            ("Referer", "https://app.test/page?note=%27"),
+            ("cookie", "theme=\"dark\"; plain=ok; lang=en%3Cb"),
+        ]);
+        let found = extract_headers(&headers, &SessionCredential::Cookie("SID".into()), &[]);
+        assert_eq!(
+            header_values(&found),
+            [
+                ("header.x-probe", "p'q"),
+                ("header.referer", "https://app.test/page?note=%27"),
+                ("cookie.theme", "\"dark\""),
+                ("cookie.lang", "en%3Cb"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_credential_cookie_and_secret_headers_are_never_read_even_when_special() {
+        let headers = header_list(&[
+            (
+                "Cookie",
+                "SID=al'ice; remember_me=re'm; csrf_token=t'k; theme=\"x\"",
+            ),
+            ("Authorization", "Bearer a'b"),
+            ("X-Api-Token", "tok'en"),
+            ("Sec-Fetch-Site", "a'b"),
+            ("If-Match", "\"e'1\""),
+            ("Content-Type", "text/x'y"),
+        ]);
+        let secret_words = vec!["remember".to_owned()];
+        let found = extract_headers(
+            &headers,
+            &SessionCredential::Cookie("SID".into()),
+            &secret_words,
+        );
+        assert_eq!(header_values(&found), [("cookie.theme", "\"x\"")]);
+        // The site's own credential header is skipped by name, whatever case it is written in.
+        let headers = header_list(&[("X-Auth", "al'ice"), ("X-Probe", "p'q")]);
+        let found = extract_headers(&headers, &SessionCredential::Header("x-auth".into()), &[]);
+        assert_eq!(header_values(&found), [("header.x-probe", "p'q")]);
+    }
+
+    #[test]
+    fn secret_query_pairs_of_a_url_header_are_redacted_and_the_others_kept() {
+        let headers = header_list(&[
+            (
+                "Referer",
+                "https://app.test/login?password=hunter2&note=%27",
+            ),
+            (
+                "X-Origin",
+                "https://a.test/p?x=1&API_KEY=k'1#access_token=t&q=%27",
+            ),
+            ("X-Plain", "https://a.test/p?note=%27&secret"),
+        ]);
+        let words = vec!["api_key".to_owned()];
+        let found = extract_headers(&headers, &SessionCredential::Cookie("SID".into()), &words);
+        assert_eq!(
+            header_values(&found),
+            [
+                (
+                    "header.referer",
+                    "https://app.test/login?password=<redacted>&note=%27"
+                ),
+                (
+                    "header.x-origin",
+                    "https://a.test/p?x=1&API_KEY=<redacted>#access_token=<redacted>&q=%27"
+                ),
+                ("header.x-plain", "https://a.test/p?note=%27&secret"),
+            ]
+        );
+        // A value that is special only through its secret pair is no value at all.
+        let headers = header_list(&[("Referer", "https://app.test/l?password=h'unter2&a=b")]);
+        let found = extract_headers(&headers, &SessionCredential::Cookie("SID".into()), &[]);
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn a_cookie_is_the_credential_cookie_only_in_the_same_case() {
+        let headers = header_list(&[("Cookie", "SID=al'ice; sid=<script>")]);
+        let found = extract_headers(&headers, &SessionCredential::Cookie("SID".into()), &[]);
+        assert_eq!(header_values(&found), [("cookie.sid", "<script>")]);
+        // A header name is not case sensitive.
+        let headers = header_list(&[("X-AUTH", "al'ice")]);
+        let found = extract_headers(&headers, &SessionCredential::Header("x-auth".into()), &[]);
+        assert!(found.is_empty());
     }
 
     #[test]

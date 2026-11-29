@@ -57,6 +57,19 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
     }
 }
 
+/// What the judge said about a request that its response observation needs back.
+#[derive(Default, Clone, Copy)]
+struct Learning {
+    skip: bool,
+    password: bool,
+}
+
+impl Learning {
+    fn new(skip: bool, password: bool) -> Self {
+        Self { skip, password }
+    }
+}
+
 /// Per-request state.
 pub struct RequestContext {
     request_id: String,
@@ -86,8 +99,9 @@ pub struct RequestContext {
     /// with this request's response only (see `Judgement::echo`).
     echo: Vec<Digest16>,
     /// Whether this response must teach nothing because a truncated request had
-    /// more distinct tokens than may be tracked (see `Judgement::skip_learning`).
-    skip_learning: bool,
+    /// more distinct tokens than may be tracked (see `Judgement::skip_learning`), and whether it
+    /// carried a password field (see `Judgement::password`).
+    learning: Learning,
     /// The request's logical path and interface name, once the request is routed.
     resolved: Option<Resolved>,
     /// The request was bypassed: forwarded as it arrived, never judged.
@@ -164,6 +178,21 @@ fn resolve_request(spec: &SiteSpec, header: &RequestHeader, body: Option<&[u8]>)
 /// The names of the request's headers: lower case, never their values.
 fn request_header_names(header: &RequestHeader) -> Vec<String> {
     header_names(header.headers.keys().map(http::HeaderName::as_str))
+}
+
+/// The request headers with their values, in the order sent, one entry per occurrence, for the judge
+/// to read the values that carry special characters (docs/01 section 1.3). A value that is not
+/// plain ASCII text is decoded leniently rather than left out: its bytes are what the origin reads.
+fn request_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect()
 }
 
 /// All `Cookie` headers joined, since HTTP/2 clients may split them.
@@ -324,6 +353,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             now_ms: now_ms(),
             route,
             request_headers: &names,
+            headers: &[],
             method_overrides: &overrides,
         };
         let mut record = refused_row(site, &facts, decision_path, status);
@@ -371,7 +401,8 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
                 sent: &ctx.sent,
                 typed: &ctx.typed,
                 echo: &ctx.echo,
-                skip_learning: ctx.skip_learning,
+                skip_learning: ctx.learning.skip,
+                password: ctx.learning.password,
             },
         ))
     }
@@ -401,7 +432,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             sent: Vec::new(),
             typed: Vec::new(),
             echo: Vec::new(),
-            skip_learning: false,
+            learning: Learning::default(),
             resolved: None,
             bypass: false,
         }
@@ -469,6 +500,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         let query = header.uri.query().map(str::to_owned);
         let content_type = header_text(&header.headers, "content-type").map(str::to_owned);
         let overrides = method_overrides(&header.headers);
+        let headers = request_headers(&header.headers);
         let judgement = self
             .judge
             .judge(
@@ -485,6 +517,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
                     now_ms: now_ms(),
                     route: Some(&resolved),
                     request_headers: &names,
+                    headers: &headers,
                     method_overrides: &overrides,
                 },
             )
@@ -493,7 +526,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         ctx.sent = judgement.sent;
         ctx.typed = judgement.typed;
         ctx.echo = judgement.echo;
-        ctx.skip_learning = judgement.skip_learning;
+        ctx.learning = Learning::new(judgement.skip_learning, judgement.password);
         ctx.bypass = bypass;
         ctx.resolved = Some(resolved);
         let mut record = judgement.record;

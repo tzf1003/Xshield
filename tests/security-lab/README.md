@@ -46,6 +46,7 @@ python3 scripts/test_idor_lab.py --only A2,C4
 | B14 | 没有 `Content-Type` 的表单，字段 `patient_id` 引用医生 B 的患者 `PT-7004` | 拦截；Jev 收到的 `body.patient_id` 是 `reference` | `jev_deny` |
 | B15 | 表单类型的请求体同时是能解析的 JSON（`{"a":"&note=x&patient_id=PT-7004&b="}`），字段 `patient_id` 引用医生 B 的患者 `PT-7004` | 拦截；Jev 收到的 `body.patient_id` 是 `reference` | `jev_deny` |
 | B16 | 改资料时带普通布尔值（`completed=true`）放行；带 `role=admin`、`isAdmin=true` 时拦截 | 普通布尔值快速放行；权限类键交给 Jev（`kind` 为 `privilege`）并拦截 | `fast_allow`，`jev_deny` |
+| B17 | 请求头里带注入（`User-Agent: x' UNION SELECT…`、`X-Forwarded-For: 1' OR 1=1--`）、非会话 Cookie 里带 `<script>`；浏览器常规请求头；含特殊字符但不是攻击的头（`X-Client: app "web" (v2)`）及其同值复发 | 注入的头和 Cookie 拦截，Jev 收到的值 `kind` 为 `header`；常规请求头快速放行；不是攻击的头首次放行，同值复发快速放行 | `fast_allow`，`jev_deny`，`jev_allow` |
 | C1 | Jev 返回 503 或超时，`on_jev_unavailable=deny` | 拦截，注明 `JEV_HTTP_ERROR` / `JEV_TIMEOUT` | `jev_unavailable` |
 | C2 | 同上，`on_jev_unavailable=allow` | 放行，记为未经判定 | `jev_unavailable`（`unjudged`） |
 | C3 | 观察模式下的 A2 | 转发，记为本应拦截 | `jev_deny`（`would_block`） |
@@ -84,6 +85,11 @@ python3 scripts/test_idor_lab.py --only A2,C4
 | F21 | 医生 A 对自己新建的患者 `POST`，不带 `Content-Type`，请求体 `note=x;%5Fm%65thod=DELETE` | 同 F16；带分号按文字读，解码一遍后含 `_method` | `jev_deny` |
 | F22 | 医生 A 对自己新建的患者 `POST`，不带 `Content-Type`，请求体 `note=x;_method=DELETE` | 同 F16；带分号不像表单，按文字读，含 `_method` | `jev_deny` |
 | F23 | 医生 A 对自己新建的患者 `POST`，不带 `Content-Type`，请求体 `note=hello world&%5Fm%65thod=DELETE` | 同 F16；网关按字段读到解码后的 `_method` | `jev_deny` |
+| K1 | 源站在普通响应里换发会话 Cookie；换发后的第一次访问 | 沿用原会话，响应 `continued` 为 `issued`，不新增 Jev 调用，第二次不再记 | `fast_allow` |
+| K2 | 换发之后带旧 Cookie 打开同一个患者 | 旧 Cookie 仍属于同一会话，会话标签不变 | `fast_allow` |
+| K3 | 带着医生甲的 Cookie 提交医生乙的口令登录，新 Cookie 打开甲的患者 | 新 Cookie 是新会话，`fresh` 为 `login` | 不是 `fast_allow` |
+| K4 | 退出路径换发不对应任何账号的 Cookie，之后打开甲看过的患者 | 退出之后是新会话，`fresh` 为 `logout` | 不是 `fast_allow` |
+| K5 | 声明了身份位置的站点：同一个 Cookie 被改绑成医生乙后请求主页，再打开甲的患者 | 主页响应的 `fresh` 为 `identity`，上下文从头开始 | 不是 `fast_allow` |
 
 C5、C9 从回环的 127.0.0.2 至 127.0.0.4 发请求，使它们各有自己的来源地址（会话合计的 Jev 额度按来源地址算，见 [docs/02 §2.5](../../docs/02-jev.md)）。Linux 的回环整段 127.0.0.0/8 都可用；macOS 需要先给 `lo0` 加别名（`sudo ifconfig lo0 alias 127.0.0.2` 等），否则这两个场景连不上。
 

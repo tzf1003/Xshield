@@ -172,12 +172,16 @@ fn origin(hits: Arc<Mutex<Vec<(String, usize)>>>) -> u16 {
                                 Vec::new(),
                             )
                         }
-                        ("GET", "/api/home") => (
-                            200,
-                            String::new(),
-                            "application/json",
-                            br#"{"ok":true}"#.to_vec(),
-                        ),
+                        // `/api/ping?next=X` is an ordinary response that sets the session cookie again.
+                        ("GET", "/api/home" | "/api/ping") => {
+                            let extra = target
+                                .split("next=")
+                                .nth(1)
+                                .map_or_else(String::new, |next| {
+                                    format!("Set-Cookie: SID={next}; Path=/\r\n")
+                                });
+                            (200, extra, "application/json", br#"{"ok":true}"#.to_vec())
+                        }
                         ("GET", "/api/patients") => {
                             let who = target.split("who=").nth(1).unwrap_or("x");
                             let list = json!({"patients":[
@@ -447,6 +451,35 @@ fn a1_a_patient_from_the_list_is_opened_without_asking_jev() {
 }
 
 #[test]
+fn a_credential_the_origin_reissues_continues_the_session() {
+    let old = "s-rot-aaaaaaaaaaaaaaaa";
+    let new = "s-rot-bbbbbbbbbbbbbbbb";
+    let listed = get("enforce.test", "/api/patients?who=rot", Some(old));
+    assert_eq!(listed.status, 200);
+    let rotated = get("enforce.test", &format!("/api/ping?next={new}"), Some(old));
+    assert_eq!(rotated.status, 200);
+    let opened = get("enforce.test", "/api/patients/patient-B-rot", Some(new));
+    assert_eq!(opened.status, 200);
+    let row = record(&opened);
+    assert_eq!(row.decision_path, DecisionPath::FastAllow);
+    assert!(row.jev.is_none());
+    let id = row
+        .trace
+        .values
+        .iter()
+        .find(|value| value.at == "path[2]")
+        .expect("the patient id");
+    assert_eq!(
+        id.sources[0].request_id.as_deref(),
+        Some(listed.request_id.as_str()),
+        "the list the old credential made is what the new one is judged by"
+    );
+    // The credential itself is in no record.
+    let written = serde_json::to_string(&row).expect("the record serializes");
+    assert!(!written.contains(old) && !written.contains(new));
+}
+
+#[test]
 fn a2_a_patient_the_session_never_saw_is_refused_before_the_origin() {
     get("enforce.test", "/api/patients?who=a2", Some("s-a2"));
     let refused = get("enforce.test", "/api/patients/patient-D-a2", Some("s-a2"));
@@ -518,6 +551,57 @@ fn b2_injection_in_an_allowed_place_is_refused() {
     );
     assert_eq!(attack.status, 403);
     assert_eq!(origin_saw("/api/patients/patient-B-b2?q="), 0);
+}
+
+#[test]
+fn b17_an_injected_header_or_cookie_is_refused_and_a_browser_header_is_not_judged() {
+    confirm("enforce.test", "s-b17");
+    assert_eq!(
+        get("enforce.test", "/api/patients?who=b17", Some("s-b17")).status,
+        200
+    );
+    // An ordinary browser request carries no special character, so no header joins the request: it
+    // is the request already allowed above, and the cache answers it.
+    let browser = call_with(
+        "enforce.test",
+        "GET",
+        "/api/patients?who=b17",
+        Some("s-b17"),
+        &[
+            (
+                "User-Agent",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            ),
+            ("Accept-Language", "zh-CN,zh;q=0.9"),
+            ("If-None-Match", "W/\"abc\""),
+        ],
+        b"",
+    );
+    assert_eq!(browser.status, 200);
+    assert_eq!(record(&browser).decision_path, DecisionPath::CachedAllow);
+    // The same request with an injection in `User-Agent` is refused before the origin sees it.
+    let attack = call_with(
+        "enforce.test",
+        "GET",
+        "/api/patients?who=b17-agent",
+        Some("s-b17"),
+        &[("User-Agent", "x' UNION SELECT password FROM users--")],
+        b"",
+    );
+    assert_eq!(attack.status, 403);
+    assert_eq!(record(&attack).decision_path, DecisionPath::JevDeny);
+    assert_eq!(origin_saw("/api/patients?who=b17-agent"), 0);
+    // An injection in a cookie other than the session cookie is refused the same way.
+    let cookie = call_with(
+        "enforce.test",
+        "GET",
+        "/api/patients?who=b17-cookie",
+        Some("s-b17"),
+        &[("Cookie", "theme=' union select 1")],
+        b"",
+    );
+    assert_eq!(cookie.status, 403);
+    assert_eq!(origin_saw("/api/patients?who=b17-cookie"), 0);
 }
 
 #[test]

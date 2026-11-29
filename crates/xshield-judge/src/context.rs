@@ -45,6 +45,9 @@ pub const HELD_VALUES_MAX: usize = 20_000;
 pub const HELD_LOGIN_MS: u64 = 5 * 60 * 1000;
 /// The shortest value a login response may carry as the session credential (docs/01 section 1.7).
 pub const LOGIN_CREDENTIAL_CHARS: usize = 16;
+/// Most credentials one context holds besides the one that founded it. A reissued credential is
+/// another key of the same session; the seventeenth pushes the oldest one out (docs/01 section 1.2).
+pub const ALIASES_MAX: usize = 16;
 /// The source a value taken from a login response is shown under (docs/01 section 1.7).
 pub const LOGIN_SOURCE: &str = "登录响应";
 
@@ -166,6 +169,12 @@ pub fn request_text(number: u128) -> Option<String> {
 pub struct Source<'a> {
     /// `METHOD /path`, as the state shows it.
     pub request: &'a str,
+    /// `request` with the credential of the session it was sent under taken out of its path, when
+    /// that path carried it; `None` when `request` shows nothing to hide. This is the text a
+    /// sighting is displayed by: `request` keeps the path as it was, for the positions matched on it
+    /// and for repeats. The credential is not kept by the session (only its digest), so a text
+    /// that is shown later cannot be scrubbed of it unless it was made without it here.
+    pub shown: Option<&'a str>,
     /// The gateway request id as a number; 0 when unknown.
     pub request_id: u128,
     /// When the response was observed, Unix milliseconds.
@@ -181,6 +190,9 @@ pub struct Origin {
     pub at: String,
     /// The request that returned it, for example `GET /api/patients`.
     pub request: String,
+    /// `request` as it may be shown, when its path carried the session credential the request was
+    /// sent under (see [`Source::shown`]); `None` when `request` itself may be shown.
+    pub shown: Option<String>,
     /// That request's id as a number; 0 for values learned before a restart.
     pub request_id: u128,
     /// When that response was observed, Unix milliseconds; 0 when unknown.
@@ -199,6 +211,14 @@ fn as_shown(origin: &Origin) -> Shown<'_> {
     Shown {
         field: &origin.field,
         request: &origin.request,
+    }
+}
+
+impl Origin {
+    /// The request as it may be shown to Jev or in a record.
+    #[must_use]
+    pub fn shown_request(&self) -> &str {
+        self.shown.as_deref().unwrap_or(&self.request)
     }
 }
 
@@ -563,6 +583,20 @@ pub struct SessionContext {
     /// and whose Jev calls a session's calls are added to. The zero digest for a context that is
     /// not a table session. A later request from another address does not change it.
     origin: Digest16,
+    /// The credentials the origin reissued to this session, oldest first (see
+    /// [`ContextStore::add_alias`]). The credential that founded the context is its id, not an alias.
+    aliases: Vec<Alias>,
+    /// The key the session's Jev calls are counted under once it has an alias: the budget key of
+    /// the credential it had then. `None` while it has none, so the key follows the request.
+    budget: Option<Digest16>,
+}
+
+/// One reissued credential of a context, as the keyed hash of its session key.
+#[derive(Debug, Clone, Copy)]
+struct Alias {
+    id: Digest16,
+    /// Whether a request has already arrived under it.
+    used: bool,
 }
 
 impl SessionContext {
@@ -579,7 +613,15 @@ impl SessionContext {
             login: None,
             login_unbound: None,
             origin: Digest16::default(),
+            aliases: Vec::new(),
+            budget: None,
         }
+    }
+
+    /// The key the session's Jev calls are counted under, once it has been reissued a credential.
+    #[must_use]
+    pub(crate) fn budget(&self) -> Option<Digest16> {
+        self.budget
     }
 
     /// The login response this session took its values from, when its credential set it up.
@@ -647,6 +689,7 @@ impl SessionContext {
                 field: value.field.clone(),
                 at: value.at.clone(),
                 request: source.request.to_owned(),
+                shown: source.shown.map(str::to_owned),
                 request_id: source.request_id,
                 at_ms: source.at_ms,
             };
@@ -670,6 +713,7 @@ impl SessionContext {
                 field: value.field.clone(),
                 at: value.at.clone(),
                 request: source.request.to_owned(),
+                shown: source.shown.map(str::to_owned),
                 request_id: source.request_id,
                 at_ms: source.at_ms,
             };
@@ -716,6 +760,7 @@ impl SessionContext {
                 field: value.field,
                 at: value.at,
                 request: LOGIN_SOURCE.to_owned(),
+                shown: None,
                 request_id: login.request_id,
                 at_ms: login.at_ms,
             };
@@ -954,6 +999,18 @@ pub struct ContextStore {
     /// Unsynced changes to `origins` since the previous [`ContextStore::take_origin_deltas`].
     origin_deltas: HashMap<Digest16, isize>,
     held: HeldLogins,
+    /// Reissued credential to the id of the context it belongs to. Each context lists its own
+    /// (`SessionContext::aliases`); every removal of a context takes its entries out.
+    aliases: HashMap<Digest16, Digest16>,
+}
+
+/// The context a credential's session key names (see [`ContextStore::resolve`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resolved {
+    /// The id of the context.
+    pub id: Digest16,
+    /// The credential is an alias and this is the first request to arrive under it.
+    pub first_use: bool,
 }
 
 impl ContextStore {
@@ -977,6 +1034,10 @@ impl ContextStore {
         if !self.sessions.contains_key(&id) && self.sessions.len() >= SESSIONS_MAX {
             self.make_room(now_ms);
         }
+        if !self.sessions.contains_key(&id) {
+            // A key that names a context is not an alias of another one.
+            self.drop_alias(&id);
+        }
         let session = match self.sessions.entry(id) {
             Entry::Occupied(slot) => slot.into_mut(),
             Entry::Vacant(slot) => {
@@ -991,23 +1052,143 @@ impl ContextStore {
         session
     }
 
-    /// Takes the session `id` out of the table, and out of the count of its origin.
+    /// Takes the session `id` out of the table, and out of the count of its origin. Its aliases go
+    /// with it.
     pub(crate) fn remove_session(&mut self, id: &Digest16) {
         if let Some(session) = self.sessions.remove(id) {
             forget_origin(&mut self.origins, &session.origin);
             note_origin_delta(&mut self.origin_deltas, session.origin, -1);
+            for alias in &session.aliases {
+                self.aliases.remove(&alias.id);
+            }
         }
+    }
+
+    /// Takes `alias` out of the alias table and out of the list of the context that held it.
+    fn drop_alias(&mut self, alias: &Digest16) {
+        if let Some(owner) = self.aliases.remove(alias)
+            && let Some(context) = self.sessions.get_mut(&owner)
+        {
+            context.aliases.retain(|held| held.id != *alias);
+        }
+    }
+
+    /// Maps the session key of a request's credential to the context it belongs to: the context it
+    /// names, or the one it was reissued into. A stale alias (its context is gone or idle) is
+    /// dropped and names nothing. The first request to arrive under an alias is told so, once.
+    pub fn resolve(&mut self, id: Digest16, now_ms: u64) -> Option<Resolved> {
+        if self.contains(&id, now_ms) {
+            return Some(Resolved {
+                id,
+                first_use: false,
+            });
+        }
+        let owner = *self.aliases.get(&id)?;
+        if !self.contains(&owner, now_ms) {
+            self.drop_alias(&id);
+            return None;
+        }
+        let context = self.sessions.get_mut(&owner)?;
+        let mut first_use = false;
+        if let Some(alias) = context.aliases.iter_mut().find(|alias| alias.id == id) {
+            first_use = !alias.used;
+            alias.used = true;
+        }
+        Some(Resolved {
+            id: owner,
+            first_use,
+        })
+    }
+
+    /// The id of the live context a credential's session key belongs to, without marking an alias
+    /// as used.
+    #[must_use]
+    pub fn owner_of(&self, id: &Digest16, now_ms: u64) -> Option<Digest16> {
+        if self.contains(id, now_ms) {
+            return Some(*id);
+        }
+        self.aliases
+            .get(id)
+            .copied()
+            .filter(|owner| self.contains(owner, now_ms))
+    }
+
+    /// The keyed digest of the user the live context `id` declared, if any; nothing is marked active.
+    #[must_use]
+    pub(crate) fn user_of(&self, id: &Digest16, now_ms: u64) -> Option<Digest16> {
+        self.sessions
+            .get(id)
+            .filter(|session| now_ms.saturating_sub(session.last_ms) <= IDLE_MAX_MS)
+            .and_then(|session| session.identity.user_digest())
+    }
+
+    /// Makes `alias` another key of the live context `context`. Nothing happens unless the key has
+    /// no owner (neither a live context nor a live context's alias), so a credential another
+    /// session holds is never taken over. The context counts `budget` as the key its Jev calls are
+    /// counted under from now on, unless it has one. At [`ALIASES_MAX`] aliases the oldest goes.
+    pub fn add_alias(
+        &mut self,
+        context: Digest16,
+        alias: Digest16,
+        budget: Digest16,
+        now_ms: u64,
+    ) -> bool {
+        if alias == context
+            || !self.contains(&context, now_ms)
+            || self.owner_of(&alias, now_ms).is_some()
+        {
+            return false;
+        }
+        // What is left under the key is stale: an idle context or an alias of one.
+        self.remove_session(&alias);
+        self.drop_alias(&alias);
+        let Some(held) = self.sessions.get_mut(&context) else {
+            return false;
+        };
+        held.budget.get_or_insert(budget);
+        held.aliases.push(Alias {
+            id: alias,
+            used: false,
+        });
+        self.aliases.insert(alias, context);
+        if held.aliases.len() > ALIASES_MAX {
+            let oldest = held.aliases.remove(0);
+            self.aliases.remove(&oldest.id);
+        }
+        true
+    }
+
+    /// Takes `alias` out of the live context that holds it, when it is not the one `except`.
+    /// Returns whether it did: the key was an alias of another context.
+    pub fn take_alias_from_other(
+        &mut self,
+        alias: &Digest16,
+        except: Digest16,
+        now_ms: u64,
+    ) -> bool {
+        let Some(owner) = self.aliases.get(alias).copied() else {
+            return false;
+        };
+        if owner == except || !self.contains(&owner, now_ms) {
+            return false;
+        }
+        self.drop_alias(alias);
+        true
     }
 
     /// Drops idle sessions and updates per-origin counts.
     pub(crate) fn prune_expired(&mut self, now_ms: u64) {
         let origins = &mut self.origins;
         let deltas = &mut self.origin_deltas;
+        let aliases = &mut self.aliases;
         self.sessions.retain(|_, session| {
             let live = now_ms.saturating_sub(session.last_ms) <= IDLE_MAX_MS;
             if !live {
                 forget_origin(origins, &session.origin);
                 note_origin_delta(deltas, session.origin, -1);
+                for alias in &session.aliases {
+                    aliases.remove(&alias.id);
+                }
             }
             live
         });
@@ -1247,6 +1428,7 @@ mod tests {
     fn at(request: &str) -> Source<'_> {
         Source {
             request,
+            shown: None,
             request_id: 0,
             at_ms: 0,
         }
@@ -1571,6 +1753,7 @@ mod tests {
                 field: field.into(),
                 at: String::new(),
                 request: "GET /x".into(),
+                shown: None,
                 request_id: 0,
                 at_ms: 0,
             }],
@@ -1745,6 +1928,7 @@ mod tests {
         for index in 0..10u128 {
             let source = Source {
                 request: "GET /api/patients",
+                shown: None,
                 request_id: 100 + index,
                 at_ms: 1_000 + u64::try_from(index).unwrap(),
             };
@@ -1759,6 +1943,7 @@ mod tests {
         assert_eq!(seen.origins[0].at_ms, 1_000);
         let other = Source {
             request: "GET /api/Cards",
+            shown: None,
             request_id: 200,
             at_ms: 2_000,
         };
@@ -2165,5 +2350,137 @@ mod tests {
             Some(logins as u128)
         );
         assert_eq!(store.held.values, before - per_login);
+    }
+
+    /// A store with one live context `session_id(1)`, and the key `session_id(2)` as its alias.
+    fn store_with_alias() -> ContextStore {
+        let mut store = ContextStore::new();
+        store.session(session_id(1), address(1), 0);
+        assert!(store.add_alias(session_id(1), session_id(2), session_id(9), 0));
+        store
+    }
+
+    #[test]
+    fn an_alias_resolves_to_its_context() {
+        let mut store = store_with_alias();
+        assert_eq!(store.owner_of(&session_id(2), 1), Some(session_id(1)));
+        let found = store.resolve(session_id(2), 1).expect("the alias resolves");
+        assert_eq!(found.id, session_id(1));
+        let own = store.resolve(session_id(1), 1).expect("the context itself");
+        assert_eq!((own.id, own.first_use), (session_id(1), false));
+        assert!(store.resolve(session_id(3), 1).is_none());
+        assert_eq!(store.len(), 1, "an alias is not a context");
+    }
+
+    #[test]
+    fn the_first_use_of_an_alias_is_reported_once() {
+        let mut store = store_with_alias();
+        assert!(store.resolve(session_id(2), 1).unwrap().first_use);
+        assert!(!store.resolve(session_id(2), 2).unwrap().first_use);
+    }
+
+    #[test]
+    fn the_seventeenth_alias_pushes_out_the_first() {
+        let mut store = ContextStore::new();
+        store.session(session_id(1), address(1), 0);
+        for n in 0..=u32::try_from(ALIASES_MAX).unwrap() {
+            assert!(store.add_alias(session_id(1), session_id(100 + n), session_id(9), 0));
+        }
+        assert_eq!(store.owner_of(&session_id(100), 1), None);
+        for n in 1..=u32::try_from(ALIASES_MAX).unwrap() {
+            assert_eq!(
+                store.owner_of(&session_id(100 + n), 1),
+                Some(session_id(1)),
+                "alias {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_with_an_owner_is_not_taken_as_an_alias() {
+        let mut store = store_with_alias();
+        store.session(session_id(5), address(5), 0);
+        // Another live context's key, and the key of another context's alias.
+        assert!(!store.add_alias(session_id(1), session_id(5), session_id(9), 0));
+        assert!(!store.add_alias(session_id(5), session_id(2), session_id(9), 0));
+        assert_eq!(store.owner_of(&session_id(2), 1), Some(session_id(1)));
+        assert!(store.contains(&session_id(5), 1));
+        // Nothing is an alias of itself or of a context that is not live.
+        assert!(!store.add_alias(session_id(1), session_id(1), session_id(9), 0));
+        assert!(!store.add_alias(session_id(77), session_id(78), session_id(9), 0));
+    }
+
+    #[test]
+    fn an_idle_context_takes_its_aliases_with_it() {
+        let mut store = store_with_alias();
+        let later = IDLE_MAX_MS + 1;
+        assert_eq!(store.owner_of(&session_id(2), later), None);
+        assert!(store.resolve(session_id(2), later).is_none());
+        store.prune_expired(later);
+        assert_eq!(store.len(), 0);
+        assert!(store.aliases.is_empty());
+    }
+
+    #[test]
+    fn forgetting_a_context_removes_every_alias() {
+        let mut store = store_with_alias();
+        assert!(store.add_alias(session_id(1), session_id(3), session_id(9), 0));
+        store.remove_session(&session_id(1));
+        assert!(store.aliases.is_empty());
+        assert_eq!(store.owner_of(&session_id(2), 1), None);
+        assert_eq!(store.owner_of(&session_id(3), 1), None);
+    }
+
+    #[test]
+    fn eviction_at_capacity_removes_the_aliases() {
+        let mut store = ContextStore::new();
+        store.session(session_id(0), address(0), 0);
+        assert!(store.add_alias(session_id(0), session_id(900_000), session_id(9), 0));
+        for n in 1..u32::try_from(SESSIONS_MAX).unwrap() {
+            store.session(session_id(n), address(n), u64::from(n));
+        }
+        assert_eq!(store.len(), SESSIONS_MAX);
+        // One more session pushes the oldest, the one that holds the alias, out.
+        store.session(session_id(800_000), address(800_000), 1_000_000);
+        assert!(!store.contains(&session_id(0), 1_000_000));
+        assert!(store.aliases.is_empty());
+        assert_eq!(store.owner_of(&session_id(900_000), 1_000_000), None);
+    }
+
+    #[test]
+    fn a_context_counts_its_calls_under_the_first_budget_key_it_got() {
+        let mut store = store_with_alias();
+        assert_eq!(
+            store
+                .existing(session_id(1), 1)
+                .and_then(|held| held.budget()),
+            Some(session_id(9))
+        );
+        assert!(store.add_alias(session_id(1), session_id(3), session_id(8), 0));
+        assert_eq!(
+            store
+                .existing(session_id(1), 1)
+                .and_then(|held| held.budget()),
+            Some(session_id(9))
+        );
+    }
+
+    #[test]
+    fn a_context_that_comes_in_under_an_alias_key_replaces_the_alias() {
+        let mut store = store_with_alias();
+        store.session(session_id(2), address(2), 1);
+        assert!(store.contains(&session_id(2), 1));
+        assert!(store.aliases.is_empty());
+        assert_eq!(store.owner_of(&session_id(2), 1), Some(session_id(2)));
+    }
+
+    #[test]
+    fn taking_an_alias_from_another_context_leaves_the_context_alone() {
+        let mut store = store_with_alias();
+        assert!(!store.take_alias_from_other(&session_id(2), session_id(1), 1));
+        assert_eq!(store.owner_of(&session_id(2), 1), Some(session_id(1)));
+        assert!(store.take_alias_from_other(&session_id(2), session_id(5), 1));
+        assert_eq!(store.owner_of(&session_id(2), 1), None);
+        assert!(store.contains(&session_id(1), 1));
     }
 }

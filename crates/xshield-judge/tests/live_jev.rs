@@ -131,6 +131,7 @@ async fn live_business_traffic_and_evasions() {
             typed: &[],
             echo: &[],
             skip_learning: false,
+            password: false,
         },
     );
     let cases = [
@@ -294,6 +295,7 @@ async fn live_acceptance_scenarios() {
                 typed: &[],
                 echo: &[],
                 skip_learning: false,
+                password: false,
             },
         );
     }
@@ -318,6 +320,7 @@ async fn live_acceptance_scenarios() {
             typed: &[],
             echo: &[],
             skip_learning: false,
+            password: false,
         },
     );
 
@@ -440,6 +443,7 @@ async fn run(judge: &Judge<JevClient>, site: &SiteSpec, cases: &[Case], start_ms
                     route: None,
                     request_headers: &[],
                     method_overrides: &[],
+                    headers: &[],
                     request_id: &request_id,
                     method: case.method,
                     path: case.path,
@@ -523,6 +527,7 @@ async fn live_juice_shop_checkout_flow() {
                 typed: &[],
                 echo: &[],
                 skip_learning: false,
+                password: false,
             },
         );
     };
@@ -728,6 +733,7 @@ async fn live_juice_shop_sign_up_flow() {
                 typed: &[],
                 echo: &[],
                 skip_learning: false,
+                password: false,
             },
         );
     }
@@ -1500,6 +1506,7 @@ fn see<J: JevPort>(
             typed: &[],
             echo: &[],
             skip_learning: false,
+            password: false,
         },
     );
 }
@@ -1597,6 +1604,7 @@ async fn judge_one<J: JevPort>(
                 route: None,
                 request_headers: &[],
                 method_overrides: &[],
+                headers: &[],
                 request_id: &request_id,
                 method: case.method,
                 path: case.path,
