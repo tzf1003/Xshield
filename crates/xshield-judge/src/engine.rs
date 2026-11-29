@@ -9805,4 +9805,74 @@ mod tests {
         );
         assert_eq!(fake.calls(), 2);
     }
+
+    #[tokio::test]
+    async fn probe_e2_mass_assignment_privilege_keys_reach_jev_as_privilege() {
+        let fake = FakeJev::new();
+        fake.answer("DENY", "BENIGN");
+        let judge = judge(&fake);
+        let site = site(r#","mode":"enforce""#);
+        confirm(&judge, &site, "alice");
+        let verdict = judge
+            .judge(
+                &site,
+                &RequestFacts {
+                    method: "PATCH",
+                    content_type: Some("application/json"),
+                    body: br#"{"role":"admin","isAdmin":true}"#,
+                    ..get("/api/profile", None, Some("alice"), 1_000)
+                },
+            )
+            .await;
+        assert_ne!(verdict.record.decision_path, DecisionPath::FastAllow);
+        assert_eq!(verdict.record.decision_path, DecisionPath::JevDeny);
+        assert!(!verdict.forward);
+        assert_eq!(fake.calls(), 1);
+        let sent = fake.sent();
+        let values = sent_values(&sent[0]);
+        assert_eq!(values.len(), 2);
+        assert!(values.iter().any(|item| {
+            item["at"] == "body.role" && item["value"] == "admin" && item["kind"] == "privilege"
+        }));
+        assert!(values.iter().any(|item| {
+            item["at"] == "body.isAdmin" && item["value"] == "true" && item["kind"] == "privilege"
+        }));
+    }
+
+    #[tokio::test]
+    async fn ordinary_json_booleans_keep_their_fast_allow_path_and_zero_calls() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let site = site(r#","mode":"enforce""#);
+        confirm(&judge, &site, "alice");
+        let verdict = judge
+            .judge(
+                &site,
+                &RequestFacts {
+                    method: "PATCH",
+                    content_type: Some("application/json"),
+                    body: br#"{"completed":true,"title":"x"}"#,
+                    ..get("/api/profile", None, Some("alice"), 1_000)
+                },
+            )
+            .await;
+        assert!(verdict.forward);
+        assert_eq!(verdict.record.decision_path, DecisionPath::FastAllow);
+        assert_eq!(fake.calls(), 0);
+        let completed = verdict
+            .record
+            .trace
+            .values
+            .iter()
+            .find(|item| item.at == "body.completed")
+            .unwrap();
+        assert_eq!(
+            (
+                completed.value.as_str(),
+                completed.inert,
+                completed.kind.as_str()
+            ),
+            ("true", true, "input")
+        );
+    }
 }

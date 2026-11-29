@@ -91,6 +91,9 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self._handle("POST")
 
+    def do_PATCH(self) -> None:
+        self._handle("PATCH")
+
     def do_DELETE(self) -> None:
         self._handle("DELETE")
 
@@ -218,6 +221,13 @@ class _Handler(BaseHTTPRequestHandler):
             return 200, {"comments": COMMENTS.get(query.get("patient", [""])[0], [])}, {}
         if method == "POST" and url.path == "/api/notes":
             return 201, {"saved": True}, {}
+        if method == "PATCH" and url.path == "/api/profile":
+            # Deliberately accepts a role change without checking caller permissions (docs/04 section 4.3, B16).
+            fields = _json(body)
+            token = self._session_token()
+            if token is not None and "role" in fields:
+                origin.roles[token] = str(fields["role"])
+            return 200, {"saved": True, "role": self._role() or "doctor"}, {}
         if method == "POST" and url.path == "/api/admin/export":
             # Deliberately unchecked: the administrator's page shows the export button only to
             # administrators, but the interface answers any logged-in doctor (docs/04 section 4.3, F5).

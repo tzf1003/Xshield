@@ -212,6 +212,7 @@ export function valueHint(value: {
   verified?: boolean;
 }): ValueHint {
   if (value.kind === "route") return { tone: "none", text: "路由词" };
+  if (value.kind === "privilege") return { tone: "warn", text: "权限类字段" };
   if (value.verified) return { tone: "ok", text: "已核验" };
   if (value.seen_as.length === 0) {
     if (value.kind === "input") return { tone: "none", text: "表单输入" };

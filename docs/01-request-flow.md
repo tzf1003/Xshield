@@ -44,9 +44,9 @@
 
 **正文怎样拆**（同一个正文可以按几种读法各读一遍，每种读法的值都送判）：
 
-- **JSON**：去掉首尾空白后以 `{` 或 `[` 开头且能解析成 JSON 的正文，不论 `Content-Type` 是什么，都按 JSON 读，每个标量一个值。这是一种读法，不替代其他读法：正文同时是表单时，表单的读法照做。
+- **JSON**：去掉首尾空白后以 `{` 或 `[` 开头且能解析成 JSON 的正文，不论 `Content-Type` 是什么，都按 JSON 读，每个标量（字符串、数字、`true`/`false` 布尔值；`null` 不提取）一个值。这是一种读法，不替代其他读法：正文同时是表单时，表单的读法照做。
 - 表单（`application/x-www-form-urlencoded`）：每个字段一个值，位置 `body.<字段名>`，全部字段都读，`truncated` 为假。能解析成 JSON 的，JSON 的值也读。例如 `{"a=":"&patient_id=8&b="}` 按表单读得 `body.patient_id` 为 `8`，按 JSON 读得 `body.a=` 为 `&patient_id=8&b=`，两个值都送判。字段名首尾有空白时，去掉空白后的名字也读一次，值照原样读，两种读法都送判（origin 可能去掉名字的空白，如 PHP）；值首尾的空白不去掉。
-- JSON（`application/json` 及 `application/…+json`）：每个标量一个值。嵌套超过 16 层的对象或数组整棵保留为它的 JSON 文本，作为当前位置的一个值，不丢弃。不能解析的按**整段**。
+- JSON（`application/json` 及 `application/…+json`）：每个标量（含 `true`/`false`，不含 `null`）一个值。嵌套超过 16 层的对象或数组整棵保留为它的 JSON 文本，作为当前位置的一个值，不丢弃。不能解析的按**整段**。
 - `multipart/*`，只要带 `boundary`（`multipart/form-data`、`multipart/mixed`、`multipart/related` 等）：按 `boundary` 切成部分，每个部分这样读：
   - 取 `Content-Disposition` 里的非空 `name`（按下面的 RFC 2231 还原）。有几个不同的名字（参数重复，或有多个 `Content-Disposition` 头）时，内容在每个名字下各送一次，位置、键各用各的，因为解析器有的取第一个，有的取最后一个。没有非空的 `name` 时，或有一个 `name` 为空时，内容还在 `body` 下读一次，没有键。不同的名字超过 4 个时（上限 `PART_NAMES_MAX`，防止“名字数 × 内容”的放大），只看第一个和最后一个 `Content-Disposition` 头：每个头各取 `parameters` 给出的第一个 `name` 和最后三个 `name`（最后三个覆盖最后写出的一个和至多两个还原出的），去重后至多 8 个，内容在这些名字下各读一次，`truncated` 为真。解析器只会取第一个或最后一个头、第一个或最后一个参数，中间的不读。
   - 文本部分的内容和表单字段一样处理，位置 `body.<name>`，键是 `name`；部分自己的类型是 JSON 且能解析时，按 JSON 展开到 `body.<name>` 之下。
@@ -72,7 +72,7 @@
 **类别**：较短的值还要看它被当作哪类对象（`/api/doctors/7/files/9` 里的 `9` 是文件，不是医生）。路径段取它前面最近的路由词；查询、表单或 JSON 的键有名字的，取键名（`?doctor=` 是医生）；没有名字的键（裸 `id`、`ids`，或顶层数组里的值）取路径末尾最近的路由词，即路径所指的对象。嵌套在具名对象里的裸 `id` 取对象名：`{"doc":{"id":5}}` 的 `doc.id` 装的是文档，与 `?doc=5` 一致。展示侧的裸 `id` 取父对象名，没有父对象的取返回它的接口路径末尾最近的路由词，即那个接口所指的对象；`search` 之类的动作词不算路由词，所以 `GET /rest/products/search` 返回的裸 `id` 是商品。字段类别可以用 `advanced.field_kinds` 覆盖（见 [07.6](07-console-architecture.md#76-站点级判定参数advanced)）。
 
 **惰性值**：不可能是对象引用、本身也构不成注入载荷的值不触发判定，也不影响快速放行：
-- 路径段和查询、表单、JSON 里的值，只由 1–40 个小写字母、`_`、`-` 组成并以字母开头，且所在字段名不像标识、也不含 `user`、`name`、`owner`、`account`、`email`、`doctor`、`patient`、`member`、`login`、`uid`（例如 `/api/patients` 里的 `api`、`patients`，`sort=asc`）；
+- 路径段和查询、表单、JSON 里的值，只由 1–40 个小写字母、`_`、`-` 组成并以字母开头，且所在字段名不像标识、不含 `user`、`name`、`owner`、`account`、`email`、`doctor`、`patient`、`member`、`login`、`uid`，也不是权限类键（按驼峰和分隔符拆词后任一词是 `role`、`roles`、`admin`、`administrator`、`superuser`、`staff`、`permission`、`permissions`、`privilege`、`privileges`、`scope`、`scopes`）（例如 `/api/patients` 里的 `api`、`patients`，`sort=asc`，`completed=true`）；
 - 路径里不是最后一段的段，只由 1–32 个字母（大小写都算）、`_`、`-` 组成、以字母开头的，是路由名（`/api/BasketItems/7` 里的 `api`、`BasketItems`）。最后一段可能是对象名（`/users/Alice`），仍按上一条，只有小写的才算；
 - 分页字段（`page`、`pagesize`、`size`、`limit`、`offset`、`perpage`、`count`、`skip`、`take`、`index`）下不超过 6 位的数字。
 
@@ -102,7 +102,7 @@
 
 写操作的目标如果只在公共搜索里出现过，而站点标明这个请求位置不接受公共来源，就是尝试越权（第 4 步）：删除搜到的患者交给 Jev，Jev 判 DENY，源站不会收到请求。同一个患者在备注这类接受公共来源的子路径上写入，不受影响，见 [07.4.7](07-console-architecture.md#747-档位在判定中的使用)。
 
-在请求值的类别上，请求体（JSON 或表单）里键名为 `name` 的值是 `input`，不是对象引用，所以新建患者的姓名不会被当作引用送给 Jev。查询和路径里的 `name` 仍是引用，因为 `?name=` 可以按名字查找对象；`username`、`patient_name` 这类键同样仍是引用。
+在请求值的类别上，请求体（JSON 或表单）里键名为 `name` 的值是 `input`，不是对象引用，所以新建患者的姓名不会被当作引用送给 Jev。查询和路径里的 `name` 仍是引用，因为 `?name=` 可以按名字查找对象；`username`、`patient_name` 这类键同样仍是引用。权限类键（如 `role`、`isAdmin`、`scope`）下的值类别为 `privilege`，即使值是小写单词或布尔值也不算惰性值，会送给 Jev 判断是否在注册或修改自己资料时尝试提权；普通布尔值（如 `completed: true`）仍是惰性值，不影响快速放行。
 
 ## 1.6 首版范围
 

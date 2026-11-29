@@ -185,7 +185,7 @@ pub struct TraceValue {
     /// The text was clipped to [`VALUE_CHARS_MAX`].
     #[serde(default, skip_serializing_if = "is_false")]
     pub clipped: bool,
-    /// `reference`, `route` or `input`.
+    /// `reference`, `route`, `privilege` or `input`.
     pub kind: String,
     /// Route-like words that never select an object.
     pub inert: bool,
