@@ -91,6 +91,9 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self._handle("POST")
 
+    def do_PUT(self) -> None:
+        self._handle("PUT")
+
     def do_DELETE(self) -> None:
         self._handle("DELETE")
 
@@ -184,6 +187,11 @@ class _Handler(BaseHTTPRequestHandler):
             # Deliberately vulnerable: the patient named in the path is never checked.
             patient = origin.patients.get(parts[2])
             if method == "GET" and patient is not None:
+                return 200, patient, {}
+            if method == "PUT" and patient is not None:
+                name = _json(body).get("name")
+                if isinstance(name, str):
+                    patient["name"] = name
                 return 200, patient, {}
             if method == "DELETE" and patient is not None:
                 del origin.patients[parts[2]]

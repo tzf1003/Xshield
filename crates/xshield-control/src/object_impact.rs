@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sqlx::PgPool;
 use xshield_core::{
-    context::{ADMIN_ROLE, Reliability, SiteSpec, Tier, TraceValue, tier_proves},
+    context::{ADMIN_ROLE, Reliability, SiteSpec, Tier, TraceValue, tier_proves_at},
     kind::{
         LONG_VALUE_CHARS, Rules, Shown, Used, declaration_reads, declared_kind_of, name_kind_of,
         path_segment, shown_as,
@@ -254,7 +254,8 @@ impl<'a> Reading<'a> {
         let wanted = objects.class_of(slot);
         let used = used_of(row, value);
         let long = value.len.unwrap_or_else(|| value.value.chars().count()) >= LONG_VALUE_CHARS;
-        let closed = objects.closed_to_public(slot);
+        let floor = objects.tightening_floor(&row.method);
+        let closed = objects.closed_to_public_for(&row.method, slot);
         let admin = row.role.as_deref() == Some(ADMIN_ROLE);
         value.sources.iter().any(|source| {
             let shown = Shown {
@@ -267,7 +268,7 @@ impl<'a> Reading<'a> {
                 .as_deref()
                 .and_then(|at| objects.tier_judgement_of(at));
             shown_as(used, shown, wanted, known, &self.rules, long)
-                && tier_proves(tier, closed, admin)
+                && tier_proves_at(tier, closed, admin, floor)
         })
     }
 }
@@ -783,6 +784,45 @@ mod tests {
             shift_under(&current, &proposed, &allowed, &values),
             Some(Shift::BackToJev)
         );
+    }
+
+    #[test]
+    fn a_medium_judgement_without_identity_sends_delete_and_put_back_to_jev_but_keeps_get() {
+        let current = spec(
+            r#"{"classes":[{"id":"patient","name":"患者"}],"slots":[
+                {"key":"GET /api/search results[].id","class":"patient","source":"rule"},
+                {"key":"DELETE /api/patients/{id} path[2]","class":"patient","source":"rule"},
+                {"key":"PUT /api/patients/{id} path[2]","class":"patient","source":"rule"},
+                {"key":"GET /api/patients/{id} path[2]","class":"patient","source":"rule"}
+            ]}"#,
+        );
+        let proposed = spec(
+            r#"{"classes":[{"id":"patient","name":"患者"}],"slots":[
+                {"key":"GET /api/search results[].id","class":"patient","source":"rule","tier":"public","reliability":"medium"},
+                {"key":"DELETE /api/patients/{id} path[2]","class":"patient","source":"rule","accepts_public":false,"reliability":"medium"},
+                {"key":"PUT /api/patients/{id} path[2]","class":"patient","source":"rule","accepts_public":false,"reliability":"medium"},
+                {"key":"GET /api/patients/{id} path[2]","class":"patient","source":"rule","accepts_public":false,"reliability":"medium"}
+            ]}"#,
+        );
+        let values = [value(
+            "path[2]",
+            true,
+            vec![origin(
+                "id",
+                "GET /api/search",
+                "GET /api/search results[].id",
+            )],
+        )];
+        for method in ["DELETE", "PUT"] {
+            let allowed = method_row(method, "fast_allow", "/api/patients/7005");
+            assert_eq!(
+                shift_under(&current, &proposed, &allowed, &values),
+                Some(Shift::BackToJev),
+                "{method}"
+            );
+        }
+        let read = method_row("GET", "fast_allow", "/api/patients/7005");
+        assert_eq!(shift_under(&current, &proposed, &read, &values), None);
     }
 
     #[test]

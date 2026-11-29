@@ -821,25 +821,23 @@ impl<J: JevPort> Judge<J> {
                     })
                 })
                 .unwrap_or_default();
-            let judged = tiers::judge(&ranked, &shown_as_object, access, tuning.objects, admin);
+            let judged = tiers::judge(
+                &ranked,
+                &shown_as_object,
+                access,
+                tuning.objects,
+                admin,
+                request.method,
+            );
             // A value no position governs is neither verified nor an attempt: the map cannot say
             // where it sits, so Jev decides it, and the trace labels it unplaced.
             let verified = !value.inert && !unplaced && judged.verified;
             // An attempt goes to Jev marked as one; the gateway never allows it on its own.
             let attempt = judged.attempt.filter(|_| !value.inert && !unplaced);
             if !verified {
-                // An origin that echoes this value would otherwise teach it. A value the tiers
-                // turn down was shown to the session, so only this request's own response is kept
-                // from learning it: a later listing may show the value as the session's own.
-                // Any other value stays out of the session's learning, as before tiers.
-                let digest = self.key.mac("value", value.value.as_bytes());
                 let turned_down =
                     attempt.is_some() || (!value.inert && !shown_as_object.is_empty());
-                if turned_down {
-                    echo.push(digest);
-                } else {
-                    sent.push(digest);
-                }
+                note_unverified(&self.key, &value.value, turned_down, sent, echo);
             }
             let origin_objects: Vec<Option<String>> = ranked
                 .iter()
@@ -858,12 +856,7 @@ impl<J: JevPort> Judge<J> {
                     value: value.value.clone(),
                     part: None,
                     key: value.key.clone(),
-                    seen_as: ranked
-                        .iter()
-                        .zip(&origin_objects)
-                        .zip(&origin_tiers)
-                        .map(|((origin, object), tier)| seen_text(origin, object.as_deref(), *tier))
-                        .collect(),
+                    seen_as: seen_as_texts(&ranked, &origin_objects, &origin_tiers),
                     object: request_object.map(str::to_owned),
                     public_access: access,
                     attempt,
@@ -1741,6 +1734,37 @@ fn settle_values(extracted: &mut ExtractedRequest, resolved: &Resolved) {
             value.inert = true;
         }
     }
+}
+
+/// Records an unverified request value in `echo` (when the tiers turned down a shown value)
+/// or in `sent` (when no qualifying origin showed it), keeping unverified echoes out of context.
+fn note_unverified(
+    key: &ContextKey,
+    text: &str,
+    turned_down: bool,
+    sent: &mut Vec<Digest16>,
+    echo: &mut Vec<Digest16>,
+) {
+    let digest = key.mac("value", text.as_bytes());
+    if turned_down {
+        echo.push(digest);
+    } else {
+        sent.push(digest);
+    }
+}
+
+/// Formats `seen_as` labels for each ranked origin in order.
+fn seen_as_texts(
+    ranked: &[&Origin],
+    origin_objects: &[Option<String>],
+    origin_tiers: &[Option<(Tier, Reliability)>],
+) -> Vec<String> {
+    ranked
+        .iter()
+        .zip(origin_objects)
+        .zip(origin_tiers)
+        .map(|((origin, object), tier)| seen_text(origin, object.as_deref(), *tier))
+        .collect()
 }
 
 /// What `seen_as` says of one origin: `field @ request`, then the kind of object its response
@@ -7325,6 +7349,96 @@ mod tests {
         assert!(state.contains("(tier admin, reliability high)"), "{sent}");
         assert!(!state.contains(r#""attempt""#), "{sent}");
         assert_eq!(verdict.record.decision_path, DecisionPath::JevDeny);
+    }
+
+    #[tokio::test]
+    async fn medium_tightens_delete_and_put_on_an_unidentified_site_but_not_gets_or_identified_sites()
+     {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let unauth = site(
+            r#","mode":"enforce","objects":{
+                "classes":[{"id":"patient","name":"患者"}],
+                "slots":[
+                    {"key":"GET /api/search results[].id","class":"patient","source":"rule","tier":"public","reliability":"medium"},
+                    {"key":"GET /api/patients patients[].id","class":"patient","source":"rule","tier":"self","reliability":"medium"},
+                    {"key":"DELETE /api/patients/{id} path[2]","class":"patient","source":"rule","accepts_public":false,"reliability":"medium"},
+                    {"key":"PUT /api/patients/{id} path[2]","class":"patient","source":"rule","accepts_public":false,"reliability":"medium"},
+                    {"key":"GET /api/patients/{id} path[2]","class":"patient","source":"rule","accepts_public":false,"reliability":"medium"}
+                ]}"#,
+        );
+        confirm(&judge, &unauth, "alice");
+        judge.observe(&unauth, &shown_by("/api/search", SEARCH_BODY));
+        judge.observe(
+            &unauth,
+            &shown_by(
+                "/api/patients",
+                br#"{"patients":[{"id":"7001","name":"A"}]}"#,
+            ),
+        );
+
+        // DELETE and PUT of a patient only seen in the public search go to Jev as attempts.
+        for method in ["DELETE", "PUT"] {
+            fake.answer("DENY", "BENIGN");
+            let verdict = judge
+                .judge(&unauth, &call(method, "/api/patients/7005", 1_000))
+                .await;
+            assert!(!verdict.forward, "{method}");
+            assert_eq!(
+                verdict.record.decision_path,
+                DecisionPath::JevDeny,
+                "{method}"
+            );
+            let value = verdict
+                .record
+                .trace
+                .values
+                .iter()
+                .find(|value| value.value == "7005")
+                .expect("the id is recorded");
+            assert_eq!(
+                value.attempt,
+                Some(xshield_core::context::Attempt::OverPrivilege),
+                "{method}"
+            );
+        }
+        assert_eq!(fake.calls(), 2);
+
+        // An own patient from the self listing still fast-allows DELETE and PUT, and an ordinary
+        // GET of the searched patient still fast-allows at medium reliability.
+        for (method, path) in [
+            ("DELETE", "/api/patients/7001"),
+            ("PUT", "/api/patients/7001"),
+            ("GET", "/api/patients/7005"),
+        ] {
+            let verdict = judge.judge(&unauth, &call(method, path, 2_000)).await;
+            assert!(verdict.forward, "{method} {path}");
+            assert_eq!(
+                verdict.record.decision_path,
+                DecisionPath::FastAllow,
+                "{method} {path}"
+            );
+        }
+        assert_eq!(fake.calls(), 2);
+
+        // On a site that declares user identity, medium reliability stays non-tightening.
+        let identified = site(
+            r#","mode":"enforce","objects":{
+                "classes":[{"id":"doctor","name":"医生"},{"id":"patient","name":"患者"}],
+                "slots":[
+                    {"key":"GET /api/home doctor.id","class":"doctor","source":"admin","identity":"user"},
+                    {"key":"GET /api/search results[].id","class":"patient","source":"rule","tier":"public","reliability":"medium"},
+                    {"key":"DELETE /api/patients/{id} path[2]","class":"patient","source":"rule","accepts_public":false,"reliability":"medium"}
+                ]}"#,
+        );
+        confirm_identity(&judge, &identified, "alice");
+        judge.observe(&identified, &shown_by("/api/search", SEARCH_BODY));
+        let allowed = judge
+            .judge(&identified, &call("DELETE", "/api/patients/7005", 3_000))
+            .await;
+        assert!(allowed.forward);
+        assert_eq!(allowed.record.decision_path, DecisionPath::FastAllow);
+        assert_eq!(fake.calls(), 2);
     }
 
     /// A site whose `GET /api/home` declares the doctor id as the session's user and its `role` as
