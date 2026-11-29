@@ -835,32 +835,11 @@ impl<J: JevPort> Judge<J> {
             // An attempt goes to Jev marked as one; the gateway never allows it on its own.
             let attempt = judged.attempt.filter(|_| !value.inert && !unplaced);
             if !verified {
-                // An origin that echoes this value would otherwise teach it. Values turned down by
-                // tiers (`echo`), values sent as references or routes (`sent`), and any value of a
-                // truncated request are dropped from this response's learning. Values sent as
-                // `input` in a structured request (`typed`) are kept only when a JSON response
-                // presents them in an id-like or declared identifier field.
-                let digest = self.key.mac("value", value.value.as_bytes());
                 let turned_down =
                     attempt.is_some() || (!value.inert && !shown_as_object.is_empty());
-                if turned_down {
-                    echo.push(digest);
-                } else if !turn.extracted.truncated
-                    && value_kind(&value.at, value.key.as_deref(), &value.value) == "input"
-                {
-                    typed.push(digest);
-                } else {
-                    sent.push(digest);
-                }
+                self.note_echo(value, turn.extracted.truncated, turned_down, sent, typed, echo);
             }
-            let origin_objects: Vec<Option<String>> = ranked
-                .iter()
-                .map(|origin| origin_object(tuning.objects, origin).map(str::to_owned))
-                .collect();
-            let origin_tiers: Vec<Option<(Tier, Reliability)>> = ranked
-                .iter()
-                .map(|origin| origin_tier(tuning.objects, origin))
-                .collect();
+            let (origin_objects, origin_tiers) = ranked_origins(tuning.objects, &ranked);
             if !value.inert {
                 all_known &= verified;
                 attempted |= attempt.is_some();
@@ -907,6 +886,29 @@ impl<J: JevPort> Judge<J> {
             all_known,
             attempted,
             unplaceable,
+        }
+    }
+
+    /// Records an unverified request value's digest in `echo` (tier rejection), `typed`
+    /// (structured input kept only for JSON identifier fields), or `sent` (reference/route or
+    /// truncated).
+    fn note_echo(
+        &self,
+        value: &crate::values::RequestValue,
+        truncated: bool,
+        turned_down: bool,
+        sent: &mut Vec<Digest16>,
+        typed: &mut Vec<Digest16>,
+        echo: &mut Vec<Digest16>,
+    ) {
+        let digest = self.key.mac("value", value.value.as_bytes());
+        let kind = value_kind(&value.at, value.key.as_deref(), &value.value);
+        if turned_down {
+            echo.push(digest);
+        } else if !truncated && kind == "input" {
+            typed.push(digest);
+        } else {
+            sent.push(digest);
         }
     }
 
@@ -1531,6 +1533,22 @@ impl<J: JevPort> Judge<J> {
     pub fn session_count(&self) -> usize {
         self.lock().store.len()
     }
+}
+
+/// Looks up the object class and tier for each ranked origin of a request value.
+fn ranked_origins(
+    objects: &ObjectMap,
+    ranked: &[&Origin],
+) -> (Vec<Option<String>>, Vec<Option<(Tier, Reliability)>>) {
+    let origin_objects = ranked
+        .iter()
+        .map(|origin| origin_object(objects, origin).map(str::to_owned))
+        .collect();
+    let origin_tiers = ranked
+        .iter()
+        .map(|origin| origin_tier(objects, origin))
+        .collect();
+    (origin_objects, origin_tiers)
 }
 
 /// Filters echoed request values out of one response's extracted scalars before learning,
@@ -5093,7 +5111,9 @@ mod tests {
                 body: b"",
                 now_ms: 1,
                 sent: &[],
+                typed: &[],
                 echo: &[],
+                skip_learning: false,
             },
         );
         assert_eq!(judge.session_count(), 1);
@@ -5114,7 +5134,9 @@ mod tests {
                 body: b"",
                 now_ms: 2,
                 sent: &[],
+                typed: &[],
                 echo: &[],
+                skip_learning: false,
             },
         );
         assert_eq!(judge.session_count(), 1, "a plain redirect teaches nothing");
@@ -9796,7 +9818,7 @@ mod tests {
 
         // A field declared by `advanced.field_kinds` counts as an identifier in JSON responses.
         fake.answer("ALLOW", "BENIGN");
-        let declared_site = super::site(
+        let declared_site = site(
             r#","mode":"enforce","advanced":{"field_kinds":[{"field":"ref_tag","kind":"order"}]}"#,
         );
         confirm(&judge, &declared_site, "bob");
