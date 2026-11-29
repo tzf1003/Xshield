@@ -417,11 +417,9 @@ fn names_method_field(body: &[u8]) -> bool {
     percent_decode(&String::from_utf8_lossy(body), false).contains("_method")
 }
 
-/// Whether the reader already read a named `_method` field from the request body.
+/// Whether the reader already read a top-level `body._method` field from the request body.
 fn has_named_method(out: &ExtractedRequest) -> bool {
-    out.values
-        .iter()
-        .any(|value| value.at.starts_with("body.") && value.key.as_deref() == Some("_method"))
+    out.values.iter().any(|value| value.at == "body._method")
 }
 
 /// Whether a body read as text (or as JSON under a type that is not JSON) names `_method` in its bytes
@@ -2494,6 +2492,29 @@ mod tests {
             br#"{"note":"about _method"}"#,
         );
         assert!(!json.method_field_unread);
+        // A nested `_method` key is not read by `override_methods` (which only reads top-level
+        // `body._method`), so under a non-JSON type it must still trigger `method_field_unread`.
+        let nested_text = extract_request(
+            "/api/users/5",
+            None,
+            Some("text/plain"),
+            br#"{"nested":{"_method":"1"},"a":"&_method=DELETE&b="}"#,
+        );
+        assert!(nested_text.method_field_unread);
+        let nested_form = extract_request(
+            "/api/users/5",
+            None,
+            Some("application/x-www-form-urlencoded"),
+            br#"{"nested":{"_method":"1"},"a":"x;_method=DELETE"}"#,
+        );
+        assert!(nested_form.method_field_unread);
+        let nested_json = extract_request(
+            "/",
+            None,
+            Some("application/json"),
+            br#"{"nested":{"_method":"1"}}"#,
+        );
+        assert!(!nested_json.method_field_unread);
     }
 
     #[test]
