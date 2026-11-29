@@ -2684,7 +2684,12 @@ mod tests {
         assert!(got.contains(&("body.role", "admin", false)));
         assert!(got.contains(&("body.isAdmin", "true", false)));
         assert!(got.contains(&("body.done", "true", true)));
-        assert!(!request.values.iter().any(|value| value.at == "body.deleted"));
+        assert!(
+            !request
+                .values
+                .iter()
+                .any(|value| value.at == "body.deleted")
+        );
         let role = request
             .values
             .iter()
@@ -2742,8 +2747,12 @@ mod tests {
             "scopes",
         ] {
             let body = format!(r#"{{"{key}":"admin"}}"#);
-            let request =
-                extract_request("/api/profile", None, Some("application/json"), body.as_bytes());
+            let request = extract_request(
+                "/api/profile",
+                None,
+                Some("application/json"),
+                body.as_bytes(),
+            );
             let entry = &request.values[0];
             assert!(!entry.inert, "{key} must not be inert");
             assert_eq!(
@@ -2754,8 +2763,12 @@ mod tests {
         }
         for key in ["payroll", "controller", "stroller"] {
             let body = format!(r#"{{"{key}":"active"}}"#);
-            let request =
-                extract_request("/api/profile", None, Some("application/json"), body.as_bytes());
+            let request = extract_request(
+                "/api/profile",
+                None,
+                Some("application/json"),
+                body.as_bytes(),
+            );
             let entry = &request.values[0];
             assert!(entry.inert, "{key} must stay inert");
             assert_eq!(
