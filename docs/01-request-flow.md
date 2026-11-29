@@ -56,7 +56,7 @@
 - 其他类型（如 `text/plain`、`text/xml`）：能解析成 JSON 的按 JSON 读（见上）；其余的按**整段**。这些类型的正文即使形状是表单也不按表单读，常见框架不把它们当表单解析。
 - **整段**：正文按 UTF-8（有损）解码后作为一个值放在 `body`，没有键，不限长度。`truncated` 为真，表示正文没有被完整拆成请求值。超过 512 个字符的值由 [02](02-jev.md) 2.2 分片送判。
 
-**请求头和 Cookie**：请求头的值和 `Cookie` 头里每个 cookie 的值，只在含**特殊字符**时才成为请求值：单引号、双引号、`<`、`>`、反引号、`$`、`{`、`}`、`|`、反斜杠、除制表符以外的控制字符，或连续两个 `.`；原文或百分号解码后任一含有即算（`%27` 算）。位置是 `header.<小写头名>` 和 `cookie.<名>`（名字超过 64 个字符的截断），没有键，`kind` 为 `header`，不要求“已见”，也从不核验（源站回显它不证明什么）。不读的有：会话凭证所在的头或 cookie、`Authorization`、`Proxy-Authorization`、名字含脱敏词（`token`、`secret`、`password` 等，见 [02](02-jev.md) 2.4）的头或 cookie、`sec-` 开头的头、`If-None-Match`、`If-Match`、`If-Range`、`Content-Type`。它们的值不进 `state`，也不进 `trace`。判定记录里的请求头仍只存头名（`Host` 之外不存值）。
+**请求头和 Cookie**：请求头的值和 `Cookie` 头里每个 cookie 的值，只在含**特殊字符**时才成为请求值：单引号、双引号、`<`、`>`、反引号、`$`、`{`、`}`、`|`、反斜杠、除制表符以外的控制字符，或连续两个 `.`；原文或百分号解码后任一含有即算（`%27` 算）。位置是 `header.<小写头名>` 和 `cookie.<名>`（名字超过 64 个字符的截断），没有键，`kind` 为 `header`，不要求“已见”，也从不核验（源站回显它不证明什么）。不读的有：会话凭证所在的头或 cookie、`Authorization`、`Proxy-Authorization`、名字含脱敏词（`token`、`secret`、`password` 等，见 [02](02-jev.md) 2.4）的头或 cookie、`sec-` 开头的头、`If-None-Match`、`If-Match`、`If-Range`、`Content-Type`。它们的值不进 `state`，也不进 `trace`。头值或 cookie 值里 `?` 查询串、`#` 片段中名字含脱敏词的参数，只把参数值写成 `<redacted>`（`Referer: …/login?password=hunter2&note=%27` 送判的是 `…?password=<redacted>&note=%27`），其他参数照常判定；会话 Cookie 的名字按大小写精确匹配（配置 `SID` 时，`sid` 不豁免），头名不分大小写。判定记录里的请求头仍只存头名（`Host` 之外不存值）。
 
 Jev 答 ALLOW 后，网关把每个送判的头或 cookie 值按“位置加值”记入该会话的放行缓存（时长与请求放行缓存相同），同一会话再带同一个值时，它不再是请求值，不再调用 Jev；换一个值就重新判。答 DENY 的不缓存，重发仍判。请求放行缓存的键包含送判的头值。
 

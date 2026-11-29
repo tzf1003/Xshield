@@ -11607,6 +11607,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn secret_query_pairs_in_a_url_header_reach_neither_a_state_nor_a_trace() {
+        use crate::state::REDACTED;
+        // The other pair of the same `Referer` still carries an injection, so Jev is asked about it.
+        let referers = [
+            "https://app.test/login?password=hunter2&note=%27",
+            "https://app.test/login?note=%27&api_token=hunter2#frag",
+            "https://app.test/login?pass%77ord=hunter2&note=%27",
+            "https://app.test/login?note=%27#access_token=hunter2",
+        ];
+        for referer in referers {
+            let fake = FakeJev::new();
+            let judge = judge(&fake);
+            let site = site("");
+            confirm(&judge, &site, "alice");
+            let headers = pairs(&[("referer", referer)]);
+            let verdict = judge.judge(&site, &with_headers(&headers, 1_000)).await;
+            assert_eq!(fake.calls(), 1, "{referer}");
+            let state = fake.sent()[0].clone();
+            let trace = serde_json::to_string(&verdict.record.trace).unwrap();
+            for text in [&state, &trace] {
+                assert!(!text.contains("hunter2"), "{referer} shown: {text}");
+            }
+            assert!(state.contains("header.referer"), "{state}");
+            assert!(state.contains(REDACTED), "{state}");
+            assert!(state.contains("note=%27"), "{state}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cookie_named_like_the_session_cookie_in_another_case_is_judged() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let site = site("");
+        confirm(&judge, &site, "al'ice");
+        let headers = pairs(&[("cookie", "SID=al'ice; sid=<script>alert(1)</script>")]);
+        let request = RequestFacts {
+            headers: &headers,
+            ..get("/api/patients", None, Some("al'ice"), 1_000)
+        };
+        let verdict = judge.judge(&site, &request).await;
+        assert_eq!(fake.calls(), 1);
+        let state = fake.sent()[0].clone();
+        let trace = serde_json::to_string(&verdict.record.trace).unwrap();
+        for text in [&state, &trace] {
+            assert!(!text.contains("al'ice"), "{text}");
+        }
+        assert!(state.contains("cookie.sid"), "{state}");
+        assert!(state.contains("<script>"), "{state}");
+    }
+
+    #[tokio::test]
     async fn a_percent_encoded_credential_in_a_header_reaches_neither_a_state_nor_a_trace() {
         use crate::state::REDACTED;
         // The session credential repeated in a `Referer` that also carries an injection: the
