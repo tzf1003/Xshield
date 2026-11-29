@@ -1,13 +1,22 @@
 # `org` 档位判定的学习、提议与验收设计
 
 - **关联 Issue**：[#259](https://github.com/tzf1003/Xshield/issues/259)
-- **日期**：2026-11-29（基于 `main` 提交 `274ddc64`）
+- **日期**：2026-11-29（基于 `main` 提交 `91d92bfd`；代码引用已按该提交核对）
 - **状态**：设计稿待用户确认（确认前不改动任何判定、学习生产代码或测试行为）
 - **前置背景**：[docs/07 §7.9.16](../../07-console-architecture.md#7916-对象表的档位与可靠性w3)、[ownership-tiers/handoff.md](ownership-tiers/handoff.md)、[self-tier-verification.md](self-tier-verification.md)、[learning-quality.md](learning-quality.md)
 
 ---
 
 ## 0. 结论与现状核对
+
+### 0.0 要解决的问题
+
+docs/07 §7.9.16 写明：“`org` 与介于两者之间的情况：规则不判断，不提议。`org` 需要每个单位的机构，留给学习代理，本次不实现。”现在的后果有两条：
+
+1. **学不出 `org`**：同机构共享、跨机构隔离的接口（诊所的机构患者池、多租户的工作空间列表）只能由管理员手工标 `tier: org`，学习不给提议。
+2. **站点有多个机构、每个机构有多个用户时，会学错档位**（规则不看机构，声明与否都一样）：`response_stats` 只数“被几个单位见到”，同机构多用户共享的值被算成“被两个单位以上见到”，达到 900‰ 就提议 `public`。管理员若确认，写请求位置的 `accepts_public` 会被学成 `false (high)`，同机构合法的“看了同事的患者再改”变成 `attempt: over_privilege`，被送 Jev 判拒（误拦）。这条是现有规则的缺陷，不依赖是否做 `org`。
+
+用户已定（Issue #259）：先出设计稿确认，确认前不改判定行为。本稿只给方案，不含任何代码改动。
 
 ### 0.1 核心结论
 
@@ -134,8 +143,9 @@
 
 1. **`admin`（不变）**：`admin_units > 0 && units == 0 && refused_units >= thresholds.sessions` → `Tier::Admin`。
 2. **门槛检查**：`units < thresholds.sessions` → `None`。
-3. **`self`（不变且优先）**：检查 `own_agreement`（跨所有单位的 `shared / (shared + complete_single) <= 10‰` 且 `complete_single >= thresholds.votes`）→ 若成立，不论机构情况如何，直接判为 `Tier::Own`。
-   - *理由*：即使同机构内只有一个人或大家完全各看各的患者，只要用户之间不共享，它就是更严格的 `self`，不是 `org`。
+3. **`self`（不变）**：`own_agreement` 成立（`shared / (shared + complete_single) <= 10‰` 且 `complete_single >= thresholds.votes`）→ `Tier::Own`，不论机构情况如何。
+   - *理由*：只要用户之间几乎不共享，它就是更严格的 `self`，不是 `org`。现行 `judge_tier` 先判 `public` 再判 `self`；两者的共享率条件（`>= 900‰` 与 `<= 10‰`）互斥，先后不影响结果，本稿的顺序只是便于叙述，实现时不必调换。
+   - *已知局限*：每个机构只有 1 个用户时，机构内没有共享，数据与 `self` 无法区分，规则判 `self`。这是保守的一侧（`self` 不会放宽放行，只在核验上与 `org` 等同），见 §5 风险 R6。
 4. **`public`（关键修正）**：
    - 若 `!stats.org_declared`（站点未声明 `identity: org`）：保持现有 `public_agreement` 逻辑（`values >= thresholds.votes` 且 `shared / values >= thresholds.share_per_mille`，默认 `900‰`），向后完全兼容。
    - 若 `stats.org_declared`（站点声明了 `identity: org`）：
@@ -149,7 +159,7 @@
         $$\frac{\text{cross\_org\_shared}}{\text{cross\_org\_shared} + \text{complete\_single\_org}} \le \text{ORG\_CROSS\_SHARE\_MAX\_PER\_MILLE}\quad (10\text{‰})$$
         对应一致度 `agreement_per_mille = 1000 - cross_share`。
      3) **同机构内确实共享（区别于“介于两者之间”的科室/小组级列表）**：
-        存在至少 1 个（建议至少 `ORG_MIN = 2` 个，防单一大机构主导）多用户机构（`multi_user_orgs >= 2`，见 §4.6 开放取舍点 2），且有足够多机构内可比值（如 `intra_org_values >= thresholds.votes` 或占单机构值多数），且同机构内多用户共享度达标：
+        至少有 1 个多用户机构（`multi_user_orgs >= 1`；提议 `high` 另需 `>= 2`，见下面第 6 步与 §4.6 第 2 项），且有足够多机构内可比值（如 `intra_org_values >= thresholds.votes` 或占单机构值多数），且同机构内多用户共享度达标：
         $$\frac{\text{intra\_org\_shared}}{\text{intra\_org\_values}} \ge \text{ORG\_INTRA\_SHARE\_MIN\_PER\_MILLE}\quad (900\text{‰})$$
      4) **无大量“无机构归属单位”稀释**：`unknown_org_units` 不得超过总单位的一定比例（例如 `unknown_org_units * 1000 <= units * 100`，防止大部分请求未过机构身份接口导致归属不清）。
    - 任一条件不满足（例如科室共享导致 `intra_org_shared / intra_org_values = 450‰`，或部分跨机构共享导致 `cross_share = 150‰`）→ 返回 `None`（作为“介于两者之间”不提议）。
@@ -157,7 +167,7 @@
    - 沿用 `grade(strong, stats.identified)` 机制（未声明 `identity: user` 时最高只能到 `medium`）。
    - `org` 的 `strong` 条件：
      - `stats.units >= 2 * thresholds.sessions`；
-     - 且多机构分布均衡（至少 2 个机构各自达到基本规模或均有贡献，防 1 个大机构 + 1 个只有 1 次请求的空壳机构凑数）；
+     - 且 `multi_user_orgs >= 2`（至少 2 个机构各自有多个用户在该位置拿到值，防 1 个大机构 + 1 个只有 1 次请求的空壳机构凑数）；
      - 且**双重高一致**：跨机构一致度 `1000 - cross_share >= HIGH_AGREEMENT_PER_MILLE (980‰)` **并且** 机构内共享度 `intra_org_shared / intra_org_values >= HIGH_AGREEMENT_PER_MILLE (980‰)`（或按 LQ-8 思想允许极少数因增删产生的单用户值，详见 §4.6）。
 
 ### 2.4 抗污染机制与“跨机构误共享 vs 合法同机构共享”的区分
@@ -180,7 +190,7 @@
   - *局限*：如果某个用户在**同一个会话内切换了机构（不重新登录）**，旧机构期间在 `tier: org` 接口看过的 ID 仍留在 `SessionContext.seen` 里，切到新机构后仍然被 `tier_proves` 快速放行。
 
 - **方案 R2（推荐：补齐 `org` 运行期“换机构失效”核验，真正做到跨机构拒绝）**：
-  1. **来源记录机构**：`crates/xshield-judge/src/context.rs` 的 `Origin` 增加 `pub seen_org: Option<Digest16>`（观察到该响应时 `session.identity().org()` 的值；不改变 `Seen::note` 的去重键 `(field, at, request)`，或在 `org` 变化时覆盖更新 `seen_org`——Wait：若同一会话换了机构再次访问同一 `org` 接口返回同一个对象，更新 `seen_org` 为新机构是合理的；若未再访问新机构下的该接口，则保留旧 `seen_org`）。
+  1. **来源记录机构**：`crates/xshield-judge/src/context.rs` 的 `Origin` 增加 `pub seen_org: Option<Digest16>`（观察到该响应时会话的机构标签；`SessionIdentity.org` 现为私有字段，需新增只读访问器）。`Seen::note` 的去重键 `(field, at, request)` 不变，但同一来源在新机构下再次观察到时覆盖更新 `seen_org`；没有再观察到的来源保留旧 `seen_org`，所以切机构后旧来源不再证明，直到新机构下重新看到该对象。
   2. **`tier_proves` 对 `Tier::Org` 的精确语义**：
      - 当站点无机构声明或来源没有 `seen_org` 或当前会话没有 `session_org` 时，保持证明（向后兼容，不引入无依据拒绝）；
      - 当来源为 `Some((Tier::Org, Reliability::High))`（或任意可靠度——建议仅在 `Reliability::High` 时收紧，与 `Tier::Public` 只在 `High` 时收紧的准则一致！），且 `seen_org` 与当前 `session_org` **同时存在但不相等**（`seen_org != session_org`）时：**`tier_proves` 返回 `false`**（旧机构的 `org` 展示不再证明当前机构的访问权！）。
@@ -308,7 +318,9 @@
 
 ### 4.6 需要用户确认的开放取舍点
 
-请确认以下 4 项设计决策后，再进入 Org-1 ~ Org-3 代码实现：
+请确认以下 6 项后再开实现线程。每项括号里是推荐；全部按推荐，则按 §4.5 的 Org-1 → Org-3 顺序实施，Org-4 不做。
+
+0. **是否做、做到哪一步（推荐：做 Org-1 到 Org-3）**：Org-1 同时修复 §0.0 的现有缺陷（多用户机构被学成 `public`），即使不做 `org` 也建议单独先做这一块；Org-2（运行期换机构失效）取决于第 1 项；Org-3 只是展示与度量。若只批准 Org-1，`org` 仍可学出并由管理员确认，运行期判定语义与现在相同（等同第 1 项选 R1）。
 
 1. **运行期“换机构不重登”是否失效旧 `org` 证明（§2.5 方案 R1 vs R2）**：
    - **R2（推荐）**：`Origin` 记 `seen_org`，`cache_key` 带 `session.org`，当会话切到新机构时旧机构 `tier: org (high)` 来源不再证明（回退给 Jev）。*代价*：改动涉及 `xshield-judge`、`object_impact.rs` 和 `tier_proves` 签名。
@@ -322,3 +334,39 @@
 4. **未配置 `identity: org` 时，学习代理是否介入提议 `org`（§1.3、§3.1）**：
    - **选项 A（推荐）**：规则和代理**都不在缺少 `identity: org` 时直接提议 `org`**；首期只通过规则 + `identity: org` 学习，代理辅助放到二期（Org-4）作为可选提醒。
    - **选项 B**：首期同步开发响应侧 `object_agent` 为灰区位置提议 `org`。*代价*：无机构硬证据时准确率不可控，且增加模型调用成本与 prompt 调优周期。
+5. **站点声明了 `identity: org` 但只有 1 个机构有流量时，是否抑制 `public` 提议（§2.3 第 4 步）**：
+   - **选项 A（推荐）**：抑制（`orgs < 2` 返回 `None`），等第二个机构出现再定档。*代价*：试点期单机构站点上，真正的公共目录也暂时没有 `public` 提议，位置保持无档位，走既有会话上下文 + Jev，不会放宽也不会误拦。
+   - **选项 B**：保持现行规则（按单位共享率判 `public`）。*代价*：单机构且多用户时，机构内共享的 `org` 接口仍被提议为 `public`，即 §0.0 的误学缺陷在试点期继续存在，只在第二个机构出现后才消失。
+
+---
+
+## 5. 风险与回滚
+
+### 5.1 风险
+
+| 编号 | 风险 | 影响 | 缓解 |
+|---|---|---|---|
+| R1 | 机构身份位置被管理员标错（标成了用户 ID 或部门 ID）或源站返回的机构值不稳定 | `orgs` 数与真实租户不符：机构数偏多时 `org` 被误判为 `None`；偏少时退回 `None`（`orgs < 2`）。不会产生放宽 | 提议里展示“机构数”“机构内/跨机构共享率”，管理员对不上就不确认；规则只在机构数、共享率同时达标时才提议 |
+| R2 | 源站多租户过滤有漏洞，跨机构共享率高 | 规则按事实提议 `public`，不会提议 `org` | 符合 docs/00 §0.6：源站把数据返回给前端，网关只能如实标；控制台展示跨机构共享率，提示管理员核查源站 |
+| R3 | 观察期有攻击会话跨机构偷看，拉高跨机构共享率 | 漏学 `org`（偏保守），不会误学成更宽松的档位 | 与 learning-quality §8.3 同一思路；提议要求跨机构共享 `<= 10‰`，超过即 `None` |
+| R4 | 确认 `org (high)` 后，同机构内的越权（机构里的医生 A 读医生 B 本该只有 B 能读的对象）被快速放行 | `org` 的语义就是机构内共享；若业务上其实只有科室内共享，这类值会被误当 `org` | “介于两者之间”要求机构内共享 `>= 900‰` 才提议；靶场加 `/api/dept/patients` 反例并要求误学为 `org` 的数量为 0（§4.4）。请求侧 `accepts_org` 首期不做，见 §2.5 |
+| R5 | 会话不重登切换机构（R1 方案下）仍能用旧机构来源快速放行 | 跨机构读写在该会话内被放行 | 第 1 项选 R2 可消除；选 R1 则要在 CHANGELOG 和 docs/07 写明这一局限 |
+| R6 | 每个机构只有 1 个用户，或列表为用户私有，机构内无共享 | 规则判 `self` 或 `None`，学不出 `org` | 保守方向，不放宽；管理员仍可手工标 `org` |
+| R7 | 会话还没读过机构身份接口就访问了业务接口，记录里没有机构标签 | 这些记录进 `unknown_org_units`，占比超过 100‰ 时不提议 `org` | 保守方向；设计里把 100‰ 写成代码常量，不做配置项 |
+| R8 | `object_response_evidence` 加一列并在 upsert 里加冲突降级 | 写入路径的 SQL 变化，若写错会污染证据 | 迁移新增可空列，不重写主键；`scripts/test_postgres.sh` 覆盖同日同单位换机构与世代失效（§4.2） |
+| R9 | 选 R2 时 `cache_key` 纳入机构，放行缓存命中率略降 | 多机构站点上，同一用户切机构后需要重新判定 | 只有声明 `identity: org` 的站点才受影响；缓存只是优化，不影响正确性 |
+| R10 | 学习规则新增分支，阈值（10‰、900‰、100‰、`ORG_MIN`）来自本稿判断而非实测 | 真实站点的数据分布可能与靶场不同 | 靶场完整模式和 `measure_effectiveness.py` 度量（§4.4）；常量集中放在 `learning.rs`，调整是代码改动，不开配置项 |
+
+### 5.2 回滚
+
+1. **学习侧**：新增列可空、旧代码忽略它，回滚代码不需要回滚迁移；7 天窗口滚出后旧行自然清除。
+2. **配置侧**：每次确认 `tier: org` 都在 `site_config_history` 生成一个版本，控制台可回滚到确认之前，立即恢复无档位判定。
+3. **判定侧**（选 R2 时）：`seen_org` 与 `cache_key` 的改动只影响声明了 `identity: org` 的站点；回滚代码后行为回到现在（`org` 一律证明）。
+4. **发布节奏**：先发 Org-1（学习与存储），线上站点先在观察模式下看提议和 `would_block` 日志，确认没有同机构误拦再切拦截模式；Org-2 在 Org-1 稳定后单独发布，两者互不依赖回滚。
+
+### 5.3 本稿不做的事
+
+- 不改判定行为、不加迁移、不改测试和靶场；确认前仓库里没有任何实现代码。
+- 不新增请求侧 `accepts_org`、不新增配置项或表。
+- 不让学习代理直接提议 `org`（见 §3.1 与第 4 项）。
+- 不处理“一个用户同时属于多个机构”的会话：同日出现多个机构的证据一律不归入任何机构（§2.2）。
