@@ -1799,7 +1799,9 @@ impl<J: JevPort> Judge<J> {
                 // An issued credential that continues a session, or that another session or the
                 // same one already holds, opens no session of its own.
                 let owner = guard.store.owner_of(&id, observation.now_ms);
-                let aliased = known_now.is_some() && rotation.may_continue(raw_id, issued_id);
+                let aliased = known_now.is_some()
+                    && rotation.cut.is_none()
+                    && rotation.may_continue(raw_id, issued_id);
                 let opens = match owner {
                     None => !aliased && (!will_have_seeded || Some(id) != raw_id),
                     Some(owner) => owner != id && Some(owner) != known_now,
@@ -1855,6 +1857,16 @@ impl<J: JevPort> Judge<J> {
             {
                 fresh = Some(Fresh::Shared);
             }
+        } else if let (Some(context), Some(id)) = (known, issued_id)
+            && raw_id == issued_id
+            && id != context
+            && rotation.cut.is_none()
+            && guard.store.owner_of(&id, observation.now_ms) == Some(context)
+        {
+            // The origin sets the credential the request carried again, and it is already another
+            // key of the session (a sliding cookie): learning into it by its own id would take it
+            // out of the alias table and open an empty context under it.
+            issued_learn = None;
         }
         // The origin recognizes the request's credential (docs/01 section 1.2) when it answers an entry
         // with 2xx and the site has no user identity position, or, with one, when the response declares a
@@ -12115,5 +12127,74 @@ mod tests {
             )
             .await;
         assert!(!object.forward);
+    }
+
+    #[tokio::test]
+    async fn a_response_that_sets_the_alias_again_keeps_the_session() {
+        let (fake, judge, site) = rotating();
+        let before = judge
+            .judge(&site, &get("/api/patients/7", None, Some(OLD), 1_000))
+            .await;
+        judge.observe(&site, &reissue(OLD, NEW, "/api/ping", 200));
+        // A sliding cookie: the request carries the alias and the origin sets it again.
+        let summary = judge.observe(&site, &reissue(NEW, NEW, "/api/ping", 200));
+        assert_eq!(summary.fresh, None);
+        assert_eq!(summary.issued_session, None);
+        assert_eq!(
+            judge.session_count(),
+            1,
+            "no context opened under the alias"
+        );
+        let alias = judge.session_key(site.name(), NEW);
+        let context = judge.session_key(site.name(), OLD);
+        assert_eq!(
+            judge.site(site.name()).lock().store.owner_of(&alias, 2_500),
+            Some(context)
+        );
+        fake.answer("DENY", "BENIGN");
+        for credential in [NEW, OLD] {
+            let after = judge
+                .judge(
+                    &site,
+                    &get("/api/patients/7", None, Some(credential), 3_000),
+                )
+                .await;
+            assert!(after.forward, "{credential}");
+            assert_eq!(after.record.decision_path, DecisionPath::FastAllow);
+            assert_eq!(after.record.session, before.record.session);
+        }
+        assert_eq!(fake.calls(), 0);
+        assert_eq!(judge.session_count(), 1);
+    }
+
+    /// A reissue across a boundary opens a session, so it needs room under the global limit.
+    #[tokio::test]
+    async fn a_reissue_that_starts_over_makes_room_globally() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let emr = site(r#","mode":"enforce""#);
+        let clinic = other_site();
+        {
+            let entry = judge.site(clinic.name());
+            let mut guard = entry.lock();
+            let before = guard.store.len();
+            for i in 0..(SESSIONS_MAX - 1) {
+                let id = judge.session_key(clinic.name(), &format!("u-{i}"));
+                let origin = judge.origin_key(&format!("10.1.{}.{}:0", i / 250, i % 250));
+                guard.store.session(id, origin, 100 + i as u64);
+            }
+            judge.sync_store(before, &mut guard.store);
+        }
+        judge.observe(&emr, &list_response(OLD, 1_000_000));
+        assert_eq!(judge.session_count(), SESSIONS_MAX);
+        let summary = judge.observe(&emr, &reissue(OLD, NEW, "/api/logout", 200));
+        assert_eq!(summary.fresh, Some(Fresh::Logout));
+        assert_eq!(judge.session_count(), SESSIONS_MAX);
+        let entry = judge.site(emr.name());
+        let guard = entry.lock();
+        let old = judge.session_key(emr.name(), OLD);
+        let new = judge.session_key(emr.name(), NEW);
+        assert!(guard.store.contains(&old, 2_000));
+        assert!(guard.store.contains(&new, 2_000));
     }
 }
