@@ -18,6 +18,7 @@ pub use log::{Conclusion, ContextKind, DecisionPath, DecisionRecord, JevRecord, 
 pub use objects::{
     ADMIN_ROLE, IdentityRole, LearningSettings, ObjectClass, ObjectMap, ObjectSlot, ObjectsIssue,
     ObjectsPlace, ObjectsReason, Reliability, SlotSource, Tier, role_label, tier_proves,
+    tier_proves_at,
 };
 pub use route::{Api, Body, RequestView, Resolved, Route, UnknownReason, header_names};
 pub use trace::{

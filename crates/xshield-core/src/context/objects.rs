@@ -96,14 +96,14 @@ pub enum Tier {
     Public,
 }
 
-/// How sure the learning is of a tier or of an acceptance. The judge tightens only on
-/// `high`; `medium` is proposed to an administrator and changes no decision.
+/// How sure the learning is of a tier or of an acceptance. The judge normally tightens on
+/// `high`; on sites that declare no user identity, `DELETE` and `PUT` tighten from `medium`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reliability {
-    /// Too little evidence or too little agreement. Never proposed.
+    /// Too little evidence or too little agreement. Never proposed, never tightens.
     Low,
-    /// Enough evidence to propose; not enough for the judge to tighten.
+    /// Enough evidence to propose; tightens `DELETE`/`PUT` on sites without user identity.
     Medium,
     /// Enough evidence, and nearly every unit agrees.
     High,
@@ -476,12 +476,38 @@ impl ObjectMap {
         ))
     }
 
-    /// Whether the map is sure that a request position takes no public source: `accepts_public`
-    /// is false and its reliability high (docs/07 section 7.4.7).
+    /// Minimum reliability at which `accepts_public: false` and `tier: public` tighten a request
+    /// of `method`: `high` normally, and `medium` for `DELETE` and `PUT` on a site that declares
+    /// no user identity (docs/07 section 7.4.7).
+    #[must_use]
+    pub fn tightening_floor(&self, method: &str) -> Reliability {
+        if !self.declares_user_identity()
+            && (method.eq_ignore_ascii_case("DELETE") || method.eq_ignore_ascii_case("PUT"))
+        {
+            Reliability::Medium
+        } else {
+            Reliability::High
+        }
+    }
+
+    /// Whether the map is sure enough that a request position at `key` takes no public source:
+    /// `accepts_public` is false and its reliability meets [`Self::tightening_floor`] for the
+    /// key's method (docs/07 section 7.4.7).
     #[must_use]
     pub fn closed_to_public(&self, key: &str) -> bool {
+        let method = key.split_once(' ').map_or("", |(method, _)| method);
+        self.closed_to_public_for(method, key)
+    }
+
+    /// Whether the map is sure enough that a request position at `key`, used under `method`, takes
+    /// no public source (docs/07 section 7.4.7).
+    #[must_use]
+    pub fn closed_to_public_for(&self, method: &str, key: &str) -> bool {
+        let floor = self.tightening_floor(method);
         self.accepts_public_of(key) == Some(false)
-            && self.reliability_of(key) == Some(Reliability::High)
+            && self
+                .reliability_of(key)
+                .is_some_and(|reliability| reliability >= floor)
     }
 
     /// Whether a live entry says anything about public sources on a request position. Only such
@@ -827,19 +853,33 @@ pub const ADMIN_ROLE: &str = "admin";
 
 /// Whether a response with this tier, and how sure the map is of it, proves a right to the object
 /// it shows, at a request position that is `closed` to public sources or not, for a session that
-/// is `admin` or not (docs/07 section 7.4.7). A response the map does not classify proves it, as
-/// every response did before tiers, and so do an own (`self`) response, which shows the session its
-/// own record, and an org response. A public response the map is sure of proves it unless the
-/// position is closed; a public response the map is not sure of proves it, as before tiers. An
-/// administrator's listing proves a value to an administrator session, as an ordinary response does,
-/// and to no other session: a role is not a reason to allow, so an object an administrator never saw
-/// is still blocked. A self label also keeps a value from being an attempt; that is judged in the
-/// judge's `tiers` module, not here.
+/// is `admin` or not, when tightening requires `high` reliability (docs/07 section 7.4.7).
 #[must_use]
 pub fn tier_proves(tier: Option<(Tier, Reliability)>, closed: bool, admin: bool) -> bool {
+    tier_proves_at(tier, closed, admin, Reliability::High)
+}
+
+/// Whether a response with this tier, and how sure the map is of it, proves a right to the object
+/// it shows, at a request position that is `closed` to public sources or not, for a session that
+/// is `admin` or not, where `floor` is the minimum reliability at which a `public` response
+/// tightens (docs/07 section 7.4.7). A response the map does not classify proves it, as every
+/// response did before tiers, and so do an own (`self`) response, which shows the session its own
+/// record, and an org response. A public response at or above `floor` proves it unless the position
+/// is closed; a weaker public response proves it, as before tiers. An administrator's listing
+/// proves a value to an administrator session, as an ordinary response does, and to no other
+/// session: a role is not a reason to allow, so an object an administrator never saw is still
+/// blocked. A self label also keeps a value from being an attempt; that is judged in the judge's
+/// `tiers` module, not here.
+#[must_use]
+pub fn tier_proves_at(
+    tier: Option<(Tier, Reliability)>,
+    closed: bool,
+    admin: bool,
+    floor: Reliability,
+) -> bool {
     match tier {
         Some((Tier::Admin, _)) => admin,
-        Some((Tier::Public, Reliability::High)) => !closed,
+        Some((Tier::Public, reliability)) if reliability >= floor => !closed,
         None | Some((Tier::Own | Tier::Org | Tier::Public, _)) => true,
     }
 }
@@ -2345,6 +2385,54 @@ mod tests {
                 }
             }
         }
+        // With a medium tightening floor, medium public sightings no longer prove when closed,
+        // while low public sightings still prove.
+        assert!(!tier_proves_at(
+            Some((Tier::Public, Reliability::Medium)),
+            true,
+            false,
+            Reliability::Medium
+        ));
+        assert!(tier_proves_at(
+            Some((Tier::Public, Reliability::Low)),
+            true,
+            false,
+            Reliability::Medium
+        ));
+    }
+
+    #[test]
+    fn delete_and_put_tighten_at_medium_only_without_user_identity() {
+        let unauth = map(
+            r#"{"classes":[{"id":"patient","name":"患者"}],"slots":[
+                {"key":"DELETE /api/patients/{id} path[2]","class":"patient","source":"admin","accepts_public":false,"reliability":"medium"},
+                {"key":"PUT /api/patients/{id} path[2]","class":"patient","source":"admin","accepts_public":false,"reliability":"medium"},
+                {"key":"GET /api/patients/{id} path[2]","class":"patient","source":"admin","accepts_public":false,"reliability":"medium"},
+                {"key":"DELETE /api/records/{id} path[2]","class":"patient","source":"admin","accepts_public":false,"reliability":"low"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(unauth.tightening_floor("DELETE"), Reliability::Medium);
+        assert_eq!(unauth.tightening_floor("put"), Reliability::Medium);
+        assert_eq!(unauth.tightening_floor("GET"), Reliability::High);
+        assert_eq!(unauth.tightening_floor("POST"), Reliability::High);
+        assert!(unauth.closed_to_public("DELETE /api/patients/{id} path[2]"));
+        assert!(unauth.closed_to_public("PUT /api/patients/{id} path[2]"));
+        assert!(!unauth.closed_to_public("GET /api/patients/{id} path[2]"));
+        assert!(!unauth.closed_to_public("DELETE /api/records/{id} path[2]"));
+
+        let identified = map(
+            r#"{"classes":[{"id":"doctor","name":"医生"},{"id":"patient","name":"患者"}],"slots":[
+                {"key":"GET /api/home doctor.id","class":"doctor","source":"admin","identity":"user"},
+                {"key":"DELETE /api/patients/{id} path[2]","class":"patient","source":"admin","accepts_public":false,"reliability":"medium"},
+                {"key":"PUT /api/patients/{id} path[2]","class":"patient","source":"admin","accepts_public":false,"reliability":"high"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(identified.tightening_floor("DELETE"), Reliability::High);
+        assert_eq!(identified.tightening_floor("PUT"), Reliability::High);
+        assert!(!identified.closed_to_public("DELETE /api/patients/{id} path[2]"));
+        assert!(identified.closed_to_public("PUT /api/patients/{id} path[2]"));
     }
 
     /// Lower-case letters for a number, so that kind ids stay distinct.

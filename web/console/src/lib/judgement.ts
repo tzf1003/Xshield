@@ -135,26 +135,42 @@ export function publicShareFigures(share: ObjectPublicShare): string[] {
   return [`票 ${share.votes}`, `会话 ${share.sessions}`];
 }
 
+/** Whether a position key's method tightens at `medium` reliability on a site without user identity. */
+function isMediumTightenedMethod(key: string | undefined): boolean {
+  if (key === undefined) return false;
+  const method = key.split(" ", 1)[0]?.toUpperCase();
+  return method === "DELETE" || method === "PUT";
+}
+
 /** Whether a judgement carries the note of a site that declares no user identity (LQ-7): an acceptance of no public
- *  source at medium. The judge tightens an acceptance only at high, and a site without identity reaches medium only, so
- *  the note says that the judge does not tighten it there. An acceptance of public sources is no tightening, and a
- *  high one is tightened, so neither carries the note. */
+ *  source at medium, excluding `DELETE` and `PUT` which already tighten at medium without user identity (#261). */
 function unidentifiedTightening(
+  key: string | undefined,
   acceptsPublic: boolean | undefined,
   reliability: ObjectReliability | undefined,
   identified: boolean,
 ): boolean {
-  return !identified && acceptsPublic === false && reliability === "medium";
+  return (
+    !identified &&
+    acceptsPublic === false &&
+    reliability === "medium" &&
+    !isMediumTightenedMethod(key)
+  );
 }
 
-/** The note a proposal carries on a site that declares no user identity (LQ-7). Null for a tier, and on a site that
- *  declares identity. */
+/** The note a proposal carries on a site that declares no user identity (LQ-7). Null for a tier, for `DELETE`/`PUT`
+ *  positions, and on a site that declares identity. */
 export function unidentifiedNoteOfProposal(
   proposal: ObjectJudgement,
   identified: boolean,
 ): string | null {
   if (!isAcceptance(proposal)) return null;
-  return unidentifiedTightening(proposal.accepts_public, proposal.reliability, identified)
+  return unidentifiedTightening(
+    proposal.key,
+    proposal.accepts_public,
+    proposal.reliability,
+    identified,
+  )
     ? OBJECT_JUDGEMENT.unidentified
     : null;
 }
@@ -162,10 +178,10 @@ export function unidentifiedNoteOfProposal(
 /** The note a declared position's judgement carries on a site that declares no user identity (LQ-7): the same
  *  condition as a proposal's, on the fields the entry carries. */
 export function unidentifiedNoteOfEntry(
-  entry: Pick<ObjectSlotRow, "accepts_public" | "reliability">,
+  entry: Pick<ObjectSlotRow, "accepts_public" | "reliability"> & { key?: string },
   identified: boolean,
 ): string | null {
-  return unidentifiedTightening(entry.accepts_public, entry.reliability, identified)
+  return unidentifiedTightening(entry.key, entry.accepts_public, entry.reliability, identified)
     ? OBJECT_JUDGEMENT.unidentified
     : null;
 }

@@ -225,10 +225,33 @@ test("a site that declares no user identity says that an acceptance of no public
   assert.equal(unidentifiedNoteOfProposal(acceptance, false), null);
   assert.equal(unidentifiedNoteOfProposal(medium, true), null);
   assert.equal(unidentifiedNoteOfProposal(tier, false), null);
+  // DELETE and PUT tighten at medium on unidentified sites, so they carry no such note.
+  assert.equal(
+    unidentifiedNoteOfProposal({ ...medium, key: "DELETE /api/patients/{id} path[2]" }, false),
+    null,
+  );
+  assert.equal(
+    unidentifiedNoteOfProposal({ ...medium, key: "PUT /api/patients/{id} path[2]" }, false),
+    null,
+  );
   // A declared position's judgement follows the same condition, on the fields it carries.
   assert.equal(
     unidentifiedNoteOfEntry({ accepts_public: false, reliability: "medium" }, false),
     note,
+  );
+  assert.equal(
+    unidentifiedNoteOfEntry(
+      { key: "DELETE /api/patients/{id} path[2]", accepts_public: false, reliability: "medium" },
+      false,
+    ),
+    null,
+  );
+  assert.equal(
+    unidentifiedNoteOfEntry(
+      { key: "PUT /api/patients/{id} path[2]", accepts_public: false, reliability: "medium" },
+      false,
+    ),
+    null,
   );
   assert.equal(
     unidentifiedNoteOfEntry({ accepts_public: true, reliability: "medium" }, false),

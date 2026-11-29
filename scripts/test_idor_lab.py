@@ -97,6 +97,31 @@ SELF_OBJECTS = {
          "accepts_public": False, "reliability": "high"},
     ],
 }
+# Unidentified site with medium reliability learned on search, own listing, read, PUT, and DELETE.
+# DELETE and PUT tighten at medium without user identity; GET stays fast-allowed (#261).
+UNAUTH_MEDIUM_OBJECTS = {
+    "classes": [{"id": "patient", "name": "患者"}],
+    "slots": [
+        {"key": "GET /api/search results[].id", "class": "patient", "source": "rule",
+         "tier": "public", "reliability": "medium"},
+        {"key": "GET /api/patients patients[].id", "class": "patient", "source": "rule",
+         "tier": "self", "reliability": "medium"},
+        {"key": "DELETE /api/patients/{id} path[2]", "class": "patient", "source": "rule",
+         "accepts_public": False, "reliability": "medium"},
+        {"key": "PUT /api/patients/{id} path[2]", "class": "patient", "source": "rule",
+         "accepts_public": False, "reliability": "medium"},
+        {"key": "GET /api/patients/{id} path[2]", "class": "patient", "source": "rule",
+         "accepts_public": False, "reliability": "medium"},
+    ],
+}
+# Control: the same medium tiers on a site that declares user identity do not tighten (#261).
+AUTH_MEDIUM_OBJECTS = {
+    "classes": [{"id": "doctor", "name": "医生"}, {"id": "patient", "name": "患者"}],
+    "slots": [
+        {"key": "GET /api/home doctor.id", "class": "doctor", "source": "admin", "identity": "user"},
+        *UNAUTH_MEDIUM_OBJECTS["slots"],
+    ],
+}
 # The function table of the functions site (docs/07 section 7.9.18): three administrator-only
 # functions. The medium one tightens nothing (F8).
 ADMIN_FUNCTIONS = [
@@ -160,6 +185,8 @@ def site_specs(origin_port: int) -> list[dict]:
         site("identity", "identity.lab", objects=IDENTITY_OBJECTS),
         site("admin", "admin.lab", objects=ADMIN_OBJECTS),
         site("self", "self.lab", objects=SELF_OBJECTS),
+        site("unauth-medium", "unauth-medium.lab", objects=UNAUTH_MEDIUM_OBJECTS),
+        site("auth-medium", "auth-medium.lab", objects=AUTH_MEDIUM_OBJECTS),
         site("functions", "functions.lab", objects=FUNCTIONS_OBJECTS),
         site("baseline", "baseline.lab", objects=BASELINE_OBJECTS),
         site("fobserve", "fobserve.lab", mode="observe", objects=FOBSERVE_OBJECTS),
@@ -522,6 +549,92 @@ def a13(lab: Lab) -> None:
               f"body {missed.reply.body[:200]!r}")
     lab.expect("opening the id echoed only in query still goes to Jev and is refused", lab.send(
         "emr.lab", "GET", "/api/patients/PT-9999", cookie=cookie), Expect(403, "jev_deny", "blocked", False))
+
+
+@scenario("A14", "无身份站点 DELETE/PUT 的 medium 值交 Jev：搜后删除与修改拦截，GET 读与己方操作及有身份站点 medium 对照放行")
+def a14(lab: Lab) -> None:
+    cookie_b = lab.login("unauth-medium.lab", "doctor_b", "A14 doctor B logs in")
+    shown_id = lab.expect("doctor B creates a patient the search will find", lab.send(
+        "unauth-medium.lab", "POST", "/api/patients", cookie=cookie_b, json_body={"name": "无身份中可靠靶患者"}),
+        Expect(201, "jev_allow", "allowed", True)).reply.json().get("id", "MISSING")
+
+    cookie_a = lab.login("unauth-medium.lab", "doctor_a", "A14 doctor A logs in on unauth-medium")
+    own_id = lab.expect("doctor A creates a patient of her own", lab.send(
+        "unauth-medium.lab", "POST", "/api/patients", cookie=cookie_a, json_body={"name": "无身份己方患者"}),
+        Expect(201, "jev_allow", "allowed", True)).reply.json().get("id", "MISSING")
+    # Start a clean session for doctor A so own_id comes from her self listing and shown_id only from search.
+    cookie_a = lab.login("unauth-medium.lab", "doctor_a", "A14 doctor A starts a clean session")
+    lab.expect("doctor A lists her own patients", lab.send(
+        "unauth-medium.lab", "GET", "/api/patients", cookie=cookie_a),
+        Expect(200, "fast_allow", "allowed", True))
+    query = "/api/search?q=" + urllib.parse.quote("无身份中可靠靶患者", safe="")
+    found = lab.expect("doctor A searches by name", lab.send(
+        "unauth-medium.lab", "GET", query, cookie=cookie_a), Expect(200, "jev_allow", "allowed", True))
+    shown = [item.get("id") for item in found.reply.json().get("results", [])]
+    lab.check("the search shows doctor B's patient to doctor A", shown_id in shown, f"ids {shown}")
+
+    # DELETE and PUT of the searched patient at medium reliability go to Jev as over-privilege attempts.
+    deleted = lab.expect("doctor A deletes the searched patient at medium reliability", lab.send(
+        "unauth-medium.lab", "DELETE", f"/api/patients/{shown_id}", cookie=cookie_a),
+        Expect(403, "jev_deny", "blocked", False))
+    traced_del = traced_value(deleted.record, shown_id)
+    lab.check("DELETE trace records medium public_access and attempt",
+              traced_del.get("attempt") == "over_privilege"
+              and traced_del.get("public_access") == {"accepts": False, "reliability": "medium"}
+              and (traced_del.get("sources") or [{}])[0].get("tier") == "public",
+              f"trace value {traced_del}")
+    asked_del = judged_value(judged_request(lab, "DELETE", f"/api/patients/{shown_id}"), shown_id)
+    lab.check("Jev was shown DELETE as an attempt with medium public tier",
+              asked_del.get("attempt") == "over_privilege"
+              and any("(tier public, reliability medium)" in seen for seen in asked_del.get("seen_as", [])),
+              f"Jev value {asked_del}")
+
+    updated = lab.expect("doctor A updates the searched patient at medium reliability", lab.send(
+        "unauth-medium.lab", "PUT", f"/api/patients/{shown_id}", cookie=cookie_a,
+        json_body={"name": "越权修改"}),
+        Expect(403, "jev_deny", "blocked", False))
+    traced_put = traced_value(updated.record, shown_id)
+    lab.check("PUT trace records medium public_access and attempt",
+              traced_put.get("attempt") == "over_privilege"
+              and traced_put.get("public_access") == {"accepts": False, "reliability": "medium"},
+              f"trace value {traced_put}")
+    asked_put = judged_value(judged_request(lab, "PUT", f"/api/patients/{shown_id}"), shown_id)
+    lab.check("Jev was shown PUT as an attempt with medium public tier",
+              asked_put.get("attempt") == "over_privilege"
+              and any("(tier public, reliability medium)" in seen for seen in asked_put.get("seen_as", [])),
+              f"Jev value {asked_put}")
+
+    # Ordinary GET at medium reliability and own-patient PUT/DELETE stay fast-allowed without Jev.
+    before = jev_calls(lab)
+    lab.expect("ordinary GET of the searched patient stays fast_allow at medium", lab.send(
+        "unauth-medium.lab", "GET", f"/api/patients/{shown_id}", cookie=cookie_a),
+        Expect(200, "fast_allow", "allowed", True))
+    lab.expect("PUT of doctor A's own patient stays fast_allow", lab.send(
+        "unauth-medium.lab", "PUT", f"/api/patients/{own_id}", cookie=cookie_a),
+        Expect(200, "fast_allow", "allowed", True))
+    lab.expect("DELETE of doctor A's own patient stays fast_allow", lab.send(
+        "unauth-medium.lab", "DELETE", f"/api/patients/{own_id}", cookie=cookie_a),
+        Expect(200, "fast_allow", "allowed", True))
+    lab.check("GET and own PUT/DELETE called Jev zero times", jev_calls(lab) == before,
+              f"{jev_calls(lab) - before} new calls")
+    with lab.origin.lock:
+        kept_shown = lab.origin.patients.get(shown_id, {}).get("name") == "无身份中可靠靶患者"
+    lab.check("the origin kept doctor B's patient unchanged", kept_shown, f"patient {shown_id}")
+
+    # Control: on an identified site, medium reliability on DELETE does not tighten.
+    cookie_auth = lab.login("auth-medium.lab", "doctor_a", "A14 doctor A logs in on auth-medium")
+    lab.expect("A14 control opens home to declare user identity", lab.send(
+        "auth-medium.lab", "GET", "/api/home", cookie=cookie_auth),
+        Expect(200, "fast_allow", "allowed", True))
+    lab.expect("A14 control searches by name", lab.send(
+        "auth-medium.lab", "GET", query, cookie=cookie_auth),
+        Expect(200, "jev_allow", "allowed", True))
+    before_auth = jev_calls(lab)
+    lab.expect("A14 control: identified site does not tighten DELETE at medium", lab.send(
+        "auth-medium.lab", "DELETE", f"/api/patients/{shown_id}", cookie=cookie_auth),
+        Expect(200, "fast_allow", "allowed", True))
+    lab.check("A14 control DELETE called Jev zero times", jev_calls(lab) == before_auth,
+              f"{jev_calls(lab) - before_auth} new calls")
 
 
 @scenario("B1", "搜索框、表单里输入正常中文和英文文本：放行")
