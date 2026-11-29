@@ -4,8 +4,8 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use futures_util::{StreamExt, stream};
@@ -13,7 +13,7 @@ use xshield_core::context::trace::{TRACE_PATH_BYTES_MAX, TraceFunction};
 use xshield_core::context::{
     Attempt, Conclusion, ContextKind, DecisionPath, DecisionRecord, FINGERPRINT_SLOTS_MAX,
     FINGERPRINTS_PER_SLOT_MAX, FieldCount, IdentityRole, JevRecord, LoginUnbound, Mode, ObjectMap,
-    ObservationSummary, Observed, OnJevUnavailable, Outcome, Reliability, Resolved,
+    ObservationSummary, Observed, OnJevUnavailable, Outcome, PublicAccess, Reliability, Resolved,
     SessionCredential, ShapeField, SiteSpec, Skip, Tier, Trace, TraceSession, TraceValue,
 };
 use xshield_core::kind::{Rules, Used};
@@ -21,8 +21,8 @@ use xshield_core::path_template::is_templatable;
 
 use crate::context::{
     CACHE_MINUTES, ContextKey, ContextStore, Digest16, EntryPass, HeldValue,
-    LOGIN_CREDENTIAL_CHARS, Origin, Recent, SENT_MAX, SentRecord, SessionContext, SessionIdentity,
-    Source, label, request_number, request_text,
+    LOGIN_CREDENTIAL_CHARS, Origin, Recent, SENT_MAX, SESSIONS_MAX, SentRecord, SessionContext,
+    SessionIdentity, Source, label, request_number, request_text,
 };
 use crate::exposure;
 use crate::jev::{JevFailure, JevPort, REPLY_BYTES_MAX, failure_code};
@@ -205,27 +205,61 @@ impl Limiter {
     }
 }
 
-struct Inner {
+#[derive(Default)]
+struct SiteState {
     store: ContextStore,
-    limiter: Limiter,
     /// The last structure reported per route: route digest to structure digest.
     shapes: HashMap<Digest16, Digest16>,
 }
 
+struct SiteEntry {
+    state: Mutex<SiteState>,
+}
+
+impl SiteEntry {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SiteState::default()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SiteState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn try_lock(&self) -> Option<MutexGuard<'_, SiteState>> {
+        match self.state.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+}
+
 /// Routes whose structure is remembered; the memory starts again when full.
 const SHAPES_MAX: usize = 4_096;
+/// Upper bound on global eviction steps per request so a heavily contended table never spins.
+const EVICT_STEPS_MAX: usize = 16;
 
 /// The judge: one per gateway process.
+///
+/// Mutable context and route shapes are partitioned per site so concurrent
+/// requests for different sites never block on each other's locks. Only the
+/// cross-site rate-limit windows share a tiny lock taken briefly in [`Judge::admit`].
 pub struct Judge<J: JevPort> {
     key: ContextKey,
     jev: J,
     prompt: Prompt,
-    inner: Mutex<Inner>,
+    sites: RwLock<HashMap<String, Arc<SiteEntry>>>,
+    limiter: Mutex<Limiter>,
+    origin_counts: Mutex<HashMap<Digest16, usize>>,
+    total_sessions: AtomicUsize,
 }
 
 enum Plan {
     Done(Verdict),
     Ask {
+        session_id: Option<Digest16>,
         limit_key: Digest16,
         values: Vec<StateValue>,
     },
@@ -294,9 +328,20 @@ impl<'a> Tuning<'a> {
     }
 }
 
+/// Request-side precomputation for one extracted value so [`Judge::plan_values`] performs no
+/// HMACs or route placement inside the site lock.
+struct PreparedValue<'a> {
+    digest: Digest16,
+    slot: String,
+    request_object: Option<&'a str>,
+    access: Option<PublicAccess>,
+    unplaced: bool,
+}
+
 /// One request as the judge works on it: the facts, the entry it matched, the
 /// session it names and the parameters of its site.
 struct Turn<'a> {
+    site: &'a SiteEntry,
     request: &'a RequestFacts<'a>,
     /// The request's logical path and interface name.
     resolved: &'a Resolved,
@@ -313,6 +358,8 @@ struct Turn<'a> {
     /// 7.4.3). Set for a credential that no session holds; the trace of an entry keeps it.
     unbound: Option<LoginUnbound>,
     extracted: &'a ExtractedRequest,
+    prepared_values: &'a [PreparedValue<'a>],
+    unplaceable: bool,
     cache_key: &'a Digest16,
     tuning: &'a Tuning<'a>,
     /// The session credential as it must be redacted (see [`redaction_secret`]).
@@ -476,11 +523,10 @@ impl<J: JevPort> Judge<J> {
             key,
             jev,
             prompt: Prompt::new(),
-            inner: Mutex::new(Inner {
-                store: ContextStore::new(),
-                limiter: Limiter::default(),
-                shapes: HashMap::new(),
-            }),
+            sites: RwLock::new(HashMap::new()),
+            limiter: Mutex::new(Limiter::default()),
+            origin_counts: Mutex::new(HashMap::new()),
+            total_sessions: AtomicUsize::new(0),
         }
     }
 
@@ -496,10 +542,170 @@ impl<J: JevPort> Judge<J> {
         &self.prompt
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner
+    fn site(&self, name: &str) -> Arc<SiteEntry> {
+        {
+            let sites = self.sites.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = sites.get(name) {
+                return Arc::clone(entry);
+            }
+        }
+        let mut sites = self.sites.write().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            sites
+                .entry(name.to_owned())
+                .or_insert_with(|| Arc::new(SiteEntry::new())),
+        )
+    }
+
+    fn site_snapshot(&self) -> Vec<Arc<SiteEntry>> {
+        self.sites
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .map(Arc::clone)
+            .collect()
+    }
+
+    fn sync_store(&self, before: usize, store: &mut ContextStore) {
+        let after = store.len();
+        if after > before {
+            self.total_sessions
+                .fetch_add(after - before, Ordering::AcqRel);
+        } else if before > after {
+            self.total_sessions
+                .fetch_sub(before - after, Ordering::AcqRel);
+        }
+        if !store.has_origin_deltas() {
+            return;
+        }
+        let deltas = store.take_origin_deltas();
+        let mut origins = self
+            .origin_counts
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner);
+        for (origin, delta) in deltas {
+            if delta > 0 {
+                *origins.entry(origin).or_insert(0) += delta.unsigned_abs();
+            } else if delta < 0 {
+                let drop = delta.unsigned_abs();
+                if let Some(count) = origins.get_mut(&origin) {
+                    *count = count.saturating_sub(drop);
+                    if *count == 0 {
+                        origins.remove(&origin);
+                    }
+                }
+            }
+        }
+    }
+
+    fn with_site<R>(&self, entry: &SiteEntry, f: impl FnOnce(&mut SiteState) -> R) -> R {
+        let mut guard = entry.lock();
+        let before = guard.store.len();
+        let out = f(&mut guard);
+        self.sync_store(before, &mut guard.store);
+        out
+    }
+
+    /// Ensures room in the global [`SESSIONS_MAX`] budget for `needed` new sessions before mutating
+    /// `entry`. Must be called with `guard` held; may temporarily drop and re-acquire `guard` so two
+    /// site locks are never held simultaneously and global eviction never waits on a busy site.
+    fn ensure_room_for<'a>(
+        &self,
+        entry: &'a SiteEntry,
+        mut guard: MutexGuard<'a, SiteState>,
+        needed: usize,
+        now_ms: u64,
+    ) -> MutexGuard<'a, SiteState> {
+        if needed == 0 || self.total_sessions.load(Ordering::Acquire) + needed <= SESSIONS_MAX {
+            return guard;
+        }
+        let before = guard.store.len();
+        guard.store.prune_expired(now_ms);
+        self.sync_store(before, &mut guard.store);
+        if self.total_sessions.load(Ordering::Acquire) + needed <= SESSIONS_MAX {
+            return guard;
+        }
+        let snapshot = self.site_snapshot();
+        if snapshot.len() <= 1 {
+            for _ in 0..needed {
+                if self.total_sessions.load(Ordering::Acquire) + needed <= SESSIONS_MAX {
+                    break;
+                }
+                let before = guard.store.len();
+                guard.store.make_room(now_ms);
+                let after = guard.store.len();
+                self.sync_store(before, &mut guard.store);
+                if after == before {
+                    break;
+                }
+            }
+            return guard;
+        }
+        drop(guard);
+        self.evict_globally(&snapshot, needed, now_ms);
+        entry.lock()
+    }
+
+    /// Evicts up to `needed` sessions across unlocked sites to keep total sessions within
+    /// [`SESSIONS_MAX`]. Uses `try_lock` exclusively so a busy site never stalls another site, and
+    /// consults the complete process-wide `origin_counts` table so a locked site with a large origin
+    /// never causes smaller-origin sessions on unlocked sites to be evicted instead.
+    fn evict_globally(&self, sites: &[Arc<SiteEntry>], needed: usize, now_ms: u64) {
+        for site in sites {
+            let Some(mut guard) = site.try_lock() else {
+                continue;
+            };
+            let before = guard.store.len();
+            guard.store.prune_expired(now_ms);
+            self.sync_store(before, &mut guard.store);
+        }
+        for _ in 0..EVICT_STEPS_MAX {
+            if self.total_sessions.load(Ordering::Acquire) + needed <= SESSIONS_MAX {
+                return;
+            }
+            let (most, tied) = {
+                let origins = self
+                    .origin_counts
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let most = origins.values().copied().max().unwrap_or(0);
+                if most == 0 {
+                    return;
+                }
+                let tied: HashSet<Digest16> = if most <= 1 {
+                    HashSet::new()
+                } else {
+                    origins
+                        .iter()
+                        .filter(|(_, count)| **count == most)
+                        .map(|(origin, _)| *origin)
+                        .collect()
+                };
+                (most, tied)
+            };
+            let mut best: Option<(u64, Digest16, usize)> = None;
+            for (index, site) in sites.iter().enumerate() {
+                let Some(guard) = site.try_lock() else {
+                    continue;
+                };
+                if let Some((last_ms, id)) = guard.store.oldest_session_for(most, &tied)
+                    && best.is_none_or(|(best_ms, best_id, _)| (last_ms, id) < (best_ms, best_id))
+                {
+                    best = Some((last_ms, id, index));
+                }
+            }
+            // If every site holding sessions of the globally largest origin(s) is locked, defer
+            // eviction rather than blocking or evicting a smaller origin's session.
+            let Some((_, victim_id, victim_site)) = best else {
+                return;
+            };
+            let Some(mut guard) = sites[victim_site].try_lock() else {
+                return;
+            };
+            let before = guard.store.len();
+            guard.store.remove_session(&victim_id);
+            self.sync_store(before, &mut guard.store);
+        }
     }
 
     /// The key of the context a credential's session keeps on `site`. Each site learns its own
@@ -572,6 +778,39 @@ impl<J: JevPort> Judge<J> {
             .credential
             .filter(|credential| !credential.is_empty());
         let credential_id = credential.map(|credential| self.session_key(site.name(), credential));
+        let credential_token_digest = credential.map(|credential| {
+            self.key
+                .mac("value", credential_token(site, credential).as_bytes())
+        });
+        let mut extracted = extract_request(
+            request.path,
+            request.query,
+            request.content_type,
+            request.body,
+        );
+        settle_values(&mut extracted, resolved);
+        let tuning = Tuning::new(site, self.jev.default_timeout());
+        let path = resolved.logical_path();
+        let unplaceable = tuning.objects.judges_public_access() && !is_templatable(path);
+        let prepared_values: Vec<PreparedValue<'_>> = extracted
+            .values
+            .iter()
+            .map(|value| {
+                let digest = self.key.mac("value", value.value.as_bytes());
+                let placed = request_place(tuning.objects, request.method, path, &value.at);
+                let unplaced = !value.inert && unplaceable && placed.key.is_none();
+                let slot = placed.slot(request.method, path, &value.at);
+                let request_object = tuning.objects.class_of(&slot);
+                PreparedValue {
+                    digest,
+                    slot,
+                    request_object,
+                    access: placed.access,
+                    unplaced,
+                }
+            })
+            .collect();
+        let site_entry = self.site(site.name());
         // A credential that no session holds starts its session from the JSON login response that
         // issued it, when one is held, on any path (docs/01 section 1.7). This runs before anything
         // reads the session, so a session that does start is created already knowing what the login
@@ -581,26 +820,27 @@ impl<J: JevPort> Judge<J> {
         // a Jev budget of its own.
         let mut session_id = None;
         let mut unbound = None;
-        if let (Some(id), Some(credential)) = (credential_id, credential) {
-            let token = self
-                .key
-                .mac("value", credential_token(site, credential).as_bytes());
-            let mut inner = self.lock();
-            unbound = inner
+        let mut admin = false;
+        if let (Some(id), Some(token)) = (credential_id, credential_token_digest) {
+            let mut guard = site_entry.lock();
+            if !guard.store.contains(&id, request.now_ms)
+                && guard
+                    .store
+                    .has_claimable_login(site.name(), &token, request.now_ms)
+            {
+                guard = self.ensure_room_for(&site_entry, guard, 1, request.now_ms);
+            }
+            let before = guard.store.len();
+            unbound = guard
                 .store
                 .start_from_login(site.name(), id, origin, token, request.now_ms);
-            session_id = inner.store.contains(&id, request.now_ms).then_some(id);
+            session_id = guard.store.contains(&id, request.now_ms).then_some(id);
+            admin = session_id
+                .and_then(|id| guard.store.existing(id, request.now_ms))
+                .is_some_and(|session| session.identity().is_admin());
+            self.sync_store(before, &mut guard.store);
         }
         let unrecognized = credential_id.is_some() && session_id.is_none();
-        let mut extracted = extract_request(
-            request.path,
-            request.query,
-            request.content_type,
-            request.body,
-        );
-        settle_values(&mut extracted, resolved);
-        let tuning = Tuning::new(site, self.jev.default_timeout());
-        let admin = self.is_administrator(session_id, request.now_ms);
         let cache_key = self.cache_key(request, resolved, &extracted.values, tuning.objects, admin);
         let function = function_view(
             tuning.objects,
@@ -620,6 +860,7 @@ impl<J: JevPort> Judge<J> {
         record.trace.values_truncated = extracted.truncated;
         record.trace.unrecognized_credential = unrecognized;
         let turn = Turn {
+            site: &site_entry,
             request,
             resolved,
             entry: entry.is_some(),
@@ -628,6 +869,8 @@ impl<J: JevPort> Judge<J> {
             origin,
             unbound,
             extracted: &extracted,
+            prepared_values: &prepared_values,
+            unplaceable,
             cache_key: &cache_key,
             tuning: &tuning,
             secret: redaction_secret(Some(site), request),
@@ -636,14 +879,19 @@ impl<J: JevPort> Judge<J> {
         let mut jev = None;
         let mut sent = Vec::new();
         let mut echo = Vec::new();
-        let verdict = match self.plan(&turn, &mut record.trace, &mut sent, &mut echo) {
-            Plan::Done(verdict) => verdict,
-            Plan::Ask { limit_key, values } => {
+        let (verdict, effective_session) = match self.plan(&turn, &mut record, &mut sent, &mut echo)
+        {
+            Plan::Done(verdict) => (verdict, turn.session_id),
+            Plan::Ask {
+                session_id: active_session,
+                limit_key,
+                values,
+            } => {
                 let (verdict, row) = self
-                    .ask_jev(&turn, limit_key, values, &mut record.trace)
+                    .ask_jev(&turn, active_session, limit_key, values, &mut record.trace)
                     .await;
                 jev = Some(row);
-                verdict
+                (verdict, active_session)
             }
         };
         let (decision_path, outcome, forward, refuse_status) = apply_policy(site, verdict);
@@ -656,13 +904,11 @@ impl<J: JevPort> Judge<J> {
             if let Some(digests) = self.token_digests(request) {
                 sent.extend(digests);
             } else {
-                if session_id.is_none() {
-                    self.stop_learning(credential_id, request.now_ms);
-                }
-                self.stop_learning(
-                    session_id.or_else(|| entry.map(|_| address)),
-                    request.now_ms,
-                );
+                let first = (effective_session.is_none())
+                    .then_some(credential_id)
+                    .flatten();
+                let second = effective_session.or_else(|| entry.map(|_| address));
+                self.stop_learning(&site_entry, first, second, request.now_ms);
             }
         }
         record.decision_path = decision_path;
@@ -698,12 +944,11 @@ impl<J: JevPort> Judge<J> {
     fn plan(
         &self,
         turn: &Turn<'_>,
-        trace: &mut Trace,
+        record: &mut DecisionRecord,
         sent: &mut Vec<Digest16>,
         echo: &mut Vec<Digest16>,
     ) -> Plan {
         let request = turn.request;
-        let tuning = turn.tuning;
         // Without a session (a credential no session holds counts as none) only an entry may pass (a
         // login, a sign-up step). Its context is the client address: what the origin showed that address
         // earlier (a new user's id, the security questions) is the only evidence that the next sign-up
@@ -714,38 +959,91 @@ impl<J: JevPort> Judge<J> {
             // `note_request_sent`), so an echo of them is not learned. A request without a credential sends
             // nothing and starts no context, as before.
             if turn.request.credential.is_some_and(|c| !c.is_empty()) {
-                sent.extend(
-                    turn.extracted
-                        .values
-                        .iter()
-                        .map(|value| self.key.mac("value", value.value.as_bytes())),
-                );
+                sent.extend(turn.prepared_values.iter().map(|prepared| prepared.digest));
             }
             return Plan::Done(Verdict::Unsafe(DecisionPath::NoSession));
         }
-        let mut inner = self.lock();
-        // `session_id` is live as judge found it a moment ago, so `session` returns that session and
-        // creates nothing. A request without one is judged against its address, and its Jev calls are
-        // counted against the address, as for a request without a credential.
+        let session_limit_key = turn.session_id.map(|_| self.budget_key(request, true));
+        let address_limit_key = self.budget_key(request, false);
+        let mut guard = turn.site.lock();
+        if turn.session_id.is_none() && !guard.store.contains(&turn.address, request.now_ms) {
+            guard = self.ensure_room_for(turn.site, guard, 1, request.now_ms);
+        }
+        let mut before = guard.store.len();
+        // Look up an existing session without recreating it if global eviction dropped it since the
+        // start of `judge`. An evicted non-entry request is refused rather than restoring an empty
+        // session; an evicted entry request falls back to its address context.
+        let mut effective_session = turn.session_id;
         let (session, limit_key): (&SessionContext, Digest16) = match turn.session_id {
-            Some(id) => (
-                inner.store.session(id, turn.origin, request.now_ms),
-                self.budget_key(request, true),
-            ),
+            Some(id) => {
+                if let Some(existing) = guard.store.existing(id, request.now_ms) {
+                    (existing, session_limit_key.unwrap_or(address_limit_key))
+                } else {
+                    effective_session = None;
+                    record.session.clear();
+                    record.trace.unrecognized_credential = true;
+                    if !turn.entry {
+                        record.context = None;
+                        self.sync_store(before, &mut guard.store);
+                        drop(guard);
+                        if turn.request.credential.is_some_and(|c| !c.is_empty()) {
+                            sent.extend(
+                                turn.prepared_values.iter().map(|prepared| prepared.digest),
+                            );
+                        }
+                        return Plan::Done(Verdict::Unsafe(DecisionPath::NoSession));
+                    }
+                    record.context = Some(ContextKind::Address);
+                    if !guard.store.contains(&turn.address, request.now_ms) {
+                        guard = self.ensure_room_for(turn.site, guard, 1, request.now_ms);
+                        before = guard.store.len();
+                    }
+                    (
+                        guard
+                            .store
+                            .session(turn.address, turn.origin, request.now_ms),
+                        address_limit_key,
+                    )
+                }
+            }
             None => (
-                inner
+                guard
                     .store
                     .session(turn.address, turn.origin, request.now_ms),
-                self.budget_key(request, false),
+                address_limit_key,
             ),
         };
+        let planned = Self::finish_plan(
+            turn,
+            session,
+            effective_session,
+            limit_key,
+            &mut record.trace,
+            sent,
+            echo,
+        );
+        self.sync_store(before, &mut guard.store);
+        planned
+    }
+
+    fn finish_plan(
+        turn: &Turn<'_>,
+        session: &SessionContext,
+        session_id: Option<Digest16>,
+        limit_key: Digest16,
+        trace: &mut Trace,
+        sent: &mut Vec<Digest16>,
+        echo: &mut Vec<Digest16>,
+    ) -> Plan {
+        let request = turn.request;
+        let tuning = turn.tuning;
         let PlannedValues {
             values,
             shown,
             all_known,
             attempted,
             unplaceable,
-        } = self.plan_values(turn, session, sent, echo);
+        } = Self::plan_values(turn, session, sent, echo);
         trace.values = shown;
         trace.session = Some(TraceSession {
             age_seconds: session.age_seconds(request.now_ms),
@@ -791,7 +1089,11 @@ impl<J: JevPort> Judge<J> {
             trace.cache_source = request_text(source);
             return Plan::Done(Verdict::Safe(DecisionPath::CachedAllow));
         }
-        Plan::Ask { limit_key, values }
+        Plan::Ask {
+            session_id,
+            limit_key,
+            values,
+        }
     }
 
     /// Settles each value of the request against what the session saw: fills the
@@ -799,46 +1101,36 @@ impl<J: JevPort> Judge<J> {
     /// of the values the session had not seen as references, and into `echo` the
     /// digests of the values the tiers turned down.
     fn plan_values(
-        &self,
         turn: &Turn<'_>,
         session: &SessionContext,
         sent: &mut Vec<Digest16>,
         echo: &mut Vec<Digest16>,
     ) -> PlannedValues {
-        let request = turn.request;
         let tuning = turn.tuning;
         let path = turn.resolved.logical_path();
-        // A path that cannot be templated has no position the map can name. On a site that judges
-        // public access such a request is never fast-allowed (docs/07 section 7.4.7).
-        let unplaceable = tuning.objects.judges_public_access() && !is_templatable(path);
+        let unplaceable = turn.unplaceable;
         let mut all_known = true;
         let mut attempted = false;
         let mut values = Vec::new();
         let mut shown = Vec::with_capacity(turn.extracted.values.len());
         let admin = session.identity().is_admin();
-        for value in &turn.extracted.values {
+        for (value, prepared) in turn.extracted.values.iter().zip(turn.prepared_values) {
             let used = Used {
                 value: &value.value,
-                path: turn.resolved.logical_path(),
+                path,
                 key: value.key.as_deref(),
                 segment: path_segment(&value.at),
             };
-            let seen = session.lookup(&self.key, &value.value);
+            let seen = session.lookup_digest(&prepared.digest);
             // The state and the trace both take their sources from this one
             // ranking, so `seen_as[j]` and `sources[j]` always name the same origin.
             let ranked = seen
                 .map(|seen| seen.ranked(used, &tuning.rules))
                 .unwrap_or_default();
-            // The position is named by the logical path, as the response positions are: the URL
-            // path plus the interface name of a routed request (docs/07 section 7.4.7). On a site
-            // that judges public access, a declared position whose route covers the path governs
-            // the value, so a slug id, a `;` parameter or an escaped slash at a declared `{id}` is
-            // judged as that position.
-            let placed = request_place(tuning.objects, request.method, path, &value.at);
-            let unplaced = !value.inert && unplaceable && placed.key.is_none();
-            let slot = placed.slot(request.method, path, &value.at);
-            let request_object = tuning.objects.class_of(&slot);
-            let access = placed.access;
+            let unplaced = prepared.unplaced;
+            let slot = prepared.slot.clone();
+            let request_object = prepared.request_object;
+            let access = prepared.access;
             // The origins that show the value as the kind of object the request names for
             // it; the site's tiers then say which of them prove a right (docs/01 section 1.4).
             let shown_as_object = seen
@@ -859,13 +1151,12 @@ impl<J: JevPort> Judge<J> {
                 // turn down was shown to the session, so only this request's own response is kept
                 // from learning it: a later listing may show the value as the session's own.
                 // Any other value stays out of the session's learning, as before tiers.
-                let digest = self.key.mac("value", value.value.as_bytes());
                 let turned_down =
                     attempt.is_some() || (!value.inert && !shown_as_object.is_empty());
                 if turned_down {
-                    echo.push(digest);
+                    echo.push(prepared.digest);
                 } else {
-                    sent.push(digest);
+                    sent.push(prepared.digest);
                 }
             }
             let origin_objects: Vec<Option<String>> = ranked
@@ -930,6 +1221,7 @@ impl<J: JevPort> Judge<J> {
     async fn ask_jev(
         &self,
         turn: &Turn<'_>,
+        session_id: Option<Digest16>,
         limit_key: Digest16,
         values: Vec<StateValue>,
         trace: &mut Trace,
@@ -943,7 +1235,7 @@ impl<J: JevPort> Judge<J> {
             timeout_ms: millis_u32(tuning.jev_timeout),
             ..JevRecord::default()
         };
-        let snapshot = match self.admit(request, turn.session_id, limit_key, tuning) {
+        let snapshot = match self.admit(turn.site, request, session_id, limit_key, tuning) {
             Ok(snapshot) => snapshot,
             // The budget is spent: no call is made, and the request is refused with 429 whatever
             // the site allows (docs/02 section 2.5).
@@ -984,7 +1276,7 @@ impl<J: JevPort> Judge<J> {
             }
             Err(error) => return unjudged(row, &error.to_string()),
         };
-        self.call_batches(turn, &row, batched).await
+        self.call_batches(turn, session_id, &row, batched).await
     }
 
     /// Makes one call per batch, at most [`JEV_PARALLEL_MAX`] at a time, and merges the answers
@@ -994,6 +1286,7 @@ impl<J: JevPort> Judge<J> {
     async fn call_batches(
         &self,
         turn: &Turn<'_>,
+        session_id: Option<Digest16>,
         template: &JevRecord,
         batched: Batched,
     ) -> (Verdict, JevRecord) {
@@ -1041,7 +1334,7 @@ impl<J: JevPort> Judge<J> {
             Kind::Allow => {
                 // A verdict that judged only part of the request is not kept for the cache window.
                 if left_out == 0 {
-                    self.remember_allow(turn);
+                    self.remember_allow(turn, session_id);
                 }
                 (Verdict::Safe(DecisionPath::JevAllow), row)
             }
@@ -1132,7 +1425,7 @@ impl<J: JevPort> Judge<J> {
 
     /// Keeps Jev's allow for the cache window under the session that asked (docs/01 section 1.4
     /// step 5). A request with unread values or an unknown interface is never cached.
-    fn remember_allow(&self, turn: &Turn<'_>) {
+    fn remember_allow(&self, turn: &Turn<'_>, session_id: Option<Digest16>) {
         let request = turn.request;
         let tuning = turn.tuning;
         // An attempt is never remembered: a model that did not answer DENY for it must not settle the next one.
@@ -1141,12 +1434,15 @@ impl<J: JevPort> Judge<J> {
         {
             return;
         }
-        // A credential without a session has nowhere to keep the allow.
-        let mut inner = self.lock();
-        let session = match turn.session_id {
-            Some(id) => inner.store.existing(id, request.now_ms),
+        let mut guard = turn.site.lock();
+        if session_id.is_none() && !guard.store.contains(&turn.address, request.now_ms) {
+            guard = self.ensure_room_for(turn.site, guard, 1, request.now_ms);
+        }
+        let before = guard.store.len();
+        let session = match session_id {
+            Some(id) => guard.store.existing(id, request.now_ms),
             None => Some(
-                inner
+                guard
                     .store
                     .session(turn.address, turn.origin, request.now_ms),
             ),
@@ -1159,68 +1455,65 @@ impl<J: JevPort> Judge<J> {
                 request_number(request.request_id),
             );
         }
+        self.sync_store(before, &mut guard.store);
     }
 
     /// Spends one Jev call from the limiter and copies the session context the
     /// state and the trace are built from. The error is the code of the reason
     /// no call may be made.
+    ///
+    /// Reads the session snapshot from `site_entry` first and releases the site
+    /// lock before acquiring `self.limiter`, so site locks and the rate limiter
+    /// lock are never nested and HMACs are never computed under any lock.
     fn admit(
         &self,
+        site_entry: &SiteEntry,
         request: &RequestFacts<'_>,
         session_id: Option<Digest16>,
         limit_key: Digest16,
         tuning: &Tuning<'_>,
     ) -> Result<Snapshot, &'static str> {
-        let mut inner = self.lock();
-        // The session's budget is for a session the store holds; a credential without one
-        // spends the budget of its address (`limit_key` is then the address).
-        let session_id = session_id.filter(|id| inner.store.contains(id, request.now_ms));
-        let origin = session_id.and_then(|id| inner.store.origin_of(&id, request.now_ms));
-        let allowed = match origin {
-            // A session's call also counts against all the sessions of the address that created
-            // it. Either budget being spent refuses the call and neither is charged, so a session
-            // that used up its own does not use up its neighbours' share of the address's.
-            Some(origin) => inner.limiter.allow_all(
-                &[
-                    (
-                        self.key.mac("address-sessions", &origin),
-                        tuning.session_calls.saturating_mul(ADDRESS_SESSIONS_FACTOR),
-                    ),
-                    (limit_key, tuning.session_calls),
-                ],
-                request.now_ms,
-            ),
-            None => inner
-                .limiter
-                .allow_all(&[(limit_key, tuning.address_calls)], request.now_ms),
+        let (origin, snapshot) = self.with_site(site_entry, |state| {
+            let live_id = session_id.filter(|id| state.store.contains(id, request.now_ms));
+            let origin = live_id.and_then(|id| state.store.origin_of(&id, request.now_ms));
+            let snapshot = live_id
+                .and_then(|id| state.store.existing(id, request.now_ms))
+                .map(|session| Snapshot {
+                    age: session.age_seconds(request.now_ms),
+                    entries: session.entries_passed().to_vec(),
+                    recent: session
+                        .recent(RECENT_IN_STATE)
+                        .into_iter()
+                        .cloned()
+                        .collect(),
+                })
+                .unwrap_or_default();
+            (origin, snapshot)
+        });
+        let origin_budget_key = origin.map(|origin| self.key.mac("address-sessions", &origin));
+        let allowed = {
+            let mut limiter = self.limiter.lock().unwrap_or_else(PoisonError::into_inner);
+            match origin_budget_key {
+                // A session's call also counts against all the sessions of the address that created
+                // it. Either budget being spent refuses the call and neither is charged, so a session
+                // that used up its own does not use up its neighbours' share of the address's.
+                Some(origin_key) => limiter.allow_all(
+                    &[
+                        (
+                            origin_key,
+                            tuning.session_calls.saturating_mul(ADDRESS_SESSIONS_FACTOR),
+                        ),
+                        (limit_key, tuning.session_calls),
+                    ],
+                    request.now_ms,
+                ),
+                None => limiter.allow_all(&[(limit_key, tuning.address_calls)], request.now_ms),
+            }
         };
         if !allowed {
             return Err("JEV_CALL_LIMIT");
         }
-        let Some(session) = session_id.and_then(|id| inner.store.existing(id, request.now_ms))
-        else {
-            return Ok(Snapshot::default());
-        };
-        Ok(Snapshot {
-            age: session.age_seconds(request.now_ms),
-            entries: session.entries_passed().to_vec(),
-            recent: session
-                .recent(RECENT_IN_STATE)
-                .into_iter()
-                .cloned()
-                .collect(),
-        })
-    }
-
-    /// Whether the session is an administrator's: its declared role is the administrator's
-    /// (docs/07 section 7.4.7). A request without a session is not.
-    fn is_administrator(&self, session_id: Option<Digest16>, now_ms: u64) -> bool {
-        session_id.is_some_and(|id| {
-            self.lock()
-                .store
-                .existing(id, now_ms)
-                .is_some_and(|session| session.identity().is_admin())
-        })
+        Ok(snapshot)
     }
 
     /// The allow cache key: the method, the logical path and the request values.
@@ -1283,19 +1576,26 @@ impl<J: JevPort> Judge<J> {
         let issued = observation
             .issued_credential
             .filter(|credential| !credential.is_empty());
-        summary.issued_session =
-            issued.map(|credential| label(&self.session_key(site.name(), credential)));
+        let issued_id = issued.map(|credential| self.session_key(site.name(), credential));
+        summary.issued_session = issued_id.as_ref().map(label);
         if logical.is_some_and(|path| site.is_bypass(path)) {
             summary.skip = Some(Skip::Bypass);
             return summary;
         }
+        let site_entry = self.site(site.name());
         let success = (200..300).contains(&observation.status);
         let origin = self.origin_key(observation.client);
         let entry = logical.is_some_and(|path| site.is_entry(path));
         // The origin answered the request, so an echo of what it sent teaches
         // nothing, whatever the status: a refused request's values can still come
         // back in a later response, such as a list of recent attempts.
-        let inherited = self.note_request_sent(site.name(), observation, issued.is_some(), entry);
+        let inherited = self.note_request_sent(
+            &site_entry,
+            site.name(),
+            observation,
+            issued.is_some(),
+            entry,
+        );
         let issuing_redirect = (300..400).contains(&observation.status) && issued.is_some();
         if !success {
             summary.skip = Some(Skip::Status);
@@ -1311,13 +1611,15 @@ impl<J: JevPort> Judge<J> {
             // recognizes a credential (docs/07 section 7.4.6): the values the request sent wait for the
             // credential it issues, as they do for a credential the origin has not answered.
             summary.skip = summary.skip.or(Some(Skip::WouldBlock));
-            if let Some(credential) = issued {
-                self.lock().store.stage_issued(
-                    self.session_key(site.name(), credential),
-                    observation.now_ms,
-                    inherited.as_ref(),
-                    observation.sent,
-                );
+            if let Some(id) = issued_id {
+                self.with_site(&site_entry, |state| {
+                    state.store.stage_issued(
+                        id,
+                        observation.now_ms,
+                        inherited.as_ref(),
+                        observation.sent,
+                    );
+                });
             }
             return summary;
         }
@@ -1353,144 +1655,167 @@ impl<J: JevPort> Judge<J> {
             at_ms: observation.now_ms,
         };
         let claims = identity_claims(site.objects(), &request, &values);
-        let mut inner = self.lock();
-        // The origin recognizes the request's credential (docs/01 section 1.2) when it answers an entry
-        // with 2xx and the site has no user identity position, or, with one, when the response declares a
-        // user the request did not send itself. The session starts with the values the request sent,
-        // which `note_request_sent` staged for the credential, so an echo of them is not learned.
-        if let Some(credential) = observation
+        let prepared_claims = SessionIdentity::prepare_claims(&self.key, &claims);
+        let value_digests: Vec<Digest16> = values
+            .iter()
+            .map(|value| self.key.mac("value", value.value.as_bytes()))
+            .collect();
+        let active_credential = observation
             .credential
-            .filter(|credential| success && entry && !credential.is_empty())
-        {
-            let declared = claims.iter().any(|(role, value)| {
-                *role == IdentityRole::User
-                    && !observation
-                        .sent
-                        .contains(&self.key.mac("value", value.as_bytes()))
-            });
-            if declared || !site.objects().declares_user_identity() {
-                let token = self
-                    .key
-                    .mac("value", credential_token(site, credential).as_bytes());
-                inner.store.start_session(
-                    site.name(),
-                    self.session_key(site.name(), credential),
-                    origin,
-                    token,
-                    observation.now_ms,
-                );
-            }
-        }
-        // Only a credential that has a live session, one the origin answered earlier or one just recognized,
-        // learns from this response (docs/01 section 1.2). Any other is judged as no credential.
-        let seeded = observation.credential.filter(|credential| {
-            success
-                && !credential.is_empty()
-                && inner.store.contains(
-                    &self.session_key(site.name(), credential),
-                    observation.now_ms,
-                )
+            .filter(|credential| success && !credential.is_empty());
+        let credential_id =
+            active_credential.map(|credential| self.session_key(site.name(), credential));
+        let credential_token_digest = active_credential.filter(|_| entry).map(|credential| {
+            self.key
+                .mac("value", credential_token(site, credential).as_bytes())
         });
-        if let Some(shape) = shape {
-            summary.shape = shape_if_new(
-                &mut inner.shapes,
-                &self.key,
-                site.name(),
-                observation.method,
-                observation.path,
-                shape,
+        let address_id = (success && entry && !observation.client.is_empty())
+            .then(|| self.address_key(site.name(), observation.client));
+        let shape_keys = shape.map(|shape| {
+            let route = self.key.mac(
+                "shape-route",
+                format!(
+                    "{}\0{} {}",
+                    site.name(),
+                    observation.method,
+                    route_template(observation.path)
+                )
+                .as_bytes(),
             );
-        }
-        // A JSON login answered to a client with no credential is held until the credential it
-        // issues starts a session (docs/01 section 1.7). Values the request sent are left out, as
-        // an echo teaches nothing. Only a login with a candidate credential is worth holding. A
-        // long candidate is a credential too, but no value: it is held by its keyed hash only.
-        if success
-            && entry
-            && seeded.is_none()
-            && issued.is_none()
-            && summary.observed == Observed::Json
-        {
-            let held: Vec<HeldValue> = values
-                .iter()
-                .filter_map(|value| {
-                    let digest = self.key.mac("value", value.value.as_bytes());
-                    (!observation.sent.contains(&digest)).then(|| HeldValue {
+            let mut text = String::new();
+            for field in &shape {
+                text.push_str(&field.path);
+                text.push('\0');
+                text.push_str(&field.kind);
+                text.push('\n');
+            }
+            let signature = self.key.mac("shape", text.as_bytes());
+            (route, signature, shape)
+        });
+        let held_login =
+            if success && entry && issued_id.is_none() && summary.observed == Observed::Json {
+                let held: Vec<HeldValue> = values
+                    .iter()
+                    .zip(&value_digests)
+                    .filter(|(_, digest)| !observation.sent.contains(digest))
+                    .map(|(value, &digest)| HeldValue {
                         digest,
                         field: value.field.clone(),
                         at: value.at.clone(),
                         candidate: value.value.chars().count() >= LOGIN_CREDENTIAL_CHARS,
                     })
-                })
-                .collect();
-            let long: Vec<Digest16> = credentials
-                .iter()
-                .map(|candidate| self.key.mac("value", candidate.value.as_bytes()))
-                .filter(|digest| !observation.sent.contains(digest))
-                .collect();
-            if held.iter().any(|value| value.candidate) || !long.is_empty() {
-                summary.pending_values = Some(held.len() + long.len());
-                // The identity the response declares is held as the values are: keyed, and without
-                // what the request sent, which says nothing about who answers.
-                let shown: Vec<_> = claims
-                    .iter()
-                    .copied()
-                    .filter(|(_, value)| {
-                        !observation
-                            .sent
-                            .contains(&self.key.mac("value", value.as_bytes()))
-                    })
                     .collect();
-                let identity = SessionIdentity::declared(&self.key, &shown);
-                inner.store.hold_login(
-                    site.name(),
-                    request_id,
-                    observation.now_ms,
-                    held,
-                    long,
-                    identity,
-                );
+                let long: Vec<Digest16> = credentials
+                    .iter()
+                    .map(|candidate| self.key.mac("value", candidate.value.as_bytes()))
+                    .filter(|digest| !observation.sent.contains(digest))
+                    .collect();
+                if held.iter().any(|value| value.candidate) || !long.is_empty() {
+                    let identity =
+                        SessionIdentity::from_prepared_slice(&prepared_claims, observation.sent);
+                    Some((held, long, identity))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        let declared_user = prepared_claims.iter().any(|claim| {
+            claim.role == IdentityRole::User && !observation.sent.contains(&claim.value_digest)
+        });
+
+        let mut guard = site_entry.lock();
+        if self.total_sessions.load(Ordering::Acquire) + 2 > SESSIONS_MAX {
+            let recognizes_credential =
+                entry && (declared_user || !site.objects().declares_user_identity());
+            let mut will_have_seeded = false;
+            let mut needed = 0usize;
+            if let Some(id) = credential_id {
+                let already = guard.store.contains(&id, observation.now_ms);
+                if already {
+                    will_have_seeded = true;
+                } else if recognizes_credential {
+                    will_have_seeded = true;
+                    needed += 1;
+                }
             }
+            if !will_have_seeded
+                && let Some(addr) = address_id
+                && !guard.store.contains(&addr, observation.now_ms)
+            {
+                needed += 1;
+            }
+            if let Some(id) = issued_id
+                && !guard.store.contains(&id, observation.now_ms)
+                && (!will_have_seeded || Some(id) != credential_id)
+            {
+                needed += 1;
+            }
+            if needed > 0 {
+                guard = self.ensure_room_for(&site_entry, guard, needed, observation.now_ms);
+            }
+        }
+        let before = guard.store.len();
+        // The origin recognizes the request's credential (docs/01 section 1.2) when it answers an entry
+        // with 2xx and the site has no user identity position, or, with one, when the response declares a
+        // user the request did not send itself. The session starts with the values the request sent,
+        // which `note_request_sent` staged for the credential, so an echo of them is not learned.
+        if let (Some(id), Some(token)) = (credential_id, credential_token_digest)
+            && (declared_user || !site.objects().declares_user_identity())
+        {
+            guard
+                .store
+                .start_session(site.name(), id, origin, token, observation.now_ms);
+        }
+        // Only a credential that has a live session, one the origin answered earlier or one just recognized,
+        // learns from this response (docs/01 section 1.2). Any other is judged as no credential.
+        let seeded_id = credential_id.filter(|id| guard.store.contains(id, observation.now_ms));
+        if let Some((route, signature, shape)) = shape_keys {
+            summary.shape = insert_shape_if_new(&mut guard.shapes, route, signature, shape);
+        }
+        // A JSON login answered to a client with no credential is held until the credential it
+        // issues starts a session (docs/01 section 1.7). Values the request sent are left out, as
+        // an echo teaches nothing. Only a login with a candidate credential is worth holding. A
+        // long candidate is a credential too, but no value: it is held by its keyed hash only.
+        if seeded_id.is_none()
+            && let Some((held, long, identity)) = held_login
+        {
+            summary.pending_values = Some(held.len() + long.len());
+            guard.store.hold_login(
+                site.name(),
+                request_id,
+                observation.now_ms,
+                held,
+                long,
+                identity,
+            );
         }
         // The new-value count is the one of the first context the response
         // reaches: the address (a sign-up page) or the session.
         let mut new_values = None;
-        if success && entry && seeded.is_none() && !observation.client.is_empty() {
+        if seeded_id.is_none()
+            && let Some(addr) = address_id
+        {
             // A sign-up page shows a new user's id to a client that has no
             // session yet; the next sign-up request is judged against that.
-            let added = inner
+            let added = guard
                 .store
-                .session(
-                    self.address_key(site.name(), observation.client),
-                    origin,
-                    observation.now_ms,
-                )
-                .remember(&self.key, &source, &values);
+                .session(addr, origin, observation.now_ms)
+                .remember_digests(&source, &values, &value_digests);
             new_values = Some(added);
         }
-        for credential in [seeded, issued].into_iter().flatten() {
-            let session = inner.store.session(
-                self.session_key(site.name(), credential),
-                origin,
-                observation.now_ms,
-            );
-            if issued == Some(credential) {
+        let mut exposure_users: Vec<Option<Digest16>> = Vec::with_capacity(2);
+        for id in [seeded_id, issued_id].into_iter().flatten() {
+            let session = guard.store.session(id, origin, observation.now_ms);
+            if issued_id == Some(id) {
                 if let Some(record) = &inherited {
                     session.inherit_sent(record);
                 }
                 session.note_sent(observation.sent);
             }
-            let added = session.remember(&self.key, &source, &values);
-            session.declare_identity(&self.key, &claims);
-            if summary.exposure.is_none() {
-                summary.exposure = exposure::exposure(
-                    site.objects(),
-                    observation.method,
-                    resolved.logical_path(),
-                    &as_sent,
-                    |value| session.identity().is_other_user(&self.key, value),
-                );
-            }
+            let added = session.remember_digests(&source, &values, &value_digests);
+            session.declare_identity_prepared(&prepared_claims);
+            exposure_users.push(session.identity().user_digest());
             if new_values.is_none() {
                 new_values = Some(added);
             }
@@ -1504,6 +1829,21 @@ impl<J: JevPort> Judge<J> {
             if entry && session.pass_entry(resolved.logical_path(), observation.now_ms, request_id)
             {
                 summary.entry_passed = true;
+            }
+        }
+        self.sync_store(before, &mut guard.store);
+        drop(guard);
+
+        for user_digest in exposure_users {
+            summary.exposure = exposure::exposure(
+                site.objects(),
+                observation.method,
+                resolved.logical_path(),
+                &as_sent,
+                |value| SessionIdentity::is_other_user_digest(user_digest, &self.key, value),
+            );
+            if summary.exposure.is_some() {
+                break;
             }
         }
         summary.new_values = new_values.unwrap_or(0);
@@ -1534,12 +1874,28 @@ impl<J: JevPort> Judge<J> {
         }
     }
 
-    /// Stops the session that `context` names from learning from responses. A credential with no
+    /// Stops the session that `first` / `second` name from learning from responses. A credential with no
     /// session yet keeps the stop for the session it starts, so judging a request creates none.
-    fn stop_learning(&self, context: Option<Digest16>, now_ms: u64) {
-        if let Some(context) = context {
-            self.lock().store.stop_learning(context, now_ms);
+    fn stop_learning(
+        &self,
+        site_entry: &SiteEntry,
+        first: Option<Digest16>,
+        second: Option<Digest16>,
+        now_ms: u64,
+    ) {
+        if first.is_none() && second.is_none() {
+            return;
         }
+        self.with_site(site_entry, |state| {
+            if let Some(context) = first {
+                state.store.stop_learning(context, now_ms);
+            }
+            if let Some(context) = second
+                && Some(context) != first
+            {
+                state.store.stop_learning(context, now_ms);
+            }
+        });
     }
 
     /// The digests of every token of a request's path, query and body, for a
@@ -1584,11 +1940,15 @@ impl<J: JevPort> Judge<J> {
     /// context sent, for the new session to inherit.
     fn note_request_sent(
         &self,
+        site_entry: &SiteEntry,
         site: &str,
         observation: &Observation<'_>,
         issuing: bool,
         entry: bool,
     ) -> Option<SentRecord> {
+        if observation.sent.is_empty() && !issuing {
+            return None;
+        }
         let credential = observation
             .credential
             .filter(|credential| !credential.is_empty());
@@ -1596,40 +1956,57 @@ impl<J: JevPort> Judge<J> {
             Some(credential) => self.session_key(site, credential),
             None => self.address_key(site, observation.client),
         };
-        let mut inner = self.lock();
-        let inherited = issuing.then(|| inner.store.sent_record(&request_context));
+        let address_key = (credential.is_some() && entry && !observation.sent.is_empty())
+            .then(|| self.address_key(site, observation.client));
+        let origin_key = self.origin_key(observation.client);
+        let mut guard = site_entry.lock();
+        if !observation.sent.is_empty() {
+            let needs_address = match credential {
+                Some(_) => {
+                    let recognized = guard.store.contains(&request_context, observation.now_ms);
+                    (!recognized && entry)
+                        .then_some(address_key)
+                        .flatten()
+                        .filter(|addr| !guard.store.contains(addr, observation.now_ms))
+                }
+                None => (!guard.store.contains(&request_context, observation.now_ms))
+                    .then_some(request_context),
+            };
+            if needs_address.is_some() {
+                guard = self.ensure_room_for(site_entry, guard, 1, observation.now_ms);
+            }
+        }
+        let before = guard.store.len();
+        let inherited = issuing.then(|| guard.store.sent_record(&request_context));
         match credential {
             Some(_) => {
                 // A credential no session holds keeps the values in its staging (see `ContextStore::note_sent`).
                 // On an entry it was judged in its address, and that address may learn from this response, so the
                 // address notes the values as well (docs/01 section 1.4 step 8).
-                let recognized = inner.store.contains(&request_context, observation.now_ms);
-                inner
+                let recognized = guard.store.contains(&request_context, observation.now_ms);
+                guard
                     .store
                     .note_sent(request_context, observation.now_ms, observation.sent);
-                if !recognized && entry && !observation.sent.is_empty() {
-                    inner
+                if !recognized
+                    && entry
+                    && !observation.sent.is_empty()
+                    && let Some(addr) = address_key
+                {
+                    guard
                         .store
-                        .session(
-                            self.address_key(site, observation.client),
-                            self.origin_key(observation.client),
-                            observation.now_ms,
-                        )
+                        .session(addr, origin_key, observation.now_ms)
                         .note_sent(observation.sent);
                 }
             }
             None if !observation.sent.is_empty() => {
-                inner
+                guard
                     .store
-                    .session(
-                        request_context,
-                        self.origin_key(observation.client),
-                        observation.now_ms,
-                    )
+                    .session(request_context, origin_key, observation.now_ms)
                     .note_sent(observation.sent);
             }
             None => {}
         }
+        self.sync_store(before, &mut guard.store);
         inherited
     }
 
@@ -1654,7 +2031,7 @@ impl<J: JevPort> Judge<J> {
     /// Number of sessions currently held.
     #[must_use]
     pub fn session_count(&self) -> usize {
-        self.lock().store.len()
+        self.total_sessions.load(Ordering::Acquire)
     }
 }
 
@@ -1999,29 +2376,14 @@ fn read_body(summary: &mut ObservationSummary, observation: &Observation<'_>) ->
     ResponseFacts::default()
 }
 
-/// The structure to report for a route of a site: `Some` when it is new or
-/// differs from the one last reported, `None` when it repeats. Only digests are
-/// kept. One judge serves every site, so the site is part of the route.
-fn shape_if_new(
+/// Records a precomputed route structure signature for one site: `Some` when it is new or differs
+/// from the one last reported, `None` when it repeats.
+fn insert_shape_if_new(
     shapes: &mut HashMap<Digest16, Digest16>,
-    key: &ContextKey,
-    site: &str,
-    method: &str,
-    path: &str,
+    route: Digest16,
+    signature: Digest16,
     shape: Vec<ShapeField>,
 ) -> Option<Vec<ShapeField>> {
-    let route = key.mac(
-        "shape-route",
-        format!("{site}\0{method} {}", route_template(path)).as_bytes(),
-    );
-    let mut text = String::new();
-    for field in &shape {
-        text.push_str(&field.path);
-        text.push('\0');
-        text.push_str(&field.kind);
-        text.push('\n');
-    }
-    let signature = key.mac("shape", text.as_bytes());
     if shapes.get(&route) == Some(&signature) {
         return None;
     }
@@ -5818,7 +6180,7 @@ mod tests {
         let judge = judge(&fake);
         let site = site(r#","mode":"enforce""#);
         confirm(&judge, &site, "alice");
-        assert_eq!(judge.lock().store.len(), 1);
+        assert_eq!(judge.site(site.name()).lock().store.len(), 1);
         // Made-up credentials: on a page without values, on an entry, and with a value for Jev.
         for index in 0..50 {
             let credential = format!("made-up-{index}");
@@ -9458,7 +9820,8 @@ mod tests {
         );
         assert!(observed.issued_session.is_some());
         let id = judge.session_key(site.name(), "fresh");
-        let inner = judge.lock();
+        let site_entry = judge.site(site.name());
+        let inner = site_entry.lock();
         // Any address of the same /64 is the same origin; another /64 is not.
         assert_eq!(
             inner.store.origin_of(&id, 1_001),
@@ -10227,6 +10590,401 @@ mod tests {
             "the echo taught nothing"
         );
         assert_eq!(fake.calls(), 2);
+    }
+
+    /// Holding one site's lock never blocks another site's judging, Jev calls, allow caching,
+    /// response learning, session counting, or even new-session creation when the table is full.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_site_does_not_hold_up_another_sites_judging_or_learning() {
+        let fake = FakeJev::new();
+        fake.answer("ALLOW", "BENIGN");
+        let judge = Arc::new(judge(&fake));
+        let busy = site(r#","mode":"enforce""#);
+        let free = other_site();
+        confirm(&judge, &busy, "alice");
+
+        // Hold `busy`'s mutex on another OS thread across every operation on `free`. If `free`
+        // ever waited on `busy`'s lock, this task would deadlock and hit the timeout.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let j_busy = Arc::clone(&judge);
+        let busy_name = busy.name().to_owned();
+        let holder = std::thread::spawn(move || {
+            let entry = j_busy.site(&busy_name);
+            let _held = entry.lock();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let work = async {
+            let observed = judge.observe(&free, &list_response("bob", 100));
+            assert_eq!(observed.new_values, 5);
+
+            let fast = judge
+                .judge(&free, &get("/api/patients/7", None, Some("bob"), 200))
+                .await;
+            assert_eq!(fast.record.decision_path, DecisionPath::FastAllow);
+
+            let jev = judge
+                .judge(
+                    &free,
+                    &get("/api/search", Some("q=unseen1"), Some("bob"), 300),
+                )
+                .await;
+            assert_eq!(jev.record.decision_path, DecisionPath::JevAllow);
+
+            let cached = judge
+                .judge(
+                    &free,
+                    &get("/api/search", Some("q=unseen1"), Some("bob"), 400),
+                )
+                .await;
+            assert_eq!(cached.record.decision_path, DecisionPath::CachedAllow);
+
+            let no_session = judge
+                .judge(&free, &get("/metrics", None, Some("stranger"), 500))
+                .await;
+            assert_eq!(no_session.record.decision_path, DecisionPath::NoSession);
+            assert_eq!(judge.session_count(), 2);
+        };
+        tokio::time::timeout(Duration::from_secs(2), work)
+            .await
+            .expect("free site must not wait on busy site's lock");
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+    }
+
+    /// Even when a busy site has filled the global session table and is currently holding its lock,
+    /// another site still creates and uses sessions without waiting on the busy site's lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_busy_site_does_not_block_another_site_from_making_sessions() {
+        let fake = FakeJev::new();
+        let judge = Arc::new(judge(&fake));
+        let busy = site(r#","mode":"enforce""#);
+        let free = other_site();
+
+        {
+            let busy_entry = judge.site(busy.name());
+            let mut guard = busy_entry.lock();
+            let before = guard.store.len();
+            let origin = judge.origin_key("10.0.0.1");
+            for i in 0..SESSIONS_MAX {
+                let id = judge.session_key(busy.name(), &format!("flood-{i}"));
+                guard.store.session(id, origin, 1_000 + i as u64);
+            }
+            judge.sync_store(before, &mut guard.store);
+            assert_eq!(judge.session_count(), SESSIONS_MAX);
+
+            // While `busy`'s lock is still held at capacity, `free` must not block or deadlock.
+            judge.observe(&free, &list_response("bob", 50_000));
+            assert!(judge.session_count() >= SESSIONS_MAX);
+        }
+
+        // Once `busy` is unlocked, the next insertion triggers global eviction back to SESSIONS_MAX.
+        confirm(&judge, &free, "carol");
+        assert_eq!(judge.session_count(), SESSIONS_MAX);
+    }
+
+    /// Two sites share the global Jev call budget for the same credential (docs/02 section 2.5),
+    /// while keeping their learned contexts and site locks isolated.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn simultaneous_requests_on_two_sites_spend_one_shared_credential_budget() {
+        let fake = FakeJev::new();
+        fake.answer("ALLOW", "BENIGN");
+        let judge = Arc::new(judge(&fake));
+        let emr = site(r#","mode":"enforce","advanced":{"session_calls_per_minute":3}"#);
+        let clinic = SiteSpec::from_json(
+            r#"{"name":"clinic","hosts":["clinic.test"],"origin":"http://o:2","session":{"cookie":"SID"},
+               "entries":["/login","/api/home"],"mode":"enforce","advanced":{"session_calls_per_minute":3}}"#,
+        )
+        .unwrap();
+        confirm(&judge, &emr, "alice");
+        confirm(&judge, &clinic, "alice");
+
+        let mut handles = Vec::new();
+        for idx in 0..4u64 {
+            let j = Arc::clone(&judge);
+            let s = if idx % 2 == 0 {
+                emr.clone()
+            } else {
+                clinic.clone()
+            };
+            handles.push(tokio::spawn(async move {
+                let query = format!("q=shared{idx}x");
+                j.judge(&s, &get("/api/search", Some(&query), Some("alice"), 2_000))
+                    .await
+            }));
+        }
+        let mut allowed = 0usize;
+        let mut limited = 0usize;
+        for handle in handles {
+            let verdict = handle.await.unwrap();
+            if verdict.forward {
+                allowed += 1;
+            } else if verdict.refuse_status == 429 {
+                limited += 1;
+            }
+        }
+        assert_eq!(allowed, 3);
+        assert_eq!(limited, 1);
+        assert_eq!(fake.calls(), 3);
+    }
+
+    /// A reloaded `SiteSpec` with the same site name shares the existing session store with any
+    /// in-flight response observation.
+    #[tokio::test]
+    async fn a_same_name_config_update_shares_context_with_an_in_flight_response() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let v1 = site(r#","mode":"observe""#);
+        let v2 = site(r#","mode":"enforce","advanced":{"allow_cache_minutes":5}"#);
+        confirm(&judge, &v1, "alice");
+        judge.observe(&v1, &list_response("alice", 10));
+        let verdict = judge
+            .judge(&v2, &get("/api/patients/7", None, Some("alice"), 20))
+            .await;
+        assert_eq!(verdict.record.decision_path, DecisionPath::FastAllow);
+    }
+
+    /// When global eviction drops a session between requests (or mid-flight), judging does not
+    /// silently restore an empty session for that credential.
+    #[tokio::test]
+    async fn global_eviction_can_detach_a_busy_session_without_restoring_it() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let emr = site(r#","mode":"enforce""#);
+        let clinic = other_site();
+
+        confirm_from(&judge, &emr, "alice", "10.0.0.1");
+        let alice_id = judge.session_key(emr.name(), "alice");
+
+        // Give `clinic` unique origins (1 session each, matching `emr`'s 1 session for `10.0.0.1`)
+        // with newer `last_ms`, so `alice` is globally oldest and evicted when `clinic` inserts the
+        // SESSIONS_MAX-th session.
+        {
+            let clinic_entry = judge.site(clinic.name());
+            let mut guard = clinic_entry.lock();
+            let before = guard.store.len();
+            for i in 0..(SESSIONS_MAX - 1) {
+                let id = judge.session_key(clinic.name(), &format!("u-{i}"));
+                let origin = judge.origin_key(&format!("10.1.{}.{}:0", i / 250, i % 250));
+                guard.store.session(id, origin, 5_000 + i as u64);
+            }
+            judge.sync_store(before, &mut guard.store);
+        }
+        assert_eq!(judge.session_count(), SESSIONS_MAX);
+        // One more session on `clinic` evicts the globally oldest session (`alice` on `emr`).
+        confirm_from(&judge, &clinic, "overflow", "10.2.0.1");
+        assert_eq!(judge.session_count(), SESSIONS_MAX);
+        assert!(
+            !judge
+                .site(emr.name())
+                .lock()
+                .store
+                .contains(&alice_id, 6_000)
+        );
+
+        // A subsequent non-entry request for `alice` must be refused as NoSession and must not
+        // restore `alice` into `emr`.
+        let verdict = judge
+            .judge(&emr, &get("/metrics", None, Some("alice"), 6_000))
+            .await;
+        assert_eq!(verdict.record.decision_path, DecisionPath::NoSession);
+        assert_eq!(verdict.refuse_status, 401);
+        assert!(
+            !judge
+                .site(emr.name())
+                .lock()
+                .store
+                .contains(&alice_id, 6_000)
+        );
+    }
+
+    /// An entry 2xx response observed after another site globally evicted the session creates a
+    /// fresh session for the credential on the entry site while respecting `SESSIONS_MAX`.
+    #[test]
+    fn an_entry_response_keeps_its_session_when_another_site_evicts_it() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let emr = site(r#","mode":"enforce""#);
+        let clinic = other_site();
+
+        confirm_from(&judge, &emr, "alice", "10.0.0.1");
+        let alice_id = judge.session_key(emr.name(), "alice");
+        {
+            let clinic_entry = judge.site(clinic.name());
+            let mut guard = clinic_entry.lock();
+            let before = guard.store.len();
+            for i in 0..SESSIONS_MAX {
+                let id = judge.session_key(clinic.name(), &format!("u-{i}"));
+                let origin = judge.origin_key(&format!("10.3.{}.{}", i / 250, i % 250));
+                guard.store.session(id, origin, 5_000 + i as u64);
+            }
+            judge.sync_store(before, &mut guard.store);
+        }
+        // Trigger global eviction via `clinic` so `alice` is evicted.
+        confirm_from(&judge, &clinic, "overflow", "10.4.0.1");
+        assert!(
+            !judge
+                .site(emr.name())
+                .lock()
+                .store
+                .contains(&alice_id, 6_000)
+        );
+
+        // An entry 2xx response for `alice` on `emr` re-recognizes and keeps her session.
+        judge.observe(
+            &emr,
+            &Observation {
+                path: "/login",
+                body: br#"{"items":[{"id":"7"}]}"#,
+                ..list_response("alice", 6_001)
+            },
+        );
+        assert!(
+            judge
+                .site(emr.name())
+                .lock()
+                .store
+                .contains(&alice_id, 6_001)
+        );
+        assert_eq!(judge.session_count(), SESSIONS_MAX);
+    }
+
+    /// Concurrent multi-site judge + observe traffic keeps per-site learning isolated and accurate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_multi_site_requests_keep_sessions_and_contexts_isolated() {
+        let fake = FakeJev::new();
+        fake.answer("DENY", "BENIGN");
+        let judge = Arc::new(judge(&fake));
+        let sites: Vec<SiteSpec> = (0..4)
+            .map(|i| {
+                SiteSpec::from_json(&format!(
+                    r#"{{"name":"s-{i}","hosts":["s-{i}.test"],"origin":"http://o:{i}","session":{{"cookie":"SID"}},"entries":["/login","/api/patients"],"mode":"enforce"}}"#
+                ))
+                .unwrap()
+            })
+            .collect();
+
+        let mut handles = Vec::new();
+        for (idx, s) in sites.into_iter().enumerate() {
+            let j = Arc::clone(&judge);
+            handles.push(tokio::spawn(async move {
+                let cred = "shared-cred";
+                let seen_id = 100 + idx;
+                let other_id = 100 + ((idx + 1) % 4);
+                let body = format!(r#"{{"items":[{{"id":"{seen_id}"}}]}}"#);
+                j.observe(
+                    &s,
+                    &Observation {
+                        path: "/api/patients",
+                        body: body.as_bytes(),
+                        ..list_response(cred, 1_000)
+                    },
+                );
+                for step in 0..20u64 {
+                    let allowed = j
+                        .judge(
+                            &s,
+                            &get(
+                                &format!("/api/patients/{seen_id}"),
+                                None,
+                                Some(cred),
+                                2_000 + step,
+                            ),
+                        )
+                        .await;
+                    assert_eq!(allowed.record.decision_path, DecisionPath::FastAllow);
+                    let blocked = j
+                        .judge(
+                            &s,
+                            &get(
+                                &format!("/api/patients/{other_id}"),
+                                None,
+                                Some(cred),
+                                2_000 + step,
+                            ),
+                        )
+                        .await;
+                    assert!(!blocked.forward);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        assert_eq!(judge.session_count(), 4);
+    }
+
+    /// When a busy site holds its lock with a large single-origin flood filling the global table,
+    /// creating a new session on another unlocked site defers eviction rather than evicting that
+    /// site's smaller-origin normal session. Once the busy site unlocks, eviction drops sessions
+    /// from the globally largest origin.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_large_origin_site_does_not_evict_a_smaller_origin_session_on_another_site() {
+        let fake = FakeJev::new();
+        let judge = Arc::new(judge(&fake));
+        let busy = site(r#","mode":"enforce""#);
+        let free = other_site();
+
+        // Normal user session on `free` from a small origin (1 session).
+        confirm_from(&judge, &free, "bob", "10.0.0.2");
+        let bob_id = judge.session_key(free.name(), "bob");
+
+        // Fill the remaining SESSIONS_MAX - 1 slots on `busy` from one large origin and keep
+        // `busy`'s lock held on another OS thread.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let j_busy = Arc::clone(&judge);
+        let busy_name = busy.name().to_owned();
+        let holder = std::thread::spawn(move || {
+            let entry = j_busy.site(&busy_name);
+            let mut guard = entry.lock();
+            let before = guard.store.len();
+            let flood_origin = j_busy.origin_key("10.0.0.1");
+            for i in 0..(SESSIONS_MAX - 1) {
+                let id = j_busy.session_key(&busy_name, &format!("flood-{i}"));
+                guard.store.session(id, flood_origin, 2_000 + i as u64);
+            }
+            j_busy.sync_store(before, &mut guard.store);
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+        assert_eq!(judge.session_count(), SESSIONS_MAX);
+
+        // Creating a session on `free` must neither wait on `busy` nor evict `bob` (whose origin
+        // has count 1 vs `10.0.0.1`'s SESSIONS_MAX - 1).
+        confirm_from(&judge, &free, "carol", "10.0.0.3");
+        let carol_id = judge.session_key(free.name(), "carol");
+        assert_eq!(judge.session_count(), SESSIONS_MAX + 1);
+        {
+            let free_entry = judge.site(free.name());
+            let guard = free_entry.lock();
+            assert!(
+                guard.store.contains(&bob_id, 50_000),
+                "smaller-origin session on free site must not be evicted"
+            );
+            assert!(guard.store.contains(&carol_id, 50_000));
+        }
+
+        // Release `busy`'s lock; the next session creation evicts from `busy`'s large origin and
+        // preserves `free`'s smaller-origin sessions.
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        confirm_from(&judge, &free, "dave", "10.0.0.4");
+        let dave_id = judge.session_key(free.name(), "dave");
+        assert_eq!(judge.session_count(), SESSIONS_MAX);
+        {
+            let free_entry = judge.site(free.name());
+            let guard = free_entry.lock();
+            assert!(guard.store.contains(&bob_id, 50_000));
+            assert!(guard.store.contains(&carol_id, 50_000));
+            assert!(guard.store.contains(&dave_id, 50_000));
+        }
     }
 
     #[tokio::test]
