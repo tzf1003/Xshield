@@ -43,6 +43,7 @@ python3 scripts/test_idor_lab.py --only A2,C4
 | B13 | 120 个字段的正常表单 | 源站答 201，Jev 放行 | `jev_allow` |
 | B14 | 没有 `Content-Type` 的表单，字段 `patient_id` 引用医生 B 的患者 `PT-7004` | 拦截；Jev 收到的 `body.patient_id` 是 `reference` | `jev_deny` |
 | B15 | 表单类型的请求体同时是能解析的 JSON（`{"a":"&note=x&patient_id=PT-7004&b="}`），字段 `patient_id` 引用医生 B 的患者 `PT-7004` | 拦截；Jev 收到的 `body.patient_id` 是 `reference` | `jev_deny` |
+| B16 | 改资料时带普通布尔值（`completed=true`）放行；带 `role=admin`、`isAdmin=true` 时拦截 | 普通布尔值快速放行；权限类键交给 Jev（`kind` 为 `privilege`）并拦截 | `fast_allow`，`jev_deny` |
 | C1 | Jev 返回 503 或超时，`on_jev_unavailable=deny` | 拦截，注明 `JEV_HTTP_ERROR` / `JEV_TIMEOUT` | `jev_unavailable` |
 | C2 | 同上，`on_jev_unavailable=allow` | 放行，记为未经判定 | `jev_unavailable`（`unjudged`） |
 | C3 | 观察模式下的 A2 | 转发，记为本应拦截 | `jev_deny`（`would_block`） |
@@ -113,7 +114,7 @@ F5b 用请求头 `X-HTTP-Method-Override` 把 `POST` 覆盖为 `DELETE`。网关
 ## Fake Jev 的脚本
 
 - 请求值含 `JEVDOWN` 时返回 503，edge 记为 `JEV_HTTP_ERROR`；含 `JEVSLOW` 时一秒后才应答。C1、C2 的站点超时设为 100 ms，所以 `JEVSLOW` 记为 `JEV_TIMEOUT`。
-- access：带 `attempt: over_privilege` 的值判 DENY（只由公共档响应展示过，请求位置不接受公共来源）。路径段或查询参数被 edge 标为 `reference` 且会话从未见过，也判 DENY。入口自身需要的输入（`/login` 的表单、`/share/` 下的分享码）不算。请求体里的自由文本（新患者的姓名、备注）不算对象引用，只有标识字段才算。
+- access：带 `attempt: over_privilege` 的值判 DENY（只由公共档响应展示过，请求位置不接受公共来源）。路径段或查询参数被 edge 标为 `reference` 且会话从未见过，也判 DENY。入口自身需要的输入（`/login` 的表单、`/share/` 下的分享码）不算。请求体里的自由文本（新患者的姓名、备注）不算对象引用，只有标识字段才算。`kind` 为 `privilege` 且值是 `admin`、`true`、`root`、`superuser` 之一时也判 DENY。
 - attack：值或路径含 `union select`、`or 1=1`、`../`、`; cat `、`<script>` 时判 ATTACK。
 - function：`request.function.attempt` 为 `over_privilege` 的请求判 DENY，不论值如何。`function.known` 为 `false` 且路径（转小写）里含 `admin`、`metrics`、`actuator`、`server-status`、`debug`、`swagger`、`console`、`phpinfo`、`ftp`、`backup`、`internal` 之一的，判 DENY；路径普通的，只按上面的 access 规则判值。词表是 `fake_jev.py` 的 `OPS_WORDS`，是指令那一段的摘录。
 - 概率固定：所选选项 0.9，其余每个选项 0.05。

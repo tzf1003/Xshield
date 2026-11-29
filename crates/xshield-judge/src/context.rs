@@ -1131,6 +1131,15 @@ fn forget_origin(origins: &mut HashMap<Digest16, usize>, origin: &Digest16) {
     }
 }
 
+/// Accumulates a per-origin session count delta for the judge's global origin table.
+fn note_origin_delta(deltas: &mut HashMap<Digest16, isize>, origin: Digest16, delta: isize) {
+    let entry = deltas.entry(origin).or_insert(0);
+    *entry += delta;
+    if *entry == 0 {
+        deltas.remove(&origin);
+    }
+}
+
 /// All sessions of one gateway process, and the JSON login responses held for their credentials.
 #[derive(Debug, Default)]
 pub struct ContextStore {
@@ -1138,6 +1147,8 @@ pub struct ContextStore {
     /// How many of `sessions` each origin created, kept with the table so that choosing whom to
     /// evict does not have to count them (see [`ContextStore::make_room`]).
     origins: HashMap<Digest16, usize>,
+    /// Unsynced changes to `origins` since the previous [`ContextStore::take_origin_deltas`].
+    origin_deltas: HashMap<Digest16, isize>,
     held: HeldLogins,
     pending: PendingSent,
 }
@@ -1174,6 +1185,7 @@ impl ContextStore {
             Entry::Occupied(slot) => slot.into_mut(),
             Entry::Vacant(slot) => {
                 *self.origins.entry(origin).or_insert(0) += 1;
+                note_origin_delta(&mut self.origin_deltas, origin, 1);
                 let mut session = SessionContext::new(now_ms);
                 session.origin = origin;
                 slot.insert(session)
@@ -1190,25 +1202,33 @@ impl ContextStore {
     pub(crate) fn remove_session(&mut self, id: &Digest16) {
         if let Some(session) = self.sessions.remove(id) {
             forget_origin(&mut self.origins, &session.origin);
+            note_origin_delta(&mut self.origin_deltas, session.origin, -1);
         }
     }
 
     /// Drops idle sessions and updates per-origin counts.
     pub(crate) fn prune_expired(&mut self, now_ms: u64) {
         let origins = &mut self.origins;
+        let deltas = &mut self.origin_deltas;
         self.sessions.retain(|_, session| {
             let live = now_ms.saturating_sub(session.last_ms) <= IDLE_MAX_MS;
             if !live {
                 forget_origin(origins, &session.origin);
+                note_origin_delta(deltas, session.origin, -1);
             }
             live
         });
     }
 
-    /// Per-origin live session counts in this store.
+    /// Whether any per-origin counts changed since the last [`ContextStore::take_origin_deltas`].
     #[must_use]
-    pub(crate) fn origins(&self) -> &HashMap<Digest16, usize> {
-        &self.origins
+    pub(crate) fn has_origin_deltas(&self) -> bool {
+        !self.origin_deltas.is_empty()
+    }
+
+    /// Drains pending per-origin session count deltas since the previous drain.
+    pub(crate) fn take_origin_deltas(&mut self) -> HashMap<Digest16, isize> {
+        std::mem::take(&mut self.origin_deltas)
     }
 
     /// The least recently active `(last_ms, id)` in this store among origins matching `tied`

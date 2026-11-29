@@ -252,6 +252,7 @@ pub struct Judge<J: JevPort> {
     prompt: Prompt,
     sites: RwLock<HashMap<String, Arc<SiteEntry>>>,
     limiter: Mutex<Limiter>,
+    origin_counts: Mutex<HashMap<Digest16, usize>>,
     total_sessions: AtomicUsize,
 }
 
@@ -497,6 +498,7 @@ impl<J: JevPort> Judge<J> {
             prompt: Prompt::new(),
             sites: RwLock::new(HashMap::new()),
             limiter: Mutex::new(Limiter::default()),
+            origin_counts: Mutex::new(HashMap::new()),
             total_sessions: AtomicUsize::new(0),
         }
     }
@@ -537,7 +539,8 @@ impl<J: JevPort> Judge<J> {
             .collect()
     }
 
-    fn sync_sessions(&self, before: usize, after: usize) {
+    fn sync_store(&self, before: usize, store: &mut ContextStore) {
+        let after = store.len();
         if after > before {
             self.total_sessions
                 .fetch_add(after - before, Ordering::AcqRel);
@@ -545,13 +548,34 @@ impl<J: JevPort> Judge<J> {
             self.total_sessions
                 .fetch_sub(before - after, Ordering::AcqRel);
         }
+        if !store.has_origin_deltas() {
+            return;
+        }
+        let deltas = store.take_origin_deltas();
+        let mut origins = self
+            .origin_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (origin, delta) in deltas {
+            if delta > 0 {
+                *origins.entry(origin).or_insert(0) += delta.unsigned_abs();
+            } else if delta < 0 {
+                let drop = delta.unsigned_abs();
+                if let Some(count) = origins.get_mut(&origin) {
+                    *count = count.saturating_sub(drop);
+                    if *count == 0 {
+                        origins.remove(&origin);
+                    }
+                }
+            }
+        }
     }
 
     fn with_site<R>(&self, entry: &SiteEntry, f: impl FnOnce(&mut SiteState) -> R) -> R {
         let mut guard = entry.lock();
         let before = guard.store.len();
         let out = f(&mut guard);
-        self.sync_sessions(before, guard.store.len());
+        self.sync_store(before, &mut guard.store);
         out
     }
 
@@ -570,7 +594,7 @@ impl<J: JevPort> Judge<J> {
         }
         let before = guard.store.len();
         guard.store.prune_expired(now_ms);
-        self.sync_sessions(before, guard.store.len());
+        self.sync_store(before, &mut guard.store);
         if self.total_sessions.load(Ordering::Acquire) + needed <= SESSIONS_MAX {
             return guard;
         }
@@ -583,7 +607,7 @@ impl<J: JevPort> Judge<J> {
                 let before = guard.store.len();
                 guard.store.make_room(now_ms);
                 let after = guard.store.len();
-                self.sync_sessions(before, after);
+                self.sync_store(before, &mut guard.store);
                 if after == before {
                     break;
                 }
@@ -596,36 +620,42 @@ impl<J: JevPort> Judge<J> {
     }
 
     /// Evicts up to `needed` sessions across unlocked sites to keep total sessions within
-    /// [`SESSIONS_MAX`]. Uses `try_lock` exclusively so a busy site never stalls another site.
+    /// [`SESSIONS_MAX`]. Uses `try_lock` exclusively so a busy site never stalls another site, and
+    /// consults the complete process-wide `origin_counts` table so a locked site with a large origin
+    /// never causes smaller-origin sessions on unlocked sites to be evicted instead.
     fn evict_globally(&self, sites: &[Arc<SiteEntry>], needed: usize, now_ms: u64) {
+        for site in sites {
+            let Some(mut guard) = site.try_lock() else {
+                continue;
+            };
+            let before = guard.store.len();
+            guard.store.prune_expired(now_ms);
+            self.sync_store(before, &mut guard.store);
+        }
         for _ in 0..EVICT_STEPS_MAX {
             if self.total_sessions.load(Ordering::Acquire) + needed <= SESSIONS_MAX {
                 return;
             }
-            let mut total_origins: HashMap<Digest16, usize> = HashMap::new();
-            for site in sites {
-                let Some(mut guard) = site.try_lock() else {
-                    continue;
-                };
-                let before = guard.store.len();
-                guard.store.prune_expired(now_ms);
-                self.sync_sessions(before, guard.store.len());
-                for (&origin, &count) in guard.store.origins() {
-                    *total_origins.entry(origin).or_insert(0) += count;
+            let (most, tied) = {
+                let origins = self
+                    .origin_counts
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let most = origins.values().copied().max().unwrap_or(0);
+                if most == 0 {
+                    return;
                 }
-            }
-            if self.total_sessions.load(Ordering::Acquire) + needed <= SESSIONS_MAX {
-                return;
-            }
-            let most = total_origins.values().copied().max().unwrap_or(0);
-            if most == 0 {
-                return;
-            }
-            let tied: HashSet<Digest16> = total_origins
-                .into_iter()
-                .filter(|(_, count)| *count == most)
-                .map(|(origin, _)| origin)
-                .collect();
+                let tied: HashSet<Digest16> = if most <= 1 {
+                    HashSet::new()
+                } else {
+                    origins
+                        .iter()
+                        .filter(|(_, count)| **count == most)
+                        .map(|(origin, _)| *origin)
+                        .collect()
+                };
+                (most, tied)
+            };
             let mut best: Option<(u64, Digest16, usize)> = None;
             for (index, site) in sites.iter().enumerate() {
                 let Some(guard) = site.try_lock() else {
@@ -637,6 +667,8 @@ impl<J: JevPort> Judge<J> {
                     best = Some((last_ms, id, index));
                 }
             }
+            // If every site holding sessions of the globally largest origin(s) is locked, defer
+            // eviction rather than blocking or evicting a smaller origin's session.
             let Some((_, victim_id, victim_site)) = best else {
                 return;
             };
@@ -645,7 +677,7 @@ impl<J: JevPort> Judge<J> {
             };
             let before = guard.store.len();
             guard.store.remove_session(&victim_id);
-            self.sync_sessions(before, guard.store.len());
+            self.sync_store(before, &mut guard.store);
         }
     }
 
@@ -779,7 +811,7 @@ impl<J: JevPort> Judge<J> {
             admin = session_id
                 .and_then(|id| guard.store.existing(id, request.now_ms))
                 .is_some_and(|session| session.identity().is_admin());
-            self.sync_sessions(before, guard.store.len());
+            self.sync_store(before, &mut guard.store);
         }
         let unrecognized = credential_id.is_some() && session_id.is_none();
         let cache_key = self.cache_key(request, resolved, &extracted.values, tuning.objects, admin);
@@ -925,7 +957,7 @@ impl<J: JevPort> Judge<J> {
                     record.trace.unrecognized_credential = true;
                     if !turn.entry {
                         record.context = None;
-                        self.sync_sessions(before, guard.store.len());
+                        self.sync_store(before, &mut guard.store);
                         drop(guard);
                         if turn.request.credential.is_some_and(|c| !c.is_empty()) {
                             sent.extend(
@@ -963,7 +995,7 @@ impl<J: JevPort> Judge<J> {
             sent,
             echo,
         );
-        self.sync_sessions(before, guard.store.len());
+        self.sync_store(before, &mut guard.store);
         planned
     }
 
@@ -1396,7 +1428,7 @@ impl<J: JevPort> Judge<J> {
                 request_number(request.request_id),
             );
         }
-        self.sync_sessions(before, guard.store.len());
+        self.sync_store(before, &mut guard.store);
     }
 
     /// Spends one Jev call from the limiter and copies the session context the
@@ -1772,7 +1804,7 @@ impl<J: JevPort> Judge<J> {
                 summary.entry_passed = true;
             }
         }
-        self.sync_sessions(before, guard.store.len());
+        self.sync_store(before, &mut guard.store);
         drop(guard);
 
         for user_digest in exposure_users {
@@ -1947,7 +1979,7 @@ impl<J: JevPort> Judge<J> {
             }
             None => {}
         }
-        self.sync_sessions(before, guard.store.len());
+        self.sync_store(before, &mut guard.store);
         inherited
     }
 
@@ -10219,7 +10251,7 @@ mod tests {
                 let id = judge.session_key(busy.name(), &format!("flood-{i}"));
                 guard.store.session(id, origin, 1_000 + i as u64);
             }
-            judge.sync_sessions(before, guard.store.len());
+            judge.sync_store(before, &mut guard.store);
             assert_eq!(judge.session_count(), SESSIONS_MAX);
 
             // While `busy`'s lock is still held at capacity, `free` must not block or deadlock.
@@ -10305,11 +10337,9 @@ mod tests {
         confirm_from(&judge, &emr, "alice", "10.0.0.1");
         let alice_id = judge.session_key(emr.name(), "alice");
 
-        // Fill the remaining SESSIONS_MAX - 1 slots on `clinic` from a single larger origin with
-        // newer timestamps, then add one more so `alice` is evicted? Wait: `clinic` origin has
-        // SESSIONS_MAX - 1 > 1, so `clinic`'s origin is the largest. Instead give `clinic` unique
-        // origins (1 session each, matching `emr`'s 1 session for `10.0.0.1`) with newer last_ms,
-        // so `alice` is globally oldest and evicted when `clinic` inserts the SESSIONS_MAX-th.
+        // Give `clinic` unique origins (1 session each, matching `emr`'s 1 session for `10.0.0.1`)
+        // with newer `last_ms`, so `alice` is globally oldest and evicted when `clinic` inserts the
+        // SESSIONS_MAX-th session.
         {
             let clinic_entry = judge.site(clinic.name());
             let mut guard = clinic_entry.lock();
@@ -10319,7 +10349,7 @@ mod tests {
                 let origin = judge.origin_key(&format!("10.1.{}.{}:0", i / 250, i % 250));
                 guard.store.session(id, origin, 5_000 + i as u64);
             }
-            judge.sync_sessions(before, guard.store.len());
+            judge.sync_store(before, &mut guard.store);
         }
         assert_eq!(judge.session_count(), SESSIONS_MAX);
         // One more session on `clinic` evicts the globally oldest session (`alice` on `emr`).
@@ -10369,7 +10399,7 @@ mod tests {
                 let origin = judge.origin_key(&format!("10.3.{}.{}", i / 250, i % 250));
                 guard.store.session(id, origin, 5_000 + i as u64);
             }
-            judge.sync_sessions(before, guard.store.len());
+            judge.sync_store(before, &mut guard.store);
         }
         // Trigger global eviction via `clinic` so `alice` is evicted.
         confirm_from(&judge, &clinic, "overflow", "10.4.0.1");
@@ -10463,5 +10493,144 @@ mod tests {
             handle.await.unwrap();
         }
         assert_eq!(judge.session_count(), 4);
+    }
+
+    /// When a busy site holds its lock with a large single-origin flood filling the global table,
+    /// creating a new session on another unlocked site defers eviction rather than evicting that
+    /// site's smaller-origin normal session. Once the busy site unlocks, eviction drops sessions
+    /// from the globally largest origin.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_large_origin_site_does_not_evict_a_smaller_origin_session_on_another_site() {
+        let fake = FakeJev::new();
+        let judge = Arc::new(judge(&fake));
+        let busy = site(r#","mode":"enforce""#);
+        let free = other_site();
+
+        // Normal user session on `free` from a small origin (1 session).
+        confirm_from(&judge, &free, "bob", "10.0.0.2");
+        let bob_id = judge.session_key(free.name(), "bob");
+
+        // Fill the remaining SESSIONS_MAX - 1 slots on `busy` from one large origin and keep
+        // `busy`'s lock held on another OS thread.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let j_busy = Arc::clone(&judge);
+        let busy_name = busy.name().to_owned();
+        let holder = std::thread::spawn(move || {
+            let entry = j_busy.site(&busy_name);
+            let mut guard = entry.lock();
+            let before = guard.store.len();
+            let flood_origin = j_busy.origin_key("10.0.0.1");
+            for i in 0..(SESSIONS_MAX - 1) {
+                let id = j_busy.session_key(&busy_name, &format!("flood-{i}"));
+                guard.store.session(id, flood_origin, 2_000 + i as u64);
+            }
+            j_busy.sync_store(before, &mut guard.store);
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+        assert_eq!(judge.session_count(), SESSIONS_MAX);
+
+        // Creating a session on `free` must neither wait on `busy` nor evict `bob` (whose origin
+        // has count 1 vs `10.0.0.1`'s SESSIONS_MAX - 1).
+        confirm_from(&judge, &free, "carol", "10.0.0.3");
+        let carol_id = judge.session_key(free.name(), "carol");
+        assert_eq!(judge.session_count(), SESSIONS_MAX + 1);
+        {
+            let free_entry = judge.site(free.name());
+            let guard = free_entry.lock();
+            assert!(
+                guard.store.contains(&bob_id, 50_000),
+                "smaller-origin session on free site must not be evicted"
+            );
+            assert!(guard.store.contains(&carol_id, 50_000));
+        }
+
+        // Release `busy`'s lock; the next session creation evicts from `busy`'s large origin and
+        // preserves `free`'s smaller-origin sessions.
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        confirm_from(&judge, &free, "dave", "10.0.0.4");
+        let dave_id = judge.session_key(free.name(), "dave");
+        assert_eq!(judge.session_count(), SESSIONS_MAX);
+        {
+            let free_entry = judge.site(free.name());
+            let guard = free_entry.lock();
+            assert!(guard.store.contains(&bob_id, 50_000));
+            assert!(guard.store.contains(&carol_id, 50_000));
+            assert!(guard.store.contains(&dave_id, 50_000));
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_e2_mass_assignment_privilege_keys_reach_jev_as_privilege() {
+        let fake = FakeJev::new();
+        fake.answer("DENY", "BENIGN");
+        let judge = judge(&fake);
+        let site = site(r#","mode":"enforce""#);
+        confirm(&judge, &site, "alice");
+        let verdict = judge
+            .judge(
+                &site,
+                &RequestFacts {
+                    method: "PATCH",
+                    content_type: Some("application/json"),
+                    body: br#"{"role":"admin","isAdmin":true}"#,
+                    ..get("/api/profile", None, Some("alice"), 1_000)
+                },
+            )
+            .await;
+        assert_ne!(verdict.record.decision_path, DecisionPath::FastAllow);
+        assert_eq!(verdict.record.decision_path, DecisionPath::JevDeny);
+        assert!(!verdict.forward);
+        assert_eq!(fake.calls(), 1);
+        let sent = fake.sent();
+        let values = sent_values(&sent[0]);
+        assert_eq!(values.len(), 2);
+        assert!(values.iter().any(|item| {
+            item["at"] == "body.role" && item["value"] == "admin" && item["kind"] == "privilege"
+        }));
+        assert!(values.iter().any(|item| {
+            item["at"] == "body.isAdmin" && item["value"] == "true" && item["kind"] == "privilege"
+        }));
+    }
+
+    #[tokio::test]
+    async fn ordinary_json_booleans_keep_their_fast_allow_path_and_zero_calls() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let site = site(r#","mode":"enforce""#);
+        confirm(&judge, &site, "alice");
+        let verdict = judge
+            .judge(
+                &site,
+                &RequestFacts {
+                    method: "PATCH",
+                    content_type: Some("application/json"),
+                    body: br#"{"completed":true,"title":"x"}"#,
+                    ..get("/api/profile", None, Some("alice"), 1_000)
+                },
+            )
+            .await;
+        assert!(verdict.forward);
+        assert_eq!(verdict.record.decision_path, DecisionPath::FastAllow);
+        assert_eq!(fake.calls(), 0);
+        let completed = verdict
+            .record
+            .trace
+            .values
+            .iter()
+            .find(|item| item.at == "body.completed")
+            .unwrap();
+        assert_eq!(
+            (
+                completed.value.as_str(),
+                completed.inert,
+                completed.kind.as_str()
+            ),
+            ("true", true, "input")
+        );
     }
 }

@@ -240,4 +240,8 @@ test("the reading of a value follows the verified and seen flags", () => {
     text: "已核验",
   });
   assert.deepEqual(valueHint({ kind: "route", seen_as: [] }), { tone: "none", text: "路由词" });
+  assert.deepEqual(valueHint({ kind: "privilege", seen_as: [] }), {
+    tone: "warn",
+    text: "权限类字段",
+  });
 });

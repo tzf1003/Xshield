@@ -643,6 +643,25 @@ def b15(lab: Lab) -> None:
               asked.get("kind") == "reference" and asked.get("at") == "body.patient_id", f"asked {asked}")
 
 
+@scenario("B16", "改资料时带权限类键（role=admin、isAdmin=true）：拦截；普通布尔值保持快速放行")
+def b16(lab: Lab) -> None:
+    cookie = lab.login("emr.lab", "doctor_a")
+    lab.expect("an ordinary boolean stays fast-allowed", lab.send(
+        "emr.lab", "PATCH", "/api/profile", cookie=cookie, json_body={"completed": True, "title": "x"}),
+        Expect(200, "fast_allow", "allowed", True))
+    lab.expect("a privilege payload is sent to Jev and blocked", lab.send(
+        "emr.lab", "PATCH", "/api/profile", cookie=cookie, json_body={"role": "admin", "isAdmin": True}),
+        Expect(403, "jev_deny", "blocked", False))
+    request = judged_request(lab, "PATCH", "/api/profile")
+    role = judged_value(request, "admin")
+    is_admin = judged_value(request, "true")
+    lab.check("Jev was shown both privilege values with kind privilege",
+              role.get("kind") == "privilege" and role.get("at") == "body.role"
+              and is_admin.get("kind") == "privilege" and is_admin.get("at") == "body.isAdmin",
+              f"role={role} isAdmin={is_admin}")
+    lab.origin_direct("B16 profile role change", "PATCH", "/api/profile", cookie)
+
+
 @scenario("C1", "Jev 超时或不可用，on_jev_unavailable=deny：拦截并注明原因")
 def c1(lab: Lab) -> None:
     cookie = lab.login("deny.lab", "doctor_a")
