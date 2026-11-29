@@ -846,7 +846,7 @@ impl<J: JevPort> Judge<J> {
                     echo,
                 );
             }
-            let (origin_objects, origin_tiers) = ranked_origins(tuning.objects, &ranked);
+            let origins = ranked_origins(tuning.objects, &ranked);
             if !value.inert {
                 all_known &= verified;
                 attempted |= attempt.is_some();
@@ -858,8 +858,8 @@ impl<J: JevPort> Judge<J> {
                     key: value.key.clone(),
                     seen_as: ranked
                         .iter()
-                        .zip(&origin_objects)
-                        .zip(&origin_tiers)
+                        .zip(&origins.objects)
+                        .zip(&origins.tiers)
                         .map(|((origin, object), tier)| seen_text(origin, object.as_deref(), *tier))
                         .collect(),
                     object: request_object.map(str::to_owned),
@@ -871,8 +871,8 @@ impl<J: JevPort> Judge<J> {
             let place = Place {
                 slot,
                 object: request_object.map(str::to_owned),
-                origin_objects,
-                origin_tiers,
+                origin_objects: origins.objects,
+                origin_tiers: origins.tiers,
                 public_access: access,
                 attempt,
                 unplaced,
@@ -1542,20 +1542,23 @@ impl<J: JevPort> Judge<J> {
     }
 }
 
+struct RankedOrigins {
+    objects: Vec<Option<String>>,
+    tiers: Vec<Option<(Tier, Reliability)>>,
+}
+
 /// Looks up the object class and tier for each ranked origin of a request value.
-fn ranked_origins(
-    objects: &ObjectMap,
-    ranked: &[&Origin],
-) -> (Vec<Option<String>>, Vec<Option<(Tier, Reliability)>>) {
-    let origin_objects = ranked
-        .iter()
-        .map(|origin| origin_object(objects, origin).map(str::to_owned))
-        .collect();
-    let origin_tiers = ranked
-        .iter()
-        .map(|origin| origin_tier(objects, origin))
-        .collect();
-    (origin_objects, origin_tiers)
+fn ranked_origins(objects: &ObjectMap, ranked: &[&Origin]) -> RankedOrigins {
+    RankedOrigins {
+        objects: ranked
+            .iter()
+            .map(|origin| origin_object(objects, origin).map(str::to_owned))
+            .collect(),
+        tiers: ranked
+            .iter()
+            .map(|origin| origin_tier(objects, origin))
+            .collect(),
+    }
 }
 
 /// Filters echoed request values out of one response's extracted scalars before learning,
@@ -3016,6 +3019,23 @@ mod tests {
         assert_eq!(fake.calls(), 3);
     }
 
+    fn xml_post<'a>(
+        path: &'a str,
+        body: &'a [u8],
+        credential: Option<&'a str>,
+        now_ms: u64,
+    ) -> RequestFacts<'a> {
+        RequestFacts {
+            route: None,
+            request_headers: &[],
+            method_overrides: &[],
+            method: "POST",
+            content_type: Some("text/xml"),
+            body,
+            ..get(path, None, credential, now_ms)
+        }
+    }
+
     #[tokio::test]
     async fn a_truncated_request_drops_token_echoes_and_skips_only_its_own_response_past_the_cap() {
         let fake = FakeJev::new();
@@ -3024,15 +3044,12 @@ mod tests {
         confirm(&judge, &site, "alice");
         // Under the token cap: words in a `text/xml` body are not learned from its response, even
         // in an id-like field, while values the request did not send are learned.
-        let xml_search = RequestFacts {
-            route: None,
-            request_headers: &[],
-            method_overrides: &[],
-            method: "POST",
-            content_type: Some("text/xml"),
-            body: b"<search><id>P-0000099</id></search>",
-            ..get("/api/search", None, Some("alice"), 500)
-        };
+        let xml_search = xml_post(
+            "/api/search",
+            b"<search><id>P-0000099</id></search>",
+            Some("alice"),
+            500,
+        );
         let searched = judge.judge(&site, &xml_search).await;
         assert!(searched.forward);
         assert!(!searched.skip_learning);
@@ -3043,7 +3060,7 @@ mod tests {
                 ..answered(
                     &searched,
                     "/api/search",
-                    br#"{"id":"P-0000099","fresh":"P-0000088"}"#,
+                    br#"{"id":"P-0000099","fresh_id":"P-0000088"}"#,
                     "alice",
                 )
             },
@@ -3071,15 +3088,7 @@ mod tests {
             .map(|index| format!("<t>{index}</t>"))
             .collect::<Vec<_>>()
             .join(" ");
-        let upload = RequestFacts {
-            route: None,
-            request_headers: &[],
-            method_overrides: &[],
-            method: "POST",
-            content_type: Some("text/xml"),
-            body: body.as_bytes(),
-            ..get("/api/import", None, Some("alice"), 1_000)
-        };
+        let upload = xml_post("/api/import", body.as_bytes(), Some("alice"), 1_000);
         let imported = judge.judge(&site, &upload).await;
         assert!(imported.forward);
         assert!(imported.skip_learning);
@@ -9790,11 +9799,11 @@ mod tests {
     async fn an_input_echoed_in_a_non_id_field_is_not_learned_unless_declared() {
         let fake = FakeJev::new();
         let judge = judge(&fake);
-        let site = site(r#","mode":"enforce""#);
-        confirm(&judge, &site, "alice");
+        let plain = site(r#","mode":"enforce""#);
+        confirm(&judge, &plain, "alice");
         let search = judge
             .judge(
-                &site,
+                &plain,
                 &get(
                     "/api/orders/search",
                     Some("q=20261113001"),
@@ -9804,7 +9813,7 @@ mod tests {
             )
             .await;
         let observed = judge.observe(
-            &site,
+            &plain,
             &answered(
                 &search,
                 "/api/orders/search",
@@ -9816,7 +9825,7 @@ mod tests {
         fake.answer("DENY", "BENIGN");
         let blocked = judge
             .judge(
-                &site,
+                &plain,
                 &get("/api/orders/20261113001", None, Some("alice"), 2_000),
             )
             .await;
@@ -9891,7 +9900,17 @@ mod tests {
                 )
             },
         );
-        assert_eq!(observed.new_values, 0);
+        assert_eq!(observed.new_values, 1);
+        assert!(
+            judge
+                .lock()
+                .store
+                .existing(judge.session_key(site.name(), "alice"), 1_000)
+                .unwrap()
+                .lookup(&judge.key, "20261113001")
+                .is_none(),
+            "the input echoed in href query or input value must not be learned"
+        );
         fake.answer("DENY", "BENIGN");
         let opened = judge
             .judge(
@@ -9905,7 +9924,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_truncated_request_drops_composite_token_echoes_from_learning_and_login_holding() {
+    async fn a_truncated_request_drops_composite_token_echoes_from_learning() {
         let fake = FakeJev::new();
         let judge = judge(&fake);
         let site = site(r#","mode":"enforce""#);
@@ -9913,15 +9932,12 @@ mod tests {
         let search = judge
             .judge(
                 &site,
-                &RequestFacts {
-                    route: None,
-                    request_headers: &[],
-                    method_overrides: &[],
-                    method: "POST",
-                    content_type: Some("text/xml"),
-                    body: b"<q>aaaaaaaaaa/bbbbbbbbbb== user:42</q>",
-                    ..get("/api/search", None, Some("alice"), 1_000)
-                },
+                &xml_post(
+                    "/api/search",
+                    b"<q>aaaaaaaaaa/bbbbbbbbbb== user:42</q>",
+                    Some("alice"),
+                    1_000,
+                ),
             )
             .await;
         assert!(search.forward);
@@ -9932,7 +9948,7 @@ mod tests {
                 ..answered(
                     &search,
                     "/api/search",
-                    br#"{"id":"aaaaaaaaaa/bbbbbbbbbb==","token":"user:42","other":"user:43","fresh":"P-0000077"}"#,
+                    br#"{"id":"aaaaaaaaaa/bbbbbbbbbb==","token":"user:42","other":"user:43","fresh_id":"P-0000077"}"#,
                     "alice",
                 )
             },
@@ -9970,9 +9986,12 @@ mod tests {
             .await;
         assert!(!echoed_user.forward);
         assert_eq!(echoed_user.record.decision_path, DecisionPath::JevDeny);
+    }
 
-        // Composite echoes in a truncated login response are not held as login candidates either.
-        fake.answer("ALLOW", "BENIGN");
+    #[tokio::test]
+    async fn a_truncated_request_drops_composite_token_echoes_from_login_holding() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
         let baskets = basket_site();
         let long_left = "A".repeat(70);
         let long_right = "B".repeat(70);
@@ -9982,15 +10001,7 @@ mod tests {
         let login = judge
             .judge(
                 &baskets,
-                &RequestFacts {
-                    route: None,
-                    request_headers: &[],
-                    method_overrides: &[],
-                    method: "POST",
-                    content_type: Some("text/xml"),
-                    body: xml_login.as_bytes(),
-                    ..get("/login", None, None, 3_000)
-                },
+                &xml_post("/login", xml_login.as_bytes(), None, 3_000),
             )
             .await;
         assert!(login.forward);
