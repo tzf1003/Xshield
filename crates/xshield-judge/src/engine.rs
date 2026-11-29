@@ -2992,8 +2992,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_truncated_request_drops_token_echoes_and_skips_only_its_own_response_past_the_cap()
-    {
+    async fn a_truncated_request_drops_token_echoes_and_skips_only_its_own_response_past_the_cap() {
         let fake = FakeJev::new();
         let judge = judge(&fake);
         let site = site(r#","mode":"enforce""#);
@@ -9267,7 +9266,12 @@ mod tests {
         let request = judge
             .judge(
                 &site,
-                &get("/api/home", Some("patient_id=P-0000099"), Some("made-up"), 1_000),
+                &get(
+                    "/api/home",
+                    Some("patient_id=P-0000099"),
+                    Some("made-up"),
+                    1_000,
+                ),
             )
             .await;
         assert!(request.forward);
@@ -9498,7 +9502,12 @@ mod tests {
         let request = judge
             .judge(
                 &site,
-                &get("/api/home", Some("doctor_id=P-0000099"), Some("alice"), 1_000),
+                &get(
+                    "/api/home",
+                    Some("doctor_id=P-0000099"),
+                    Some("alice"),
+                    1_000,
+                ),
             )
             .await;
         assert!(request.forward);
@@ -9925,7 +9934,10 @@ mod tests {
         assert_eq!(fresh.record.decision_path, DecisionPath::FastAllow);
         fake.answer("DENY", "BENIGN");
         let echoed_user = judge
-            .judge(&site, &get("/api/users/user:42", None, Some("alice"), 2_000))
+            .judge(
+                &site,
+                &get("/api/users/user:42", None, Some("alice"), 2_000),
+            )
             .await;
         assert!(!echoed_user.forward);
         assert_eq!(echoed_user.record.decision_path, DecisionPath::JevDeny);
@@ -9936,9 +9948,8 @@ mod tests {
         let long_left = "A".repeat(70);
         let long_right = "B".repeat(70);
         let long_composite = format!("{long_left}/{long_right}==");
-        let xml_login = format!(
-            "<login>longaaaaaaaaaa/longbbbbbbbbbb== longuser:42 {long_composite}</login>"
-        );
+        let xml_login =
+            format!("<login>longaaaaaaaaaa/longbbbbbbbbbb== longuser:42 {long_composite}</login>");
         let login = judge
             .judge(
                 &baskets,
@@ -9981,11 +9992,7 @@ mod tests {
                 .judge(&baskets, &get("/api/home", None, Some(rejected), 3_002))
                 .await;
             assert_eq!(
-                attempt
-                    .record
-                    .trace
-                    .session
-                    .and_then(|s| s.login_unbound),
+                attempt.record.trace.session.and_then(|s| s.login_unbound),
                 Some(LoginUnbound::Unmatched)
             );
         }

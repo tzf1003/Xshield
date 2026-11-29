@@ -491,7 +491,8 @@ impl SessionContext {
     /// Records what a successful response declares about the session (W1). `claims` are its
     /// values at the site's identity positions, with any echoes of the request already removed.
     pub fn declare_identity(&mut self, key: &ContextKey, claims: &[(IdentityRole, &str)]) {
-        self.identity.update(&SessionIdentity::declared(key, claims));
+        self.identity
+            .update(&SessionIdentity::declared(key, claims));
     }
 
     /// Seconds since the session was first seen.
