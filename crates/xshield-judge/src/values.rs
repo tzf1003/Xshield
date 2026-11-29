@@ -2753,7 +2753,12 @@ mod tests {
                 Some("application/json"),
                 body.as_bytes(),
             );
-            let entry = &request.values[0];
+            let expected_at = format!("body.{key}");
+            let entry = request
+                .values
+                .iter()
+                .find(|value| value.at == expected_at)
+                .unwrap_or_else(|| panic!("missing value at {expected_at}"));
             assert!(!entry.inert, "{key} must not be inert");
             assert_eq!(
                 value_kind(&entry.at, entry.key.as_deref(), &entry.value),
@@ -2769,7 +2774,12 @@ mod tests {
                 Some("application/json"),
                 body.as_bytes(),
             );
-            let entry = &request.values[0];
+            let expected_at = format!("body.{key}");
+            let entry = request
+                .values
+                .iter()
+                .find(|value| value.at == expected_at)
+                .unwrap_or_else(|| panic!("missing value at {expected_at}"));
             assert!(entry.inert, "{key} must stay inert");
             assert_eq!(
                 value_kind(&entry.at, entry.key.as_deref(), &entry.value),
