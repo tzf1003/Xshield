@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- 修复 `_method` 藏在未读到的位置时绕过管理档（[docs/07](docs/07-console-architecture.md) 7.9.18）：请求值里的 `_method` 没有被读成带名字的字段时，网关只看读到的值，字节里的 `_method` 可能被源站读成方法，非管理员可以借此访问管理功能。这样的字节有三种：没有类型、不像表单也不是 JSON 的请求体（如带分号的），`text/plain` 等非结构化类型，以及能解析成 JSON 而类型不是 JSON 的请求体（表单类型或没有类型）；multipart 里没有字段名的部分也按文字读。现在这些字节经过一遍百分号解码后含 `_method` 的，且传输方法和读到的覆盖都没有命中管理档时，功能表里出现过的每个方法都按路径试一遍；命中管理档的记为尝试越权，交给 Jev，指令要求答 DENY。被读成带名字的 `_method` 字段的，按字段的方法判定，不走这一步。靶场新增 F16 至 F23（[docs/04](docs/04-deployment-testing.md) 4.3）。
 - 批量赋值权限类键进判定（#264，[docs/01](docs/01-request-flow.md) 1.3、1.5，[docs/02](docs/02-jev.md) 2.2）：JSON 请求体的布尔值现在按 `"true"` / `"false"` 提取（`null` 仍不提取）；键名拆词后包含 `role`、`roles`、`admin`、`administrator`、`superuser`、`staff`、`permission`、`permissions`、`privilege`、`privileges`、`scope`、`scopes` 的权限类键不再算作惰性值，类别记为 `privilege`，即使值为小写单词或布尔值也送 Jev 判定；普通键下的布尔值（如 `completed: true`）仍是惰性值，不改变原有快速放行路径。`ACCESS_INSTRUCTIONS` 补充 `privilege` 的判定说明，指令版本更新为 `jq_c11cba30d973e5fa`（真实模型效果待提供密钥后跑 `live_jev` 验证）。靶场新增 B16 场景，并将有效性回归用例 `p2-1-mass-assignment` 由 `known_gap` 改为 `must`。
 - 开放响应侧学习位置的驳回接口（[docs/07](docs/07-console-architecture.md) 7.9.2、7.9.21）：`POST /api/sites/{name}/objects/slots/{id}/dismiss` 与存储层不再对响应侧位置返回 409 `SLOT_NOT_REQUEST`；驳回后位置变为 `pending` 并记录 `dismissed` 标记，离开待确认列表，同一类别直到证据票数翻倍才再次提议，与请求位置一致。响应侧位置的“标为歧义”和“询问学习代理”仍保持仅支持请求位置；控制台位置抽屉对响应侧位置隐藏“标为有歧义”按钮并补充位置接口错误提示文案。
 - 修复删除站点失败时错误提示被确认对话框挡住的问题（#257）：确认删除对话框现在在请求进行中阻止误关，并在删除失败时把错误条显示在对话框内部（与保存、模式切换和回滚对话框一致），可直接重试或取消；取消后会清除本次错误，不再在页面上残留。
