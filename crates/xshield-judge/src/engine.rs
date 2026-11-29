@@ -1146,7 +1146,7 @@ impl<J: JevPort> Judge<J> {
                 access,
                 tuning.objects,
                 admin,
-                request.method,
+                turn.request.method,
             );
             // A value no position governs is neither verified nor an attempt: the map cannot say
             // where it sits, so Jev decides it, and the trace labels it unplaced.
