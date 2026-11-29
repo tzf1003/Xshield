@@ -1586,8 +1586,10 @@ impl<J: JevPort> Judge<J> {
             .iter()
             .map(|value| self.header_digest(value))
             .collect();
+        // With the allow cache off, an entry an earlier setting left in the session is not used.
         let allowed: Vec<bool> = {
             let mut guard = site_entry.lock();
+            let context = context.filter(|_| tuning.cache_ms > 0);
             match context.and_then(|id| guard.store.existing(id, request.now_ms)) {
                 Some(session) => digests
                     .iter()
@@ -11742,6 +11744,30 @@ mod tests {
                 },
             )
             .await;
+        assert_eq!(third.record.decision_path, DecisionPath::JevAllow);
+        assert_eq!(fake.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_cached_header_allow_is_not_used_once_the_allow_cache_is_off() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let cached = site("");
+        confirm(&judge, &cached, "alice");
+        let headers = pairs(&[("cookie", "SID=alice; theme=\"dark\"")]);
+        let request = |now| RequestFacts {
+            headers: &headers,
+            ..get("/api/home", None, Some("alice"), now)
+        };
+        judge.judge(&cached, &request(1_000)).await;
+        assert_eq!(fake.calls(), 1);
+        let second = judge.judge(&cached, &request(2_000)).await;
+        assert_eq!(second.record.decision_path, DecisionPath::FastAllow);
+        assert_eq!(fake.calls(), 1);
+        // The same site (and so the same session store) with the cache turned off: the entry the
+        // cache left behind is not unexpired-and-trusted, the value goes to Jev again.
+        let uncached = site(r#","advanced":{"allow_cache_minutes":0}"#);
+        let third = judge.judge(&uncached, &request(3_000)).await;
         assert_eq!(third.record.decision_path, DecisionPath::JevAllow);
         assert_eq!(fake.calls(), 2);
     }

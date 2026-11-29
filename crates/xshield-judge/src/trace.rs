@@ -183,8 +183,9 @@ pub fn scrubbed<'a>(text: &'a str, credential: Option<&str>) -> Cow<'a, str> {
 const DECODE_ROUNDS_MAX: usize = 3;
 
 /// Whether `text` carries the credential, as written or percent-encoded (`plus`: in a query,
-/// where `+` is a space), once or encoded again a few times. A text that is still changing after
-/// [`DECODE_ROUNDS_MAX`] decodings is taken to carry it: it cannot be ruled out.
+/// where `+` is a space), once or encoded again a few times. Only a match counts: a text that is
+/// still changing after [`DECODE_ROUNDS_MAX`] decodings is not taken to carry it, or an attacker
+/// could hide a payload from Jev by appending a deep `%25...` nesting to it.
 fn carries(text: &str, credential: Option<&str>, plus: bool) -> bool {
     let Some(credential) = credential.filter(|credential| !credential.is_empty()) else {
         return false;
@@ -200,7 +201,7 @@ fn carries(text: &str, credential: Option<&str>, plus: bool) -> bool {
         }
         current = Cow::Owned(decoded);
     }
-    true
+    false
 }
 
 /// Whether a value holds the session credential, as written or percent-encoded (the way a
@@ -408,27 +409,35 @@ mod tests {
     }
 
     #[test]
-    fn a_text_still_changing_after_the_decode_rounds_is_taken_to_carry_the_credential() {
+    fn the_credential_is_found_as_written_or_percent_encoded_a_few_layers_deep() {
         let credential = Some("S3SS");
-        // As written, once encoded, and as deep as the rounds go.
         assert!(carries("a=S3SS", credential, false));
         assert!(carries("a=%53%33%53%53", credential, false));
         assert!(carries("%2553%2533%2553%2553", credential, false));
-        // Nested one layer deeper than the rounds reach: not seen through, so not ruled out.
-        let mut deep = "S3SS".to_owned();
-        for _ in 0..=DECODE_ROUNDS_MAX + 1 {
-            deep = deep.replace('%', "%25").replace('S', "%53");
-        }
-        assert!(carries(&deep, credential, false));
-        // Text that stops changing is a plain miss, and with no credential nothing is carried.
+        assert!(carries("%252553%252533%252553%252553", credential, false));
+        assert!(carries("é%53%33%53%53", credential, true));
+        // No credential, or none in the text: a plain miss.
         assert!(!carries("note=%27&x=1", credential, true));
-        assert!(!carries("%2527", credential, false) || DECODE_ROUNDS_MAX < 2);
         assert!(!carries("S3SS", None, false));
         assert!(!carries("S3SS", Some(""), false));
         // Malformed escapes and non-ASCII text decode to themselves.
         for text in ["100%", "%G1", "%2", "%%41", "é%é", "\u{1F600}%F0%9F"] {
             assert!(!carries(text, credential, false), "{text}");
         }
-        assert!(carries("é%53%33%53%53", credential, true));
+    }
+
+    #[test]
+    fn a_deep_nesting_without_the_credential_does_not_hide_a_payload() {
+        // Still changing after the decode rounds, but no round shows the credential.
+        let payload = "' OR 1=1--%2525252541";
+        assert!(!carries_credential(payload, Some("S3SSION")));
+        assert!(!carries(payload, Some("S3SSION"), true));
+        // A credential nested deeper than the rounds reach is not seen, which is the price of
+        // not letting any deep nesting pass for one.
+        let mut deep = "S3SS".to_owned();
+        for _ in 0..=DECODE_ROUNDS_MAX + 1 {
+            deep = deep.replace('%', "%25").replace('S', "%53");
+        }
+        assert!(!carries(&deep, Some("S3SS"), false));
     }
 }
