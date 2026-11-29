@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 use xshield_core::context::{ADMIN_ROLE, IdentityRole, LoginUnbound, TraceIdentity, role_label};
 use xshield_core::kind::{Rules, Shown, Used, affinity, declares, shown_as};
@@ -51,24 +52,52 @@ pub const LOGIN_SOURCE: &str = "登录响应";
 pub type Digest16 = [u8; 16];
 
 /// Keyed hashing for values, sessions and cache keys.
+///
+/// Precomputes the inner and outer SHA-256 pad states once so every [`ContextKey::mac`]
+/// call avoids key setup and heap allocations.
 #[derive(Clone)]
-pub struct ContextKey(Vec<u8>);
+pub struct ContextKey {
+    inner: Sha256,
+    outer: Sha256,
+}
 
 impl ContextKey {
     /// Wraps the secret from `XSHIELD_CONTEXT_KEY_HEX`.
     #[must_use]
-    pub fn new(secret: Vec<u8>) -> Self {
-        Self(secret)
+    pub fn new(mut secret: Vec<u8>) -> Self {
+        const BLOCK: usize = 64;
+        let mut block = [0u8; BLOCK];
+        if secret.len() > BLOCK {
+            block[..32].copy_from_slice(&Sha256::digest(&secret));
+        } else {
+            block[..secret.len()].copy_from_slice(&secret);
+        }
+        secret.zeroize();
+        let mut inner_pad = [0x36u8; BLOCK];
+        let mut outer_pad = [0x5cu8; BLOCK];
+        for (index, byte) in block.iter().enumerate() {
+            inner_pad[index] ^= byte;
+            outer_pad[index] ^= byte;
+        }
+        let inner = Sha256::new().chain_update(inner_pad);
+        let outer = Sha256::new().chain_update(outer_pad);
+        block.zeroize();
+        inner_pad.zeroize();
+        outer_pad.zeroize();
+        Self { inner, outer }
     }
 
     /// HMAC-SHA256 over `domain`, a NUL, then `message`, truncated to 16 bytes.
     #[must_use]
     pub fn mac(&self, domain: &str, message: &[u8]) -> Digest16 {
-        let mut tagged = Vec::with_capacity(domain.len() + 1 + message.len());
-        tagged.extend_from_slice(domain.as_bytes());
-        tagged.push(0);
-        tagged.extend_from_slice(message);
-        let full = hmac_sha256(&self.0, &tagged);
+        let mut inner = self.inner.clone();
+        inner.update(domain.as_bytes());
+        inner.update([0]);
+        inner.update(message);
+        let inner_hash = inner.finalize();
+        let mut outer = self.outer.clone();
+        outer.update(inner_hash);
+        let full = outer.finalize();
         let mut out = [0u8; 16];
         out.copy_from_slice(&full[..16]);
         out
@@ -81,6 +110,7 @@ impl std::fmt::Debug for ContextKey {
     }
 }
 
+#[cfg(test)]
 fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     const BLOCK: usize = 64;
     let mut block = [0u8; BLOCK];
@@ -89,14 +119,18 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     } else {
         block[..key.len()].copy_from_slice(key);
     }
-    let inner_pad: Vec<u8> = block.iter().map(|byte| byte ^ 0x36).collect();
-    let outer_pad: Vec<u8> = block.iter().map(|byte| byte ^ 0x5c).collect();
+    let mut inner_pad = [0x36u8; BLOCK];
+    let mut outer_pad = [0x5cu8; BLOCK];
+    for (index, byte) in block.iter().enumerate() {
+        inner_pad[index] ^= byte;
+        outer_pad[index] ^= byte;
+    }
     let inner = Sha256::new()
-        .chain_update(&inner_pad)
+        .chain_update(inner_pad)
         .chain_update(message)
         .finalize();
     Sha256::new()
-        .chain_update(&outer_pad)
+        .chain_update(outer_pad)
         .chain_update(inner)
         .finalize()
         .into()
@@ -352,7 +386,70 @@ pub struct SessionIdentity {
 const USER_DOMAIN: &str = "identity.user";
 const ORG_DOMAIN: &str = "identity.org";
 
+/// Precomputed keyed hashes for one identity claim so `observe` can hash outside the site lock.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedClaim {
+    pub(crate) role: IdentityRole,
+    identity_digest: Option<Digest16>,
+    role_label: Option<String>,
+}
+
 impl SessionIdentity {
+    /// Precomputes the keyed digests and role label for each claim outside any lock.
+    #[must_use]
+    pub(crate) fn prepare_claims(
+        key: &ContextKey,
+        claims: &[(IdentityRole, &str)],
+    ) -> Vec<PreparedClaim> {
+        claims
+            .iter()
+            .map(|(kind, value)| {
+                let (identity_digest, role_label) = match kind {
+                    IdentityRole::User => (Some(key.mac(USER_DOMAIN, value.as_bytes())), None),
+                    IdentityRole::Org => (Some(key.mac(ORG_DOMAIN, value.as_bytes())), None),
+                    IdentityRole::Role => (None, role_label(value)),
+                };
+                PreparedClaim {
+                    role: *kind,
+                    identity_digest,
+                    role_label,
+                }
+            })
+            .collect()
+    }
+
+    /// Aggregates precomputed claims whose echoes were already filtered out.
+    #[must_use]
+    pub(crate) fn from_prepared(claims: &[PreparedClaim]) -> Self {
+        let mut users = BTreeSet::new();
+        let mut orgs = BTreeSet::new();
+        let mut roles = BTreeSet::new();
+        for claim in claims {
+            match claim.role {
+                IdentityRole::User => {
+                    if let Some(digest) = claim.identity_digest {
+                        users.insert(digest);
+                    }
+                }
+                IdentityRole::Org => {
+                    if let Some(digest) = claim.identity_digest {
+                        orgs.insert(digest);
+                    }
+                }
+                IdentityRole::Role => {
+                    if let Some(label) = &claim.role_label {
+                        roles.insert(label.clone());
+                    }
+                }
+            }
+        }
+        Self {
+            user: only(&users),
+            org: only(&orgs),
+            role: only(&roles),
+        }
+    }
+
     /// What one response declares: `claims` are its values at the site's identity positions,
     /// each with its kind. A kind counts only when its positions hold exactly one distinct value.
     /// A response that lists several ids declares none, because a list is not who the session is.
@@ -411,13 +508,28 @@ impl SessionIdentity {
         })
     }
 
+    /// The keyed digest of the session's declared user, if any.
+    #[must_use]
+    pub(crate) fn user_digest(&self) -> Option<Digest16> {
+        self.user
+    }
+
+    /// Whether `value`, at a user-class position, is an id other than `user`.
+    #[must_use]
+    pub(crate) fn is_other_user_digest(
+        user: Option<Digest16>,
+        key: &ContextKey,
+        value: &str,
+    ) -> bool {
+        user.is_some_and(|user| user != key.mac(USER_DOMAIN, value.as_bytes()))
+    }
+
     /// Whether `value`, at a user-class position, is an id other than the session's own user
     /// (W6). Nothing is other while the session has shown no user, so a site without an identity
     /// position states no exposure.
     #[must_use]
     pub fn is_other_user(&self, key: &ContextKey, value: &str) -> bool {
-        self.user
-            .is_some_and(|user| user != key.mac(USER_DOMAIN, value.as_bytes()))
+        Self::is_other_user_digest(self.user, key, value)
     }
 }
 
@@ -495,6 +607,12 @@ impl SessionContext {
             .update(&SessionIdentity::declared(key, claims));
     }
 
+    /// Records precomputed identity claims without computing HMACs inside the lock.
+    pub(crate) fn declare_identity_prepared(&mut self, claims: &[PreparedClaim]) {
+        self.identity
+            .update(&SessionIdentity::from_prepared(claims));
+    }
+
     /// Seconds since the session was first seen.
     #[must_use]
     pub fn age_seconds(&self, now_ms: u64) -> u64 {
@@ -505,6 +623,12 @@ impl SessionContext {
     #[must_use]
     pub fn lookup(&self, key: &ContextKey, value: &str) -> Option<&Seen> {
         self.seen.get(&key.mac("value", value.as_bytes()))
+    }
+
+    /// What is known about a value whose keyed `digest` was already computed.
+    #[must_use]
+    pub(crate) fn lookup_digest(&self, digest: &Digest16) -> Option<&Seen> {
+        self.seen.get(digest)
     }
 
     /// Records the values of a successful response (with any echoes of the
@@ -519,6 +643,29 @@ impl SessionContext {
         let mut new = 0;
         for value in values {
             let digest = key.mac("value", value.value.as_bytes());
+            let origin = Origin {
+                field: value.field.clone(),
+                at: value.at.clone(),
+                request: source.request.to_owned(),
+                request_id: source.request_id,
+                at_ms: source.at_ms,
+            };
+            if self.learn(digest, origin) {
+                new += 1;
+            }
+        }
+        new
+    }
+
+    /// Records response values whose keyed `digests` were computed outside the lock.
+    pub(crate) fn remember_digests(
+        &mut self,
+        source: &Source<'_>,
+        values: &[ResponseValue],
+        digests: &[Digest16],
+    ) -> usize {
+        let mut new = 0;
+        for (value, &digest) in values.iter().zip(digests) {
             let origin = Origin {
                 field: value.field.clone(),
                 at: value.at.clone(),
@@ -722,6 +869,18 @@ impl HeldLogins {
         }
     }
 
+    /// Whether a single live held login of `site` offers `token` as a candidate.
+    fn has_claimable(&self, site: &str, token: &Digest16, now_ms: u64) -> bool {
+        self.logins
+            .iter()
+            .filter(|login| {
+                now_ms.saturating_sub(login.at_ms) <= HELD_LOGIN_MS && carries(login, site, token)
+            })
+            .take(2)
+            .count()
+            == 1
+    }
+
     /// Takes the one live held login of `site` that offers `token` as a candidate. Two live ones
     /// make the credential ambiguous; when none is live but one has expired, the credential is
     /// expired. Otherwise no held login offers it.
@@ -776,6 +935,15 @@ fn forget_origin(origins: &mut HashMap<Digest16, usize>, origin: &Digest16) {
     }
 }
 
+/// Accumulates a per-origin session count delta for the judge's global origin table.
+fn note_origin_delta(deltas: &mut HashMap<Digest16, isize>, origin: Digest16, delta: isize) {
+    let entry = deltas.entry(origin).or_insert(0);
+    *entry += delta;
+    if *entry == 0 {
+        deltas.remove(&origin);
+    }
+}
+
 /// All sessions of one gateway process, and the JSON login responses held for their credentials.
 #[derive(Debug, Default)]
 pub struct ContextStore {
@@ -783,6 +951,8 @@ pub struct ContextStore {
     /// How many of `sessions` each origin created, kept with the table so that choosing whom to
     /// evict does not have to count them (see [`ContextStore::make_room`]).
     origins: HashMap<Digest16, usize>,
+    /// Unsynced changes to `origins` since the previous [`ContextStore::take_origin_deltas`].
+    origin_deltas: HashMap<Digest16, isize>,
     held: HeldLogins,
 }
 
@@ -811,6 +981,7 @@ impl ContextStore {
             Entry::Occupied(slot) => slot.into_mut(),
             Entry::Vacant(slot) => {
                 *self.origins.entry(origin).or_insert(0) += 1;
+                note_origin_delta(&mut self.origin_deltas, origin, 1);
                 let mut session = SessionContext::new(now_ms);
                 session.origin = origin;
                 slot.insert(session)
@@ -821,10 +992,53 @@ impl ContextStore {
     }
 
     /// Takes the session `id` out of the table, and out of the count of its origin.
-    fn remove_session(&mut self, id: &Digest16) {
+    pub(crate) fn remove_session(&mut self, id: &Digest16) {
         if let Some(session) = self.sessions.remove(id) {
             forget_origin(&mut self.origins, &session.origin);
+            note_origin_delta(&mut self.origin_deltas, session.origin, -1);
         }
+    }
+
+    /// Drops idle sessions and updates per-origin counts.
+    pub(crate) fn prune_expired(&mut self, now_ms: u64) {
+        let origins = &mut self.origins;
+        let deltas = &mut self.origin_deltas;
+        self.sessions.retain(|_, session| {
+            let live = now_ms.saturating_sub(session.last_ms) <= IDLE_MAX_MS;
+            if !live {
+                forget_origin(origins, &session.origin);
+                note_origin_delta(deltas, session.origin, -1);
+            }
+            live
+        });
+    }
+
+    /// Whether any per-origin counts changed since the last [`ContextStore::take_origin_deltas`].
+    #[must_use]
+    pub(crate) fn has_origin_deltas(&self) -> bool {
+        !self.origin_deltas.is_empty()
+    }
+
+    /// Drains pending per-origin session count deltas since the previous drain.
+    pub(crate) fn take_origin_deltas(&mut self) -> HashMap<Digest16, isize> {
+        std::mem::take(&mut self.origin_deltas)
+    }
+
+    /// The least recently active `(last_ms, id)` in this store among origins matching `tied`
+    /// (or any origin when `most <= 1`).
+    #[must_use]
+    pub(crate) fn oldest_session_for(
+        &self,
+        most: usize,
+        tied: &HashSet<Digest16>,
+    ) -> Option<(u64, Digest16)> {
+        self.oldest_candidate(|origin| most <= 1 || tied.contains(origin))
+    }
+
+    /// Whether `site` currently holds a single live login matching `token`.
+    #[must_use]
+    pub(crate) fn has_claimable_login(&self, site: &str, token: &Digest16, now_ms: u64) -> bool {
+        self.held.has_claimable(site, token, now_ms)
     }
 
     /// Frees one place in a full table. Expired sessions go first. When that is not enough, the
@@ -835,15 +1049,8 @@ impl ContextStore {
     /// When every session has the same origin this is the table's least recently active session.
     /// It is one pass over the table, as it was when the least recently active session of the whole
     /// table went.
-    fn make_room(&mut self, now_ms: u64) {
-        let origins = &mut self.origins;
-        self.sessions.retain(|_, session| {
-            let live = now_ms.saturating_sub(session.last_ms) <= IDLE_MAX_MS;
-            if !live {
-                forget_origin(origins, &session.origin);
-            }
-            live
-        });
+    pub(crate) fn make_room(&mut self, now_ms: u64) {
+        self.prune_expired(now_ms);
         if self.sessions.len() < SESSIONS_MAX {
             return;
         }
@@ -873,6 +1080,10 @@ impl ContextStore {
     /// The least recently active session whose origin `wanted` accepts. The session id is the
     /// last tie-break, so the choice does not depend on the map's order.
     fn oldest_session(&self, wanted: impl Fn(&Digest16) -> bool) -> Option<Digest16> {
+        self.oldest_candidate(wanted).map(|(_, id)| id)
+    }
+
+    fn oldest_candidate(&self, wanted: impl Fn(&Digest16) -> bool) -> Option<(u64, Digest16)> {
         let mut oldest: Option<(u64, Digest16)> = None;
         for (id, session) in &self.sessions {
             // Most sessions are younger than the best so far: say so before anything else.
@@ -884,7 +1095,7 @@ impl ContextStore {
                 oldest = Some(candidate);
             }
         }
-        oldest.map(|(_, id)| id)
+        oldest
     }
 
     /// The origin the live session `id` was created from, or `None` when there is no such session.
@@ -1071,6 +1282,11 @@ mod tests {
             ContextKey::new(vec![8; 32]).mac("value", b"x")
         );
         assert_eq!(a.mac("value", b"x"), a.mac("value", b"x"));
+        // Keys longer than the SHA-256 block size (64 bytes) match raw HMAC-SHA256.
+        let long_secret = vec![0x42; 80];
+        let long_key = ContextKey::new(long_secret.clone());
+        let expected = hmac_sha256(&long_secret, b"value\0hello");
+        assert_eq!(long_key.mac("value", b"hello"), expected[..16]);
     }
 
     /// The id of the `n`th session, and the address group of the `n`th address, of the tests
