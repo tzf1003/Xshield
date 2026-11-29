@@ -104,7 +104,7 @@
         "value": {"type": "string", "maxLength": 256, "description": "值本身；秘密为 <redacted>。"},
         "len": {"type": ["integer", "null"], "minimum": 0, "description": "值被脱敏或截断时的原始字符数。"},
         "clipped": {"type": "boolean"},
-        "kind": {"type": "string", "enum": ["reference", "route", "input"], "description": "reference 像对象引用；route 是路径里的词；input 是其他输入。"},
+        "kind": {"type": "string", "enum": ["reference", "route", "privilege", "input"], "description": "reference 像对象引用；route 是路径里的词；privilege 是权限类字段；input 是其他输入。"},
         "inert": {"type": "boolean", "description": "路由词之类，从不选择对象。"},
         "seen": {"type": "boolean", "description": "会话此前见过该值。"},
         "verified": {"type": "boolean", "description": "网关用响应核验过：响应里以同类对象展示过同一个值。"},
