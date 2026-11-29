@@ -837,7 +837,14 @@ impl<J: JevPort> Judge<J> {
             if !verified {
                 let turned_down =
                     attempt.is_some() || (!value.inert && !shown_as_object.is_empty());
-                self.note_echo(value, turn.extracted.truncated, turned_down, sent, typed, echo);
+                self.note_echo(
+                    value,
+                    turn.extracted.truncated,
+                    turned_down,
+                    sent,
+                    typed,
+                    echo,
+                );
             }
             let (origin_objects, origin_tiers) = ranked_origins(tuning.objects, &ranked);
             if !value.inert {
