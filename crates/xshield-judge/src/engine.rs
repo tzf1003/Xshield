@@ -9132,6 +9132,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_named_method_field_with_an_unnamed_multipart_part_uses_the_named_method() {
+        let fake = FakeJev::new();
+        fake.answer("DENY", "BENIGN");
+        let judge = judge(&fake);
+        let site = users_site();
+        judge.observe(
+            &site,
+            &shown("/api/home", br#"{"doctor":{"id":"DR-A"}}"#, "doctor-a"),
+        );
+        // Named `_method=PUT` paired with an unrelated unnamed plain-text part is judged as PUT,
+        // without falling back to the table's DELETE.
+        let body: &[u8] =
+            b"--b\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\nPUT\r\n--b\r\nContent-Type: text/plain\r\n\r\nplain note\r\n--b--\r\n";
+        let verdict = judge
+            .judge(
+                &site,
+                &RequestFacts {
+                    content_type: Some("multipart/form-data; boundary=b"),
+                    body,
+                    ..call_as("POST", "/api/users/5", "doctor-a", 1_000)
+                },
+            )
+            .await;
+        assert_eq!(attempt_of(&verdict), None);
+    }
+
+    #[tokio::test]
     async fn a_route_word_under_an_id_function_is_asked_as_unknown() {
         let fake = FakeJev::new();
         fake.answer("DENY", "BENIGN");

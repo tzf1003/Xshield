@@ -385,11 +385,16 @@ pub fn extract_request(
     }
     // The body is read as its media type says (docs/01 section 1.3). A body that does not read as
     // structured data is judged as one text.
+    let mut unnamed_method = false;
     let read = match kind.as_str() {
         // Every multipart type with a boundary is read by its parts: form-data, mixed, related, ...
         kind if kind.starts_with("multipart/") => content_type
             .and_then(boundary_of)
-            .is_some_and(|boundary| multipart_body(&mut out, body, &boundary)),
+            .is_some_and(|boundary| {
+                let (parsed, unnamed) = multipart_body(&mut out, body, &boundary);
+                unnamed_method = unnamed;
+                parsed
+            }),
         kind if is_json_media(kind) => walk_json(&mut out, body, "body", None),
         _ => false,
     };
@@ -398,15 +403,10 @@ pub fn extract_request(
         whole_body(&mut out, body);
     }
     // A multipart part without a field name is read as one text as well. The origin may read a `_method`
-    // in one of those bytes as a field, so such a part is flagged when its bytes name `_method`
+    // in that part's content bytes as a field, unless a named `_method` field was already read
     // (docs/07 section 7.9.18).
-    let unnamed_part = kind.starts_with("multipart/")
-        && out
-            .values
-            .iter()
-            .any(|value| value.at == "body" && value.key.is_none());
     out.method_field_unread =
-        (unnamed_part && names_method_field(body)) || unread_method(&out, body, !read);
+        (!has_named_method(&out) && unnamed_method) || unread_method(&out, body, !read);
     out
 }
 
@@ -417,15 +417,18 @@ fn names_method_field(body: &[u8]) -> bool {
     percent_decode(&String::from_utf8_lossy(body), false).contains("_method")
 }
 
+/// Whether the reader already read a named `_method` field from the request body.
+fn has_named_method(out: &ExtractedRequest) -> bool {
+    out.values
+        .iter()
+        .any(|value| value.at.starts_with("body.") && value.key.as_deref() == Some("_method"))
+}
+
 /// Whether a body read as text (or as JSON under a type that is not JSON) names `_method` in its bytes
 /// and the reader did not read a `_method` as a named field: the origin may then read it as a field, which
 /// the table judges by the method it names only when the reader read it (docs/07 section 7.9.18).
 fn unread_method(out: &ExtractedRequest, body: &[u8], as_text: bool) -> bool {
-    let named = out
-        .values
-        .iter()
-        .any(|value| value.at.starts_with("body.") && value.key.as_deref() == Some("_method"));
-    as_text && !named && names_method_field(body)
+    as_text && !has_named_method(out) && names_method_field(body)
 }
 
 /// A body read as one text: its bytes decoded leniently, as one value at `body` with no key. The
@@ -691,17 +694,20 @@ fn header_lines(head: &str) -> Vec<String> {
     lines
 }
 
-/// Reads a multipart body part by part (docs/01 section 1.3). Returns false, having read nothing,
-/// when the body has no part, so that it is read as one text.
-fn multipart_body(out: &mut ExtractedRequest, body: &[u8], boundary: &str) -> bool {
+/// Reads a multipart body part by part (docs/01 section 1.3). Returns `(read, unnamed_method)`: `read`
+/// is false, having read nothing, when the body has no part, so that it is read as one text;
+/// `unnamed_method` is true when at least one part read as an unnamed text holds `_method` in its raw
+/// content bytes.
+fn multipart_body(out: &mut ExtractedRequest, body: &[u8], boundary: &str) -> (bool, bool) {
     let parts = multipart_parts(body, boundary);
     if parts.is_empty() {
-        return false;
+        return (false, false);
     }
+    let mut unnamed_method = false;
     for part in parts {
-        multipart_part(out, part);
+        unnamed_method |= multipart_part(out, part);
     }
-    true
+    (true, unnamed_method)
 }
 
 /// Reads one part of a multipart body (docs/01 section 1.3). A file part, one with a non-empty file
@@ -710,8 +716,9 @@ fn multipart_body(out: &mut ExtractedRequest, body: &[u8], boundary: &str) -> bo
 /// field does, or as the JSON it holds when its own type says JSON. A part whose transfer encoding
 /// is base64 or quoted-printable is read decoded as well. A part with more than [`PART_NAMES_MAX`]
 /// field names is read under the names of its first and last headers (see [`reduced_names`]), and
-/// flagged. A part whose headers never end is one text at `body`.
-fn multipart_part(out: &mut ExtractedRequest, block: &[u8]) {
+/// flagged. A part whose headers never end is one text at `body`. Returns true when the part was
+/// read as an unnamed text and its raw content bytes name `_method`.
+fn multipart_part(out: &mut ExtractedRequest, block: &[u8]) -> bool {
     let Some((head, content)) = split_headers(block) else {
         out.truncated = true;
         push(
@@ -720,7 +727,7 @@ fn multipart_part(out: &mut ExtractedRequest, block: &[u8]) {
             None,
             String::from_utf8_lossy(block).into_owned(),
         );
-        return;
+        return names_method_field(block);
     };
     let head = String::from_utf8_lossy(head);
     let mut dispositions = Vec::new();
@@ -795,17 +802,19 @@ fn multipart_part(out: &mut ExtractedRequest, block: &[u8]) {
                 push(out, format!("{at}#filename"), None, (*file_name).to_owned());
             }
         }
-        return;
+        return false;
     }
     let is_json =
         content_type.is_some_and(|content_type| is_json_media(&media_kind(&content_type)));
-    read_text(out, content, is_json, &places);
+    let as_text = read_text(out, content, is_json, &places);
     // Content that decodes to something else is read decoded too (docs/01 section 1.3).
     for decoding in &decodings {
         if let Some(decoded) = transfer_decoded(decoding, content) {
             read_text(out, &decoded, is_json, &places);
         }
     }
+    let has_unnamed = places.iter().any(|(at, key)| at == "body" && key.is_none());
+    as_text && has_unnamed && names_method_field(content)
 }
 
 /// The field names read from a part with more than [`PART_NAMES_MAX`] of them (docs/01 section 1.3):
@@ -832,19 +841,20 @@ fn reduced_names(dispositions: &[String]) -> Vec<String> {
 }
 
 /// Reads the content of a text part under each of its places (docs/01 section 1.3): as the JSON it
-/// holds when its own type says JSON and it parses, else as one text, decoded leniently.
+/// holds when its own type says JSON and it parses, else as one text, decoded leniently. Returns
+/// true when the content was read as one text rather than parsed as JSON.
 fn read_text(
     out: &mut ExtractedRequest,
     content: &[u8],
     is_json: bool,
     places: &[(String, Option<String>)],
-) {
+) -> bool {
     if is_json
         && places
             .iter()
             .all(|(at, key)| walk_json(out, content, at, key.as_deref()))
     {
-        return;
+        return false;
     }
     for (at, key) in places {
         push(
@@ -854,6 +864,7 @@ fn read_text(
             String::from_utf8_lossy(content).into_owned(),
         );
     }
+    true
 }
 
 /// The content decoded by a transfer encoding that is base64 or quoted-printable, the encoding given
@@ -2510,6 +2521,48 @@ mod tests {
             read.values
                 .iter()
                 .any(|value| value.at == "body._method" && value.value == "PUT")
+        );
+    }
+
+    #[test]
+    fn a_named_method_field_with_an_unnamed_part_is_not_flagged() {
+        // A named `_method=PUT` part paired with an unrelated unnamed plain-text part must not
+        // trigger the unread fallback just because the raw body contains `name="_method"`.
+        let mixed: &[u8] =
+            b"--b\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\nPUT\r\n--b\r\nContent-Type: text/plain\r\n\r\nplain note\r\n--b--\r\n";
+        let read = extract_request(
+            "/api/users/5",
+            None,
+            Some("multipart/form-data; boundary=b"),
+            mixed,
+        );
+        assert!(!read.method_field_unread);
+        assert!(
+            read.values
+                .iter()
+                .any(|value| value.at == "body._method" && value.value == "PUT")
+        );
+        // A named `note` part mentioning `_method` with an unrelated unnamed part is not flagged either.
+        let note_and_unnamed: &[u8] =
+            b"--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nabout _method\r\n--b\r\nContent-Type: text/plain\r\n\r\nplain note\r\n--b--\r\n";
+        let read_note = extract_request(
+            "/api/users/5",
+            None,
+            Some("multipart/form-data; boundary=b"),
+            note_and_unnamed,
+        );
+        assert!(!read_note.method_field_unread);
+        // A multipart body with only an unnamed part whose content names `_method` is still flagged.
+        let unnamed_only: &[u8] =
+            b"--b\r\nContent-Disposition: form-data\r\n\r\n_method=DELETE\r\n--b--\r\n";
+        assert!(
+            extract_request(
+                "/api/users/5",
+                None,
+                Some("multipart/form-data; boundary=b"),
+                unnamed_only,
+            )
+            .method_field_unread
         );
     }
 
