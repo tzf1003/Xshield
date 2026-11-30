@@ -1,9 +1,9 @@
 # JEV 置信度分布（只读查询）
 #
-# 数据源：home-windows 上 xshield-home-db 的 xshield 库，表 decision_log
+# 数据源：test-env 上 xshield-test-db 的 xshield 库，表 decision_log
 # 查询：waf-p0-fix-plan.md 第 8 节那条查询，执行前先 SET default_transaction_read_only = on，全程只读
 # 执行时间：2026-11-13（约 11:3x UTC）
-# 代码版本：home-windows 仓库 HEAD cdd2276
+# 代码版本：test-env 上的仓库 HEAD cdd2276
 #
 # 口径核对（计划要求先核对）：
 #   jev_confidence = min(access 最高项概率, attack 最高项概率)
@@ -32,5 +32,5 @@ bucket|low|high|allows|denies
 (11 rows)
 #
 # 合计（只算上面两个 decision_path）：allows 357，denies 219。
-# 注意：样本量不大，且来自 home-windows 上的环境，不一定代表生产流量。
+# 注意：样本量不大，且来自 test-env 上的环境，不一定代表生产流量。
 # 阈值 T 仍待用户确定，本文件不给出推荐值。

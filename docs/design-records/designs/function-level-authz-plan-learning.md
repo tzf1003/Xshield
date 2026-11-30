@@ -328,7 +328,7 @@ function_store::record_function_facts(pool, site, generation, &functions).await?
 - `docs/07-console-architecture.md` 在 7.9.17 之后加小节 **7.9.19 功能的学习证据与管理档提议**（7.9.18 留给 T3，两边各加各的，不要改对方的编号）：功能键的规则、四类证据和单位、路径段合并的规则和两个门槛及理由、管理档提议的规则和可靠性、提议存在哪里。7.9.16 里说 `object_response_evidence` 有哪几类行的那一段补上新的四类。
 - `docs/07` 第 7.8 节数据库部分补迁移 0011。第 7.11 节安全与隐私补一句：功能证据按单位记，没有会话的入口请求用客户端地址作单位，保留 7 天；路径里过长或带特殊字符的段不进证据表。
 - `CHANGELOG.md` 的 `Unreleased` 顶部加一条中文记录：学习任务开始按功能记录证据，并提议只有管理员走过的功能为管理档；本次不改变判定，提议在后续版本的控制台里确认。
-- 设计稿在 `docs/design-records/designs/`（2026-11-27 从项目共享文件夹导入的快照），由验收线程更新。
+- 设计稿在 `docs/design-records/designs/`（以仓库为准，改动走 PR），由验收线程更新。
 
 ## 6. 验收标准
 

@@ -187,7 +187,7 @@ pub fn functions(&self) -> &[ObjectFunction];
 - `docs/03-admin-config-audit.md` 的站点配置表，`objects` 一行补上 `functions` 的字段说明。
 - `docs/07-console-architecture.md` 在 7.9.17 之后加小节 **7.9.18 功能表**（T2 用 7.9.19，两边各加各的，不要改对方的编号），写 2.1 到 2.3 的规则：格式、键的校验、查找顺序、忽略大小写和 `;` 参数的理由、`HEAD` 和 `OPTIONS` 的处理、位置条目让接口自动算已知。写明判定在后续改动里启用。
 - `CHANGELOG.md` 的 `Unreleased` 顶部加一条中文记录：新增站点配置 `objects.functions`（功能表）；本次只有格式、校验和保存，网关还不按它判定；控制台保存、导入导出、三方合并都会保留它。
-- 设计稿 [function-level-authz.md](function-level-authz.md) 在 `docs/design-records/designs/`（2026-11-27 从项目共享文件夹导入的快照），由验收线程自己更新，实现线程不用管。
+- 设计稿 [function-level-authz.md](function-level-authz.md) 在 `docs/design-records/designs/`（以仓库为准，改动走 PR），由验收线程自己更新，实现线程不用管。
 
 ## 6. 验收标准
 
