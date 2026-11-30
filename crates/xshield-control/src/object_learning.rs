@@ -36,7 +36,9 @@ use xshield_postgres::object_learning_store::{
     self as store, Cursor, Judgement, LearnedState, Source,
 };
 use xshield_postgres::object_public_share_store::{self as public_shares, PublicShare};
-use xshield_postgres::object_tier_judgement_store::{self as tier_judgements, TierProposal};
+use xshield_postgres::object_tier_judgement_store::{
+    self as tier_judgements, OrgEvidence, TierProposal,
+};
 use xshield_postgres::object_tier_store::{self as tier_store, TierRead};
 use xshield_postgres::site_spec_store::{self, Change, NOTE_MAX_CHARS, SiteRecord, WriteOutcome};
 
@@ -178,6 +180,7 @@ async fn learn_site(
         return Ok(());
     }
     let identified = identified_by(spec.objects());
+    let org_declared = spec.objects().declares_org_identity();
     let horizon = now_millis - LAG_MILLIS;
     // The cursor once a pass has read every row up to the horizon.
     let end = Cursor {
@@ -203,7 +206,15 @@ async fn learn_site(
         let batch = store::read_batch(pool, site, after, horizon, BATCH_ROWS).await?;
         let complete = batch.rows < usize::try_from(BATCH_ROWS).unwrap_or(usize::MAX);
         let next = next_cursor(after, end, complete, batch.newest);
-        let slots = record_batch(pool, site, generation, &batch.facts, identified).await?;
+        let slots = record_batch(
+            pool,
+            site,
+            generation,
+            &batch.facts,
+            identified,
+            org_declared,
+        )
+        .await?;
         if !slots.is_empty() {
             let evidence = store::load_evidence(pool, site, &slots, oldest_day).await?;
             for slot in &slots {
@@ -230,23 +241,7 @@ async fn learn_site(
     tier_store::prune_tier_evidence(pool, site, oldest_day).await?;
     runs::prune_calls(pool, site, today.saturating_sub(CALLS_KEEP_DAYS)).await?;
     rejudge_proposals(run, pool, spec, generation, oldest_day, today, now_millis).await?;
-    let requested = runs::requested_slots(pool, site).await?;
-    if !requested.is_empty() {
-        let evidence = store::load_evidence(pool, site, &requested, oldest_day).await?;
-        let empty = Evidence::default();
-        for slot in &requested {
-            let evidence = evidence.get(slot).unwrap_or(&empty);
-            let place = Place {
-                spec,
-                generation,
-                slot,
-                evidence,
-                today,
-                now_millis,
-            };
-            settle_and_judge(run, pool, &place).await?;
-        }
-    }
+    judge_requested(run, pool, spec, generation, oldest_day, now_millis).await?;
     judge_sources(run, pool, site, generation, oldest_day, now_millis).await?;
     pause_drifted(run, pool, site, generation, oldest_day).await?;
     tighten_split(run, pool, site, generation, oldest_day).await?;
@@ -268,6 +263,38 @@ async fn learn_site(
     Ok(())
 }
 
+/// Judges the positions the administrator asked to have judged again.
+async fn judge_requested(
+    run: &mut Run<'_>,
+    pool: &PgPool,
+    spec: &SiteSpec,
+    generation: DateTime<Utc>,
+    oldest_day: u64,
+    now_millis: i64,
+) -> Result<(), store::LearningStoreError> {
+    let site = spec.name();
+    let requested = runs::requested_slots(pool, site).await?;
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let today = day_of(u64::try_from(now_millis).unwrap_or(0));
+    let evidence = store::load_evidence(pool, site, &requested, oldest_day).await?;
+    let empty = Evidence::default();
+    for slot in &requested {
+        let evidence = evidence.get(slot).unwrap_or(&empty);
+        let place = Place {
+            spec,
+            generation,
+            slot,
+            evidence,
+            today,
+            now_millis,
+        };
+        settle_and_judge(run, pool, &place).await?;
+    }
+    Ok(())
+}
+
 /// Records the evidence of one batch of decision rows: the votes and refusals of the request positions, the
 /// tier facts of the response positions (docs/07 section 7.9.16) and the function facts (section 7.9.19).
 /// Returns the request positions the votes and refusals name, in key order.
@@ -277,6 +304,7 @@ async fn record_batch(
     generation: DateTime<Utc>,
     facts: &[DecisionFacts],
     identified: bool,
+    org_declared: bool,
 ) -> Result<Vec<String>, store::LearningStoreError> {
     let mut votes = Vec::new();
     let mut denials = Vec::new();
@@ -286,7 +314,7 @@ async fn record_batch(
         let observed = observe(record);
         votes.extend(observed.votes);
         denials.extend(observed.denials);
-        tiers.extend(observe_tiers(record, identified));
+        tiers.extend(observe_tiers(record, identified, org_declared));
         functions.extend(observe_functions(record, identified));
     }
     store::record_evidence(pool, site, generation, &votes, &denials).await?;
@@ -824,6 +852,7 @@ async fn judge_tiers(
     let map = record.spec.objects();
     let thresholds = thresholds_of(map.learning());
     let identified = identified_by(map);
+    let org_declared = map.declares_org_identity();
     let slots: Vec<String> = map
         .slots()
         .iter()
@@ -838,7 +867,7 @@ async fn judge_tiers(
     let empty = TierRead::default();
     for slot in &slots {
         let read = reads.get(slot).unwrap_or(&empty);
-        let stats = response_stats(&read.evidence, identified);
+        let stats = response_stats(&read.evidence, identified, org_declared);
         match judge_tier(&stats, thresholds) {
             Some(judged)
                 if map.tier_of(slot) != Some(judged.tier)
@@ -852,6 +881,14 @@ async fn judge_tiers(
                     seen_values: stats.values,
                     agreement_per_mille: judged.agreement_per_mille,
                     last_day: read.last_day,
+                    // The evidence an organisation or public judgement of such a site rests on.
+                    org: (org_declared && matches!(judged.tier, Tier::Org | Tier::Public)).then(
+                        || OrgEvidence {
+                            orgs: stats.orgs,
+                            intra_org_per_mille: stats.intra_org_per_mille(),
+                            cross_org_per_mille: stats.cross_org_per_mille(),
+                        },
+                    ),
                 };
                 tier_judgements::put(pool, site, generation, &proposal, now_millis).await?;
             }
@@ -965,6 +1002,7 @@ async fn judge_functions(
             seen_values: 0,
             agreement_per_mille: 0,
             last_day: evidence.last_day,
+            org: None,
         };
         tier_judgements::put(pool, site, generation, &proposal, now_millis).await?;
         judged.push(function.clone());
@@ -3159,6 +3197,127 @@ mod tier_pass_tests {
                 .expect("read the proposal")
                 .is_none(),
             "a tier the entry carries is not proposed again"
+        );
+        drop_scratch(admin, pool, name).await;
+    }
+
+    /// One allowed request of the user `user` of the organisation `org` at `at_millis` whose response showed
+    /// `values` at `slot`.
+    async fn shown_by(
+        pool: &PgPool,
+        index: i64,
+        (user, org): (&str, &str),
+        at_millis: i64,
+        slot: &str,
+        values: &[String],
+    ) {
+        let trace = json!({
+            "v": 1,
+            "values_truncated": false,
+            "values": [],
+            "timing": {"judge_ms": 1},
+            "session": {
+                "age_seconds": 1,
+                "known_values": 0,
+                "identity": {"user": user, "org": org}
+            },
+            "response": {
+                "bytes": 64,
+                "observed": "json",
+                "values": values.len(),
+                "new_values": 0,
+                "fields": [],
+                "entry_passed": false,
+                "after_would_block": false,
+                "fingerprints": {slot: values}
+            }
+        });
+        sqlx::query(
+            "INSERT INTO decision_log (at_millis, request_id, site, edge, host, client, session,
+                method, path, status, decision_path, outcome, trace)
+             VALUES ($1, $2, 'clinic', 'edge-1', 'clinic.example.com', '10.0.0.1', $3,
+                'GET', '/api/feed', 200, 'fast_allow', 'allowed', $4)",
+        )
+        .bind(at_millis)
+        .bind(format!("org_{index:08}"))
+        .bind(format!("s-{user}"))
+        .bind(trace)
+        .execute(pool)
+        .await
+        .expect("insert a decision row");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
+    async fn a_list_each_organisation_keeps_to_itself_is_proposed_org_with_its_evidence() {
+        const ORG_LIST: &str = "GET /api/org/patients patients[].id";
+        let (admin, pool, name) = scratch("tiers_org").await;
+        let now = crate::params::now_millis();
+        site_spec_store::create(
+            &pool,
+            &clinic(&[
+                ("GET /api/me user.id", json!({"identity": "user"})),
+                ("GET /api/me user.org", json!({"identity": "org"})),
+                (ORG_LIST, json!({})),
+                (SHARED, json!({})),
+            ]),
+            None,
+        )
+        .await
+        .expect("create the site");
+        partitions(&pool, now).await;
+        // Three organisations of four users. Each user lists the 21 patients of the organisation in three
+        // pages of seven, and searches the same 25 patients as everybody.
+        let search: Vec<String> = (0..25).map(|index| format!("shared-{index}")).collect();
+        let mut index = 0;
+        for org in 0..3_usize {
+            for user in 0..4_usize {
+                let who = (format!("u{org}-{user}"), format!("o{org}"));
+                let who = (who.0.as_str(), who.1.as_str());
+                for page in 0..3_usize {
+                    let values: Vec<String> = (0..7)
+                        .map(|value| format!("org{org}-{}", page * 7 + value))
+                        .collect();
+                    index += 1;
+                    shown_by(&pool, index, who, now - 2 * DAY_MILLIS, ORG_LIST, &values).await;
+                }
+                for chunk in search.chunks(5) {
+                    index += 1;
+                    shown_by(&pool, index, who, now - 2 * DAY_MILLIS, SHARED, chunk).await;
+                }
+            }
+        }
+        learn_once(&pool, None, now).await;
+
+        let listed = tier_judgements::proposal(&pool, "clinic", ORG_LIST)
+            .await
+            .expect("read the proposal")
+            .expect("the organisation list is proposed");
+        assert_eq!(listed.tier, Tier::Org);
+        assert_eq!(listed.reliability, Reliability::High);
+        assert_eq!((listed.units, listed.seen_values), (12, 63));
+        assert_eq!(listed.agreement_per_mille, 1000);
+        let evidence = listed
+            .org
+            .expect("an organisation proposal carries evidence");
+        assert_eq!(
+            (
+                evidence.orgs,
+                evidence.intra_org_per_mille,
+                evidence.cross_org_per_mille
+            ),
+            (3, 1000, 0)
+        );
+
+        let searched = tier_judgements::proposal(&pool, "clinic", SHARED)
+            .await
+            .expect("read the proposal")
+            .expect("the search is proposed");
+        assert_eq!(searched.tier, Tier::Public);
+        assert_eq!(
+            searched.org.map(|org| org.orgs),
+            Some(3),
+            "a public proposal of such a site names the organisations that share it"
         );
         drop_scratch(admin, pool, name).await;
     }

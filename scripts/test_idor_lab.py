@@ -97,6 +97,24 @@ SELF_OBJECTS = {
          "accepts_public": False, "reliability": "high"},
     ],
 }
+# The organisation site (docs/07 section 7.9.16). The home page names the doctor and the organisation, the
+# organisation's patient list is tier org, and the search is public: a patient in the organisation's list proves a
+# right to the doctor's organisation only, and a patient in the search proves none for DELETE.
+ORG_OBJECTS = {
+    "classes": [{"id": "doctor", "name": "医生"}, {"id": "org", "name": "机构"}, {"id": "patient", "name": "患者"}],
+    "slots": [
+        {"key": "GET /api/home doctor.id", "class": "doctor", "source": "admin", "identity": "user"},
+        {"key": "GET /api/home doctor.org", "class": "org", "source": "admin", "identity": "org"},
+        {"key": "GET /api/org/patients patients[].id", "class": "patient", "source": "admin",
+         "tier": "org", "reliability": "high"},
+        {"key": "GET /api/search results[].id", "class": "patient", "source": "admin",
+         "tier": "public", "reliability": "high"},
+        {"key": "GET /api/patients/{id} path[2]", "class": "patient", "source": "admin",
+         "accepts_public": False, "reliability": "high"},
+        {"key": "DELETE /api/patients/{id} path[2]", "class": "patient", "source": "admin",
+         "accepts_public": False, "reliability": "high"},
+    ],
+}
 # Unidentified site with medium reliability learned on search, own listing, read, PUT, and DELETE.
 # DELETE and PUT tighten at medium without user identity; GET stays fast-allowed (#261).
 UNAUTH_MEDIUM_OBJECTS = {
@@ -185,6 +203,7 @@ def site_specs(origin_port: int) -> list[dict]:
         site("identity", "identity.lab", objects=IDENTITY_OBJECTS),
         site("admin", "admin.lab", objects=ADMIN_OBJECTS),
         site("self", "self.lab", objects=SELF_OBJECTS),
+        site("org", "org.lab", objects=ORG_OBJECTS),
         site("unauth-medium", "unauth-medium.lab", objects=UNAUTH_MEDIUM_OBJECTS),
         site("auth-medium", "auth-medium.lab", objects=AUTH_MEDIUM_OBJECTS),
         site("functions", "functions.lab", objects=FUNCTIONS_OBJECTS),
@@ -635,6 +654,96 @@ def a14(lab: Lab) -> None:
         Expect(200, "fast_allow", "allowed", True))
     lab.check("A14 control DELETE called Jev zero times", jev_calls(lab) == before_auth,
               f"{jev_calls(lab) - before_auth} new calls")
+
+
+def open_org_lab(lab: Lab, user: str, label: str) -> str:
+    """Log in on the organisation site and read the home page, which declares the session's user and
+    organisation (docs/07 section 7.9.16)."""
+    cookie = lab.login("org.lab", user, f"{label} {user} logs in")
+    lab.expect(f"{label} {user} opens home", lab.send("org.lab", "GET", "/api/home", cookie=cookie),
+               Expect(200, "fast_allow", "allowed", True))
+    return cookie
+
+
+@scenario("O1", "机构站点：医生 C 浏览本机构患者列表后打开列表里医生 A 的患者：放行（机构档对同机构会话算正证）")
+def o1(lab: Lab) -> None:
+    cookie = open_org_lab(lab, "doctor_c", "O1")
+    listed = lab.expect("O1 doctor C lists the patients of the organisation", lab.send(
+        "org.lab", "GET", "/api/org/patients", cookie=cookie), Expect(200, "fast_allow", "allowed", True))
+    ids = [item.get("id") for item in listed.reply.json().get("patients", [])]
+    lab.check("the organisation list shows doctor A's patient to doctor C", "PT-7002" in ids, f"ids {ids}")
+    opened = lab.expect("O1 doctor C opens a patient of doctor A in the same organisation", lab.send(
+        "org.lab", "GET", "/api/patients/PT-7002", cookie=cookie), Expect(200, "fast_allow", "allowed", True))
+    traced = traced_value(opened.record, "PT-7002")
+    lab.check("the trace shows the organisation list as the source, in the same organisation",
+              traced.get("verified") is True
+              and (traced.get("sources") or [{}])[0].get("tier") == "org",
+              f"trace value {traced}")
+
+
+@scenario("O2", "机构站点：医生 B（另一机构）没见过医生 A 的患者，直接打开：拦截")
+def o2(lab: Lab) -> None:
+    cookie = open_org_lab(lab, "doctor_b", "O2")
+    listed = lab.expect("O2 doctor B lists the patients of the organisation", lab.send(
+        "org.lab", "GET", "/api/org/patients", cookie=cookie), Expect(200, "fast_allow", "allowed", True))
+    ids = [item.get("id") for item in listed.reply.json().get("patients", [])]
+    lab.check("the organisation list shows only the patients of doctor B's organisation",
+              "PT-7004" in ids and "PT-7001" not in ids, f"ids {ids}")
+    lab.expect("O2 doctor B opens a patient of the other organisation", lab.send(
+        "org.lab", "GET", "/api/patients/PT-7001", cookie=cookie), Expect(403, "jev_deny", "blocked", False))
+
+
+@scenario("O3", "机构站点：同一个值既在机构列表又在公共搜索里时放行删除；只在公共搜索里时按越权尝试拦截")
+def o3(lab: Lab) -> None:
+    # Doctor A makes a patient of her own, which doctor C sees in the organisation list and in the search.
+    cookie_a = open_org_lab(lab, "doctor_a", "O3")
+    new_id = lab.expect("O3 doctor A creates a patient", lab.send(
+        "org.lab", "POST", "/api/patients", cookie=cookie_a, json_body={"name": "机构靶患者"}),
+        Expect(201, "jev_allow", "allowed", True)).reply.json().get("id", "MISSING")
+    cookie = open_org_lab(lab, "doctor_c", "O3")
+    lab.expect("O3 doctor C lists the patients of the organisation", lab.send(
+        "org.lab", "GET", "/api/org/patients", cookie=cookie), Expect(200, "fast_allow", "allowed", True))
+    found = lab.expect("O3 doctor C searches every patient", lab.send(
+        "org.lab", "GET", "/api/search?q=" + urllib.parse.quote("患者", safe=""), cookie=cookie),
+        Expect(200, "jev_allow", "allowed", True))
+    ids = [item.get("id") for item in found.reply.json().get("results", [])]
+    lab.check("the public search shows the new patient and the other organisation's patient",
+              new_id in ids and "PT-7004" in ids, f"ids {ids}")
+    # The organisation list and the search both showed the new patient: the list proves it in the
+    # organisation, so the search being public is not an attempt on top of it.
+    lab.expect("O3 doctor C deletes a patient the organisation list showed", lab.send(
+        "org.lab", "DELETE", f"/api/patients/{new_id}", cookie=cookie), Expect(200, "fast_allow", "allowed", True))
+    # PT-7004 is of another organisation and only the public search showed it.
+    denied = lab.expect("O3 doctor C deletes a patient only the public search showed", lab.send(
+        "org.lab", "DELETE", "/api/patients/PT-7004", cookie=cookie), Expect(403, "jev_deny", "blocked", False))
+    traced = traced_value(denied.record, "PT-7004")
+    lab.check("the trace names the attempt",
+              traced.get("attempt") == "over_privilege"
+              and (traced.get("sources") or [{}])[0].get("tier") == "public",
+              f"trace value {traced}")
+
+
+@scenario("O4", "机构站点：会话换了机构后，旧机构列表里的患者不再快速放行，交 Jev 判定")
+def o4(lab: Lab) -> None:
+    cookie = open_org_lab(lab, "doctor_c", "O4")
+    lab.expect("O4 doctor C lists the patients of the organisation", lab.send(
+        "org.lab", "GET", "/api/org/patients", cookie=cookie), Expect(200, "fast_allow", "allowed", True))
+    # Another patient than the one opened after the switch: the detail response of the first would show
+    # its id itself, which is a sighting the organisation does not qualify.
+    lab.expect("O4 doctor C opens a patient before the switch", lab.send(
+        "org.lab", "GET", "/api/patients/PT-7001", cookie=cookie), Expect(200, "fast_allow", "allowed", True))
+    lab.expect("O4 the session switches to the other organisation", lab.send(
+        "org.lab", "POST", "/api/session/org", cookie=cookie, json_body={"to": "ORG-2"}),
+        Expect(200, "jev_allow", "allowed", True))
+    lab.expect("O4 doctor C opens home again, now in the other organisation", lab.send(
+        "org.lab", "GET", "/api/home", cookie=cookie), Expect(200, "fast_allow", "allowed", True))
+    # The organisation list no longer proves the patient, so the request goes to Jev, which decides it:
+    # not a fast allow and not a cached one.
+    before = jev_calls(lab)
+    lab.expect("O4 doctor C opens the old organisation's patient", lab.send(
+        "org.lab", "GET", "/api/patients/PT-7003", cookie=cookie), Expect(200, "jev_allow", "allowed", True))
+    lab.check("Jev was asked about the old organisation's patient", jev_calls(lab) == before + 1,
+              f"{jev_calls(lab) - before} new calls")
 
 
 @scenario("B1", "搜索框、表单里输入正常中文和英文文本：放行")

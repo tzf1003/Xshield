@@ -268,7 +268,7 @@ impl<'a> Reading<'a> {
                 .as_deref()
                 .and_then(|at| objects.tier_judgement_of(at));
             shown_as(used, shown, wanted, known, &self.rules, long)
-                && tier_proves_at(tier, closed, admin, floor)
+                && tier_proves_at(tier, closed, admin, floor, false)
         })
     }
 }

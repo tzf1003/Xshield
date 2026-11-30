@@ -591,6 +591,8 @@ mod tests {
             day: DAY,
             fingerprints: vec!["a".to_owned(), "b".to_owned()],
             complete: true,
+            org: None,
+            proven_below: None,
         };
         record_tier_facts(&pool, &site, generation, &[seen])
             .await
@@ -620,8 +622,11 @@ mod tests {
         assert_eq!(
             after[slot].evidence.seen,
             vec![SeenUnit {
+                label: "s1".to_owned(),
                 fingerprints: vec!["a".to_owned(), "b".to_owned()],
                 complete: true,
+                org: None,
+                proven_below: None,
             }]
         );
         assert_eq!(after[slot].evidence.admin_units, 0);

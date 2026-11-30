@@ -1592,6 +1592,12 @@ export interface ObjectTierJudgement extends ObjectJudgementBase {
   seen_values: number;
   /** The share of values, in thousandths, that agree with the tier. */
   agreement_per_mille: number;
+  /** Organisation evidence, for a site that declares an organisation identity: the organisations counted. */
+  orgs?: number;
+  /** The share, in thousandths, of pairs of units of one organisation whose values intersect. */
+  intra_org_per_mille?: number;
+  /** The share, in thousandths, of values that units of two organisations or more saw. */
+  cross_org_per_mille?: number;
 }
 
 export type ObjectJudgement = ObjectAcceptanceJudgement | ObjectTierJudgement;

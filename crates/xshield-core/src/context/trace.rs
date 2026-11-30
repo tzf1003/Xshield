@@ -28,6 +28,9 @@ pub const FINGERPRINT_SLOTS_MAX: usize = 16;
 /// Fingerprints kept for one response position: the smallest, so the choice does
 /// not depend on the order in which the response lists its values.
 pub const FINGERPRINTS_PER_SLOT_MAX: usize = 8;
+/// Most values taken from one response. A response with more shows the first ones only, so the fingerprints
+/// of its positions are the smallest of a part of each list.
+pub const RESPONSE_VALUES_MAX: usize = 2_000;
 
 /// The trace of one decision.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

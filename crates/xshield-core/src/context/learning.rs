@@ -19,7 +19,9 @@ use crate::path_template::{function_template, is_plain_word};
 
 use super::log::{DecisionPath, Outcome};
 use super::objects::{KEY_MAX, ObjectMap, Reliability, Tier};
-use super::trace::{FINGERPRINT_SLOTS_MAX, FINGERPRINTS_PER_SLOT_MAX, Trace, TraceIdentity};
+use super::trace::{
+    FINGERPRINT_SLOTS_MAX, FINGERPRINTS_PER_SLOT_MAX, RESPONSE_VALUES_MAX, Trace, TraceIdentity,
+};
 
 /// Days of evidence a position is judged on.
 pub const WINDOW_DAYS: u64 = 7;
@@ -517,6 +519,42 @@ const HIGH_AGREEMENT_PER_MILLE: u32 = 980;
 /// holds a value only it saw (docs/07 section 7.9.16). Additions and removals in the window leave such values on
 /// a few units; a list of private entries that mostly belong to everyone leaves them on nearly every unit.
 const SINGLE_HOLDERS_MAX_PER_MILLE: u32 = 100;
+/// A site that declares an organisation identity needs values from at least this many organisations before a
+/// response position is judged `public` or `org`: with one organisation the two cannot be told apart.
+pub const ORG_MIN: u32 = 2;
+/// An `org` position shares at most this share of its single-organisation values with another organisation,
+/// in thousandths.
+pub const ORG_CROSS_SHARE_MAX_PER_MILLE: u32 = 10;
+/// Two units of one organisation share a position when the values both kept overlap by at least this share of the
+/// longer list, in thousandths: one public value mixed into two department lists does not make them one list,
+/// and a list that is a superset of the other with as many private entries again does not either.
+pub const ORG_PAIR_OVERLAP_MIN_PER_MILLE: u32 = 900;
+/// An `org` position needs at least this share of the pairs of units of each organisation with two units or more
+/// to share it, in thousandths: a list shared by a department only is not `org`. A separate constant from the
+/// overlap a pair needs ([`ORG_PAIR_OVERLAP_MIN_PER_MILLE`]); both are 900 now and tuned apart.
+pub const ORG_PAIR_SHARE_MIN_PER_MILLE: u32 = 900;
+/// A unit with fewer kept fingerprints than this takes part in the pair comparison neither as a pair nor in
+/// the values it counts (`intra_org_values`): an almost empty list overlaps with every list in full, and ten of
+/// them would carry four department units over the line. Such a unit still counts in the denominator of
+/// [`ORG_PARTICIPATION_MIN_PER_MILLE`].
+pub const ORG_PAIR_FINGERPRINTS_MIN: usize = 3;
+/// An organisation needs at least this share of its units, in thousandths, to take part in the pair comparison
+/// at a position, or its share there is zero. The units of the organisation are the ones seen anywhere on the
+/// site in the window (see [`TierEvidence::org_units`]), not only the ones at the position: a department list
+/// that three doctors of a twelve-doctor organisation opened is the same list in every pair, and says nothing
+/// about the organisation. At 900 a dominant department of 7 of 8 units fails and 8 of 8 passes.
+pub const ORG_PARTICIPATION_MIN_PER_MILLE: u32 = 900;
+/// At most this share of the units, in thousandths, may be without an organisation for an `org` judgement.
+pub const ORG_UNKNOWN_MAX_PER_MILLE: u32 = 100;
+/// At least this share of the values, in thousandths, must be decided for an `org` judgement: shared across
+/// organisations, or seen by one organisation and proved unseen by the others. Without it, values that the other
+/// organisations' records cannot prove unseen drop out of the shares, and twenty of them decide the position.
+pub const ORG_COVERAGE_MIN_PER_MILLE: u32 = 500;
+/// At most this many units of one organisation are compared pair by pair at one position, so the cost of the
+/// comparison stays bounded. The units kept are the first by their label, the keyed hash of the unit
+/// ([`SeenUnit::label`]) in byte order, which does not depend on the order of the traffic or on the lists the
+/// units saw.
+pub const ORG_PAIR_UNITS_MAX: usize = 200;
 
 /// What the control plane counted at one response position. The units are the user
 /// identities the site declares, or the sessions when it declares none. A value is one
@@ -546,6 +584,50 @@ pub struct ResponseStats {
     pub admin_units: u32,
     /// Non-admin units refused at the position (no 2xx).
     pub refused_units: u32,
+    /// Whether the site declares an organisation identity. When it does not, the fields below stay zero and the
+    /// position is judged as before.
+    pub org_declared: bool,
+    /// Distinct organisations whose units saw values at the position.
+    pub orgs: u32,
+    /// Units without an organisation: none shown, or more than one on a day.
+    pub unknown_org_units: u32,
+    /// Of `values`, the ones units of two organisations or more saw.
+    pub cross_org_shared: u32,
+    /// Of `values`, the ones only units of one organisation saw (no unit without an organisation saw them), while
+    /// every unit outside that organisation proves it did not see them: its records are complete, or the value is
+    /// below the largest fingerprint they kept (see [`SeenUnit::proven_below`]).
+    pub complete_single_org: u32,
+    /// Organisations with two units or more at the position.
+    pub multi_user_orgs: u32,
+    /// Distinct (organisation, value) pairs of the organisations with two units or more, over the units that
+    /// take part in the pair comparison (see `overlap_of`): zero for an organisation that abstains.
+    pub intra_org_values: u32,
+    /// How much the units of one organisation share the position, in thousandths, of the organisation that shares
+    /// it least among those with two units or more. Of an organisation, it is the share of the pairs of its units
+    /// that share: a pair shares when the values both kept overlap by [`ORG_PAIR_OVERLAP_MIN_PER_MILLE`] of the
+    /// longer list. The minimum, not the sum, so that a large organisation sharing everything cannot hide a
+    /// small one whose lists are per department.
+    pub intra_org_min_per_mille: u32,
+}
+
+impl ResponseStats {
+    /// The share, in thousandths, of the values only one organisation saw that another organisation saw as well.
+    #[must_use]
+    pub fn cross_org_per_mille(&self) -> u32 {
+        share_of(
+            self.cross_org_shared,
+            self.cross_org_shared
+                .saturating_add(self.complete_single_org),
+        )
+    }
+
+    /// The share of the pairs of units that share the position, of the organisation that shares it least (see
+    /// [`ResponseStats::intra_org_min_per_mille`]). A list the whole organisation sees shares in every pair; a
+    /// list of one department shares only inside it.
+    #[must_use]
+    pub fn intra_org_per_mille(&self) -> u32 {
+        self.intra_org_min_per_mille
+    }
 }
 
 /// The tier the rules give a response position.
@@ -566,8 +648,13 @@ pub struct TierJudgement {
 /// `admin`: only admin units get values back, and the non-admin units that tried were
 /// refused. `public`: the non-admin units share nearly all their values, or a few of them
 /// hold values only they saw (see [`few_single_holders`]). `self`: they share nearly none.
-/// Anything between is left to the learning agent, and so is `org`, which
-/// needs the organisation of each unit. Too little evidence gives no judgement.
+/// Anything between is left to the learning agent. Too little evidence gives no judgement.
+///
+/// A site that declares an organisation identity is judged by organisation (docs/07 section 7.9.16).
+/// `self` is judged as before and wins over `org`. With fewer than [`ORG_MIN`] organisations the rules
+/// cannot tell `public` from `org`, so they judge neither. With more, `public` needs the values to be
+/// shared across organisations, and `org` needs them to be shared within an organisation and by almost
+/// no other organisation.
 ///
 /// Without identities the units are sessions, and one user's sessions look like several
 /// users, so the reliability drops one step. A judgement that drops below `medium` is not
@@ -586,19 +673,61 @@ pub fn judge_tier(stats: &ResponseStats, thresholds: Thresholds) -> Option<TierJ
     if stats.units < thresholds.sessions {
         return None;
     }
-    let (tier, agreement) = match public_agreement(stats, thresholds) {
-        Some(agreement) => (Tier::Public, agreement),
-        None => (Tier::Own, own_agreement(stats, thresholds)?),
+    let (tier, agreement) = if stats.org_declared {
+        judge_org_site(stats, thresholds)?
+    } else {
+        match public_agreement(stats, thresholds) {
+            Some(agreement) => (Tier::Public, agreement),
+            None => (Tier::Own, own_agreement(stats, thresholds)?),
+        }
     };
     let strong = stats.units >= doubled(thresholds.sessions)
-        && (agreement >= HIGH_AGREEMENT_PER_MILLE
-            || (tier == Tier::Public && few_single_holders(stats)));
+        && match tier {
+            Tier::Org => {
+                stats.multi_user_orgs >= 2
+                    && agreement >= HIGH_AGREEMENT_PER_MILLE
+                    && stats.intra_org_per_mille() >= HIGH_AGREEMENT_PER_MILLE
+            }
+            Tier::Public => agreement >= HIGH_AGREEMENT_PER_MILLE || few_single_holders(stats),
+            _ => agreement >= HIGH_AGREEMENT_PER_MILLE,
+        };
     let reliability = grade(strong, stats.identified)?;
     Some(TierJudgement {
         tier,
         reliability,
         agreement_per_mille: agreement,
     })
+}
+
+/// The tier and its agreement at a position of a site that declares an organisation identity.
+fn judge_org_site(stats: &ResponseStats, thresholds: Thresholds) -> Option<(Tier, u32)> {
+    if let Some(agreement) = own_agreement(stats, thresholds) {
+        return Some((Tier::Own, agreement));
+    }
+    if stats.orgs < ORG_MIN {
+        return None;
+    }
+    if stats.values >= thresholds.votes {
+        let shared = share_of(stats.cross_org_shared, stats.values);
+        if shared >= thresholds.share_per_mille {
+            return Some((Tier::Public, shared));
+        }
+    }
+    let cross = stats.cross_org_per_mille();
+    let isolated =
+        stats.complete_single_org >= thresholds.votes && cross <= ORG_CROSS_SHARE_MAX_PER_MILLE;
+    let shared_within = stats.multi_user_orgs >= 1
+        && stats.intra_org_values >= thresholds.votes
+        && stats.intra_org_per_mille() >= ORG_PAIR_SHARE_MIN_PER_MILLE;
+    let known = u64::from(stats.unknown_org_units) * 1_000
+        <= u64::from(stats.units) * u64::from(ORG_UNKNOWN_MAX_PER_MILLE);
+    let decided = u64::from(
+        stats
+            .complete_single_org
+            .saturating_add(stats.cross_org_shared),
+    ) * 1_000
+        >= u64::from(stats.values) * u64::from(ORG_COVERAGE_MIN_PER_MILLE);
+    (isolated && shared_within && known && decided).then(|| (Tier::Org, 1_000 - cross))
 }
 
 /// Whether at most `SINGLE_HOLDERS_MAX_PER_MILLE` of the units, in thousandths, hold a value only they saw. A
@@ -1760,6 +1889,14 @@ pub enum TierFact {
         fingerprints: Vec<String>,
         /// Whether the record kept every value the position showed.
         complete: bool,
+        /// The organisation the session showed, when the site declares an organisation identity and the
+        /// session showed one.
+        org: Option<String>,
+        /// The largest fingerprint the record kept, when the record kept only the smallest values: it proves the
+        /// unit did not see a value below it that the record does not hold. `Some("")` when the record proves
+        /// nothing, because the response showed more values than were read. `None` when the record kept every
+        /// value.
+        proven_below: Option<String>,
     },
     /// An admin unit got a 2xx carrying values at a response position.
     Admin {
@@ -1866,20 +2003,38 @@ pub fn route_prefix(slot: &str) -> Option<String> {
     (!method.is_empty() && !route.is_empty()).then(|| format!("{method} {route}"))
 }
 
+/// The organisation label the record's session showed, when it showed one.
+fn org_label(record: &DecisionFacts) -> Option<&str> {
+    identity_of(record)
+        .and_then(|identity| identity.org.as_deref())
+        .filter(|org| !org.is_empty())
+}
+
 /// The tier facts of one decision record. `identified` says whether the site declares user identity
-/// positions. A record of an anonymous session, or of a site with users where the session showed no
-/// user, yields nothing.
+/// positions, and `org_declared` whether it declares an organisation identity, which makes each fact carry
+/// the organisation the session showed. A record of an anonymous session, or of a site with users where the
+/// session showed no user, yields nothing.
 #[must_use]
-pub fn observe_tiers(record: &DecisionFacts, identified: bool) -> Vec<TierFact> {
+pub fn observe_tiers(
+    record: &DecisionFacts,
+    identified: bool,
+    org_declared: bool,
+) -> Vec<TierFact> {
     let Some(unit) = unit_of(record, identified).map(str::to_owned) else {
         return Vec::new();
     };
     let day = record.at_millis / DAY_MILLIS;
     let admin = is_admin(record);
+    let org = org_declared
+        .then(|| org_label(record).map(str::to_owned))
+        .flatten();
     let mut facts = Vec::new();
     if answered_and_allowed(record)
         && let Some(response) = &record.trace.response
     {
+        // A response with more values than were read shows the first ones only: nothing below the smallest
+        // fingerprints proves that a value is absent.
+        let partial = response.values >= RESPONSE_VALUES_MAX;
         for (slot, digests) in &response.fingerprints {
             if digests.is_empty() {
                 continue;
@@ -1897,6 +2052,14 @@ pub fn observe_tiers(record: &DecisionFacts, identified: bool) -> Vec<TierFact> 
                     day,
                     fingerprints: digests.clone(),
                     complete: digests.len() < FINGERPRINTS_PER_SLOT_MAX,
+                    org: org.clone(),
+                    proven_below: if partial {
+                        Some(String::new())
+                    } else if digests.len() < FINGERPRINTS_PER_SLOT_MAX {
+                        None
+                    } else {
+                        digests.iter().max().cloned()
+                    },
                 });
             }
         }
@@ -1925,10 +2088,37 @@ pub fn observe_tiers(record: &DecisionFacts, identified: bool) -> Vec<TierFact> 
 /// there, and whether every record of it kept all the values the position showed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeenUnit {
+    /// The unit's label: the keyed hash of the user or session, as stored. It orders the units of a large
+    /// organisation for the pair comparison, see [`ORG_PAIR_UNITS_MAX`].
+    pub label: String,
     /// The fingerprints the unit saw at the position, over the window.
     pub fingerprints: Vec<String>,
     /// Whether none of its records at the position was cut to the smallest values.
     pub complete: bool,
+    /// The organisation the unit showed at the position, when it showed one. A unit that showed two on one
+    /// day, or none, has `None`.
+    pub org: Option<String>,
+    /// How far the unit's records prove what it did not see, for the organisation judgement. A value that is
+    /// not in `fingerprints` and is below this was not seen by the unit: a record that kept the smallest
+    /// values holds every value below its largest. It is the smallest such bound of the unit's records, so
+    /// a value below it is absent from every one of them. `None` when every record kept all its values.
+    /// `Some("")` proves nothing, and so does a unit one of whose records was capped.
+    pub proven_below: Option<String>,
+}
+
+/// Whether a proof bound proves `fingerprint` unseen: no bound proves everything, and a bound proves the
+/// values below it.
+fn bound_proves(bound: Option<&str>, fingerprint: &str) -> bool {
+    bound.is_none_or(|bound| fingerprint < bound)
+}
+
+/// The weaker of two proof bounds: the one that proves fewer values.
+fn weaker<'a>(a: Option<&'a str>, b: Option<&'a str>) -> Option<&'a str> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(bound), None) | (None, Some(bound)) => Some(bound),
+        (None, None) => None,
+    }
 }
 
 /// The tier evidence of one response position over the window, as the control plane reads it.
@@ -1940,11 +2130,20 @@ pub struct TierEvidence {
     pub admin_units: u32,
     /// The non-admin units refused a request on the position's route.
     pub refused_units: u32,
+    /// For each valid organisation, how many different units the site showed under it anywhere in the window:
+    /// the denominator of [`ORG_PARTICIPATION_MIN_PER_MILLE`]. An organisation missing from it counts the units
+    /// that hold values at the position, which never loosens the check.
+    pub org_units: BTreeMap<String, u32>,
 }
 
-/// The counts [`judge_tier`] reads, from the evidence of one response position.
+/// The counts [`judge_tier`] reads, from the evidence of one response position. `org_declared` says whether the
+/// site declares an organisation identity, which adds the counts by organisation.
 #[must_use]
-pub fn response_stats(evidence: &TierEvidence, identified: bool) -> ResponseStats {
+pub fn response_stats(
+    evidence: &TierEvidence,
+    identified: bool,
+    org_declared: bool,
+) -> ResponseStats {
     let mut holders: BTreeMap<&str, u32> = BTreeMap::new();
     for unit in &evidence.seen {
         for fingerprint in &unit.fingerprints {
@@ -1975,6 +2174,11 @@ pub fn response_stats(evidence: &TierEvidence, identified: bool) -> ResponseStat
                 .any(|fingerprint| holders.get(fingerprint.as_str()) == Some(&1))
         })
         .count();
+    let by_org = if org_declared {
+        org_stats(&evidence.seen, &evidence.org_units)
+    } else {
+        ResponseStats::default()
+    };
     ResponseStats {
         identified,
         units: saturating_count(evidence.seen.len()),
@@ -1984,6 +2188,172 @@ pub fn response_stats(evidence: &TierEvidence, identified: bool) -> ResponseStat
         single_holders: saturating_count(single_holders),
         admin_units: evidence.admin_units,
         refused_units: evidence.refused_units,
+        org_declared,
+        ..by_org
+    }
+}
+
+/// The organisation a unit showed, when it showed one.
+fn org_of(unit: &SeenUnit) -> Option<&str> {
+    unit.org.as_deref().filter(|org| !org.is_empty())
+}
+
+/// The weakest proof bound among the units of a group: the bound of the unit that proves the fewest values.
+fn weakest_bound<'a>(group: &[&'a SeenUnit]) -> Option<&'a str> {
+    group.iter().fold(None, |bound, unit| {
+        weaker(bound, unit.proven_below.as_deref())
+    })
+}
+
+/// The distinct values of the units of one organisation that take part in the comparison, and the share of the
+/// pairs of its units, in thousandths, that share the position (docs/design-records/designs/org-tier-learning.md
+/// section 2.3 (2)). `group` is the units of the organisation that hold values at the position and `org_units`
+/// the units the site showed under it anywhere in the window.
+///
+/// 1. The organisation abstains, with a share of zero, when any unit of it was cut (not `complete`): a cut unit
+///    keeps only its smallest fingerprints, and the smallest of two long department lists can be the same few
+///    organisation-wide values, so the overlap of what was kept can exceed the real one. Leaving the cut units
+///    out instead would let the whole lists of one department carry the organisation.
+/// 2. A unit with fewer than [`ORG_PAIR_FINGERPRINTS_MIN`] values takes part in no pair and counts no value. The
+///    units that take part must be [`ORG_PARTICIPATION_MIN_PER_MILLE`] of `org_units` (or of `group` when that
+///    is larger) and at least two, or the share is zero. Counted before the cut to
+///    [`ORG_PAIR_UNITS_MAX`] units, which are the first by label in byte order, so that the units compared do
+///    not depend on the lists they saw.
+/// 3. A pair shares when `|A ∩ B|` is [`ORG_PAIR_OVERLAP_MIN_PER_MILLE`] of the longer of the two lists.
+/// 4. The share is the sharing pairs of all pairs, rounded down.
+///
+/// Units without an organisation are in no group and not in `org_units`: they count against the position
+/// through [`ORG_UNKNOWN_MAX_PER_MILLE`] of all units, not in the denominator of this share.
+fn overlap_of(group: &[&SeenUnit], org_units: usize) -> (usize, u32) {
+    if group.iter().any(|unit| !unit.complete) {
+        return (0, 0);
+    }
+    let mut units: Vec<&SeenUnit> = group
+        .iter()
+        .copied()
+        .filter(|unit| unit.fingerprints.len() >= ORG_PAIR_FINGERPRINTS_MIN)
+        .collect();
+    let denominator = org_units.max(group.len());
+    if units.len() < 2
+        || units.len() * 1_000
+            < denominator * usize::try_from(ORG_PARTICIPATION_MIN_PER_MILLE).unwrap_or(1_000)
+    {
+        return (0, 0);
+    }
+    if units.len() > ORG_PAIR_UNITS_MAX {
+        units.sort_by(|a, b| a.label.as_bytes().cmp(b.label.as_bytes()));
+        units.truncate(ORG_PAIR_UNITS_MAX);
+    }
+    let values: BTreeSet<&str> = units
+        .iter()
+        .flat_map(|unit| unit.fingerprints.iter().map(String::as_str))
+        .collect();
+    let mut pairs = 0_usize;
+    let mut sharing = 0_usize;
+    for (index, first) in units.iter().enumerate() {
+        let held: BTreeSet<&str> = first.fingerprints.iter().map(String::as_str).collect();
+        for second in &units[index + 1..] {
+            pairs += 1;
+            let longer = held.len().max(second.fingerprints.len());
+            let common = second
+                .fingerprints
+                .iter()
+                .filter(|fingerprint| held.contains(fingerprint.as_str()))
+                .count();
+            if common * 1_000
+                >= longer * usize::try_from(ORG_PAIR_OVERLAP_MIN_PER_MILLE).unwrap_or(1_000)
+            {
+                sharing += 1;
+            }
+        }
+    }
+    let share = u32::try_from(sharing * 1_000 / pairs.max(1)).unwrap_or(1_000);
+    (values.len(), share)
+}
+
+/// The counts by organisation of the units at one response position. Only the organisation fields are set.
+fn org_stats(units: &[SeenUnit], org_units: &BTreeMap<String, u32>) -> ResponseStats {
+    // The units of each organisation, and the units without one.
+    let mut by_org: BTreeMap<&str, Vec<&SeenUnit>> = BTreeMap::new();
+    let mut unknown: Vec<&SeenUnit> = Vec::new();
+    for unit in units {
+        match org_of(unit) {
+            Some(org) => by_org.entry(org).or_default().push(unit),
+            None => unknown.push(unit),
+        }
+    }
+    // Per value: the organisations whose units held it, and whether a unit without an organisation did.
+    let mut holders: BTreeMap<&str, (BTreeSet<&str>, bool)> = BTreeMap::new();
+    for unit in units {
+        for fingerprint in &unit.fingerprints {
+            let entry = holders.entry(fingerprint.as_str()).or_default();
+            match org_of(unit) {
+                Some(org) => {
+                    entry.0.insert(org);
+                }
+                None => entry.1 = true,
+            }
+        }
+    }
+    // What the units outside an organisation prove about the values it alone saw: the weakest bound among them.
+    // The bounds of the organisations and of the unknown units are sorted, so that the weakest outside one
+    // organisation is the first of the first two entries that is not its own.
+    let mut bounds: Vec<(Option<&str>, Option<&str>)> = by_org
+        .iter()
+        .map(|(org, group)| (Some(*org), weakest_bound(group)))
+        .collect();
+    if !unknown.is_empty() {
+        bounds.push((None, weakest_bound(&unknown)));
+    }
+    // `None` as a bound proves everything, so it sorts last.
+    bounds.sort_by(|a, b| match (a.1, b.1) {
+        (Some(a), Some(b)) => a.cmp(b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    let outside = |org: &str| {
+        bounds
+            .iter()
+            .find(|(owner, _)| *owner != Some(org))
+            .map(|(_, bound)| *bound)
+    };
+    let mut cross_org_shared = 0_usize;
+    let mut complete_single_org = 0_usize;
+    for (fingerprint, (orgs, unknown_holder)) in &holders {
+        if orgs.len() >= 2 {
+            cross_org_shared += 1;
+        } else if let (1, false, Some(org)) = (orgs.len(), *unknown_holder, orgs.iter().next())
+            // No unit outside the organisation held it, so each of them must prove it did not see it.
+            && outside(org).is_none_or(|bound| bound_proves(bound, fingerprint))
+        {
+            complete_single_org += 1;
+        }
+    }
+    let mut multi_user_orgs = 0_usize;
+    let mut intra_org_values = 0_usize;
+    let mut intra_org_min_per_mille = 1_000_u32;
+    for (org, group) in by_org.iter().filter(|(_, group)| group.len() >= 2) {
+        multi_user_orgs += 1;
+        let known = org_units
+            .get(*org)
+            .map_or(0, |count| usize::try_from(*count).unwrap_or(usize::MAX));
+        let (values, share) = overlap_of(group, known);
+        intra_org_values += values;
+        intra_org_min_per_mille = intra_org_min_per_mille.min(share);
+    }
+    if multi_user_orgs == 0 {
+        intra_org_min_per_mille = 0;
+    }
+    ResponseStats {
+        orgs: saturating_count(by_org.len()),
+        unknown_org_units: saturating_count(unknown.len()),
+        cross_org_shared: saturating_count(cross_org_shared),
+        complete_single_org: saturating_count(complete_single_org),
+        multi_user_orgs: saturating_count(multi_user_orgs),
+        intra_org_values: saturating_count(intra_org_values),
+        intra_org_min_per_mille,
+        ..ResponseStats::default()
     }
 }
 
@@ -2785,11 +3155,14 @@ mod tier_evidence_tests {
 
     fn unit(fingerprints: &[&str], complete: bool) -> SeenUnit {
         SeenUnit {
+            label: String::new(),
             fingerprints: fingerprints
                 .iter()
                 .map(|value| (*value).to_owned())
                 .collect(),
             complete,
+            org: None,
+            proven_below: (!complete).then(String::new),
         }
     }
 
@@ -2805,8 +3178,9 @@ mod tier_evidence_tests {
             ],
             admin_units: 0,
             refused_units: 0,
+            org_units: BTreeMap::new(),
         };
-        let stats = response_stats(&evidence, true);
+        let stats = response_stats(&evidence, true, false);
         assert_eq!(
             (
                 stats.units,
@@ -2828,13 +3202,15 @@ mod tier_evidence_tests {
             Some(answer(&[("GET /api/patients [].id", &["a1", "b2"][..])])),
         );
         assert_eq!(
-            observe_tiers(&record, false),
+            observe_tiers(&record, false, false),
             vec![TierFact::Seen {
                 slot: "GET /api/patients [].id".to_owned(),
                 unit: "s1".to_owned(),
                 day: 2,
                 fingerprints: vec!["a1".to_owned(), "b2".to_owned()],
                 complete: true,
+                org: None,
+                proven_below: None,
             }]
         );
     }
@@ -2850,7 +3226,7 @@ mod tier_evidence_tests {
             Some(answer(&[("GET /api/patients [].id", &digests[..])])),
         );
         assert!(matches!(
-            &observe_tiers(&record, false)[..],
+            &observe_tiers(&record, false, false)[..],
             [TierFact::Seen {
                 complete: false,
                 ..
@@ -2876,12 +3252,12 @@ mod tier_evidence_tests {
             response(),
         );
         assert!(matches!(
-            &observe_tiers(&shown, true)[..],
+            &observe_tiers(&shown, true, false)[..],
             [TierFact::Seen { unit, .. }] if unit == "u1"
         ));
-        assert!(observe_tiers(&unnamed, true).is_empty());
+        assert!(observe_tiers(&unnamed, true, false).is_empty());
         assert!(matches!(
-            &observe_tiers(&shown, false)[..],
+            &observe_tiers(&shown, false, false)[..],
             [TierFact::Seen { unit, .. }] if unit == "s1"
         ));
     }
@@ -2896,7 +3272,7 @@ mod tier_evidence_tests {
             Some(answer(&[("GET /api/patients [].id", &["a1"][..])])),
         );
         assert_eq!(
-            observe_tiers(&record, true),
+            observe_tiers(&record, true, false),
             vec![TierFact::Admin {
                 slot: "GET /api/patients [].id".to_owned(),
                 unit: "a1".to_owned(),
@@ -2915,7 +3291,7 @@ mod tier_evidence_tests {
             None,
         );
         assert_eq!(
-            observe_tiers(&denied, true),
+            observe_tiers(&denied, true, false),
             vec![TierFact::Refused {
                 route: "GET /api/patients".to_owned(),
                 unit: "u1".to_owned(),
@@ -2930,7 +3306,7 @@ mod tier_evidence_tests {
             None,
         );
         assert!(matches!(
-            &observe_tiers(&origin, true)[..],
+            &observe_tiers(&origin, true, false)[..],
             [TierFact::Refused { .. }]
         ));
     }
@@ -2952,7 +3328,7 @@ mod tier_evidence_tests {
             Some(answer(&positions)),
         );
         assert!(
-            observe_tiers(&record, false)
+            observe_tiers(&record, false, false)
                 .iter()
                 .any(|fact| matches!(fact, TierFact::Capped { .. }))
         );
@@ -2977,8 +3353,9 @@ mod tier_evidence_tests {
             seen: vec![unit(&["a"], true), unit(&["b"], true), unit(&["c"], false)],
             admin_units: 0,
             refused_units: 0,
+            org_units: BTreeMap::new(),
         };
-        let stats = response_stats(&evidence, true);
+        let stats = response_stats(&evidence, true, false);
         assert_eq!(
             (
                 stats.units,
@@ -2996,8 +3373,9 @@ mod tier_evidence_tests {
             seen: vec![unit(&["a", "b"], true), unit(&["b", "c"], true)],
             admin_units: 1,
             refused_units: 2,
+            org_units: BTreeMap::new(),
         };
-        let stats = response_stats(&evidence, false);
+        let stats = response_stats(&evidence, false, false);
         assert_eq!(
             (
                 stats.units,
@@ -3016,15 +3394,19 @@ mod tier_evidence_tests {
         let own = TierEvidence {
             seen: (0..12)
                 .map(|index| SeenUnit {
+                    label: String::new(),
                     fingerprints: vec![format!("{index:02}a"), format!("{index:02}b")],
                     complete: true,
+                    org: None,
+                    proven_below: None,
                 })
                 .collect(),
             admin_units: 0,
             refused_units: 0,
+            org_units: BTreeMap::new(),
         };
         let judged =
-            judge_tier(&response_stats(&own, true), Thresholds::default()).expect("judged");
+            judge_tier(&response_stats(&own, true, false), Thresholds::default()).expect("judged");
         assert_eq!(
             (judged.tier, judged.reliability),
             (Tier::Own, Reliability::High)
@@ -3034,19 +3416,860 @@ mod tier_evidence_tests {
         let public = TierEvidence {
             seen: (0..10)
                 .map(|_| SeenUnit {
+                    label: String::new(),
                     fingerprints: shared.clone(),
                     complete: true,
+                    org: None,
+                    proven_below: None,
                 })
                 .collect(),
             admin_units: 0,
             refused_units: 0,
+            org_units: BTreeMap::new(),
         };
-        let judged =
-            judge_tier(&response_stats(&public, true), Thresholds::default()).expect("judged");
+        let judged = judge_tier(&response_stats(&public, true, false), Thresholds::default())
+            .expect("judged");
         assert_eq!(
             (judged.tier, judged.reliability),
             (Tier::Public, Reliability::High)
         );
+    }
+
+    // The organisation judgement (docs/design-records/designs/org-tier-learning.md).
+
+    /// A unit of `org` that kept `values` in full.
+    fn org_unit(org: &str, values: &[String]) -> SeenUnit {
+        SeenUnit {
+            label: String::new(),
+            fingerprints: values.to_vec(),
+            complete: true,
+            org: Some(org.to_owned()),
+            proven_below: None,
+        }
+    }
+
+    /// A unit of `org` whose record kept the smallest `values` of a longer list: the largest it kept bounds
+    /// what the record proves.
+    fn cut_unit(org: &str, values: &[String]) -> SeenUnit {
+        SeenUnit {
+            label: String::new(),
+            fingerprints: values.to_vec(),
+            complete: false,
+            org: Some(org.to_owned()),
+            proven_below: values.iter().max().cloned(),
+        }
+    }
+
+    fn list(prefix: &str, from: usize, to: usize) -> Vec<String> {
+        (from..to)
+            .map(|index| format!("{prefix}{index:03}"))
+            .collect()
+    }
+
+    fn evidence(seen: Vec<SeenUnit>) -> TierEvidence {
+        TierEvidence {
+            seen,
+            admin_units: 0,
+            refused_units: 0,
+            org_units: BTreeMap::new(),
+        }
+    }
+
+    fn judged(seen: Vec<SeenUnit>, identified: bool) -> Option<TierJudgement> {
+        judge_tier(
+            &response_stats(&evidence(seen), identified, true),
+            Thresholds::default(),
+        )
+    }
+
+    /// `orgs` organisations of `users` units each, every unit of an organisation holding the organisation's list.
+    fn whole_org_lists(orgs: usize, users: usize, values: usize) -> Vec<SeenUnit> {
+        (0..orgs)
+            .flat_map(|org| {
+                let name = format!("O{org}");
+                let values = list(&format!("{org}"), 0, values);
+                (0..users).map(move |_| org_unit(&name, &values))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_organisations_sharing_inside_and_not_across_judge_org_high() {
+        let judgement = judged(whole_org_lists(2, 6, 24), true).expect("judged");
+        assert_eq!(
+            (
+                judgement.tier,
+                judgement.reliability,
+                judgement.agreement_per_mille
+            ),
+            (Tier::Org, Reliability::High, 1_000)
+        );
+        let stats = response_stats(&evidence(whole_org_lists(2, 6, 24)), true, true);
+        assert_eq!(
+            (
+                stats.orgs,
+                stats.multi_user_orgs,
+                stats.cross_org_shared,
+                stats.complete_single_org
+            ),
+            (2, 2, 0, 48)
+        );
+        assert_eq!(stats.intra_org_per_mille(), 1_000);
+    }
+
+    #[test]
+    fn the_same_evidence_without_an_organisation_identity_is_the_old_judgement() {
+        // The site declares no organisation: the units are judged as before, and the lists no unit shares with
+        // another organisation stay unjudged (a few holders each), as they did.
+        let seen: Vec<SeenUnit> = whole_org_lists(2, 6, 24)
+            .into_iter()
+            .map(|unit| SeenUnit { org: None, ..unit })
+            .collect();
+        let stats = response_stats(&evidence(seen), true, false);
+        assert!(!stats.org_declared);
+        assert_eq!(
+            (
+                stats.orgs,
+                stats.complete_single_org,
+                stats.cross_org_shared
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn a_list_every_unit_saw_judges_public_not_org_across_organisations() {
+        let shared = list("p", 0, 40);
+        let seen = (0..12)
+            .map(|index| org_unit(if index % 2 == 0 { "O0" } else { "O1" }, &shared))
+            .collect();
+        let judgement = judged(seen, true).expect("judged");
+        assert_eq!(judgement.tier, Tier::Public);
+    }
+
+    #[test]
+    fn a_public_list_with_a_few_private_values_still_judges_public_at_950_per_mille() {
+        let mut seen: Vec<SeenUnit> = (0..12)
+            .map(|index| org_unit(if index % 2 == 0 { "O0" } else { "O1" }, &list("p", 0, 38)))
+            .collect();
+        // Two values each held by one unit only: 38 of 40 values are shared, 950 per mille.
+        seen[0].fingerprints.push("x1".to_owned());
+        seen[1].fingerprints.push("x2".to_owned());
+        assert_eq!(judged(seen, true).expect("judged").tier, Tier::Public);
+    }
+
+    #[test]
+    fn units_with_lists_of_their_own_judge_self_before_the_organisation() {
+        let seen = (0..12)
+            .map(|index| {
+                org_unit(
+                    if index % 2 == 0 { "O0" } else { "O1" },
+                    &list(&format!("u{index:02}"), 0, 3),
+                )
+            })
+            .collect();
+        assert_eq!(judged(seen, true).expect("judged").tier, Tier::Own);
+    }
+
+    #[test]
+    fn a_list_each_department_sees_is_not_an_organisation_list() {
+        // Three departments of two units in each of two organisations, each department with a list of its own.
+        let mut seen = Vec::new();
+        for org in 0..2 {
+            for department in 0..3 {
+                let values = list(&format!("{org}{department}"), 0, 10);
+                for _ in 0..2 {
+                    seen.push(org_unit(&format!("O{org}"), &values));
+                }
+            }
+        }
+        let stats = response_stats(&evidence(seen.clone()), true, true);
+        // Nothing is shared across organisations, but only the three pairs of a department of the fifteen of the
+        // organisation overlap.
+        assert_eq!((stats.cross_org_shared, stats.complete_single_org), (0, 60));
+        assert_eq!(stats.intra_org_per_mille(), 200);
+        assert_eq!(judged(seen, true), None);
+    }
+
+    #[test]
+    fn a_dominant_department_does_not_make_its_list_an_organisation_list() {
+        // One department holds four of an organisation's six units: more than half of them see its list.
+        let mut seen = Vec::new();
+        for org in 0..2 {
+            let big = list(&format!("{org}a"), 0, 14);
+            let small = list(&format!("{org}b"), 0, 10);
+            for _ in 0..4 {
+                seen.push(org_unit(&format!("O{org}"), &big));
+            }
+            for _ in 0..2 {
+                seen.push(org_unit(&format!("O{org}"), &small));
+            }
+        }
+        let stats = response_stats(&evidence(seen.clone()), true, true);
+        // Six pairs inside the big department and one in the small one, of fifteen.
+        assert_eq!(stats.intra_org_per_mille(), 466);
+        assert_eq!(judged(seen, true), None);
+    }
+
+    #[test]
+    fn one_public_value_in_each_department_list_does_not_join_the_departments() {
+        // Every department list also holds one value of the whole organisation: two lists of eleven values that
+        // share one are 91 per mille alike, not shared.
+        let mut seen = Vec::new();
+        for org in 0..2 {
+            let common = list(&format!("{org}c"), 0, 1);
+            for department in 0..3 {
+                let mut values = list(&format!("{org}{department}"), 0, 10);
+                values.extend(common.clone());
+                for _ in 0..2 {
+                    seen.push(org_unit(&format!("O{org}"), &values));
+                }
+            }
+        }
+        let stats = response_stats(&evidence(seen.clone()), true, true);
+        assert_eq!(stats.intra_org_per_mille(), 200);
+        assert_eq!(judged(seen, true), None);
+    }
+
+    #[test]
+    fn units_with_almost_empty_lists_do_not_carry_the_departments_over_the_line() {
+        // A hundred units saw only the one value of the whole organisation, which every department list holds too.
+        // They overlap with every unit in full, so counted they would put four department units at 924 per mille
+        // (4950 of 5356 pairs). They take part in no pair, and four of 104 units are far below the participation.
+        let common = list("c", 0, 1);
+        let mut seen: Vec<SeenUnit> = (0..100).map(|_| org_unit("O0", &common)).collect();
+        for department in 0..4 {
+            let mut values = list(&format!("d{department}"), 0, 19);
+            values.extend(common.clone());
+            seen.push(org_unit("O0", &values));
+        }
+        seen.extend((0..4).map(|_| org_unit("O1", &list("1", 0, 24))));
+        let stats = response_stats(&evidence(seen.clone()), true, true);
+        assert_eq!(stats.intra_org_per_mille(), 0);
+        assert_eq!(judged(seen, true), None);
+    }
+
+    #[test]
+    fn a_unit_with_three_values_takes_part_and_one_with_two_does_not() {
+        // Ten units: nine saw the same three values. The tenth saw two other ones, so it takes part in no pair and
+        // takes nothing from the nine (9 of 10 is exactly the participation); with three values it would take part
+        // and share with none: 36 of 45 pairs, 800 per mille.
+        let nine = |tenth: Vec<String>| {
+            let mut seen: Vec<SeenUnit> =
+                (0..9).map(|_| org_unit("O0", &list("a", 0, 3))).collect();
+            seen.push(org_unit("O0", &tenth));
+            response_stats(&evidence(seen), true, true)
+        };
+        let two = nine(list("t", 0, 2));
+        assert_eq!(
+            (two.intra_org_per_mille(), two.intra_org_values),
+            (1_000, 3)
+        );
+        let three = nine(list("t", 0, 3));
+        assert_eq!(
+            (three.intra_org_per_mille(), three.intra_org_values),
+            (800, 6)
+        );
+    }
+
+    #[test]
+    fn a_single_participant_makes_no_pair() {
+        // Only one unit of the organisation keeps three values: no pair to judge, so no share.
+        let seen = vec![
+            org_unit("O0", &list("a", 0, 24)),
+            org_unit("O0", &list("n", 0, 2)),
+            org_unit("O1", &list("b", 0, 24)),
+            org_unit("O1", &list("b", 0, 24)),
+        ];
+        assert_eq!(
+            response_stats(&evidence(seen), true, true).intra_org_per_mille(),
+            0
+        );
+    }
+
+    /// The stats of `seen` when the site showed `org_units` units under the organisations named.
+    fn stats_over(seen: Vec<SeenUnit>, org_units: &[(&str, u32)]) -> ResponseStats {
+        let evidence = TierEvidence {
+            org_units: org_units
+                .iter()
+                .map(|(org, units)| ((*org).to_owned(), *units))
+                .collect(),
+            ..evidence(seen)
+        };
+        response_stats(&evidence, true, true)
+    }
+
+    /// The share of one organisation of two units, one holding `first` and the other `second`.
+    fn pair_of_lists(first: &[String], second: &[String]) -> u32 {
+        let seen = vec![org_unit("O0", first), org_unit("O0", second)];
+        response_stats(&evidence(seen), true, true).intra_org_per_mille()
+    }
+
+    #[test]
+    fn a_pair_is_judged_by_the_longer_list_so_a_private_superset_does_not_share() {
+        // 20 values against a superset of 22 share (20/22 = 909 per mille), against one of 23 they do not
+        // (20/23 = 869): the denominator is the longer list.
+        let base = list("a", 0, 20);
+        let superset = |extra: usize| -> Vec<String> {
+            base.iter().cloned().chain(list("p", 0, extra)).collect()
+        };
+        assert_eq!(pair_of_lists(&base, &superset(2)), 1_000);
+        assert_eq!(pair_of_lists(&base, &superset(3)), 0);
+        // The same at the boundary of two lists of 20 sharing 18 and 17 values.
+        let alike = |common: usize| -> Vec<String> {
+            list("a", 0, common)
+                .into_iter()
+                .chain(list("z", 0, 20 - common))
+                .collect()
+        };
+        assert_eq!(pair_of_lists(&base, &alike(18)), 1_000);
+        assert_eq!(pair_of_lists(&base, &alike(17)), 0);
+    }
+
+    #[test]
+    fn six_units_where_one_has_a_private_half_are_not_an_organisation_list() {
+        // Five units saw the same 14 values, the sixth those and 14 private ones: its five pairs overlap by 14/28,
+        // and 10 of 15 pairs is 666 per mille. Taking the shorter list in the denominator it was 1000.
+        let organisation = |name: &str| {
+            let mut seen: Vec<SeenUnit> =
+                (0..5).map(|_| org_unit(name, &list(name, 0, 14))).collect();
+            let mut private = list(name, 0, 14);
+            private.extend(list(&format!("{name}p"), 0, 14));
+            seen.push(org_unit(name, &private));
+            seen
+        };
+        let mut seen = organisation("a");
+        seen.extend(organisation("b"));
+        let stats = response_stats(&evidence(seen.clone()), true, true);
+        assert_eq!(stats.intra_org_per_mille(), 666);
+        assert_eq!(judged(seen, true), None);
+    }
+
+    #[test]
+    fn an_organisation_that_few_units_opened_the_position_of_is_not_shared() {
+        // The same 28 values in every unit that opened the position, but of the organisation's units on the site
+        // only these did: 3 of 30 is far below the participation of 900 per mille.
+        let opened = |count: usize, known: u32| {
+            let seen: Vec<SeenUnit> = (0..count)
+                .map(|_| org_unit("O0", &list("a", 0, 28)))
+                .chain((0..count).map(|_| org_unit("O1", &list("b", 0, 28))))
+                .collect();
+            stats_over(seen, &[("O0", known), ("O1", known)]).intra_org_per_mille()
+        };
+        assert_eq!(opened(3, 30), 0);
+        // 27 of 30 is exactly 900 per mille and passes, 26 of 30 (866) does not.
+        assert_eq!(opened(27, 30), 1_000);
+        assert_eq!(opened(26, 30), 0);
+    }
+
+    #[test]
+    fn a_dominant_department_is_not_the_organisation() {
+        // Eight active units per organisation, six of one department opened the list and the other two were seen
+        // only elsewhere: 6 of 8 is 750, 7 of 8 is 875, and only 8 of 8 passes.
+        let opened = |count: usize| {
+            let seen: Vec<SeenUnit> = (0..count)
+                .map(|_| org_unit("O0", &list("a", 0, 14)))
+                .chain((0..count).map(|_| org_unit("O1", &list("b", 0, 14))))
+                .collect();
+            stats_over(seen, &[("O0", 8), ("O1", 8)]).intra_org_per_mille()
+        };
+        assert_eq!((opened(6), opened(7), opened(8)), (0, 0, 1_000));
+    }
+
+    #[test]
+    fn an_organisation_the_site_did_not_count_is_judged_by_the_units_at_the_position() {
+        // No `org_units` entry: the units that hold values at the position are the denominator, so it never
+        // loosens the participation, but nothing is missing either.
+        let seen: Vec<SeenUnit> = (0..3)
+            .map(|_| org_unit("O0", &list("a", 0, 14)))
+            .chain((0..3).map(|_| org_unit("O1", &list("b", 0, 14))))
+            .collect();
+        assert_eq!(stats_over(seen.clone(), &[]).intra_org_per_mille(), 1_000);
+        // An entry smaller than the units at the position does not shrink the denominator.
+        assert_eq!(
+            stats_over(seen, &[("O0", 1), ("O1", 1)]).intra_org_per_mille(),
+            1_000
+        );
+    }
+
+    #[test]
+    fn the_participation_is_counted_before_the_cut_to_the_first_two_hundred_units() {
+        // 250 units saw the same list and 50 saw two values: 250 of 300 is 833 per mille. The 200 units kept
+        // by label are a larger share of themselves, but the share is counted before the cut.
+        let mut seen: Vec<SeenUnit> = (0..250)
+            .map(|index| labelled(index, "O0", &list("a", 0, 24)))
+            .collect();
+        seen.extend((250..300).map(|index| labelled(index, "O0", &list("n", 0, 2))));
+        seen.extend((0..6).map(|index| labelled(index, "O1", &list("x", 0, 24))));
+        let stats = response_stats(&evidence(seen), true, true);
+        assert_eq!(stats.intra_org_per_mille(), 0);
+    }
+
+    #[test]
+    fn one_cut_unit_makes_its_organisation_abstain_whatever_the_others_hold() {
+        // Five units saw the same whole list of 14 values, the sixth a cut list: the organisation abstains and the
+        // five are not judged without it.
+        let whole = list("a", 0, 14);
+        let mut seen: Vec<SeenUnit> = (0..5).map(|_| org_unit("O0", &whole)).collect();
+        seen.push(cut_unit("O0", &list("a", 0, 8)));
+        seen.extend((0..6).map(|_| org_unit("O1", &list("b", 0, 24))));
+        let stats = response_stats(&evidence(seen.clone()), true, true);
+        assert_eq!(stats.multi_user_orgs, 2);
+        assert_eq!(stats.intra_org_per_mille(), 0);
+        assert_eq!(stats.intra_org_values, 24);
+        assert_eq!(judged(seen, true), None);
+    }
+
+    #[test]
+    fn two_whole_department_lists_and_cut_ones_do_not_make_an_organisation_list() {
+        // Per organisation: two units saw the same whole 14-value list of a department, four saw lists of their
+        // own, cut to the smallest eight. Leaving the cut units out leaves one pair that shares in full.
+        let mut seen = Vec::new();
+        for org in ["O0", "O1"] {
+            seen.extend((0..2).map(|_| org_unit(org, &list(org, 0, 14))));
+            seen.extend((0..4).map(|index| cut_unit(org, &list(&format!("{org}u{index}"), 0, 8))));
+        }
+        let stats = response_stats(&evidence(seen.clone()), true, true);
+        assert_eq!(
+            (stats.intra_org_per_mille(), stats.intra_org_values),
+            (0, 0)
+        );
+        assert_eq!(judged(seen, true), None);
+    }
+
+    #[test]
+    fn one_organisation_that_abstains_stops_the_position_though_the_other_qualifies() {
+        let mut seen: Vec<SeenUnit> = (0..6).map(|_| org_unit("O0", &list("a", 0, 24))).collect();
+        seen.extend((0..5).map(|_| org_unit("O1", &list("b", 0, 24))));
+        let sound = response_stats(&evidence(seen.clone()), true, true);
+        assert_eq!(sound.intra_org_per_mille(), 1_000);
+        seen.push(cut_unit("O1", &list("b", 0, 8)));
+        let stats = response_stats(&evidence(seen.clone()), true, true);
+        assert_eq!(stats.intra_org_per_mille(), 0);
+        assert_eq!(judged(seen, true), None);
+    }
+
+    /// `org_unit` with a label.
+    fn labelled(label: usize, org: &str, values: &[String]) -> SeenUnit {
+        SeenUnit {
+            label: format!("{label:05}"),
+            ..org_unit(org, values)
+        }
+    }
+
+    /// 300 units of one organisation: every sixth saw list `b`, the others list `a`, so that the units sorted first
+    /// by label hold the same mix whichever list is named which.
+    fn mixed_lists(a: &str, b: &str) -> Vec<SeenUnit> {
+        let mut seen: Vec<SeenUnit> = (0..ORG_PAIR_UNITS_MAX + 100)
+            .map(|index| {
+                let list = list(if index % 6 == 0 { b } else { a }, 0, 24);
+                labelled(index, "O0", &list)
+            })
+            .collect();
+        seen.extend((0..6).map(|index| labelled(index, "O1", &list("x", 0, 24))));
+        seen
+    }
+
+    #[test]
+    fn a_large_organisation_is_cut_by_unit_label_and_not_by_the_lists_it_saw() {
+        // 250 units saw list `a` and 50 list `b`: 721 per mille of all the pairs share, so the position is not `org`.
+        // The first 200 by label hold 166 of the one and 34 of the other: 716 per mille, whichever of the two
+        // lists sorts first by value. Cut by the lists, the 200 would all hold the one that sorts first: 1000.
+        let first = response_stats(&evidence(mixed_lists("a", "b")), true, true);
+        let swapped = response_stats(&evidence(mixed_lists("b", "a")), true, true);
+        assert_eq!(first.intra_org_per_mille(), 716);
+        assert_eq!(swapped.intra_org_per_mille(), 716);
+        assert_eq!(judged(mixed_lists("a", "b"), true), None);
+        assert_eq!(judged(mixed_lists("b", "a"), true), None);
+    }
+
+    #[test]
+    fn the_units_compared_do_not_depend_on_the_order_the_units_come_in() {
+        let mut seen = mixed_lists("a", "b");
+        seen.reverse();
+        assert_eq!(
+            response_stats(&evidence(seen), true, true).intra_org_per_mille(),
+            716
+        );
+    }
+
+    #[test]
+    fn the_values_of_units_that_take_no_part_are_not_counted() {
+        // Ten units share 24 values; one more saw two values, which take part in no pair (10 of 11 is 909).
+        let mut seen: Vec<SeenUnit> = (0..10).map(|_| org_unit("O0", &list("a", 0, 24))).collect();
+        seen.push(org_unit("O0", &list("n", 0, 2)));
+        seen.extend((0..2).map(|_| org_unit("O1", &list("b", 0, 24))));
+        let stats = response_stats(&evidence(seen), true, true);
+        assert_eq!(stats.multi_user_orgs, 2);
+        // O0: 24 values of the units that take part; O1: 24.
+        assert_eq!(stats.intra_org_values, 48);
+    }
+
+    #[test]
+    fn cut_department_lists_that_share_their_smallest_values_are_not_an_organisation_list() {
+        // Each department list is the 8 values of the whole organisation and 100 of the department's own, and
+        // the shared ones are the smallest, so every record kept exactly them: every pair overlaps in full.
+        let shared = list("a", 0, 8);
+        let cut: Vec<SeenUnit> = (0..6)
+            .map(|index| labelled(index, "O0", &shared))
+            .map(|unit| SeenUnit {
+                complete: false,
+                proven_below: unit.fingerprints.last().cloned(),
+                ..unit
+            })
+            .chain((0..6).map(|index| {
+                let other = list("b", 0, 8);
+                SeenUnit {
+                    complete: false,
+                    proven_below: other.last().cloned(),
+                    ..labelled(index, "O1", &other)
+                }
+            }))
+            .collect();
+        let stats = response_stats(&evidence(cut.clone()), true, true);
+        // Cut units take part in no pair: no organisation list is learnt from them, and no value is counted.
+        assert_eq!((stats.multi_user_orgs, stats.intra_org_values), (2, 0));
+        assert_eq!(stats.intra_org_per_mille(), 0);
+        assert_eq!(judged(cut, true), None);
+        // The same lists, whole: they would be one list.
+        let whole: Vec<SeenUnit> = (0..6)
+            .map(|index| labelled(index, "O0", &shared))
+            .chain((0..6).map(|index| labelled(index, "O1", &list("b", 0, 8))))
+            .collect();
+        let stats = response_stats(&evidence(whole), true, true);
+        assert_eq!(stats.intra_org_per_mille(), 1_000);
+    }
+
+    #[test]
+    fn an_organisation_with_one_whole_unit_among_cut_ones_shares_nothing() {
+        let shared = list("a", 0, 8);
+        let mut seen: Vec<SeenUnit> = (0..5)
+            .map(|index| SeenUnit {
+                complete: false,
+                proven_below: shared.last().cloned(),
+                ..labelled(index, "O0", &shared)
+            })
+            .collect();
+        seen.push(labelled(5, "O0", &list("a", 0, 24)));
+        seen.extend((0..2).map(|index| labelled(index, "O1", &list("b", 0, 24))));
+        let stats = response_stats(&evidence(seen), true, true);
+        // O0 has one unit that takes part: no pair, so it shares nothing, and the organisations are judged by the
+        // one that shares least.
+        assert_eq!(stats.intra_org_per_mille(), 0);
+    }
+
+    #[test]
+    fn a_unit_with_three_values_takes_part_and_one_participating_unit_shares_nothing() {
+        let three = list("a", 0, 3);
+        let both: Vec<SeenUnit> = (0..2).map(|_| org_unit("O0", &three)).collect();
+        assert_eq!(
+            response_stats(&evidence(both), true, true).intra_org_per_mille(),
+            1_000
+        );
+        let one_of_two = vec![org_unit("O0", &three), org_unit("O0", &list("b", 0, 2))];
+        assert_eq!(
+            response_stats(&evidence(one_of_two), true, true).intra_org_per_mille(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_large_organisation_sharing_everything_does_not_hide_a_small_one_split_by_department() {
+        // 30 units of one organisation hold its list (435 pairs, all shared). Six of the other hold three
+        // department lists of two: three of fifteen pairs. Summed, 438 of 450 pairs, 973 per mille.
+        let mut seen: Vec<SeenUnit> = (0..30).map(|_| org_unit("O0", &list("0", 0, 24))).collect();
+        for department in 0..3 {
+            let values = list(&format!("1{department}"), 0, 10);
+            for _ in 0..2 {
+                seen.push(org_unit("O1", &values));
+            }
+        }
+        let stats = response_stats(&evidence(seen.clone()), true, true);
+        assert_eq!(stats.intra_org_per_mille(), 200);
+        assert_eq!(judged(seen, true), None);
+    }
+
+    #[test]
+    fn two_lists_overlapping_by_nine_tenths_of_the_longer_one_share() {
+        // Ten values against ten: nine of the ten alike is 900 per mille, which shares; eight is 800, which does not.
+        let a: Vec<SeenUnit> = (0..2).map(|_| org_unit("O0", &list("a", 0, 10))).collect();
+        let mut near = a.clone();
+        near[1].fingerprints = list("a", 0, 9).into_iter().chain(list("z", 0, 1)).collect();
+        assert_eq!(
+            response_stats(&evidence(near.clone()), true, true).intra_org_per_mille(),
+            1_000
+        );
+        near[1].fingerprints = list("a", 0, 8).into_iter().chain(list("z", 0, 2)).collect();
+        assert_eq!(
+            response_stats(&evidence(near), true, true).intra_org_per_mille(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_pair_shares_at_nine_tenths_of_the_longer_list_exactly() {
+        let pair = |common: usize| {
+            let first = list("a", 0, 20);
+            let second: Vec<String> = list("a", 0, common)
+                .into_iter()
+                .chain(list("z", 0, 20 - common))
+                .collect();
+            let seen = vec![org_unit("O0", &first), org_unit("O0", &second)];
+            response_stats(&evidence(seen), true, true).intra_org_per_mille()
+        };
+        // 18 of 20 is 900 per mille and shares, 17 of 20 does not.
+        assert_eq!((pair(18), pair(17)), (1_000, 0));
+    }
+
+    #[test]
+    fn one_unit_in_twenty_that_shares_nothing_still_passes_but_one_in_nineteen_does_not() {
+        let organisation = |users: usize| {
+            let mut seen: Vec<SeenUnit> = (1..users)
+                .map(|_| org_unit("O0", &list("a", 0, 20)))
+                .collect();
+            seen.push(org_unit("O0", &list("odd", 0, 20)));
+            response_stats(&evidence(seen), true, true).intra_org_per_mille()
+        };
+        // C(19,2) = 171 of 190 pairs is 900 per mille, C(18,2) = 153 of 171 is 894.
+        assert_eq!((organisation(20), organisation(19)), (900, 894));
+    }
+
+    #[test]
+    fn values_the_others_cannot_prove_unseen_do_not_let_twenty_decide_the_position() {
+        // Organisation O0 holds 20 values below everything O1 kept and 50 above it; O1's record kept the smallest
+        // eight of a longer list. The 50 cannot be proved unseen by O1, so only 28 of 78 values are decided.
+        let mut seen = Vec::new();
+        let mut mine = list("a", 0, 20);
+        mine.extend(list("z", 0, 50));
+        for _ in 0..6 {
+            seen.push(org_unit("O0", &mine));
+            seen.push(cut_unit("O1", &list("b", 0, 8)));
+        }
+        let stats = response_stats(&evidence(seen.clone()), true, true);
+        assert_eq!((stats.complete_single_org, stats.values), (28, 78));
+        assert_eq!(judged(seen, true), None);
+    }
+
+    #[test]
+    fn a_large_organisation_is_compared_on_its_first_units_only() {
+        let mut seen: Vec<SeenUnit> = (0..ORG_PAIR_UNITS_MAX + 50)
+            .map(|_| org_unit("O0", &list("a", 0, 24)))
+            .collect();
+        seen.extend((0..6).map(|_| org_unit("O1", &list("b", 0, 24))));
+        let stats = response_stats(&evidence(seen.clone()), true, true);
+        assert_eq!(stats.intra_org_per_mille(), 1_000);
+        assert_eq!(judged(seen, true).expect("judged").tier, Tier::Org);
+    }
+
+    #[test]
+    fn a_single_organisation_is_not_judged_by_organisation() {
+        // One organisation: nothing tells its list from a public one, so the list is not proposed.
+        assert_eq!(judged(whole_org_lists(1, 12, 24), true), None);
+    }
+
+    #[test]
+    fn a_partly_shared_list_between_organisations_is_not_judged() {
+        // 20 values of 60 in both organisations: 333 per mille shared across them.
+        let mut seen = whole_org_lists(2, 6, 40);
+        for unit in &mut seen {
+            unit.fingerprints.extend(list("c", 0, 20));
+        }
+        let stats = response_stats(&evidence(seen.clone()), true, true);
+        assert_eq!(stats.cross_org_shared, 20);
+        assert_eq!(judged(seen, true), None);
+    }
+
+    #[test]
+    fn a_list_without_an_organisation_identity_user_is_at_most_medium() {
+        // The site declares no user identity: the sessions are the units, and the judgement is capped.
+        let judgement = judged(whole_org_lists(2, 6, 24), false).expect("judged");
+        assert_eq!(
+            (judgement.tier, judgement.reliability),
+            (Tier::Org, Reliability::Medium)
+        );
+    }
+
+    #[test]
+    fn many_units_without_an_organisation_keep_the_list_unjudged() {
+        let mut seen = whole_org_lists(2, 6, 24);
+        for unit in seen.iter_mut().take(2) {
+            unit.org = None;
+        }
+        // Two of twelve units, 167 per mille, show no organisation.
+        assert_eq!(judged(seen.clone(), true), None);
+        seen[2].org = None;
+        assert_eq!(
+            response_stats(&evidence(seen), true, true).unknown_org_units,
+            3
+        );
+    }
+
+    #[test]
+    fn a_single_unit_organisation_has_no_intra_sharing_to_judge() {
+        let seen = whole_org_lists(2, 1, 40);
+        let stats = response_stats(&evidence(seen.clone()), true, true);
+        assert_eq!((stats.multi_user_orgs, stats.intra_org_per_mille()), (0, 0));
+        assert_eq!(judged(seen, true), None);
+    }
+
+    #[test]
+    fn a_list_longer_than_a_record_keeps_proves_its_values_but_the_organisations_abstain() {
+        // Each unit's record kept only the eight smallest values of its organisation's list. Three organisations
+        // and a unit each: the kept values lie below every other organisation's largest kept value.
+        let mut seen = Vec::new();
+        for org in 0..3 {
+            let kept: Vec<String> = (0..8)
+                .map(|index| format!("{:03}", index * 3 + org))
+                .collect();
+            for _ in 0..3 {
+                seen.push(cut_unit(&format!("O{org}"), &kept));
+            }
+        }
+        let stats = response_stats(&evidence(seen.clone()), true, true);
+        // A kept value counts when it is below the largest value every other organisation kept.
+        let expected: u32 = (0..3)
+            .map(|org| {
+                u32::try_from(
+                    (0..8)
+                        .filter(|index| {
+                            (0..3).filter(|other| *other != org).all(|other| {
+                                format!("{:03}", index * 3 + org) < format!("{:03}", 7 * 3 + other)
+                            })
+                        })
+                        .count(),
+                )
+                .expect("a few values")
+            })
+            .sum();
+        assert_eq!(stats.complete_single_org, expected);
+        assert_eq!(stats.cross_org_shared, 0);
+        assert!(expected >= 20, "{expected}");
+        // The values are proved, but the units of every organisation were cut: each abstains, so the position
+        // is not `org` (the known limitation of docs/design-records/designs/org-tier-learning.md 2.3 (2)).
+        assert_eq!(stats.multi_user_orgs, 3);
+        assert_eq!(stats.intra_org_per_mille(), 0);
+        assert_eq!(judged(seen, true), None);
+    }
+
+    #[test]
+    fn a_value_above_the_largest_another_organisation_kept_does_not_count() {
+        // Organisation B kept only its smallest values, up to 021: that proves nothing about a value above it.
+        let a = vec!["010".to_owned(), "020".to_owned(), "030".to_owned()];
+        let b = vec!["011".to_owned(), "021".to_owned()];
+        let seen = vec![
+            org_unit("A", &a),
+            org_unit("A", &a),
+            cut_unit("B", &b),
+            cut_unit("B", &b),
+        ];
+        let stats = response_stats(&evidence(seen), true, true);
+        // A's 010 and 020 are below B's bound 021; 030 is not. B's values are held by B units only, and A is
+        // complete, so both of B's count.
+        assert_eq!(stats.complete_single_org, 2 + 2);
+    }
+
+    #[test]
+    fn the_bound_of_the_units_outside_an_organisation_is_the_smallest_of_theirs() {
+        // Two units of B cut at 020 and 030 on different days: what B proves is what the weaker, 020, proves.
+        let a = vec!["010".to_owned(), "025".to_owned()];
+        let b1 = vec!["011".to_owned(), "020".to_owned()];
+        let b2 = vec!["012".to_owned(), "030".to_owned()];
+        let seen = vec![
+            org_unit("A", &a),
+            org_unit("A", &a),
+            cut_unit("B", &b1),
+            cut_unit("B", &b2),
+        ];
+        let stats = response_stats(&evidence(seen), true, true);
+        // A: 010 counts (below 020), 025 does not (a 030-bound unit alone would have let it count).
+        // B: 011, 012, 020, 030 count: A is complete.
+        assert_eq!(stats.complete_single_org, 1 + 4);
+    }
+
+    #[test]
+    fn a_unit_that_proves_nothing_blocks_every_value_of_another_organisation() {
+        let a = list("a", 0, 10);
+        let capped = SeenUnit {
+            proven_below: Some(String::new()),
+            ..cut_unit("B", &list("b", 0, 3))
+        };
+        let seen = vec![org_unit("A", &a), org_unit("A", &a), capped.clone(), capped];
+        let stats = response_stats(&evidence(seen), true, true);
+        // Only B's three values count; none of A's 10 can be proven unseen by B.
+        assert_eq!(stats.complete_single_org, 3);
+    }
+
+    #[test]
+    fn an_organisation_label_is_taken_from_the_session_only_when_the_site_declares_it() {
+        let record = facts(
+            "s1",
+            &json!({"org": "O1"}),
+            Some(200),
+            DecisionPath::FastAllow,
+            Some(answer(&[(
+                "GET /api/org/patients [].id",
+                &["a1", "b2"][..],
+            )])),
+        );
+        let seen = |facts: Vec<TierFact>| match facts.into_iter().next() {
+            Some(TierFact::Seen {
+                org, proven_below, ..
+            }) => (org, proven_below),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            seen(observe_tiers(&record, false, true)),
+            (Some("O1".to_owned()), None)
+        );
+        assert_eq!(seen(observe_tiers(&record, false, false)), (None, None));
+    }
+
+    #[test]
+    fn a_record_that_kept_the_maximum_proves_the_values_below_its_largest() {
+        let digests = ["01", "02", "03", "04", "05", "06", "07", "08"];
+        let record = facts(
+            "s1",
+            &json!({"org": "O1"}),
+            Some(200),
+            DecisionPath::FastAllow,
+            Some(answer(&[("GET /api/org/patients [].id", &digests[..])])),
+        );
+        assert!(matches!(
+            &observe_tiers(&record, false, true)[..],
+            [TierFact::Seen { proven_below: Some(bound), complete: false, .. }] if bound == "08"
+        ));
+    }
+
+    #[test]
+    fn a_response_with_more_values_than_were_read_proves_nothing() {
+        let mut response = answer(&[("GET /api/org/patients [].id", &["01", "02"][..])]);
+        response["values"] = json!(RESPONSE_VALUES_MAX);
+        let record = facts(
+            "s1",
+            &json!({"org": "O1"}),
+            Some(200),
+            DecisionPath::FastAllow,
+            Some(response),
+        );
+        assert!(matches!(
+            &observe_tiers(&record, false, true)[..],
+            [TierFact::Seen { proven_below: Some(bound), .. }] if bound.is_empty()
+        ));
+    }
+
+    #[test]
+    fn an_administrator_with_an_organisation_is_still_an_admin_fact() {
+        let record = facts(
+            "s1",
+            &json!({"org": "O1", "role": "admin"}),
+            Some(200),
+            DecisionPath::FastAllow,
+            Some(answer(&[("GET /api/org/patients [].id", &["01"][..])])),
+        );
+        assert!(matches!(
+            &observe_tiers(&record, false, true)[..],
+            [TierFact::Admin { .. }]
+        ));
     }
 }
 

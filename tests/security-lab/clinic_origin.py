@@ -26,7 +26,25 @@ DEFAULT_SEED = 20261113
 QUICK_DOCTORS = 12  # plan 5.2: quick mode; the full mode uses 48
 PASSWORD = "CLINIC-LAB-PASSWORD-5d1c"  # shared by every lab account; synthetic
 DEPARTMENTS = ("内科", "外科", "儿科", "妇产科", "骨科", "皮肤科")
-ORGANIZATIONS = ("ORG-1", "ORG-2")
+ORGANIZATIONS = tuple(f"ORG-{number}" for number in range(1, 9))
+# A team is two neighbouring doctors of one organisation: the example of a list shared by some of an organisation's
+# units (docs/07 7.9.16). The quick mode's 12 doctors form two organisations of six, in two halves; every department has
+# doctors in both, so a department's search results are seen across organisations, while an organisation's patient
+# list is seen only inside it. The full mode's 48 doctors form eight organisations of six, a team after a team round
+# the organisations: an organisation keeps the size of the quick mode's (its list stays under the unit's value limit of
+# docs/07 7.9.16), and a value that one session's deletion cuts short has been seen by doctors of several organisations,
+# as it is on a site whose organisations' doctors work at the same hours.
+TEAM_SIZE = 2
+
+
+def organisation_of(index: int, doctors: int) -> str:
+    """The organisation of the doctor `index` among `doctors` doctors."""
+    if doctors <= QUICK_DOCTORS:
+        return ORGANIZATIONS[(index // len(DEPARTMENTS)) % 2]
+    count = min(len(ORGANIZATIONS), doctors // len(DEPARTMENTS))
+    return ORGANIZATIONS[(index // TEAM_SIZE) % count]
+
+
 UNASSIGNED = "未分科"
 ADMIN_ROLE = "admin"
 ADMINS = {"admin_1": "ADM-1", "admin_2": "ADM-2"}  # login name -> administrator id
@@ -89,6 +107,9 @@ RESPONSE_POSITIONS: tuple[dict[str, Any], ...] = (
      "why": "慢速 id，路由不化为 {id}"},
     {"key": "POST /api/patients id", "class": "patient", "tier": "self", "learnable": True},
     {"key": "GET /api/search results[].id", "class": "patient", "tier": "public", "learnable": True},
+    {"key": "GET /api/org/patients patients[].id", "class": "patient", "tier": "org", "learnable": True},
+    {"key": "GET /api/team/patients patients[].id", "class": "patient", "tier": None, "learnable": False,
+     "why": "团队名单只有同机构的部分单位共享：既不是整个机构共享，也不跨机构，没有固定档位（设计稿 org-tier-learning 2.3）"},
     {"key": "GET /api/directory doctors[].id", "class": "doctor", "tier": "public", "learnable": False,
      "why": "训练流量不用目录里的医生编号；学习只看得到参与了票的位置（设计稿 2.9）"},
     {"key": "GET /api/directory doctors[].org", "class": "org", "tier": "public", "learnable": False,
@@ -129,6 +150,8 @@ FUNCTIONS: tuple[dict[str, Any], ...] = (
     {"key": "GET /api/prescriptions/{id}", "source": "admin"},
     {"key": "GET /api/reports/{id}", "source": "admin"},
     {"key": "GET /api/search", "source": "admin"},
+    {"key": "GET /api/org/patients", "source": "admin"},
+    {"key": "GET /api/team/patients", "source": "admin"},
     {"key": "GET /api/directory", "source": "admin"},
     {"key": "GET /api/admin/search", "source": "admin", "tier": "admin", "reliability": "high"},
     {"key": "GET /api/admin/export", "source": "admin", "tier": "admin", "reliability": "high"},
@@ -167,6 +190,14 @@ NON_OBJECTS = (
     "GET /api/prescriptions/{id} days",
     "GET /api/search query",
     "GET /api/search page",
+    "GET /api/org/patients query.page",
+    "GET /api/org/patients page",
+    "GET /api/org/patients patients[].name",
+    "GET /api/org/patients patients[].age",
+    "GET /api/org/patients patients[].dept",
+    "GET /api/team/patients patients[].name",
+    "GET /api/team/patients patients[].age",
+    "GET /api/team/patients patients[].dept",
     "GET /api/search results[].name",
     "GET /api/search results[].age",
     "GET /api/search results[].dept",
@@ -253,7 +284,8 @@ class ClinicOrigin:
             doctor_id = str(101 + index)
             self.doctors[doctor_id] = {
                 "id": doctor_id, "name": _person(rng), "dept": DEPARTMENTS[index % len(DEPARTMENTS)],
-                "org": ORGANIZATIONS[index % len(ORGANIZATIONS)], "phone": _phone(rng),
+                "org": organisation_of(index, self.doctor_count),
+                "team": index // TEAM_SIZE, "phone": _phone(rng),
                 "email": f"dr{doctor_id}@clinic.example",
             }
             self.accounts[f"doctor_{doctor_id}"] = doctor_id
@@ -440,7 +472,7 @@ class ClinicOrigin:
         role = self.roles.get(credential)
         parts = [part for part in path.split("/") if part]
         if method == "GET" and path == "/api/home":
-            org = self.doctors[account]["org"] if account in self.doctors else ORGANIZATIONS[0]
+            org = self._org_of(account)
             payload: dict[str, Any] = {"doctor": {"id": account, "org": org}}
             if role == ADMIN_ROLE:
                 payload["role"] = ADMIN_ROLE
@@ -467,6 +499,10 @@ class ClinicOrigin:
             return self._report(parts[2])
         if method == "GET" and path == "/api/search":
             return self._search(query.get("q", ""), credential)
+        if method == "GET" and path == "/api/org/patients":
+            return self._org_patients(account, query.get("page", "1"))
+        if method == "GET" and path == "/api/team/patients":
+            return self._team_patients(account)
         if method == "GET" and path == "/api/directory":
             return self._directory(query.get("dept", ""))
         if method == "GET" and path == "/api/admin/search":
@@ -603,6 +639,27 @@ class ClinicOrigin:
         found = found[:LIST_LIMIT]
         payload = {"query": text, "page": 1, "results": [_summary(patient) for patient in found]}
         return Result(200, payload, shown=_shown_patients(found), echoed=(text,) if text else ())
+
+    def _org_patients(self, account: str, page: str) -> Result:
+        # The patients of the caller's organisation, a page of LIST_LIMIT at a time: a response keeps only the
+        # smallest few fingerprints, so an organisation's whole list reaches the learning page by page.
+        org = self._org_of(account)
+        number = max(_number(page), 1)
+        members = [patient for patient in self._all_patients()
+                   if self.doctors.get(patient["owner"], {}).get("org") == org]
+        found = members[(number - 1) * LIST_LIMIT:number * LIST_LIMIT]
+        payload = {"page": number, "patients": [_summary(patient) for patient in found]}
+        return Result(200, payload, shown=_shown_patients(found))
+
+    def _team_patients(self, account: str) -> Result:
+        # The patients of the caller's team: shared by some of an organisation's doctors, not by all of them.
+        team = self.doctors.get(account, {}).get("team")
+        found = [patient for patient in self._all_patients()
+                 if team is not None and self.doctors.get(patient["owner"], {}).get("team") == team][:LIST_LIMIT]
+        return Result(200, {"patients": [_summary(patient) for patient in found]}, shown=_shown_patients(found))
+
+    def _org_of(self, account: str) -> str:
+        return self.doctors[account]["org"] if account in self.doctors else ORGANIZATIONS[0]
 
     def _directory(self, dept: str) -> Result:
         doctors = [doctor for doctor in self.doctors.values() if not dept or doctor["dept"] == dept]

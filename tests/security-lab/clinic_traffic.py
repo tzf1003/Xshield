@@ -65,6 +65,7 @@ FULL_BENIGN_NAMES = tuple(row["text"] for row in _corpus_rows("benign.jsonl") if
 ATTACKER_SOURCE = 150
 ATTACKERS_MAX = 254 - ATTACKER_SOURCE
 ATTACKER_WALKS = 6  # patients of other doctors that one attack session asks for by id
+ORG_PAGES_MAX = 30  # pages of the organisation list one doctor reads at most
 ATTACKER_OPENS = 3  # patients of other doctors that one attack session opens after its search (plan 3.2, L5)
 
 
@@ -132,6 +133,7 @@ class _Driver:
         self.doctor_ids: list[str] = []
         self.origins: dict[str, list[str]] = {}  # doctor -> the patients it had at its first login
         self.pending_deletes: list[tuple[_Session, str, str]] = []  # (session, label, patient) for later
+        self.pending_lists: list[tuple[_Session, str]] = []  # the sessions that read the organisation and team lists at the end
         self.rows: list[dict[str, Any]] = []
 
     def run(self, users: int, logins: int, attackers: int = 0) -> None:
@@ -152,6 +154,7 @@ class _Driver:
                     self.flush_deletes()  # the natural-order variant: a delete lands between two other sessions
                 self.doctor_session(*next(benign_order))
         self.flush_deletes()
+        self.flush_lists()
         for offset, (username, admin_id) in enumerate(ADMINS.items()):
             self.administrator_session(offset + 100, username, admin_id)
 
@@ -162,6 +165,28 @@ class _Driver:
             if deleted.reply.status == 200:
                 self.evidence.deleted_sessions.add(label)
         self.pending_deletes.clear()
+
+    def flush_lists(self) -> None:
+        """Reads the organisation's patient list, page by page until an empty page, and the team's list, in every
+        session of a doctor. The lab's patients stay each doctor's own, so the organisation list is seen by every
+        doctor of the organisation and by no one outside it, the team list only by the doctor's team. Nothing is
+        created or deleted any more, so every doctor of an organisation reads the same list."""
+        for session, doctor_id in self.pending_lists:
+            own: str | None = None
+            for page in range(1, ORG_PAGES_MAX + 1):
+                listed = _payload(self.step(session, "org-patients", "GET", f"/api/org/patients?page={page}")
+                                  ).get("patients", [])
+                if not listed:
+                    break
+                own = own or next((item["id"] for item in listed
+                                   if self.origin.owner_of("patient", item["id"]) == doctor_id), None)
+            if own:
+                # The doctor opens one of its own patients from the list: the class of the list's values is learned
+                # from the requests that use them, and no other doctor's patient is opened, so the self tier of the
+                # detail page does not change.
+                self.step(session, "org-open", "GET", f"/api/patients/{own}", refs=(("patient", own),))
+            self.step(session, "team-patients", "GET", "/api/team/patients")
+        self.pending_lists.clear()
 
     def login(self, label: str, account: str, source_index: int) -> _Session:
         session = _Session(label=label, source=_source(source_index))
@@ -263,6 +288,10 @@ class _Driver:
                                         expect=(201,), refs=(("patient", first),)))
             if "code" in shared:
                 self.colleague(index, label, first, shared["code"])
+        # The organisation's list and the team's list are read after every doctor's sessions are over (see
+        # flush_lists): the doctors keep creating patients, so a list read in the middle would be longer for the doctors
+        # who read it later, and lists of different lengths do not make the units of an organisation share it.
+        self.pending_lists.append((session, doctor_id))
         # Session k of a doctor deletes the k-th of the patients the doctor had at the first login, counting
         # from the end. The deletions run after every doctor has searched (see run), so that each search
         # result is seen by the same doctors and the public evidence of plan 4.2 is not cut short by them.

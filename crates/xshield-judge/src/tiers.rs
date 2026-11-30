@@ -18,7 +18,7 @@
 
 use xshield_core::context::{Attempt, ObjectMap, PublicAccess, Tier, tier_proves_at};
 
-use crate::context::Origin;
+use crate::context::{Digest16, Origin};
 use crate::slots::origin_tier;
 
 /// What the tiers make of one request value.
@@ -36,7 +36,9 @@ pub struct Judged {
 /// Judges one request value. `sources` is every origin the session has for the
 /// value, `shown` the origins that show it as the request's kind of object (see
 /// `Seen::shown_origins`), `access` is what the map says of the request position,
-/// `admin` is whether the session is an administrator, and `method` is the HTTP
+/// `admin` is whether the session is an administrator, `org` the organisation the session is in
+/// now (an organisation list proves a right only to the organisation it was shown in: docs/07
+/// section 7.4.7), and `method` is the HTTP
 /// method of the request (`DELETE` and `PUT` tighten at `medium` when `objects`
 /// declares no user identity).
 #[must_use]
@@ -46,13 +48,17 @@ pub fn judge(
     access: Option<PublicAccess>,
     objects: &ObjectMap,
     admin: bool,
+    org: Option<Digest16>,
     method: &str,
 ) -> Judged {
     let floor = objects.tightening_floor(method);
     let closed = access.is_some_and(|access| !access.accepts && access.reliability >= floor);
-    let verified = shown
-        .iter()
-        .any(|origin| tier_proves_at(origin_tier(objects, origin), closed, admin, floor));
+    let verified = shown.iter().any(|origin| {
+        // Only when both are known and differ has the session left the organisation the list was
+        // shown in; an origin or a session without one proves as it did before.
+        let moved = matches!((origin.seen_org, org), (Some(seen), Some(now)) if seen != now);
+        tier_proves_at(origin_tier(objects, origin), closed, admin, floor, moved)
+    });
     let public_only = closed
         && !sources.is_empty()
         && sources.iter().all(|origin| {
@@ -102,6 +108,7 @@ mod tests {
             shown: None,
             request_id: 1,
             at_ms: 1,
+            seen_org: None,
         }
     }
 
@@ -142,6 +149,7 @@ mod tests {
                 CLOSED,
                 &objects,
                 false,
+                None,
                 "DELETE"
             ),
             Judged {
@@ -166,6 +174,7 @@ mod tests {
                 accepts,
                 &objects,
                 false,
+                None,
                 "POST"
             ),
             Judged {
@@ -191,6 +200,7 @@ mod tests {
                 weak_position,
                 &objects,
                 false,
+                None,
                 "DELETE",
             ),
             Judged {
@@ -207,6 +217,7 @@ mod tests {
                 CLOSED,
                 &objects,
                 false,
+                None,
                 "DELETE",
             ),
             Judged {
@@ -230,6 +241,7 @@ mod tests {
                 CLOSED,
                 &objects,
                 false,
+                None,
                 "DELETE"
             ),
             Judged {
@@ -246,7 +258,15 @@ mod tests {
         // show it, so no Jev call is needed for it.
         let own = sightings(&[OWN]);
         assert_eq!(
-            judge(&refs(&own), &refs(&own), CLOSED, &objects, false, "DELETE"),
+            judge(
+                &refs(&own),
+                &refs(&own),
+                CLOSED,
+                &objects,
+                false,
+                None,
+                "DELETE"
+            ),
             Judged {
                 verified: true,
                 attempt: None,
@@ -262,6 +282,7 @@ mod tests {
                 CLOSED,
                 &objects,
                 false,
+                None,
                 "DELETE"
             ),
             Judged {
@@ -276,7 +297,15 @@ mod tests {
         let objects = map(TIERED);
         let org = sightings(&[ORG]);
         assert_eq!(
-            judge(&refs(&org), &refs(&org), CLOSED, &objects, false, "DELETE"),
+            judge(
+                &refs(&org),
+                &refs(&org),
+                CLOSED,
+                &objects,
+                false,
+                None,
+                "DELETE"
+            ),
             Judged {
                 verified: true,
                 attempt: None,
@@ -295,6 +324,7 @@ mod tests {
                 CLOSED,
                 &objects,
                 false,
+                None,
                 "DELETE"
             ),
             Judged {
@@ -315,6 +345,7 @@ mod tests {
                 CLOSED,
                 &objects,
                 true,
+                None,
                 "DELETE"
             ),
             Judged {
@@ -337,6 +368,7 @@ mod tests {
                 CLOSED,
                 &objects,
                 true,
+                None,
                 "DELETE"
             ),
             Judged {
@@ -350,7 +382,7 @@ mod tests {
     fn a_value_no_response_showed_is_neither_proven_nor_an_attempt() {
         let objects = map(TIERED);
         assert_eq!(
-            judge(&[], &[], CLOSED, &objects, false, "DELETE"),
+            judge(&[], &[], CLOSED, &objects, false, None, "DELETE"),
             Judged {
                 verified: false,
                 attempt: None,
@@ -369,6 +401,7 @@ mod tests {
                 CLOSED,
                 &objects,
                 false,
+                None,
                 "DELETE"
             ),
             Judged {
@@ -383,6 +416,7 @@ mod tests {
                 None,
                 &objects,
                 false,
+                None,
                 "DELETE"
             )
             .verified
@@ -402,6 +436,7 @@ mod tests {
                 CLOSED,
                 &objects,
                 false,
+                None,
                 "DELETE"
             ),
             Judged {
@@ -418,7 +453,15 @@ mod tests {
         // rated one does.
         let own = sightings(&[OWN_UNRATED]);
         assert_eq!(
-            judge(&refs(&own), &refs(&own), CLOSED, &objects, false, "DELETE"),
+            judge(
+                &refs(&own),
+                &refs(&own),
+                CLOSED,
+                &objects,
+                false,
+                None,
+                "DELETE"
+            ),
             Judged {
                 verified: true,
                 attempt: None,
@@ -433,6 +476,7 @@ mod tests {
                 CLOSED,
                 &objects,
                 false,
+                None,
                 "DELETE"
             ),
             Judged {
@@ -463,6 +507,7 @@ mod tests {
                 access,
                 &objects,
                 false,
+                None,
                 "PUT"
             ),
             Judged {
@@ -498,6 +543,7 @@ mod tests {
                     medium_closed,
                     &unauth,
                     false,
+                    None,
                     method
                 ),
                 Judged {
@@ -513,6 +559,7 @@ mod tests {
                     medium_closed,
                     &unauth,
                     false,
+                    None,
                     method
                 ),
                 Judged {
@@ -530,6 +577,7 @@ mod tests {
                 medium_closed,
                 &unauth,
                 false,
+                None,
                 "GET"
             ),
             Judged {
@@ -554,6 +602,7 @@ mod tests {
                 medium_closed,
                 &identified,
                 false,
+                None,
                 "DELETE",
             ),
             Judged {
