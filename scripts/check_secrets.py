@@ -40,6 +40,10 @@ KEY_ASSIGNMENT = re.compile(
 
 # (path, rule) -> why a match there is not a credential.
 ALLOW: dict[tuple[str, str], str] = {
+    ("vendor/pingora-core/src/protocols/http/v2/server.rs", "url-credentials"): (
+        "upstream pingora-core test input: URIs with a made-up user and password that the HTTP/2 server "
+        "must reject; the copy is checked byte for byte against the published crate (scripts/check_vendor.py)"
+    ),
     ("web/console/tests/model-form.test.ts", "url-credentials"): (
         "unit test input: the console must refuse an endpoint that carries a username and "
         "password; the values are made up"
