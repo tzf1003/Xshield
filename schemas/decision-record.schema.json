@@ -59,7 +59,7 @@
         "v": {"type": "integer", "minimum": 0, "maximum": 1, "description": "1 为网关写入的行；0 为旧格式导入的行，没有 trace。"},
         "entry": {"type": ["string", "null"], "description": "覆盖该路径的入口模式，原样记录。"},
         "bypass": {"type": ["string", "null"], "description": "覆盖该路径的绕过模式，原样记录。"},
-        "refused": {"type": ["string", "null"], "enum": ["unauthenticated", "forbidden", "rate_limited", "body_not_inspectable", "unknown_site", null], "description": "网关自己给出的拒绝原因。rate_limited 表示 Jev 调用限额用完，回 429（不论 on_jev_unavailable）。"},
+        "refused": {"type": ["string", "null"], "enum": ["unauthenticated", "forbidden", "rate_limited", "body_not_inspectable", "unknown_site", null], "description": "网关自己给出的拒绝原因。rate_limited 表示 Jev 调用限额用完，回 429（不论 on_jev_unavailable）。body_not_inspectable 表示请求体超过 1 MiB 且站点设了 on_body_over_limit: reject，回 413（旧版本的网关对超过 48 KiB 或没有 Content-Length 的请求体也写这个值）。"},
         "values_truncated": {"type": "boolean", "description": "请求没有被完整拆成请求值（请求体不是结构化数据，整段作为一个文本判定；或 multipart 含文件部分，文件内容不拆值）。"},
         "body_over_limit": {"type": "boolean", "description": "请求体比网关读取的 1 MiB 更长，只判定了前 1 MiB，其余原样转发（同时 values_truncated 为真，这次放行不进缓存）。没有超过时不写。"},
         "body_bytes": {"type": "integer", "minimum": 0, "description": "网关看到的请求体字节数：读完整的请求体是它的长度；超过上限的请求是实际转发的总字节数（转发前就被拒绝的只有读到的前缀）。没有请求体时不写。"},

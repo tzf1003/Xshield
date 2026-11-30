@@ -66,7 +66,7 @@ def vendored_files() -> dict[str, bytes]:
     return {
         path.relative_to(VENDOR).as_posix(): path.read_bytes()
         for path in sorted(VENDOR.rglob('*'))
-        if path.is_file() and path.name != NOTE
+        if path.is_file() and path != VENDOR / NOTE
     }
 
 

@@ -57,6 +57,10 @@ export function yamlDiff(before: SiteSpec | null, after: SiteSpec | null): LineO
 
 const MODE_TEXT: Record<string, string> = { observe: "观察", enforce: "拦截" };
 const UNAVAILABLE_TEXT: Record<string, string> = { deny: "拒绝", allow: "放行" };
+const OVER_LIMIT_TEXT: Record<string, string> = {
+  allow: "判定前 1 MiB 并放行",
+  reject: "拒绝（413）",
+};
 const ADVANCED_TEXT: Record<string, { label: string; unit: string }> = {
   jev_timeout_ms: { label: "Jev 超时", unit: " ms" },
   session_calls_per_minute: { label: "会话调用上限", unit: " 次/分钟" },
@@ -134,6 +138,11 @@ export function semanticChanges(before: SiteSpec | null, after: SiteSpec | null)
     changes.push(
       `Jev 不可用时 ${UNAVAILABLE_TEXT[oldUnavail] ?? oldUnavail} → ${UNAVAILABLE_TEXT[newUnavail] ?? newUnavail}`,
     );
+  }
+  const oldOver = before.on_body_over_limit ?? "allow";
+  const newOver = after.on_body_over_limit ?? "allow";
+  if (oldOver !== newOver) {
+    changes.push(`请求体超过 1 MiB ${OVER_LIMIT_TEXT[oldOver]} → ${OVER_LIMIT_TEXT[newOver]}`);
   }
   const oldAdv = before.advanced ?? {};
   const newAdv = after.advanced ?? {};

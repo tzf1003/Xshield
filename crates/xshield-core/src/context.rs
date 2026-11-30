@@ -13,7 +13,9 @@ pub mod route;
 pub mod trace;
 
 pub use advanced::Advanced;
-pub use config::{ConfigError, Mode, OnJevUnavailable, PathPattern, SessionCredential, SiteSpec};
+pub use config::{
+    ConfigError, Mode, OnBodyOverLimit, OnJevUnavailable, PathPattern, SessionCredential, SiteSpec,
+};
 pub use log::{Conclusion, ContextKind, DecisionPath, DecisionRecord, JevRecord, Outcome};
 pub use objects::{
     ADMIN_ROLE, IdentityRole, LearningSettings, ObjectClass, ObjectMap, ObjectSlot, ObjectsIssue,

@@ -127,7 +127,7 @@ function reasonOf(input: ExplainInput): string {
     case "unknown_site":
       return `Host ${input.host} 不属于任何站点。`;
     case "body_not_inspectable":
-      return "旧版本的记录：当时请求体超过 48 KiB 判定上限或没有 Content-Length，无法判定，返回 413。现在的网关读到 1 MiB 为止，更长的请求体只判定前 1 MiB。";
+      return "请求体超过 1 MiB，且站点的 on_body_over_limit 设为 reject，返回 413，不调用 Jev。默认的 allow 站点只判定前 1 MiB。旧版本的记录：当时超过 48 KiB 或没有 Content-Length 就返回 413。";
     case "no_session":
       return "请求没有会话凭证，路径也不是入口。";
     case "fast_allow": {

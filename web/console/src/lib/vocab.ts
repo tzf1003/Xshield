@@ -50,7 +50,7 @@ export const DECISION_INFO: Record<DecisionPath, { name: string; icon: string; d
   body_not_inspectable: {
     name: "请求体不可判定",
     icon: "⊟",
-    desc: "旧版本的记录：请求体超过 48 KiB 或没有 Content-Length，返回 413（现在的网关不再产生）",
+    desc: "请求体超过 1 MiB 且站点设为超限即拒绝，返回 413（旧版本的记录：超过 48 KiB 或没有 Content-Length）",
   },
   unknown_site: { name: "未知站点", icon: "⊗", desc: "Host 不属于任何站点，返回 404" },
 };

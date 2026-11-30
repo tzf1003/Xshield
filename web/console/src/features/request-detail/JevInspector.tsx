@@ -245,7 +245,7 @@ function noCallReason(path: RequestDetail["summary"]["decision_path"]): string {
     case "bypass":
       return "绕过：命中绕过规则，不判定，直接转发。";
     case "body_not_inspectable":
-      return "旧版本的记录：当时请求体超过 48 KiB 或没有 Content-Length，返回 413，不调用 Jev。现在的网关不再产生这种判定。";
+      return "请求体超限：请求体超过 1 MiB，站点设为超限即拒绝，返回 413，不调用 Jev（旧版本的记录：超过 48 KiB 或没有 Content-Length）。";
     case "unknown_site":
       return "未知站点：Host 不属于任何站点，返回 404，不调用 Jev。";
     case "jev_unavailable":

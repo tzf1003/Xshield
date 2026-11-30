@@ -129,11 +129,11 @@ Jev 答 ALLOW 后，网关把每个送判的头或 cookie 值按“位置加值�
 
 - **请求体**：需要判定的请求，网关先读请求体再转发，读到累计超过 1 MiB（`REQUEST_BODY_MAX`）为止，有无 `Content-Length`、是否分块都一样。
   - 请求体不超过 1 MiB：整体按值判定，原样转发。
-  - 请求体超过 1 MiB：网关只判定读到的前 1 MiB（连同路径、查询、请求头），其余部分不读、不判定，由网关原样流式转发给源站，不返回 413。这样的请求按“请求值未覆盖全部内容”处理（`values_truncated`）：放行结论不进缓存，每次都重新判定；记录里 `trace.body_over_limit` 为真，`trace.body_bytes` 是实际转发的总字节数。**已知缺口**：1 MiB 之后的内容里的攻击不被发现（[02 §2.5](02-jev.md#25-延迟费用与限流)）。观察模式和拦截模式的处理一样。
+  - 请求体超过 1 MiB：网关只判定读到的前 1 MiB（连同路径、查询、请求头），其余部分不读、不判定，由网关原样流式转发给源站，不返回 413。这样的请求按“请求值未覆盖全部内容”处理（`values_truncated`）：放行结论不进缓存，每次都重新判定；记录里 `trace.body_over_limit` 为真，`trace.body_bytes` 是实际转发的总字节数。**已知缺口**：1 MiB 之后的内容里的攻击不被发现（[02 §2.5](02-jev.md#25-延迟费用与限流)）。观察模式和拦截模式的处理一样。站点配置 `on_body_over_limit: reject` 时（默认 `allow`，即上面的做法），超过 1 MiB 的请求在读满 1 MiB 后直接回 413（`body_too_large`），不判定、不调用 Jev、不转发、不缓存，不论观察还是拦截模式；记录为 `body_not_inspectable`，`trace.refused` 为 `body_not_inspectable`，`trace.body_over_limit` 为真，`trace.body_bytes` 为读到的 1 MiB。恰好 1 MiB 的请求体不算超限。Content-Length、分块和 HTTP/2 的处理一致。
   - 读取请求体时，客户端带 `Expect: 100-continue` 的先收到 `100 Continue`，再读。读取（含排队等槽）总共最多 30 秒：读不完回 408；同时在读、或在等判定的大请求（`Content-Length` 超过 64 KiB、分块、没有 `Content-Length`）最多 64 个，没有空槽的大请求回 503，不判定、不转发。小请求不占槽。`Content-Length` 与实际收到的长度不符回 400。这些数值是代码默认值，不是配置。408、503 和 400 不写判定记录（请求没有进入判定）。
   - multipart：读到的前缀里被切断的最后一个 part 不判定（它在任意字节处被切开），整个请求按未覆盖全部内容处理；文件 part 的内容本来就不拆值，只判定 `body.<名>#filename`。
   - 同一份请求体可能被多次读成值（每个 part 的多个名字、原文与 base64、quoted-printable 解码后的形式，无类型的请求体既当 JSON 又当表单）。一个请求的请求体读出的值合计不超过请求体大小的 4 倍（至少 2 MiB），超出后不再展开多出来的读法，并标为 `values_truncated`。
-  - 用 `bypass` 登记的路径仍然不经判定，也不读请求体。
+  - 用 `bypass` 登记的路径仍然不经判定，也不读请求体，不受 `on_body_over_limit` 影响；带 `Expect: 100-continue` 的，网关先回 `100 Continue`，转发给源站时去掉 `Expect`。
 - **响应压缩**：网关转发时去掉请求里的 `Accept-Encoding`，让源站返回未压缩内容，这样才能读出响应里的值。`bypass` 路径不受影响，静态资源仍可压缩。
 - **响应观察范围**：只读取 2xx、`Content-Type` 为 JSON 或 HTML、未压缩且不超过 1 MiB 的响应。其他响应不进入上下文。
 - **登录跳转**：登录接口返回 302 并下发会话 Cookie 时，网关用这个 Cookie 建立新会话。只支持 Cookie 或响应头里的会话凭证；凭证只出现在响应 JSON 里的源站（下称 JSON 凭证站点），登录后第一次请求落在哪个路径上都可以。JSON 凭证站点的登录响应值按下面的规则记入会话：

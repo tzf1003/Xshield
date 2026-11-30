@@ -767,7 +767,8 @@ export function pipelineSteps(
       name: "请求体",
       done: true,
       decisive: true,
-      reason: "旧版本的记录：超过 48 KiB 判定上限或没有 Content-Length，无法判定",
+      reason:
+        "请求体超过 1 MiB，站点设为超限即拒绝（旧版本的记录：超过 48 KiB 或没有 Content-Length）",
     });
     return finish();
   }

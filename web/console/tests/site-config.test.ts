@@ -24,6 +24,19 @@ test("a configuration round-trips through YAML without losing a field", () => {
   if (parsed.ok) assert.deepEqual(parsed.value, base);
 });
 
+test("on_body_over_limit is optional, reads back as written and shows up in the diff", () => {
+  const rejecting: SiteSpec = { ...base, on_body_over_limit: "reject" };
+  const parsed = parseSiteText(specToYaml(rejecting));
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) assert.deepEqual(parsed.value, rejecting);
+  // Absent is allow: the YAML of an old configuration does not grow a line.
+  assert.doesNotMatch(specToYaml(base), /on_body_over_limit/);
+  assert.deepEqual(semanticChanges(base, rejecting), [
+    "请求体超过 1 MiB 判定前 1 MiB 并放行 → 拒绝（413）",
+  ]);
+  assert.deepEqual(semanticChanges(base, { ...base, on_body_over_limit: "allow" }), []);
+});
+
 test("JSON configurations are read too, and unknown fields are refused", () => {
   const json = JSON.stringify({ ...base, advanced: undefined });
   assert.equal(parseSiteText(json).ok, true);

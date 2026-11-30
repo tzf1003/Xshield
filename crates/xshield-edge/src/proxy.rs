@@ -12,8 +12,8 @@ use pingora::proxy::FailToProxy;
 use pingora::{Error, ErrorSource, ErrorType, Result};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use xshield_core::context::{
-    Body, DecisionPath, DecisionRecord, ObservationSummary, Outcome, RequestView, Resolved,
-    SessionCredential, SiteSpec, Skip, header_names,
+    Body, DecisionPath, DecisionRecord, ObservationSummary, OnBodyOverLimit, Outcome, RequestView,
+    Resolved, SessionCredential, SiteSpec, Skip, header_names,
 };
 use xshield_judge::context::Digest16;
 use xshield_judge::engine::{Judge, Observation, RequestFacts, refused_row};
@@ -322,6 +322,23 @@ fn upstream_error_label(error: &Error) -> &'static str {
     }
 }
 
+/// The body of a bypassed path is not read, but a client that waits for `100 Continue` is still
+/// answered here, and the origin is not asked again (the `Expect` header is dropped before it is
+/// forwarded).
+async fn answer_continue_without_reading(
+    session: &mut Session,
+    ctx: &mut RequestContext,
+) -> Result<()> {
+    if expects_continue(session.req_header()) && !session.as_downstream_mut().is_body_empty() {
+        session
+            .as_downstream_mut()
+            .write_continue_response()
+            .await?;
+        ctx.continued = true;
+    }
+    Ok(())
+}
+
 async fn refuse(session: &mut Session, status: u16, request_id: &str, error: &str) -> Result<()> {
     let body = Bytes::from(format!(
         "{{\"error\":\"{error}\",\"request_id\":\"{request_id}\"}}"
@@ -437,6 +454,31 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             over_limit,
             _slot: slot,
         })
+    }
+
+    /// A site that asked for it refuses what it cannot judge whole, as the gateway once did for
+    /// every site: before any Jev call, whatever the mode, and nothing is cached or learned.
+    async fn refuse_over_limit(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestContext,
+        spec: &SiteSpec,
+        resolved: Resolved,
+        read: usize,
+    ) -> Result<()> {
+        let mut record = self.refusal(
+            session,
+            ctx,
+            Some(spec),
+            DecisionPath::BodyNotInspectable,
+            413,
+            Some(&resolved),
+        );
+        record.trace.body_over_limit = true;
+        record.trace.body_bytes = read as u64;
+        ctx.resolved = Some(resolved);
+        ctx.record = Some(record);
+        refuse(session, 413, &ctx.request_id, "body_too_large").await
     }
 
     /// The row of a request refused before judging (docs/07 section 7.4.1): no
@@ -594,10 +636,18 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             .is_some_and(|path| spec.is_bypass(path));
         let buffered = match read_first {
             Some(read) => read,
-            None if bypass => Buffered::whole(Bytes::new()),
+            None if bypass => {
+                answer_continue_without_reading(session, ctx).await?;
+                Buffered::whole(Bytes::new())
+            }
             None => self.buffer_body(session, ctx).await?,
         };
         let (body, over_limit) = (&buffered.bytes, buffered.over_limit);
+        if over_limit && spec.on_body_over_limit() == OnBodyOverLimit::Reject {
+            self.refuse_over_limit(session, ctx, spec, resolved, body.len())
+                .await?;
+            return Ok(true);
+        }
         let names = request_header_names(session.req_header());
 
         let header = session.req_header();

@@ -28,6 +28,8 @@ export type ContextKind = "session" | "address";
 
 export type SiteMode = "observe" | "enforce";
 export type OnJevUnavailable = "deny" | "allow";
+/** What to do with a request body over the 1 MiB read limit: judge its prefix (allow) or answer 413 (reject). */
+export type OnBodyOverLimit = "allow" | "reject";
 
 export type JevAccess = "ALLOW" | "DENY" | "UNKNOWN";
 export type JevAttack = "BENIGN" | "ATTACK" | "UNKNOWN";
@@ -828,6 +830,8 @@ export interface SiteSpec {
   bypass?: string[];
   mode?: SiteMode;
   on_jev_unavailable?: OnJevUnavailable;
+  /** Absent means allow. */
+  on_body_over_limit?: OnBodyOverLimit;
   advanced?: Advanced;
   /** Route rules, in order; the first matching rule names the request (header-routes-design 2). */
   routes?: RouteRule[];

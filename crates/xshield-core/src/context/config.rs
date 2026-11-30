@@ -87,6 +87,27 @@ pub enum OnJevUnavailable {
     Allow,
 }
 
+/// What to do with a request whose body is longer than the gateway reads
+/// (`REQUEST_BODY_MAX`, docs/01 section 1.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnBodyOverLimit {
+    /// Judge the first `REQUEST_BODY_MAX` bytes and forward the rest unjudged,
+    /// marked `body_over_limit` in the decision log. The default.
+    #[default]
+    Allow,
+    /// Refuse the request with 413, whatever the site's mode.
+    Reject,
+}
+
+impl OnBodyOverLimit {
+    /// Whether this is the default, which the stored form leaves out.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::Allow
+    }
+}
+
 /// Where the origin's session credential travels.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -192,6 +213,8 @@ pub struct SiteSpec {
     routes: Vec<Route>,
     mode: Mode,
     on_jev_unavailable: OnJevUnavailable,
+    #[serde(skip_serializing_if = "OnBodyOverLimit::is_default")]
+    on_body_over_limit: OnBodyOverLimit,
     #[serde(skip_serializing_if = "Advanced::is_empty")]
     advanced: Advanced,
     #[serde(skip_serializing_if = "ObjectMap::is_empty")]
@@ -221,6 +244,8 @@ struct SiteSpecDto {
     mode: Mode,
     #[serde(default)]
     on_jev_unavailable: OnJevUnavailable,
+    #[serde(default)]
+    on_body_over_limit: OnBodyOverLimit,
     // Read as a raw value: serde would otherwise take a JSON array as the
     // positional form of a struct, and reject `null` outright.
     #[serde(default)]
@@ -305,6 +330,7 @@ impl TryFrom<SiteSpecDto> for SiteSpec {
             routes,
             mode: dto.mode,
             on_jev_unavailable: dto.on_jev_unavailable,
+            on_body_over_limit: dto.on_body_over_limit,
             advanced,
             objects,
         })
@@ -367,6 +393,12 @@ impl SiteSpec {
     #[must_use]
     pub fn on_jev_unavailable(&self) -> OnJevUnavailable {
         self.on_jev_unavailable
+    }
+
+    /// Behaviour for a request body longer than the gateway reads.
+    #[must_use]
+    pub fn on_body_over_limit(&self) -> OnBodyOverLimit {
+        self.on_body_over_limit
     }
 
     /// The site level judging parameters; empty when the site sets none.
@@ -580,6 +612,46 @@ mod tests {
         let site = SiteSpec::from_json(&text).unwrap();
         assert_eq!(site.mode(), Mode::Enforce);
         assert_eq!(site.on_jev_unavailable(), OnJevUnavailable::Allow);
+    }
+
+    #[test]
+    fn a_body_over_the_limit_is_allowed_unless_the_site_says_reject() {
+        let site = SiteSpec::from_json(MINIMAL).unwrap();
+        assert_eq!(site.on_body_over_limit(), OnBodyOverLimit::Allow);
+        // The default is left out of the stored form, so an existing site keeps its version.
+        assert!(
+            !serde_json::to_string(&site)
+                .unwrap()
+                .contains("on_body_over_limit")
+        );
+        let text = MINIMAL.replace(
+            "\"entries\"",
+            "\"on_body_over_limit\": \"reject\", \"entries\"",
+        );
+        let site = SiteSpec::from_json(&text).unwrap();
+        assert_eq!(site.on_body_over_limit(), OnBodyOverLimit::Reject);
+        let stored = serde_json::to_string(&site).unwrap();
+        assert!(stored.contains(r#""on_body_over_limit":"reject""#));
+        assert_eq!(SiteSpec::from_json(&stored).unwrap(), site);
+        let explicit = MINIMAL.replace(
+            "\"entries\"",
+            "\"on_body_over_limit\": \"allow\", \"entries\"",
+        );
+        assert_eq!(
+            SiteSpec::from_json(&explicit).unwrap().on_body_over_limit(),
+            OnBodyOverLimit::Allow
+        );
+        for bad in ["\"deny\"", "true", "null", "1"] {
+            let text = MINIMAL.replace(
+                "\"entries\"",
+                &format!("\"on_body_over_limit\": {bad}, \"entries\""),
+            );
+            assert_eq!(
+                SiteSpec::from_json(&text),
+                Err(ConfigError::Malformed),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

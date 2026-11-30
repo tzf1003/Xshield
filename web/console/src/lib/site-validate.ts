@@ -214,6 +214,7 @@ export function shapeIssues(input: unknown): FieldIssue[] {
   textList("bypass", "bypass", input.bypass, false);
   text("mode", "mode", input.mode, false);
   text("basics", "on_jev_unavailable", input.on_jev_unavailable, false);
+  text("basics", "on_body_over_limit", input.on_body_over_limit, false);
   const session = input.session;
   if (!skip("session", "session", session, true)) {
     if (!isMap(session)) add("session", "session", "session 要写成键值");

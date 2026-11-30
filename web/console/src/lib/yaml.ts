@@ -23,6 +23,7 @@ const TOP_KEYS = [
   "bypass",
   "mode",
   "on_jev_unavailable",
+  "on_body_over_limit",
   "advanced",
   "objects",
 ] as const;
@@ -49,6 +50,7 @@ export function orderSpec(spec: SiteSpec): SiteSpec {
   if (spec.bypass && spec.bypass.length > 0) out.bypass = spec.bypass;
   if (spec.mode) out.mode = spec.mode;
   if (spec.on_jev_unavailable) out.on_jev_unavailable = spec.on_jev_unavailable;
+  if (spec.on_body_over_limit) out.on_body_over_limit = spec.on_body_over_limit;
   if (spec.advanced) {
     const advanced: Record<string, unknown> = {};
     for (const key of ADVANCED_KEYS) {

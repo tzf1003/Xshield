@@ -44,8 +44,9 @@ pub struct Trace {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bypass: Option<String>,
     /// The refusal the gateway answered itself: `unauthenticated`,
-    /// `forbidden`, `rate_limited` or `unknown_site`. Rows written before the
-    /// gateway stopped refusing large bodies may also carry `body_not_inspectable`.
+    /// `forbidden`, `rate_limited`, `unknown_site` or `body_not_inspectable`
+    /// (a body over the limit on a site with `on_body_over_limit: reject`, and
+    /// rows written by older gateways that refused large bodies).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
     /// The request was not fully read into values: the body was not

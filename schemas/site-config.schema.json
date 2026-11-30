@@ -61,6 +61,12 @@
       "default": "deny",
       "description": "Jev 超时、出错或答不上来时的处理。deny 拦截（默认）；allow 放行，并在判定日志里标注为未经判定。超出调用限额的请求始终拒绝（429），不受此项影响。"
     },
+    "on_body_over_limit": {
+      "type": "string",
+      "enum": ["allow", "reject"],
+      "default": "allow",
+      "description": "请求体超过 1 MiB 时的处理。allow（默认）：只判定前 1 MiB，其余原样转发，判定记录标 body_over_limit；reject：回 413，不判定、不转发，不论观察还是拦截模式。命中 bypass 的路径不读请求体，不受影响。"
+    },
     "advanced": {
       "$ref": "#/$defs/advanced",
       "description": "可选：站点级判定参数。省略的项取代码默认值。"

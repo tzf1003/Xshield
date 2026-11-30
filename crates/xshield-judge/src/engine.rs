@@ -2495,7 +2495,8 @@ fn not_forwarded() -> ObservationSummary {
 
 /// The row for a request the gateway refuses before judging, with no Jev call
 /// and nothing learned: no site owns its host (`unknown_site`, 404), or its
-/// body cannot be inspected (`body_not_inspectable`, 413). Both are refusals
+/// body is over the read limit on a site that rejects those
+/// (`body_not_inspectable`, 413). Both are refusals
 /// that happen whatever the site's mode (docs/07 section 7.4.1).
 #[must_use]
 pub fn refused_row(
