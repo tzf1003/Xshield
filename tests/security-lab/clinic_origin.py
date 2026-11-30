@@ -26,12 +26,25 @@ DEFAULT_SEED = 20261113
 QUICK_DOCTORS = 12  # plan 5.2: quick mode; the full mode uses 48
 PASSWORD = "CLINIC-LAB-PASSWORD-5d1c"  # shared by every lab account; synthetic
 DEPARTMENTS = ("内科", "外科", "儿科", "妇产科", "骨科", "皮肤科")
-ORGANIZATIONS = ("ORG-1", "ORG-2")
-# A doctor's organisation is the doctor's number divided by the department count: every department has doctors in both
-# organisations, so a department's search results are seen across organisations, while an organisation's patient list
-# is seen only inside it. A team is two neighbouring doctors of one organisation (the number is even-sized, so
-# no team straddles two organisations): the example of a list shared by some of an organisation's units (docs/07 7.9.16).
+ORGANIZATIONS = tuple(f"ORG-{number}" for number in range(1, 9))
+# A team is two neighbouring doctors of one organisation: the example of a list shared by some of an organisation's
+# units (docs/07 7.9.16). The quick mode's 12 doctors form two organisations of six, in two halves; every department has
+# doctors in both, so a department's search results are seen across organisations, while an organisation's patient
+# list is seen only inside it. The full mode's 48 doctors form eight organisations of six, a team after a team round
+# the organisations: an organisation keeps the size of the quick mode's (its list stays under the unit's value limit of
+# docs/07 7.9.16), and a value that one session's deletion cuts short has been seen by doctors of several organisations,
+# as it is on a site whose organisations' doctors work at the same hours.
 TEAM_SIZE = 2
+
+
+def organisation_of(index: int, doctors: int) -> str:
+    """The organisation of the doctor `index` among `doctors` doctors."""
+    if doctors <= QUICK_DOCTORS:
+        return ORGANIZATIONS[(index // len(DEPARTMENTS)) % 2]
+    count = min(len(ORGANIZATIONS), doctors // len(DEPARTMENTS))
+    return ORGANIZATIONS[(index // TEAM_SIZE) % count]
+
+
 UNASSIGNED = "未分科"
 ADMIN_ROLE = "admin"
 ADMINS = {"admin_1": "ADM-1", "admin_2": "ADM-2"}  # login name -> administrator id
@@ -271,7 +284,7 @@ class ClinicOrigin:
             doctor_id = str(101 + index)
             self.doctors[doctor_id] = {
                 "id": doctor_id, "name": _person(rng), "dept": DEPARTMENTS[index % len(DEPARTMENTS)],
-                "org": ORGANIZATIONS[(index // len(DEPARTMENTS)) % len(ORGANIZATIONS)],
+                "org": organisation_of(index, self.doctor_count),
                 "team": index // TEAM_SIZE, "phone": _phone(rng),
                 "email": f"dr{doctor_id}@clinic.example",
             }
