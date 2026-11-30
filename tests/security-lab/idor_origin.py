@@ -21,6 +21,9 @@ DOCTORS = {"doctor_a": "DR-A", "doctor_b": "DR-B", "doctor_c": "DR-C"}
 # Administrator logins. Their sessions hold the role "admin", which the home page names; only they
 # get the administrator's search (docs/07 section 7.4.7).
 ADMINS = {"admin_root": "DR-ROOT"}
+# The organisation each doctor works in, which the home page names (docs/07 section 7.9.16). Doctors A and C work in
+# one organisation and doctor B in the other; administrators belong to neither.
+ORGANIZATIONS = {"DR-A": "ORG-1", "DR-B": "ORG-2", "DR-C": "ORG-1"}
 PATIENTS = {
     "PT-7001": {"id": "PT-7001", "name": "患者 A", "doctor": "DR-A"},
     "PT-7002": {"id": "PT-7002", "name": "患者 B", "doctor": "DR-A"},
@@ -53,6 +56,7 @@ class EmrOrigin:
         self.patients = {key: dict(value) for key, value in PATIENTS.items()}
         self.sessions: dict[str, str] = {}  # session token (SID cookie or bearer) -> doctor ID
         self.roles: dict[str, str] = {}  # session token -> role, for administrators only
+        self.orgs: dict[str, str] = {}  # session token -> organisation, once an account switcher moved it
         self.shares: dict[str, str] = {}  # share code -> patient ID
         self.next_patient = 7005
         # (method, request target, X-Xshield-Request-Id as received or None)
@@ -131,6 +135,12 @@ class _Handler(BaseHTTPRequestHandler):
         token = self._session_token()
         return None if token is None else self.origin.sessions.get(token)
 
+    def _org(self, doctor: str) -> str | None:
+        """The organisation the session is in: the one an account switcher moved it to, or the doctor's own."""
+        token = self._session_token()
+        moved = None if token is None else self.origin.orgs.get(token)
+        return moved or ORGANIZATIONS.get(doctor)
+
     def _role(self) -> str | None:
         """The role behind the session token, when it is an administrator's."""
         token = self._session_token()
@@ -192,9 +202,26 @@ class _Handler(BaseHTTPRequestHandler):
                 return 400, {"error": "unknown_account"}, {}
             origin.sessions[token] = DOCTORS[target]
             return 200, {"switched": True}, {}
+        if method == "POST" and url.path == "/api/session/org":
+            # Lab only (docs/04 section 4.3, O4). Moves the cookie in use to another organisation with no
+            # password and no new cookie, as an account switcher between tenants does.
+            target = _json(body).get("to")
+            token = self._session_token()
+            if token is None or target not in ORGANIZATIONS.values():
+                return 400, {"error": "unknown_organization"}, {}
+            origin.orgs[token] = target
+            return 200, {"switched": True}, {}
+        if method == "GET" and url.path == "/api/org/patients":
+            # The patients of the caller's organisation, whoever in it owns them.
+            org = self._org(doctor)
+            return 200, {"patients": [p for p in origin.patients.values()
+                                      if org is not None and ORGANIZATIONS.get(p["doctor"]) == org]}, {}
         if method == "GET" and url.path == "/api/home":
             # An administrator's home page names the role; a doctor's home page does not.
             home: dict[str, object] = {"doctor": {"id": doctor}}
+            org = self._org(doctor)
+            if org is not None:
+                home["doctor"] = {"id": doctor, "org": org}
             if self._role() == "admin":
                 home["role"] = "admin"
             return 200, home, {}

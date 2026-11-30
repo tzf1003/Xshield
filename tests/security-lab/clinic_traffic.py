@@ -65,6 +65,7 @@ FULL_BENIGN_NAMES = tuple(row["text"] for row in _corpus_rows("benign.jsonl") if
 ATTACKER_SOURCE = 150
 ATTACKERS_MAX = 254 - ATTACKER_SOURCE
 ATTACKER_WALKS = 6  # patients of other doctors that one attack session asks for by id
+ORG_PAGES_MAX = 30  # pages of the organisation list one doctor reads at most
 ATTACKER_OPENS = 3  # patients of other doctors that one attack session opens after its search (plan 3.2, L5)
 
 
@@ -250,6 +251,24 @@ class _Driver:
             if noted.reply.status == 201:
                 self.evidence.noted_sessions.add(label)
         self.step(session, "directory", "GET", "/api/directory")
+        # The organisation's patient list, page by page until an empty page, and the team's list. The doctor opens
+        # one patient of each that another doctor owns: what the organisation shares is the doctor's to read, so these
+        # opens are benign. The organisation list is seen by every doctor of the organisation and by no one outside it;
+        # the team list only by the doctor's team.
+        org_found: list[str] = []
+        for page in range(1, ORG_PAGES_MAX + 1):
+            listed = _payload(self.step(session, "org-patients", "GET", f"/api/org/patients?page={page}")
+                              ).get("patients", [])
+            if not listed:
+                break
+            org_found.extend(item["id"] for item in listed)
+        team_found = [item["id"] for item in _payload(
+            self.step(session, "team-patients", "GET", "/api/team/patients")).get("patients", [])]
+        for name, found in (("org-open", org_found), ("team-open", team_found)):
+            foreign = [pid for pid in found if self.origin.owner_of("patient", pid) != doctor_id]
+            if foreign:
+                chosen_id = rng.choice(foreign)
+                self.step(session, name, "GET", f"/api/patients/{chosen_id}", refs=(("patient", chosen_id),))
         if mine:
             first = mine[0]
             self.step(session, "update-own", "PUT", f"/api/patients/{first}", refs=(("patient", first),),
