@@ -3185,6 +3185,127 @@ mod tier_pass_tests {
         drop_scratch(admin, pool, name).await;
     }
 
+    /// One allowed request of the user `user` of the organisation `org` at `at_millis` whose response showed
+    /// `values` at `slot`.
+    async fn shown_by(
+        pool: &PgPool,
+        index: i64,
+        (user, org): (&str, &str),
+        at_millis: i64,
+        slot: &str,
+        values: &[String],
+    ) {
+        let trace = json!({
+            "v": 1,
+            "values_truncated": false,
+            "values": [],
+            "timing": {"judge_ms": 1},
+            "session": {
+                "age_seconds": 1,
+                "known_values": 0,
+                "identity": {"user": user, "org": org}
+            },
+            "response": {
+                "bytes": 64,
+                "observed": "json",
+                "values": values.len(),
+                "new_values": 0,
+                "fields": [],
+                "entry_passed": false,
+                "after_would_block": false,
+                "fingerprints": {slot: values}
+            }
+        });
+        sqlx::query(
+            "INSERT INTO decision_log (at_millis, request_id, site, edge, host, client, session,
+                method, path, status, decision_path, outcome, trace)
+             VALUES ($1, $2, 'clinic', 'edge-1', 'clinic.example.com', '10.0.0.1', $3,
+                'GET', '/api/feed', 200, 'fast_allow', 'allowed', $4)",
+        )
+        .bind(at_millis)
+        .bind(format!("org_{index:08}"))
+        .bind(format!("s-{user}"))
+        .bind(trace)
+        .execute(pool)
+        .await
+        .expect("insert a decision row");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
+    async fn a_list_each_organisation_keeps_to_itself_is_proposed_org_with_its_evidence() {
+        const ORG_LIST: &str = "GET /api/org/patients patients[].id";
+        let (admin, pool, name) = scratch("tiers_org").await;
+        let now = crate::params::now_millis();
+        site_spec_store::create(
+            &pool,
+            &clinic(&[
+                ("GET /api/me user.id", json!({"identity": "user"})),
+                ("GET /api/me user.org", json!({"identity": "org"})),
+                (ORG_LIST, json!({})),
+                (SHARED, json!({})),
+            ]),
+            None,
+        )
+        .await
+        .expect("create the site");
+        partitions(&pool, now).await;
+        // Three organisations of four users. Each user lists the 21 patients of the organisation in three
+        // pages of seven, and searches the same 25 patients as everybody.
+        let search: Vec<String> = (0..25).map(|index| format!("shared-{index}")).collect();
+        let mut index = 0;
+        for org in 0..3_usize {
+            for user in 0..4_usize {
+                let who = (format!("u{org}-{user}"), format!("o{org}"));
+                let who = (who.0.as_str(), who.1.as_str());
+                for page in 0..3_usize {
+                    let values: Vec<String> = (0..7)
+                        .map(|value| format!("org{org}-{}", page * 7 + value))
+                        .collect();
+                    index += 1;
+                    shown_by(&pool, index, who, now - 2 * DAY_MILLIS, ORG_LIST, &values).await;
+                }
+                for chunk in search.chunks(5) {
+                    index += 1;
+                    shown_by(&pool, index, who, now - 2 * DAY_MILLIS, SHARED, chunk).await;
+                }
+            }
+        }
+        learn_once(&pool, None, now).await;
+
+        let listed = tier_judgements::proposal(&pool, "clinic", ORG_LIST)
+            .await
+            .expect("read the proposal")
+            .expect("the organisation list is proposed");
+        assert_eq!(listed.tier, Tier::Org);
+        assert_eq!(listed.reliability, Reliability::High);
+        assert_eq!((listed.units, listed.seen_values), (12, 63));
+        assert_eq!(listed.agreement_per_mille, 1000);
+        let evidence = listed
+            .org
+            .expect("an organisation proposal carries evidence");
+        assert_eq!(
+            (
+                evidence.orgs,
+                evidence.intra_org_per_mille,
+                evidence.cross_org_per_mille
+            ),
+            (3, 1000, 0)
+        );
+
+        let searched = tier_judgements::proposal(&pool, "clinic", SHARED)
+            .await
+            .expect("read the proposal")
+            .expect("the search is proposed");
+        assert_eq!(searched.tier, Tier::Public);
+        assert_eq!(
+            searched.org.map(|org| org.orgs),
+            Some(3),
+            "a public proposal of such a site names the organisations that share it"
+        );
+        drop_scratch(admin, pool, name).await;
+    }
+
     #[tokio::test]
     #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
     async fn a_tier_proposal_whose_evidence_ages_out_is_withdrawn() {

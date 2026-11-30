@@ -506,6 +506,56 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_URL)"]
+    async fn a_dismissed_organisation_tier_returns_once_the_values_double() {
+        let pool = connect_test_pool().await;
+        let site = unique_site("tier_judgement_org");
+        let generation = with_site(&pool, &site).await;
+        let org = |seen_values: u32| TierProposal {
+            seen_values,
+            org: Some(OrgEvidence {
+                orgs: 2,
+                intra_org_per_mille: 1000,
+                cross_org_per_mille: 0,
+            }),
+            ..offer(Tier::Org, Reliability::High)
+        };
+        put(&pool, &site, generation, &org(30), 1)
+            .await
+            .expect("propose org");
+        let stored = current(&pool, &site).await.expect("the open proposal");
+        assert_eq!(stored.tier, Tier::Org);
+        assert_eq!(
+            stored.org,
+            Some(OrgEvidence {
+                orgs: 2,
+                intra_org_per_mille: 1000,
+                cross_org_per_mille: 0,
+            }),
+            "the organisation evidence is stored and read back"
+        );
+
+        assert!(
+            dismiss(&pool, &site, generation, SLOT, 2)
+                .await
+                .expect("dismiss")
+        );
+        // Fewer than twice the values the dismissal saw: the dismissal holds.
+        put(&pool, &site, generation, &org(59), 3)
+            .await
+            .expect("propose with 59 values");
+        assert!(current(&pool, &site).await.is_none());
+        // Twice the values: the same tier is proposed again, no longer dismissed.
+        put(&pool, &site, generation, &org(60), 4)
+            .await
+            .expect("propose with 60 values");
+        assert_eq!(
+            current(&pool, &site).await.map(|row| row.seen_values),
+            Some(60)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_URL)"]
     async fn a_confirmed_or_forgotten_tier_proposal_is_cleared() {
         let pool = connect_test_pool().await;
         let site = unique_site("tier_judgement_clear");

@@ -251,24 +251,6 @@ class _Driver:
             if noted.reply.status == 201:
                 self.evidence.noted_sessions.add(label)
         self.step(session, "directory", "GET", "/api/directory")
-        # The organisation's patient list, page by page until an empty page, and the team's list. The doctor opens
-        # one patient of each that another doctor owns: what the organisation shares is the doctor's to read, so these
-        # opens are benign. The organisation list is seen by every doctor of the organisation and by no one outside it;
-        # the team list only by the doctor's team.
-        org_found: list[str] = []
-        for page in range(1, ORG_PAGES_MAX + 1):
-            listed = _payload(self.step(session, "org-patients", "GET", f"/api/org/patients?page={page}")
-                              ).get("patients", [])
-            if not listed:
-                break
-            org_found.extend(item["id"] for item in listed)
-        team_found = [item["id"] for item in _payload(
-            self.step(session, "team-patients", "GET", "/api/team/patients")).get("patients", [])]
-        for name, found in (("org-open", org_found), ("team-open", team_found)):
-            foreign = [pid for pid in found if self.origin.owner_of("patient", pid) != doctor_id]
-            if foreign:
-                chosen_id = rng.choice(foreign)
-                self.step(session, name, "GET", f"/api/patients/{chosen_id}", refs=(("patient", chosen_id),))
         if mine:
             first = mine[0]
             self.step(session, "update-own", "PUT", f"/api/patients/{first}", refs=(("patient", first),),
@@ -282,6 +264,15 @@ class _Driver:
                                         expect=(201,), refs=(("patient", first),)))
             if "code" in shared:
                 self.colleague(index, label, first, shared["code"])
+        # The organisation's patient list, page by page until an empty page, and the team's list. Doctors only read
+        # them: the lab's patients stay each doctor's own, so the organisation list is seen by every doctor of the
+        # organisation and by no one outside it, the team list only by the doctor's team.
+        for page in range(1, ORG_PAGES_MAX + 1):
+            listed = _payload(self.step(session, "org-patients", "GET", f"/api/org/patients?page={page}")
+                              ).get("patients", [])
+            if not listed:
+                break
+        self.step(session, "team-patients", "GET", "/api/team/patients")
         # Session k of a doctor deletes the k-th of the patients the doctor had at the first login, counting
         # from the end. The deletions run after every doctor has searched (see run), so that each search
         # result is seen by the same doctors and the public evidence of plan 4.2 is not cut short by them.
