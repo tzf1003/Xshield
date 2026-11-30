@@ -1,8 +1,8 @@
 # `org` 档位判定的学习、提议与验收设计
 
 - **关联 Issue**：[#259](https://github.com/tzf1003/Xshield/issues/259)
-- **日期**：2026-11-29（基于 `main` 提交 `91d92bfd`；代码引用已按该提交核对）
-- **状态**：设计稿待用户确认（确认前不改动任何判定、学习生产代码或测试行为）
+- **日期**：2026-11-29 起草，2026-11-30 按实现分支 `claude/issue-259-impl`（提交 `608b00fa`）核对后定稿（基于 `main` 提交 `91d92bfd`）
+- **状态**：设计稿，待评审与用户确认。本 PR 只含设计文档，不改动任何判定、学习生产代码或测试行为；实现在另一个分支，由其 PR 单独评审，不替代本稿
 - **前置背景**：[docs/07 §7.9.16](../../07-console-architecture.md#7916-对象表的档位与可靠性w3)、[ownership-tiers/handoff.md](ownership-tiers/handoff.md)、[self-tier-verification.md](self-tier-verification.md)、[learning-quality.md](learning-quality.md)
 
 ---
@@ -20,10 +20,10 @@ docs/07 §7.9.16 写明：“`org` 与介于两者之间的情况：规则不判
 
 ### 0.1 核心结论
 
-`org` 档位（同机构共享、跨机构隔离）可以**复用现行 v4 绝大多数基础设施**以最小增量落地，**无需源站接入 SDK、无需新增学习表、无需扩展请求侧配置字段**，但必须先修补现有代码里的两个关键缺口，再决定运行期校验深度：
+`org` 档位（同机构共享、跨机构隔离）可以**复用现行 v4 绝大多数基础设施**以最小增量落地，**无需源站接入 SDK、无需新增学习表、无需扩展请求侧配置字段**，但必须先修补现有代码里的两个关键缺口，再决定运行期校验深度（存储上只给 `object_response_evidence` 加 `org_label`、`proven_below` 两列，给 `object_tier_judgements` 加 4 列，见 §2.2）：
 
 1. **修复多用户机构被误学为 `public` 的现存缺陷**：当前 `crates/xshield-core/src/context/learning.rs` 的 `response_stats` / `judge_tier` 仅按“是否被 ≥ 2 个单位（用户）看到”判断共享。在一个多机构、且每个机构有 ≥ 2 个用户的站点上，`org` 档位接口在同机构多用户间 100% 共享，现行规则会将其误判为 `tier: public, reliability: high`；若写请求位置学成 `accepts_public: false, high`，会直接导致**同机构合法操作被误拦（`attempt: over_privilege`）**。
-2. **明确规则提议与人工兜底的分工**：首期由规则基于站点已有的 `identity: org` 声明和 `object_response_evidence` 扩展列 `org_label` 产出 `tier: org` 提议；在没有 `identity: org` 或数据落入“介于两者之间”（如科室级/部分协作共享）时，规则不下结论、不提议 `org`，由既有会话上下文与 Jev 兜底；学习代理（`object_agent`）暂不作为首期阻塞前提，可作为二期灰区提示增强。
+2. **明确规则提议与人工兜底的分工**：首期由规则基于站点已有的 `identity: org` 声明和 `object_response_evidence` 扩展列 `org_label`、`proven_below` 产出 `tier: org` 提议；在没有 `identity: org` 或数据落入“介于两者之间”（如科室级/部分协作共享）时，规则不下结论、不提议 `org`，由既有会话上下文与 Jev 兜底；学习代理（`object_agent`）暂不作为首期阻塞前提，可作为二期灰区提示增强。
 3. **补充运行期“换机构不重登”边界校验（推荐但需拍板）**：现行 `tier_proves` 对 `Tier::Org` 无条件返回 `true`。当会话在一次会话内切换机构时（[docs/07 §7.9.15](../../07-console-architecture.md#7915-对象表的身份位置w1) 已支持不重登更新 `org`），建议记录来源观察时的机构并在切换机构后收回旧机构 `org` 证明，回退给 Jev 判定。
 
 ### 0.2 与现行 v4 代码的对齐核对
@@ -34,7 +34,7 @@ docs/07 §7.9.16 写明：“`org` 与介于两者之间的情况：规则不判
 |---|---|---|
 | **配置与 Schema** | `Tier::Org`、`IdentityRole::Org`、`ObjectSlot.tier`、`schemas/site-config.schema.json`、`schemas/decision-record.schema.json` 已原生支持 `"org"` 与 `identity: "org"` | 无新字段需求（做减法评估见 §2.2、§2.5） |
 | **网关采集（`xshield-judge`）** | `SessionIdentity` 已提取 `identity: org`（`ORG_DOMAIN = "identity.org"` 16 位键控哈希），写入 `trace.session.identity.org`；响应已记录 `trace.response.fingerprints` | `Origin` 未记录观察当时会话的 `org`；`tier_proves` 对 `Tier::Org` 无条件证明；`cache_key` 未带 `session.org` |
-| **学习存储（`xshield-postgres`）** | `object_response_evidence`（迁移 `0010`）按 `(site, kind, slot, unit, day)` 存指纹；`object_tier_judgements` 的 `CHECK` 已允许 `'org'` | `object_response_evidence` 仅存 `unit`（用户/会话），**未存 `org_label`**，无法按机构分组聚合 |
+| **学习存储（`xshield-postgres`）** | `object_response_evidence`（迁移 `0010`）按 `(site, kind, slot, unit, day)` 存指纹；`object_tier_judgements` 的 `CHECK` 已允许 `'org'` | `object_response_evidence` 仅存 `unit`（用户/会话），**未存 `org_label`**，无法按机构分组聚合；`complete` 只有“整条是否被截断”一位，机构列表超过 8 条时永远为假，**没有值感知的完整度**（§2.3 (2)） |
 | **学习规则（`xshield-core` / `xshield-control`）** | `judge_accepts_public` 已把 `Tier::Org` 视为 `non_public`；`tiers::judge` 仅对全 `Tier::Public(High)` 收紧；`judge_tiers` 框架完整 | `judge_tier` 未判 `Tier::Org`；更严重的是 `response_stats` 将同机构多用户共享误算入 `shared`，会把多用户 `org` 判成 `public` |
 | **控制台与驳回** | `JudgementEditor.tsx`、`JudgementPanel.tsx`、`SessionPanel.tsx`、`vocab.ts` 已支持 `"org"`；PR #280（`402d8473`）开放了响应侧 `object_positions` 的类别驳回；`judgement/dismiss` 已支持档位驳回 | 档位提议展示缺“机构数 / 跨机构共享率 / 机构内共享率”证据字段；`object_tier_judgements` 只有同档位永不重提，未对齐 PR #280 的翻倍重提语义 |
 | **靶场（`tests/security-lab`）** | `clinic_origin.py` 已定义 `ORGANIZATIONS = ("ORG-1", "ORG-2")`、`GET /api/home doctor.org`（`identity: org`）及 `doctors[].org` | `clinic_origin.py` 尚无 `tier: org` 的真实患者/业务接口，也无跨机构 IDOR 探针和 L2 `org` 评分案例 |
@@ -90,25 +90,35 @@ docs/07 §7.9.16 写明：“`org` 与介于两者之间的情况：规则不判
 3. **站点配置与对象表**：`ObjectSlot.tier`（`Tier::Org`）、`ObjectSlot.identity`（`IdentityRole::Org`）、`ObjectSlot.reliability` 已定稿；`learning` 配置段不新增阈值开关（先沿用 `thresholds.uses`、`thresholds.sessions` 与代码内固定比例常量）。
 4. **`accepts_public` 联动**：`crates/xshield-core/src/context/learning.rs` 的 `public_votes`（L708-712）已把 `SourceTier::Known(Tier::Org)` 归为 `non_public`，一旦响应位置确认为 `org`，下游请求位置的 `accepts_public` 学习自动受益。
 
-### 2.2 最小化存储扩展（不加表，仅加 1 列）
+### 2.2 最小化存储扩展（不加表）
 
-现有唯一缺口：`object_response_evidence`（迁移 `0010`）只存 `(site, kind, slot, unit, day)` 与 `fingerprints`、`complete`，**没有记录该 `unit` 当天所属的机构标签**，导致学习阶段无法按机构分组聚合。
+现有缺口有三处：① `object_response_evidence`（迁移 `0010`）只存 `(site, kind, slot, unit, day)`、`fingerprints` 与 `complete`，没有记录该 `unit` 当天所属的机构，学习阶段无法按机构分组；② `complete` 只有“整条记录是否被截断”一位，机构列表超过 8 条时恒为假，`org` 要的“别的机构没见过这个值”无从证明；③ `object_tier_judgements` 没有机构证据，也没有驳回时的值数。新迁移 `0015_org_tier_learning.sql` 只加列：不建新表、不改主键、不增环境变量和站点配置项。
 
-**方案对比**：
-- *方案 A（推荐，与迁移 `0012` 同构）*：向 `object_response_evidence` **新增 1 列 `org_label text`**（可空，默认 `NULL`），仅在 `kind = 'seen'` 时由 `CHECK` 约束允许非空；不建新表、不改主键 `(site, kind, slot, unit, day)`、不回填历史行（随 7 天窗口自然滚出）。
-  - **同用户同日切换多机构的处理**：若同一 `unit` 在同一 UTC 天内先后以不同 `org_label` 访问同一位置，upsert 时采用冲突降级策略：
-    ```sql
-    org_label = CASE
-        WHEN object_response_evidence.org_label IS NOT DISTINCT FROM EXCLUDED.org_label
-            THEN object_response_evidence.org_label
-        ELSE '' -- 标记当日发生机构切换，不归入任何单一机构
-    END
-    ```
-    读取时 `org_label` 为 `NULL` 或 `''` 的记录视为“机构未知/多机构混杂”，不计入单一机构聚合（见 §2.3）。
-- *方案 B（否定）*：新增 `kind = 'org_seen'` 行按 `(slot, org, day)` 聚合指纹。缺点：每个 `(org, day)` 会触发 `UNIT_FINGERPRINTS_MAX = 64` 的上限截断，大机构内多用户看过的不同对象会迅速写满 64 条而全部失真为 `complete = false`，且丢失机构内用户分布，无法计算机构内共享度。
-- *方案 C（否定）*：把主键改为 `(site, kind, slot, unit, org_label, day)`。缺点：需重构现有主键与多处 `ON CONFLICT` 语句；且同一用户在同日跨机构切换本就是极少数特殊会话，保守置 `''` 比改主键更简洁安全。
+**`object_response_evidence` 加两列**（只对 `kind = 'seen'` 写入，其他种类恒为 `NULL`）：
 
-> **为什么够用（`AGENTS.md` 做减法理由）**：新增 `org_label` 一列是当前数据库层唯一缺失的字段；时间窗口清理（`prune_tier_evidence`）、站点删除清理（`forget_site`）、世代隔离（`generation` 守卫）全部原样复用，无需新表或新配置。
+- `org_label text`，可空。该行单位当天的机构标签（与 `unit` 一样是键控哈希，不是机构 ID）。`NULL` 表示站点未声明机构身份或会话没有显示机构；空串 `''` 表示同一单位同一天出现过两个机构。冲突降级：
+  ```sql
+  org_label = CASE
+      WHEN object_response_evidence.org_label IS NOT DISTINCT FROM EXCLUDED.org_label
+          THEN object_response_evidence.org_label
+      ELSE '' -- 同日换过机构，不归入任何单一机构
+  END
+  ```
+  同一批写入里同键的多条记录先在内存合并（一个机构 → 该机构，两个以上 → `''`），再写库。`org_label` 不回填历史行：旧行为 `NULL`，随 7 天窗口滚出。
+- `proven_below text`，可空。值感知的完整度（§2.3 (2)，修正 A）：`NULL` 表示该行的各条记录都保留了全部值，单位没见过任何不在行里的值；非空文本是行内各条记录里**最弱**的一条能证明到哪里——单位没见过任何严格小于它、又不在行里的值；空串 `''` 什么也证明不了。写入合并取最小值：
+  ```sql
+  proven_below = LEAST(object_response_evidence.proven_below, EXCLUDED.proven_below,
+                       <新旧指纹并集的第 UNIT_FINGERPRINTS_MAX（64）小>)
+  ```
+  `LEAST` 忽略 `NULL`，所以完整的记录不会削弱别的记录的界；一天超过 64 个指纹时行只留最小的 64 个，界不会高过第 64 小。迁移回填：`UPDATE object_response_evidence SET proven_below = '' WHERE kind = 'seen' AND NOT complete`（旧的被截断行没有界，按什么也证明不了处理；`complete` 为真的旧行保持 `NULL`）。
+
+**读取窗口**（`load_tier_evidence`）：同一位置同一单位的各行合并——指纹取并集，`complete` 取与，界取各行界的**最小值**（缺界的不完整行按 `''`）；各行机构标签不一致（含 `NULL` 与有值并存）时，该单位机构未知；指纹超过 64 个时取最小的 64 个，界压到第 64 小，并记为不完整；记录只留了部分位置的单位（`capped`）界为 `''`。
+
+**`object_tier_judgements` 加四列**：`orgs integer`、`intra_org_per_mille integer`、`cross_org_per_mille integer`（均可空，只在站点声明机构身份且档位为 `org`、`public` 的提议上填，`CHECK` 为 `orgs >= 0`、两个千分数在 0 到 1000）；`dismissed_values integer NOT NULL DEFAULT 0`（`CHECK >= 0`）。前三列让控制台列表直接显示机构证据，不必在读取时重算；`dismissed_values` 实现驳回后证据值数翻倍才重提（§3.2）。迁移回填 `dismissed_values = GREATEST(seen_values, 1) WHERE dismissed`。
+
+**否定的做法**：新增 `kind = 'org_seen'` 行按 `(slot, org, day)` 聚合指纹——每个 `(org, day)` 会触发 `UNIT_FINGERPRINTS_MAX = 64` 截断，大机构迅速写满而失真，也丢失机构内用户分布，算不了机构内共享度；把主键改成 `(site, kind, slot, unit, org_label, day)`——要重构主键和多处 `ON CONFLICT`，而同一用户同日跨机构本就极少，保守置 `''` 更简单。
+
+> **为什么够用（`AGENTS.md` 做减法）**：列都是可空或带默认值，旧代码可以忽略；时间窗口清理（`prune_tier_evidence`）、站点删除清理（`forget_site`）、世代隔离（`generation` 守卫）全部原样复用。
 
 ### 2.3 纯函数证据模型与 `judge_tier` 规则设计
 
@@ -116,26 +126,34 @@ docs/07 §7.9.16 写明：“`org` 与介于两者之间的情况：规则不判
 
 #### (1) `TierFact` 与 `observe_tiers` 扩展
 
-- `TierFact::Seen` 新增 `org: Option<String>`（或新增 `org_label(record)` 辅助函数从 `trace.session.identity.org` 读取非空 16 位标签）。
-- 仅在 `site` 声明了机构身份（新增 `ObjectMap::declares_org_identity(&self) -> bool`，检查是否存在未暂停的 `identity == Some(IdentityRole::Org)` 条目）时才消费 `org` 标签；未声明时 `org` 固定为 `None`，**行为与现在 100% 一致**。
-- 当 `record` 是管理员会话（`is_admin(record)`）时，照旧走 `TierFact::Admin`（不混入普通用户 `Seen` 统计，避免跨机构管理员把 `org` 位置污染成 `public`）。
-- 边界：`unit_of(record, identified)` 仍为 `user`（已声明 `identity: user` 时）或 `session`（未声明 `identity: user` 时）；若某会话先读业务接口、后读身份接口导致早先记录无 `org`，那些记录带 `org: None`。
+- `TierFact::Seen` 新增 `org: Option<String>` 与 `proven_below: Option<String>`。`org` 取自 `trace.session.identity.org`（非空 16 位标签）。
+- 仅在站点声明了机构身份（新增 `ObjectMap::declares_org_identity(&self) -> bool`：存在未暂停的 `identity == Some(IdentityRole::Org)` 条目）时才取 `org`；未声明时 `org` 固定为 `None`，**行为与现在一致**。
+- 管理员会话（`is_admin(record)`）照旧走 `TierFact::Admin`，不带机构，不混入普通用户 `Seen` 统计，避免跨机构管理员把 `org` 位置污染成 `public`。
+- `proven_below`：响应的值数达到 `RESPONSE_VALUES_MAX`（2000，值没读全）→ `Some("")`；记录保留的指纹少于 `FINGERPRINTS_PER_SLOT_MAX`（8）→ `None`；否则 `Some(最大的保留指纹)`。一条响应的位置数达到 `FINGERPRINT_SLOTS_MAX`（16）时只留了前 16 个，单位记 `Capped`，读取时界为 `''`。
+- 边界：`unit_of(record, identified)` 仍为 `user`（已声明 `identity: user`）或 `session`；若某会话先读业务接口、后读身份接口，早先的记录没有 `org`，这些记录带 `org: None`，单位窗口内机构不一致时记为未知。
 
-#### (2) `ResponseStats` 统计口径与截断完整性防偏
+#### (2) `ResponseStats` 统计口径与值感知的完整度
 
-在 `TierEvidence` 中，每个 `SeenUnit` 携带 `org: Option<String>`（仅当非 `None` 且非 `""` 时有效）。`response_stats(evidence, identified, org_declared)` 计算以下聚合量：
+`response_stats(evidence, identified, org_declared)` 在 `TierEvidence` 的每个 `SeenUnit`（带 `fingerprints`、`complete`、`org`、`proven_below`）上计算：
 
-1. **基础计数**（现有字段保留）：`units`、`values`、`shared`（≥ 2 个用户见过）、`complete_single`、`single_holders`。
-2. **机构维度计数**（新增字段）：
-   - `orgs: u32`：持有有效 `org` 标签且在该位置拿到 2xx 值的**不同机构数**。
-   - `unknown_org_units: u32`：没有有效 `org` 标签（`None` 或同日切换置 `""`）的单位数。
-   - `cross_org_shared: u32`：在 ≥ 2 个**不同有效机构**中都出现过的指纹数（真实跨机构共享，即使存在截断也不影响其成立）。
-   - `complete_single_org: u32`：满足下面两个条件的指纹数——
-     1) 所有见过它的有效单位都属于**同一个机构** `o`（且没有任何无机构单位见过它，否则它可能来自另一个未知机构）；
-     2) **其他每一个有效机构的所有单位（以及所有无机构单位）** 在该位置的记录均为 `complete == true`（与 `self` 的 `complete_single` 逻辑严格对称：如果另一个机构的某个单位在当天因达到 `FINGERPRINTS_PER_SLOT_MAX = 8` 或 `UNIT_FINGERPRINTS_MAX = 64` 或 `capped` 被截断，它可能也看过该值只是没留进 Top-8 指纹，因此不能将该值计入 `complete_single_org`！）。
-   - `multi_user_orgs: u32`：在有效机构中，**至少有 2 个活跃用户（单位）** 在该位置拿到过值的机构数。
-   - `intra_org_values: u32` 与 `intra_org_shared: u32`：仅在属于 `multi_user_orgs`（即机构内至少有 2 个单位）的机构内统计——各 `(org, fingerprint)` 组合去重后记为 `intra_org_values`，其中被同一机构内 **≥ 2 个单位** 看到的记为 `intra_org_shared`。
-   - `single_org_holders: u32`（可选/与 `public` 对称）：参考 LQ-8，防止少量机构边界模糊/跨机构增删异常时误判，具体见下文定级规则。
+1. **基础计数**（现有字段保留）：`units`、`values`、`shared`（≥ 2 个单位见过）、`complete_single`、`single_holders`。`complete_single` 仍按整条的 `complete` 判，`self` 不变。
+2. **机构维度计数**（新增字段，只在 `org_declared` 时计算）：
+   - `orgs`：持有有效 `org` 标签的不同机构数。
+   - `unknown_org_units`：没有有效标签（`None`、`''` 或窗口内机构不一致）的单位数。
+   - `cross_org_shared`：被 ≥ 2 个**不同有效机构**的单位持有的指纹数。截断不影响它成立。
+   - `complete_single_org`：满足下面两个条件的指纹数：
+     1) 所有持有者都在同一个机构 `o`，且没有机构未知的单位持有它（否则它可能来自另一个未知机构）；
+     2) **`o` 之外的每个单位（含机构未知的单位）都证明过没有见过它**。证明按**值感知的完整度**判定（修正 A，**只用于 `org` 分支**，`self` 的完整度规则不变）：
+        - 单位在窗口内的界 `proven_below`（来源见 §2.2）：`None` 证明所有值；`Some(b)` 只证明严格小于 `b` 且不在单位指纹里的值没见过，即值 `f` 算“未持有”当且仅当 `f < b`；`''` 什么也证明不了。（`b` 是单位自己保留的最大指纹，所以 `f == b` 意味着该单位持有 `f`，不会出现在“`o` 之外的单位”里。）
+        - 单位的界取窗口内各行界的**最小值**，不取最大值：任何一天只证明到较小的指纹，窗口整体就只证明到那里，取最大不保守。完整的行（`None`）不削弱别的行的界。
+        - 单位指纹超过 `UNIT_FINGERPRINTS_MAX = 64` 时界取不高于第 64 小；记录只留部分位置的单位、响应值数达 `RESPONSE_VALUES_MAX` 的记录、不完整却无界的行，都证明不了任何值（`''`）。
+        - 每个机构取其单位里**最弱**的界；`o` 之外的“最弱界”取其他所有机构和机构未知单位的界里最弱的一个（`''` 弱于小指纹，弱于大指纹，弱于 `None`）。指纹 `f` 计入当且仅当该最弱界是 `None` 或 `f` 严格小于它。
+        - *为什么不沿用整条完整*：机构列表远大于 8 条时没有 `Seen` 记录完整，`complete_single_org` 永远到不了 `votes`，`org` 学不出。值感知的完整度与 `self` 的 `complete_single` 同样保守：别的机构真看过 `f` 却没留下，它的界一定小于 `f`，此时 `f` 不计入。
+   - `multi_user_orgs`：在该位置至少有 2 个单位拿到过值的机构数。
+   - `intra_org_values`、`intra_org_pairs`、`intra_org_overlap_pairs`（修正 B，**两两判定**）：对每个 `multi_user_orgs` 机构，取其所有在该位置拿到过值的单位，两两成对；保留的指纹集合有交集的对记入 `intra_org_overlap_pairs`，全部对数（`n(n-1)/2`）记入 `intra_org_pairs`，机构内的不同指纹数记入 `intra_org_values`（各机构求和）。机构内共享度 `intra_org_per_mille() = intra_org_overlap_pairs / intra_org_pairs`。没有 2 个以上单位的机构不产生对。
+     - *为什么两两而不是“超过半数单位见过”或“被 ≥ 2 个单位见到的值占比”*：科室名单在科室内也被 ≥ 2 个单位见到，按值计共享度会把它判成 `org`；“超过半数单位”则被主导科室绕过——一个科室占机构 6 个单位里的 4 个就过线。两两口径下，整机构名单每一对都相交（1000‰）；每科室 2 人、3 个科室的机构只有 3/15 = 200‰；一个科室 4 人另一个 2 人只有 (6+1)/15 ≈ 466‰，都过不了 900‰。
+     - *截断下仍安全*：看同一份名单的单位保留的是同样的最小 k 个指纹，所以它们的集合一定相交。
+   - *已知局限*：机构名单整页超过 8 条时每个单位只保留最小的 8 个指纹，一个机构至多贡献 8 个值，还要严格低于其他机构的最弱界才计入；两个机构至多 16 个值，达不到 `votes`（默认 20）。3 个以上机构能否到 `votes` 取决于指纹的分布，不保证。可靠的办法是名单按页返回、每页 < 8 条，每页的记录完整；靶场的 `GET /api/org/patients?page=N` 就是这样（§4.3）。这是截断模型的限制，不另设配置。
 
 #### (3) 四档位统一判定顺序与公式（修复多用户 `org` 误判 `public`）
 
@@ -143,63 +161,83 @@ docs/07 §7.9.16 写明：“`org` 与介于两者之间的情况：规则不判
 
 1. **`admin`（不变）**：`admin_units > 0 && units == 0 && refused_units >= thresholds.sessions` → `Tier::Admin`。
 2. **门槛检查**：`units < thresholds.sessions` → `None`。
-3. **`self`（不变）**：`own_agreement` 成立（`shared / (shared + complete_single) <= 10‰` 且 `complete_single >= thresholds.votes`）→ `Tier::Own`，不论机构情况如何。
+3. **`self`（不变）**：`own_agreement` 成立（`shared / (shared + complete_single) <= 10‰` 且 `complete_single >= thresholds.votes`，完整度按整条的 `complete`）→ `Tier::Own`，不论机构情况如何。
    - *理由*：只要用户之间几乎不共享，它就是更严格的 `self`，不是 `org`。现行 `judge_tier` 先判 `public` 再判 `self`；两者的共享率条件（`>= 900‰` 与 `<= 10‰`）互斥，先后不影响结果，本稿的顺序只是便于叙述，实现时不必调换。
    - *已知局限*：每个机构只有 1 个用户时，机构内没有共享，数据与 `self` 无法区分，规则判 `self`。这是保守的一侧（`self` 不会放宽放行，只在核验上与 `org` 等同），见 §5 风险 R6。
 4. **`public`（关键修正）**：
    - 若 `!stats.org_declared`（站点未声明 `identity: org`）：保持现有 `public_agreement` 逻辑（`values >= thresholds.votes` 且 `shared / values >= thresholds.share_per_mille`，默认 `900‰`），向后完全兼容。
-   - 若 `stats.org_declared`（站点声明了 `identity: org`）：
-     - 若 `stats.orgs < ORG_MIN`（`ORG_MIN = 2`）：只有一个机构产生流量时，**统计上无法区分 `org` 与 `public`**。安全起见，规则返回 `None`（不误将单机构试点期接口标为 `public`，等待第二个机构出现后再定档）。
+   - 若 `stats.org_declared`：
+     - 若 `stats.orgs < ORG_MIN`（`ORG_MIN = 2`）：只有一个机构产生流量时，**统计上无法区分 `org` 与 `public`**，规则返回 `None`（不把单机构试点期的接口标成 `public`，等第二个机构出现后再定档）。
      - 若 `stats.orgs >= 2`：**`public` 必须以跨机构共享为准**，即 `values >= thresholds.votes` 且 `cross_org_shared / values >= thresholds.share_per_mille`（默认 `900‰`）。
-     - *效果*：彻底消除“每机构多用户导致 `org` 接口 `shared = 1000‰` 被误学成 `public`”的缺陷！
+     - *效果*：消除“每机构多用户导致 `org` 接口 `shared = 1000‰` 被误学成 `public`”的缺陷。
 5. **`org`（新增分支，仅当 `stats.org_declared && stats.orgs >= ORG_MIN`）**：
    - 必须同时满足四条硬条件：
-     1) **跨机构隔离证据量足够**：`stats.complete_single_org >= thresholds.votes`（默认 20 个完整单机构值）；
+     1) **独享值足够**：`stats.complete_single_org >= thresholds.votes`（默认 20 个）；
      2) **跨机构几乎零重叠**：
         $$\frac{\text{cross\_org\_shared}}{\text{cross\_org\_shared} + \text{complete\_single\_org}} \le \text{ORG\_CROSS\_SHARE\_MAX\_PER\_MILLE}\quad (10\text{‰})$$
-        对应一致度 `agreement_per_mille = 1000 - cross_share`。
-     3) **同机构内确实共享（区别于“介于两者之间”的科室/小组级列表）**：
-        至少有 1 个多用户机构（`multi_user_orgs >= 1`；提议 `high` 另需 `>= 2`，见下面第 6 步与 §4.6 第 2 项），且有足够多机构内可比值（如 `intra_org_values >= thresholds.votes` 或占单机构值多数），且同机构内多用户共享度达标：
-        $$\frac{\text{intra\_org\_shared}}{\text{intra\_org\_values}} \ge \text{ORG\_INTRA\_SHARE\_MIN\_PER\_MILLE}\quad (900\text{‰})$$
-     4) **无大量“无机构归属单位”稀释**：`unknown_org_units` 不得超过总单位的一定比例（例如 `unknown_org_units * 1000 <= units * 100`，防止大部分请求未过机构身份接口导致归属不清）。
-   - 任一条件不满足（例如科室共享导致 `intra_org_shared / intra_org_values = 450‰`，或部分跨机构共享导致 `cross_share = 150‰`）→ 返回 `None`（作为“介于两者之间”不提议）。
+        对应一致度 `agreement_per_mille = 1000 - cross_share`；
+     3) **同机构内确实共享（区别于“介于两者之间”的科室/小组名单）**：`multi_user_orgs >= 1`，机构内不同值数 `intra_org_values >= thresholds.votes`（防止两三个值凑出 1000‰），且两两口径的共享度达标：
+        $$\frac{\text{intra\_org\_overlap\_pairs}}{\text{intra\_org\_pairs}} \ge \text{ORG\_INTRA\_SHARE\_MIN\_PER\_MILLE}\quad (900\text{‰})$$
+     4) **无大量“无机构归属单位”稀释**：`unknown_org_units * 1000 <= units * ORG_UNKNOWN_MAX_PER_MILLE`（100‰，即至多 10% 的单位机构未知）。
+   - 任一条件不满足（例如科室共享使 `intra_org_overlap_pairs / intra_org_pairs = 466‰`，或部分跨机构共享使 `cross_share = 150‰`）→ 返回 `None`（“介于两者之间”，不提议）。
 6. **可靠性分级（`high` vs `medium`）**：
-   - 沿用 `grade(strong, stats.identified)` 机制（未声明 `identity: user` 时最高只能到 `medium`）。
-   - `org` 的 `strong` 条件：
-     - `stats.units >= 2 * thresholds.sessions`；
-     - 且 `multi_user_orgs >= 2`（至少 2 个机构各自有多个用户在该位置拿到值，防 1 个大机构 + 1 个只有 1 次请求的空壳机构凑数）；
-     - 且**双重高一致**：跨机构一致度 `1000 - cross_share >= HIGH_AGREEMENT_PER_MILLE (980‰)` **并且** 机构内共享度 `intra_org_shared / intra_org_values >= HIGH_AGREEMENT_PER_MILLE (980‰)`（或按 LQ-8 思想允许极少数因增删产生的单用户值，详见 §4.6）。
+   - 沿用 `grade(strong, stats.identified)`：未声明 `identity: user` 时最高只能到 `medium`；不够 `medium` 的不提议。
+   - `org` 的 `strong` 条件同时满足：`stats.units >= 2 * thresholds.sessions`；`multi_user_orgs >= 2`（至少 2 个机构各自有多个用户在该位置拿到值，防 1 个大机构加 1 个只有 1 个用户的空壳机构凑数）；跨机构一致度 `1000 - cross_share >= HIGH_AGREEMENT_PER_MILLE`（980‰）**且**机构内共享度 `intra_org_overlap_pairs / intra_org_pairs >= 980‰`。
+   - `public` 的 `strong` 条件不变：`agreement >= 980‰` 或单用户值的持有者足够少（LQ-8）。
 
 ### 2.4 抗污染机制与“跨机构误共享 vs 合法同机构共享”的区分
 
 | 威胁 / 异常场景 | 对数据的真实表现 | 规则如何应对 | 结果与安全余量 |
 |---|---|---|---|
-| **多租户漏判（源站后端未按机构过滤，所有机构都能看到彼此数据）** | `cross_org_shared` 升高（通常 `> 900‰`） | 规则**不会**提议 `org`；若达到 `900‰` 则如实提议 `public` 并在控制台展示“跨机构共享率 X%” | 符合 [docs/00 §0.6](../../00-overview.md#06-不承诺的事)：源站自己把跨机构数据返回给前端时，只能如实标为公共或交管理员排查源站漏洞，不误报成隔离安全的 `org` |
-| **观察期攻击会话跨机构偷看（类似 [learning-quality.md](learning-quality.md) §8.3）** | 少数攻击者跨机构访问，拉高 `cross_org_shared`（如 5%–15%） | 一旦超过 `10‰` 门槛，规则拒绝提议 `org`（退回 `None`） | **偏向安全保守**：宁可漏学 `org`，也不在污染下瞎定档或误学成 `public` |
-| **单个恶意用户伪造多会话假装“同机构多用户共享”** | 若站点未配 `identity: user`，一个用户可开多个 session 刷接口 | 未配 `identity: user` 时 `identified = false`，可靠性强制降级最高仅 `medium`；且 `declares_user_identity` 为真时同一用户的多会话合并为 1 个 `unit` | 与 LQ-4b 完全一致的多会话抗刷防线 |
-| **大列表截断导致的“假性独享”（Top-8 截断）** | 甲机构看 `[1..8]`、乙机构看 `[9..16]`（实际都看 `[1..20]`） | 只要乙机构存在 `complete == false` 的记录，`complete_single_org` 直接不计入甲机构独享值 | 截断期间不提议 `org`，只以完整记录为证据 |
-| **同会话/同用户同日切换机构** | 同一 `unit` 同天先后以 `ORG-1`、`ORG-2` 出现 | `object_response_evidence` 冲突时将该 `(unit, day)` 的 `org_label` 置 `""`，从单一机构集合剔除 | 防止将 `ORG-1` 看到的值归到 `ORG-2` 下，杜绝伪造跨机构隔离或误合并 |
+| **多租户漏判（源站后端未按机构过滤，所有机构都能看到彼此数据）** | `cross_org_shared` 升高（通常 `> 900‰`） | 规则**不会**提议 `org`；达到 `900‰` 则如实提议 `public`，控制台展示“跨机构共享 X‰” | 符合 [docs/00 §0.6](../../00-overview.md#06-不承诺的事)：源站把跨机构数据返回给前端时，只能如实标为公共或交管理员排查源站漏洞，不误报成隔离安全的 `org` |
+| **观察期攻击会话跨机构偷看（类似 [learning-quality.md](learning-quality.md) §8.3）** | 少数攻击者跨机构访问，拉高 `cross_org_shared`（如 5%–15%） | 超过 `10‰` 门槛，规则拒绝提议 `org`（退回 `None`） | **偏向安全保守**：宁可漏学 `org`，也不在污染下定档或误学成 `public` |
+| **单个恶意用户伪造多会话假装“同机构多用户共享”** | 站点未配 `identity: user` 时，一个用户可开多个 session 刷接口 | 未配 `identity: user` 时 `identified = false`，可靠性最高仅 `medium`；已配时同一用户的多会话合并为 1 个单位 | 与 LQ-4b 完全一致的多会话抗刷防线 |
+| **大列表截断导致的“假性独享”（每条记录只留最小 8 个指纹）** | 甲机构看 `[1..20]`，乙机构的记录只留了其中最小的 8 个 | 乙机构单位的界是它保留的最大指纹；甲机构里不小于该界的值不算“乙没见过”，不计入 `complete_single_org`（修正 A，取窗口内各行的最小界） | 截断期间只把界以下的值当证据，不会把乙其实见过的值算成甲独享；代价是证据变少（§2.3 (2) 已知局限） |
+| **科室/小组名单被当成机构名单** | 机构内每个科室各有一份名单，科室内共享、科室之间不共享 | 机构内两两共享度：每科室 2 人 × 3 科室 = 200‰，一个科室占 4/6 约 466‰，都 `< 900‰`，不提议 `org`（修正 B） | 主导科室不能靠人数过线；整机构名单每一对都相交，不受影响 |
+| **同会话/同用户同日切换机构** | 同一 `unit` 同天先后以 `ORG-1`、`ORG-2` 出现 | 写入时同键冲突把 `org_label` 置 `''`；读取时窗口内各行机构不一致也记为未知；该单位进入 `unknown_org_units`，且它持有的值不计入任何机构独享 | 防止把 `ORG-1` 看到的值归到 `ORG-2` 下，杜绝伪造跨机构隔离或误合并 |
 
 ### 2.5 运行期判定使用（`xshield-judge` & `xshield-core`）
 
-这里需要非常严谨地区分**两档可行方案**（供用户拍板，见 §4.6 开放取舍点 1）：
+这里需要区分**两档方案**（供用户拍板，见 §4.6 第 1 项）：
 
-- **方案 R1（最小改动：只修学习 + 沿用现有判定语义）**：
-  - `tier_proves` 保持 `Some((Tier::Org, _)) => true` 不变；
-  - `tiers::judge` 保持不变：`org` 既证明会话见过（同机构内分享/操作快速放行），又可排除 `attempt: over_privilege`（同时从 `public` 和 `org` 见过的对象不被误拦）；`judge_accepts_public` 把 `org` 计为 `non_public`。
-  - *局限*：如果某个用户在**同一个会话内切换了机构（不重新登录）**，旧机构期间在 `tier: org` 接口看过的 ID 仍留在 `SessionContext.seen` 里，切到新机构后仍然被 `tier_proves` 快速放行。
+- **方案 R1（最小改动：只修学习，沿用现有判定语义）**：
+  - `tier_proves` 保持 `Some((Tier::Org, _)) => true` 不变；`tiers::judge` 不变：`org` 既证明会话见过（同机构内共享的值快速放行），又排除 `attempt: over_privilege`；`judge_accepts_public` 把 `org` 计为 `non_public`。
+  - *局限*：用户在**同一个会话内切换机构（不重登）**，旧机构期间在 `tier: org` 接口看过的 ID 仍留在 `SessionContext.seen` 里，切到新机构后仍被 `tier_proves` 快速放行。
 
-- **方案 R2（推荐：补齐 `org` 运行期“换机构失效”核验，真正做到跨机构拒绝）**：
-  1. **来源记录机构**：`crates/xshield-judge/src/context.rs` 的 `Origin` 增加 `pub seen_org: Option<Digest16>`（观察到该响应时会话的机构标签；`SessionIdentity.org` 现为私有字段，需新增只读访问器）。`Seen::note` 的去重键 `(field, at, request)` 不变，但同一来源在新机构下再次观察到时覆盖更新 `seen_org`；没有再观察到的来源保留旧 `seen_org`，所以切机构后旧来源不再证明，直到新机构下重新看到该对象。
-  2. **`tier_proves` 对 `Tier::Org` 的精确语义**：
-     - 当站点无机构声明或来源没有 `seen_org` 或当前会话没有 `session_org` 时，保持证明（向后兼容，不引入无依据拒绝）；
-     - 当来源为 `Some((Tier::Org, Reliability::High))`（或任意可靠度——建议仅在 `Reliability::High` 时收紧，与 `Tier::Public` 只在 `High` 时收紧的准则一致！），且 `seen_org` 与当前 `session_org` **同时存在但不相等**（`seen_org != session_org`）时：**`tier_proves` 返回 `false`**（旧机构的 `org` 展示不再证明当前机构的访问权！）。
-  3. **放行缓存键补充**：`engine.rs` 的 `cache_key`（L1207）现已包含 `admin: bool`（注释专门解释“管理员角色变化会让管理档证明失效”）；同理，当站点使用了 `Tier::Org`（或统一）时，`cache_key` 必须纳入当前 `session.identity().org()`，避免切换机构后命中旧机构留下的 `cached_allow`！
-  4. **回退行为**：因机构切换而失去 `tier_proves` 证明的值，记 `verified = false`（但不标 `attempt: over_privilege`），不快速放行，**交回 Jev 判定**；同时 `seen_as` 文本在原有 `(tier org, reliability high)` 后可标注机构切换提示（或交由 Jev 指令判断）。
+- **方案 R2（推荐：补齐“换机构失效”，真正做到跨机构拒绝）**：
+  1. **来源记录机构**：`crates/xshield-judge/src/context.rs` 的 `Origin` 增加 `pub seen_org: Option<Digest16>`：来源自带的机构（响应本身声明的，`Source.org`），没有则取观察时会话的机构（`SessionIdentity::org_digest()`）。同一来源再次被观察到时，只有新观察带机构才覆盖 `seen_org`；没有机构的再次观察不抹掉旧值。切机构后旧来源保留旧 `seen_org`，不再证明，直到新机构下重新看到该对象。响应本身声明机构时，先算响应的声明再记来源，所以这条响应展示的值记的是它声明的新机构。
+  2. **`tier_proves_at` 的语义**：新签名 `tier_proves_at(tier, closed, admin, floor, org_moved)`。`org_moved` 当且仅当来源的 `seen_org` 与当前会话的机构**都存在且不相等**；任一方没有机构时与现在一致（不引入无依据的拒绝）。来源档位为 `Some((Tier::Org, reliability))` 且 `reliability >= floor` 时返回 `!org_moved`；`floor` 与 `public` 收紧共用 `objects.tightening_floor(method)`——默认 `high`，站点没有用户身份时 `DELETE`/`PUT` 为 `medium`。可靠度不到 `floor` 的 `org` 仍无条件证明，与 `public` 一致。`object_impact.rs` 的影响回放不知道当时的机构，传 `org_moved = false`。
+  3. **放行缓存键补充**：`engine.rs` 的 `cache_key` 已包含 `admin`（管理员角色变化让管理档证明失效）；同理加入当前会话机构的十六进制标签（无机构为空），避免切机构后命中旧机构留下的 `cached_allow`。
+  4. **回退行为**：因换机构失去证明的值，`verified = false`，不标 `attempt: over_privilege`，不快速放行，**交回 Jev 判定**；Jev 超时、出错或答 `UNKNOWN` 时按 `on_jev_unavailable`，不默认放行。
 
 - **为什么暂不新增请求侧 `accepts_org`（做减法论证）**：
-  - 若要像防“公共搜索后删除（`accepts_public: false`）”那样，防止“在 `org` 同事列表里看到同事的患者后删除/修改只能本人删的对象”，需要引入请求侧 `accepts_org: bool` 字段、扩展两张存储表（`object_judgements` 与 `object_public_shares`）、改写 Jev 指令与全部控制台交互。
-  - 首期聚焦 Issue #259 的核心目标（学出 `org` 档位、不误学成 `public`、同机构共享快速放行、跨机构/切机构隔离），**不引入 `accepts_org`**；待跑通 `clinic` 多机构场景后，若真实业务需要“只允许 `self` 不允许 `org`”的写接口隔离，再作为独立演进项评估。
+  - 若要像防“公共搜索后删除（`accepts_public: false`）”那样，防止“在 `org` 同事列表里看到同事的患者后删除/修改只能本人删的对象”，需要请求侧 `accepts_org: bool` 字段、扩展 `object_judgements` 与 `object_public_shares` 两张存储表、改写 Jev 指令与全部控制台交互。
+  - 首期聚焦 Issue #259 的目标（学出 `org` 档位、不误学成 `public`、同机构共享快速放行、跨机构/切机构隔离），**不引入 `accepts_org`**；跑通 `clinic` 多机构场景后，若真实业务需要“只允许 `self` 不允许 `org`”的写接口隔离，再作为独立演进项评估。
+
+### 2.6 阈值、边界与失败行为
+
+**常量**（都在 `crates/xshield-core/src/context/learning.rs`，是代码常量，不开配置项；`votes`、`sessions`、`share_per_mille` 沿用站点 `objects.learning.thresholds`）：
+
+| 名称 | 值 | 用在 |
+|---|---|---|
+| `thresholds.votes`（`VOTES_MIN`） | 20 | `org` 独享值数下限；机构内不同值数下限；`public` 值数下限 |
+| `thresholds.sessions`（`SESSIONS_MIN`） | 5 | 单位数下限（`units < sessions` 不判）；`high` 要求 `2 *` 它 |
+| `thresholds.share_per_mille`（`SHARE_PER_MILLE`） | 900‰ | `public`：跨机构共享值占比下限 |
+| `ORG_MIN` | 2 | 判 `public` 或 `org` 所需的机构数 |
+| `ORG_CROSS_SHARE_MAX_PER_MILLE` | 10‰ | `org`：跨机构共享占（共享 + 独享）的上限 |
+| `ORG_INTRA_SHARE_MIN_PER_MILLE` | 900‰ | `org`：机构内两两有交集的对占比下限 |
+| `ORG_UNKNOWN_MAX_PER_MILLE` | 100‰ | `org`：机构未知单位占全部单位的上限 |
+| `HIGH_AGREEMENT_PER_MILLE` | 980‰ | `high`：跨机构一致度与机构内共享度的下限 |
+| `FINGERPRINTS_PER_SLOT_MAX` / `FINGERPRINT_SLOTS_MAX` / `RESPONSE_VALUES_MAX` | 8 / 16 / 2000 | 一条记录每个位置留 8 个最小指纹、至多 16 个位置；响应值数达 2000 视为没读全（均在 `context/trace.rs`） |
+| `UNIT_FINGERPRINTS_MAX` | 64 | 一个单位在一个位置最多留 64 个指纹 |
+
+**边界**（均取不提议的一侧）：恰在阈值上算达标（`>=`/`<=` 如上）；`units < sessions`、`orgs < 2`、没有机构身份声明、独享值不足、机构内共享不足、跨机构共享落在 `10‰ ~ 900‰` 之间，一律 `None`；分母为 0 的占比记 0‰，同时不满足对应的下限条件，所以不会靠空数据过线。
+
+**失败行为**：
+- 学习一遍里读站点配置出错：跳过这一遍的档位判断，不改提议；站点代际与读到的配置不一致：不写任何提议（沿用现有 `generation` 守卫）。
+- 读证据（`load_tier_evidence`）出错：这一遍学习以错误结束，已有的提议保持原样，不撤回也不新增。
+- 证据缺界、缺机构：一律按“证明不了”处理（界 `''`、机构未知），只会少提议，不会多提议。
+- 运行期：没有机构身份声明的站点，判定、缓存键与学习都与现在一致；有声明但会话或来源缺机构时，与现在一致；换机构后交 Jev，Jev 超时、出错或 `UNKNOWN` 时按站点 `on_jev_unavailable`，不默认放行。判定日志不作为授权依据，机构标签、业务值不进日志原文、不发给 Jev。
 
 ---
 
@@ -218,12 +256,12 @@ docs/07 §7.9.16 写明：“`org` 与介于两者之间的情况：规则不判
 
 1. **展示与确认**：
    - `GET /api/sites/{name}/objects` 的 `judgements` 列表中，现有 `JudgementFields::Tier` 为 `{ tier, units, seen_values, agreement_per_mille }`。
-   - 为让管理员能区分 `org` 与 `public`/`self`，建议对 `TierProposal`（及可选表列或响应体）增加三个可选只读字段（仅 `tier == "org"` 时填充或统一展示）：
-     - `orgs: Option<u32>`（参与判定的有效机构数）
-     - `intra_org_per_mille: Option<u32>`（机构内共享率，‰）
-     - `cross_org_per_mille: Option<u32>`（跨机构共享率，‰）
-   - 控制台 `JudgementPanel.tsx` / `judgement.ts` 对 `org` 档位提议渲染如：“在 2 个机构内共享（机构内 100% · 跨机构 0%）· 12 个单位 · 40 个不同值”。
-   - 确认接口 `POST /api/sites/{name}/objects/slots/{id}/judgement/confirm` 请求体保持 `{"tier": "org", "reliability": "high" | "medium"}` 不变，确认后写入站点配置新版本并清掉提议。
+   - 为让管理员区分 `org`、`public` 与 `self`，在站点声明了机构身份、档位为 `org` 或 `public` 的提议上，增加三个只读字段（存在提议表的新增列里，§2.2）：
+     - `orgs`（参与判定的机构数）
+     - `intra_org_per_mille`（机构内两两有交集的对占比，‰）
+     - `cross_org_per_mille`（跨机构共享值占比，‰）
+   - 控制台 `JudgementPanel.tsx` / `judgement.ts` 渲染：`org` 档位如“在 2 个机构内共享（机构内 100% · 跨机构 0%）· 12 个单位 · 40 个不同值”；`public` 档位如“跨 2 个机构共享（跨机构 95%）· …”。其他档位和没有声明机构身份的站点不变。
+   - 确认接口 `POST /api/sites/{name}/objects/slots/{id}/judgement/confirm` 请求体保持 `{"tier": "org", "reliability": "high" | "medium"}`，确认后写入站点配置新版本并清掉提议。
 2. **对接已开放的响应侧驳回与翻倍重提门槛**：
    - 系统内存在前后串联的两级驳回，必须严格区分并无缝衔接：
      1) **上游：响应位置类别提议的驳回（PR #280，`POST .../objects/slots/{id}/dismiss`）**：
@@ -232,8 +270,7 @@ docs/07 §7.9.16 写明：“`org` 与介于两者之间的情况：规则不判
         - 与 `org` 学习的关系：`judge_tiers` 只对已写入 `objects.slots` 的非身份、未暂停响应位置计算档位。因此上游被驳回的响应位置不会越级进入 `org` 档位提议；直到翻倍重提并被管理员确认类别后，下一轮 `judge_tiers` 才会开始评估它的 `org` 档位。
      2) **下游：档位提议的驳回（`POST .../objects/slots/{id}/judgement/dismiss`）**：
         - 作用对象：已确认类别的响应位置的档位提议（`object_tier_judgements` 表）。
-        - **现状差距**：`object_tier_judgements` 目前只有 `dismissed boolean`，没有 `dismissed_values` 列，意味着**一旦管理员驳回 `org`，只要规则仍然算成 `org`，就永远不再重提 `org`**，除非规则转到了 `public` 或 `self`。
-        - **对接设计建议**：为 `object_tier_judgements` 评估补齐与 PR #280 一致的“证据翻倍重提”语义——新增 `dismissed_values integer NOT NULL DEFAULT 0`（或由 `dismiss` 写入 `GREATEST(seen_values, thresholds.uses)`），当 `NOT (dismissed AND tier = EXCLUDED.tier AND EXCLUDED.seen_values < 2 * dismissed_values)` 时允许重新提议（详见 §4.6 开放取舍点 3：保留“同档位永不重提”还是对齐“翻倍重提”）。
+        - **现状差距与对接**：`object_tier_judgements` 原来只有 `dismissed boolean`，驳回 `org` 后只要规则仍算成 `org` 就永远不再重提，除非规则转到别的档位。对齐 PR #280 的“证据翻倍重提”：驳回时写 `dismissed_values = GREATEST(seen_values, 1)`；规则再次给出同一档位时，只有 `seen_values >= 2 * dismissed_values` 才重新提议，规则转到另一档位或提议被撤回后再出现则立即提议（`ON CONFLICT … WHERE NOT (dismissed AND tier = EXCLUDED.tier AND EXCLUDED.seen_values < 2 * dismissed_values)`）。对应 §4.6 第 3 项选项 A。
 3. **改判处理**：
    - 管理员在 `SlotDrawer.tsx` / `JudgementEditor.tsx` 中可直接将档位改判为 `self`、`public`、`admin` 或清空（无档位），保存为站点配置新版本。
    - 若管理员把 `org` 提议驳回并手动在对象表设为 `public`（如发现是源站多租户漏洞暂当作公共观察）：只要不触发“换档位重新提议”或已写入期望档位，`judge_tiers` 在规则仍算成 `org` 时不得冲掉管理员手写的 `tier`；同时若管理员通过抽屉主动设为其它档位且之后希望不再看到原 `org` 提议，控制台可在保存或提供一键驳回时维持清晰状态，避免“刚改判又弹回原提议”。
@@ -242,10 +279,10 @@ docs/07 §7.9.16 写明：“`org` 与介于两者之间的情况：规则不判
 
 任何下列不确定场景，网关与学习面均**不做激进放行，也不强行标为 `attempt: over_privilege`**，安全回退给既有会话上下文 + Jev 判定：
 
-1. **学习期未达标或归属不清**：未声明 `identity: org`、活跃机构数 `< 2`、机构内共享不达标（“介于两者之间”）、跨机构共享落在 `10‰ ~ 900‰` 中间带、或其它机构存在指纹截断导致 `complete_single_org` 不足 → 不生成 `org` 提议，位置保持无 `tier`。判定时与未标档位行为一致：只有该会话自己从源站响应见过的 ID 才算 `verified`，其余未见 ID 交 Jev 判定。
-2. **学习期只达 `medium` 可靠度**（如未声明 `identity: user` 或单位数未翻倍）：即使管理员确认了 `tier: org, reliability: medium`，按 [docs/07 §7.4.7](../../07-console-architecture.md#747-档位在判定中的使用) 判定收紧与切机构失效（若采纳 R2）只在 `high` 时介入，不因弱证据误拦。
+1. **学习期未达标或归属不清**：未声明 `identity: org`、活跃机构数 `< 2`、机构内共享不达标（“介于两者之间”）、跨机构共享落在 `10‰ ~ 900‰` 中间带、或其它机构（含机构未知的单位）存在指纹截断，其保留的最大指纹不足以证明某个值独享（值感知完整度，§2.3 (2)），使 `complete_single_org` 不足 → 不生成 `org` 提议，位置保持无 `tier`。判定时与未标档位行为一致：只有该会话自己从源站响应见过的 ID 才算 `verified`，其余未见 ID 交 Jev 判定。
+2. **学习期只达 `medium` 可靠度**（如未声明 `identity: user` 或单位数未翻倍）：即使管理员确认了 `tier: org, reliability: medium`，按 [docs/07 §7.4.7](../../07-console-architecture.md#747-档位在判定中的使用) 判定收紧与切机构失效（若采纳 R2）只对可靠度不低于 `tightening_floor` 的来源介入（默认 `high`；站点没有用户身份时 `DELETE`/`PUT` 为 `medium`），更弱的来源仍照旧证明，不因弱证据误拦。
 3. **运行期会话切换机构（采用 R2 时）**：若会话先前在 `ORG-1` 访问过 `tier: org (high)` 接口并记住某对象 ID，随后在未重新登录的情况下通过身份接口切换为 `ORG-2`：
-   - 再次访问该对象且无其它有效的 `self`/`org(ORG-2)` 来源证明时，`tier_proves` 返回 `false` → `verified = false`；
+   - 再次访问该对象且无其它有效的 `self`/`org(ORG-2)` 来源证明时，`tier_proves_at` 返回 `false` → `verified = false`；
    - 该请求不走 `fast_allow`，也不写入或命中旧机构的 `cached_allow`，直接携带上下文交给 Jev 判定；
    - Jev 不可用或答 `UNKNOWN` 时严格执行 `on_jev_unavailable`（默认 `deny`）。
 
@@ -259,12 +296,16 @@ docs/07 §7.9.16 写明：“`org` 与介于两者之间的情况：规则不判
    - **正例**：2 个机构、每机构 6 个用户、同机构 100% 共享、跨机构 0% 共享 → `judge_tier` 给出 `Tier::Org, Reliability::High`（验证**不再**误判为 `Tier::Public`！）。
    - **与 `self` 优先序**：2 个机构各 6 个用户，但每个用户只看自己的对象（跨用户共享 `0‰`）→ 判为 `Tier::Own` 而非 `Tier::Org`。
    - **与 `public` 区分**：2 个机构各 6 个用户，跨机构共享 `950‰` → 判为 `Tier::Public`。
-   - **“介于两者之间”反例**：同机构内分 2 个科室共享（`intra_org_shared / intra_org_values = 500‰`），或部分跨机构共享（`cross_org_shared = 200‰`）→ 返回 `None`。
+   - **“介于两者之间”反例**：同机构内分 2 个科室共享（`intra_org_overlap_pairs / intra_org_pairs`，每科室 2 人时 200‰，一个科室占 4/6 时约 466‰），或部分跨机构共享（`cross_org_shared = 200‰`）→ 返回 `None`。
    - **单机构试点反例**：`declares_org_identity = true` 但仅 1 个机构有流量 → 返回 `None`（不误判 `public` 也不误判 `org`）。
-   - **截断保护反例**：甲机构看到 20 个独享值，但乙机构任意单位的记录 `complete == false`（触及 8/64/16 上限）→ `complete_single_org = 0`，不提议 `org`。
+   - **截断保护反例**：甲机构看到 20 个独享值，但乙机构某单位的记录被截断且保留的最大指纹小于这些值（值感知完整度，见 §2.3 (2)）→ 这些值不计入 `complete_single_org`，不提议 `org`；乙机构的界大于等于这些值时照常计入；多天窗口取各天界的**最小值**（不取最大值，不取最后一天）；完整的行不削弱界；被 `UNIT_FINGERPRINTS_MAX` 截断的单位（界取第 64 小的指纹）、触顶的单位、响应值数达 `RESPONSE_VALUES_MAX` 的记录什么也证明不了；机构未知的单位参与“其它单位界”的取最小，并且持有某值时该值不算独享；界与值相等不可能出现，判断一律用严格小于。
+   - **截断后可学性**：3 个机构、每机构 3 个单位、每个单位只保留最小 8 个指纹，机构间按同一分布交错的列表在保留的值里仍有足够低于其它机构界的值，学出 `org`；2 个机构时合计至多 16 个值，达不到 `votes = 20`，不判 `org`（需分页，每页少于 8 条）。
+   - **科室反例的三种形态**：每科室 2 人（两两判定 200‰）、一个科室占机构 4/6（466‰，不能靠“超过半数单位”过线）、整机构列表（100%，必须是 `org`）。
+   - **机构内共享条件**：同机构只有一个单位见过该位置时没有“机构内共享”可判，不提议 `org`；`intra_org_values < votes` 时也不提议。
+   - **取证口径**：无机构身份声明的站点，`judge_tier` 结果与改动前逐字相同（旧测试集不改）；站点只有 `identity: org` 而该会话没读过机构身份接口时，单位记为机构未知，占比超过 100‰ 不提议 `org`；管理员即使带机构标签也仍是 `Admin` 事实、不带机构。
    - **无 `identity: user` 降级**：仅声明 `identity: org` 未声明 `identity: user` 时，最高仅给 `Reliability::Medium`。
    - **同日换机构冲突**：同一 `unit` 同日出现两个不同 `org` 时，`observe_tiers` / 聚合不归入单一机构。
-   - **`tier_proves`（若采纳 R2）**：`Tier::Org(High)` 在 `seen_org == session_org` 时为 `true`，在 `seen_org != session_org` 时为 `false`；无机构声明或缺 `seen_org` 时向后兼容为 `true`。
+   - **`tier_proves_at`（若采纳 R2）**：`Tier::Org` 且可靠度不低于 `floor` 时，`org_moved = false` 为 `true`、`org_moved = true`（来源与会话的机构都有值且不同）为 `false`；缺任一方机构或可靠度低于 `floor` 时与现在相同（证明）；`Own`、`Public`、管理员档不受 `org_moved` 影响。
 2. **`xshield-judge`（`tiers.rs`、`engine.rs`、`context.rs`）**：
    - `org` 来源与 `public` 来源共存时，不被判为 `attempt: over_privilege`（同机构合法使用不被误拦）；
    - （若采纳 R2）会话通过第二次身份响应切机构后，先前记住的 `org` 来源对象不再 `fast_allow`，且 `cached_allow` 不跨机构复用，请求交给 Jev。
@@ -274,36 +315,38 @@ docs/07 §7.9.16 写明：“`org` 与介于两者之间的情况：规则不判
 
 ### 4.2 PostgreSQL 集成测试（`scripts/test_postgres.sh`）
 
-1. **迁移测试**：新迁移在已有 `object_response_evidence`（含旧行 `org_label IS NULL`）与 `object_tier_judgements` 的库上顺利执行；旧行在 7 天窗口滚出后自然清除，不报错。
-2. **写入与冲突测试**：`record_tier_facts` 同 `(site, slot, unit, day)` 连续写入相同 `org_label` 保持值；写入不同 `org_label` 时降级为 `''`；`generation` 失效（站点重建/更新）后丢弃写入。
+1. **迁移测试**：新迁移在已有 `object_response_evidence`（含旧行 `org_label IS NULL`）与 `object_tier_judgements`（含已驳回行）的库上顺利执行；旧的截断 `seen` 行回填 `proven_below = ''`（什么也证明不了）、完整行与 `value` 行保持 `NULL`；已驳回行回填 `dismissed_values = GREATEST(seen_values, 1)`；旧行在 7 天窗口滚出后自然清除，不报错。
+2. **写入与冲突测试**：`record_tier_facts` 同 `(site, slot, unit, day)` 连续写入相同 `org_label` 保持值；写入不同 `org_label` 时降级为 `''`；`proven_below` 取 `LEAST(旧, 新, 合并后第 64 小的指纹)`（`NULL` 不参与），多天证据取各天最小值；读窗口时同一单位各行机构不一致记机构未知，被截断而无界的行取 `''`；`generation` 失效（站点重建/更新）后丢弃写入。
 3. **端到端学习链路**：插入 2 机构多用户决策日志 → `learn_site` → 产出 `org` 档位提议（不再是 `public`）→ 同时验证关联请求位置在 `judge_accepts` 中将该 `org` 响应计为 `non_public`；验证上游类别提议驳回（PR #280）后未确认期间不触发 `org` 提议，类别确认且证据到位后触发 `org` 提议。
+4. **驳回与重提**：驳回 `org` 提议写 `dismissed_values = GREATEST(seen_values, 1)`；同档位在不同值数不到 2 倍时不重提，达到 2 倍时重提并清除驳回；规则转到另一档位或撤回后再出现立即提议。
 
 ### 4.3 靶场（`tests/security-lab/`）正反例与 `clinic` 扩展设计
 
-`tests/security-lab/clinic_origin.py` 已经具备 `ORGANIZATIONS = ("ORG-1", "ORG-2")` 和 `GET /api/home doctor.org`（`identity: org`），天然适合作为 `org` 档位靶场底座：
+`tests/security-lab/clinic_origin.py` 已经具备 `ORGANIZATIONS = ("ORG-1", "ORG-2")` 和 `GET /api/home doctor.org`（`identity: org`），天然适合作为 `org` 档位靶场底座。机构端点带 `page` 参数，每页少于 8 条，使每条记录读得完整；整页超过 8 条的情形由单元测试覆盖（§4.1）：
 
-1. **新增 `clinic_origin.py` 接口（待实现期加入）**：
-   - **正例（真值 `tier: org`）**：`GET /api/org/patients`（返回当前医生所属机构 `ORG-1` 或 `ORG-2` 的全部患者 `patients[].id`，源站同样故意不做写/删路径上的跨机构鉴权）；
-   - **反例（“介于两者之间”，真值 `tier: null`）**：`GET /api/dept/patients`（返回同机构同科室的患者——同机构其他科室看不到，因此机构内共享不足 900‰，验证不被误学为 `org`）。
+1. **新增 `clinic_origin.py` 接口**：
+   - **正例（真值 `tier: org`）**：`GET /api/org/patients?page=N`（返回当前医生所属机构 `ORG-1` 或 `ORG-2` 的患者 `patients[].id`，每页 7 条；源站同样故意不做写/删路径上的跨机构鉴权）。分页是截断模型的限制（§2.3 (2)）：整页超过 8 条时每个单位只保留最小的 8 个指纹，两个机构合计 16 个值达不到 `votes = 20`；每页 < 8 条时记录完整，可以学出。靶场把医生按“科室序号 // 科室数”分到两个机构，使每个科室在两个机构里都有医生，科室列表不会因为只在一个机构里出现而像机构列表。
+   - **反例（“介于两者之间”，真值 `tier: null`）**：`GET /api/team/patients`（返回同机构同组医生的患者，组为 2 人：组内共享、同机构其他组看不到，机构内共享不足 900‰，验证不被误学为 `org`）。
 2. **`clinic_traffic.py` 扩展流量**：
-   - 各机构医生在良性旅程中访问 `GET /api/org/patients` 与 `GET /api/dept/patients` 并进行正常详情查看/更新，确保 `ORG-1` 与 `ORG-2` 各自达到 `>= thresholds.sessions` 与 `>= thresholds.votes`。
+   - 各机构医生在良性旅程中访问 `GET /api/org/patients?page=N` 与 `GET /api/team/patients` 并进行正常详情查看，确保 `ORG-1` 与 `ORG-2` 各自达到 `>= thresholds.sessions` 与 `>= thresholds.votes`。
 3. **`scripts/test_idor_lab.py` 新增场景（真网关 `xshield-edge` + `fake_jev.py`）**：
-   - **O1（同机构正例）**：`ORG-1` 医生 A 访问 `GET /api/org/patients` 后查看/编辑同机构医生 B 的患者 → `fast_allow` 放行；
-   - **O2（跨机构越权反例）**：`ORG-1` 医生 A 直接改 ID 访问/删除 `ORG-2` 医生 C 的患者 → 未在任何会话响应见过 → `jev_deny` 拦截，源站未收到请求；
-   - **O3（公共搜索 + 机构共享并存不误拦）**：`ORG-1` 医生 A 先在 `GET /api/search`（`public`）看到同机构患者，也在 `GET /api/org/patients`（`org`）见过该患者，随后在 `accepts_public: false` 写接口操作 → **不触发** `over_privilege`，`fast_allow` 放行；
-   - **O4（切机构反例，若采纳 R2）**：会话先以 `ORG-1` 身份看 `GET /api/org/patients`，随后身份接口返回 `ORG-2`（不换凭证），再访问原 `ORG-1` 患者 → `tier_proves` 为假，不再 `fast_allow`，交 Jev 判拒（`jev_deny`）。
+   - 新增 `org.lab` 站点（`ORG_OBJECTS`：用户与机构身份、`GET /api/org/patients` 为 `org`、`GET /api/search` 为 `public`、读与删位置不接受公共来源）；`idor_origin.py` 为医生加了机构（A、C 在 `ORG-1`，B 在 `ORG-2`）、`GET /api/org/patients` 和仅供靶场的 `POST /api/session/org`（不换 cookie 切机构）。
+   - **O1（同机构正例）**：`ORG-1` 医生 C 访问机构列表后打开列表里医生 A 的患者 → `fast_allow`，trace 的来源档位为 `org`；
+   - **O2（跨机构反例）**：`ORG-2` 医生 B 的机构列表里没有医生 A 的患者，直接打开 → 未见过 → `jev_deny`；
+   - **O3（公共搜索 + 机构列表并存）**：医生 C 在机构列表和公共搜索里都见过医生 A 新建的患者，删除 → `fast_allow`、不是越权尝试；只在公共搜索里见过的另一机构患者 → `jev_deny` 且 trace 标 `over_privilege`；
+   - **O4（切机构反例，R2）**：会话先以 `ORG-1` 看机构列表，随后切到 `ORG-2` 并再读首页（不换凭证），再打开原列表里的患者 → 不再 `fast_allow`，也不 `cached_allow`，交 Jev 判定（靶场的 fake Jev 因该值确实见过而放行，所以期望 `jev_allow` 且 Jev 被调用一次）。
 
 ### 4.4 有效性度量门槛与回滚策略
 
 1. **有效性度量（`scripts/measure_effectiveness.py` / `score.py`）**：
-   - 在 `effectiveness/score.py` 的 **L2 指标**中，`tiered` 真值集合纳入 `GET /api/org/patients patients[].id`（`tier: "org"`），`GET /api/dept/patients patients[].id` 保持 `tier: None`（反例）。
+   - 在 `effectiveness/score.py` 的 **L2 指标**中，`tiered` 真值集合纳入 `GET /api/org/patients patients[].id`（`tier: "org"`），`GET /api/team/patients patients[].id` 保持 `tier: None`（反例）。
    - **验收门槛**：
      - 学到的 `tier: org` 准确率 = 100%，`high` 达标；
-     - **零容忍门槛**：`org` 位置误学为 `public` 的数量必须为 **0**；`dept`（介于两者之间）位置误学为 `org` / `public` / `self` 的数量必须为 **0**；
+     - **零容忍门槛**：`org` 位置误学为 `public` 的数量必须为 **0**；`team`（介于两者之间）位置误学为 `org` / `public` / `self` 的数量必须为 **0**；
      - 良性旅程误拦（S2）保持 **0**；跨机构 IDOR 探针拦截率 = **100%**；
      - 完整模式（48 医生 + 自然顺序 + 抗污染段）两遍运行逐位确定性一致。
 2. **发布与回滚策略**：
-   - **迁移向前兼容**：`ALTER TABLE object_response_evidence ADD COLUMN org_label text;`（若选方案 A）不锁写、可空，旧版本代码可无感忽略新列（仅查询时忽略或先部署迁移）。
+   - **迁移向前兼容**：迁移 `0015_org_tier_learning.sql` 只加列：`object_response_evidence` 加 `org_label`、`proven_below`（均可空），`object_tier_judgements` 加 `orgs`、`intra_org_per_mille`、`cross_org_per_mille`（可空，带取值检查）和 `dismissed_values`（`NOT NULL DEFAULT 0`）。加列不重写表、不锁写，旧版本代码查询时忽略新列即可；回填只更新旧的截断 `seen` 行与已驳回行。
    - **观察模式先行**：线上站点接入 `org` 提议确认前默认先在 `observe` 模式运行一个窗口期，通过 `would_block` 日志确认无同机构误拦后再切换 `enforce`。
    - **快速回滚**：所有 `tier: org` 确认均在 `site_config_history` 生成独立版本，随时可在控制台一键回滚到确认前版本，立即恢复无档位判定。
 
@@ -311,25 +354,25 @@ docs/07 §7.9.16 写明：“`org` 与介于两者之间的情况：规则不判
 
 | 批次 | 范围 | 主要改动 | 验收方式 |
 |---|---|---|---|
-| **Org-1（核心学习与存储）** | `migrations/`、`xshield-core`（`learning.rs`、`objects.rs`）、`xshield-postgres`、`xshield-control`（`object_learning.rs`） | 新增 `org_label` 列；修复多用户 `org` 误判 `public`；实现 `judge_tier` 的 `org` 分支与单测 | `cargo test`、`scripts/test_postgres.sh` |
+| **Org-1（核心学习与存储）** | `migrations/`、`xshield-core`（`learning.rs`、`objects.rs`）、`xshield-postgres`、`xshield-control`（`object_learning.rs`） | 新增证据列 `org_label`、`proven_below` 与提议列（§2.2）；修复多用户 `org` 误判 `public`；实现 `judge_tier` 的 `org` 分支（独享值值感知完整度、机构内两两判定）与单测 | `cargo test`、`scripts/test_postgres.sh` |
 | **Org-2（运行期校验与靶场）** | `xshield-judge`（`context.rs`、`engine.rs`、`tiers.rs`）、`xshield-control`（`object_impact.rs`）、`tests/security-lab/` | （按 R2 决策）记录 `seen_org`、更新 `tier_proves` 与 `cache_key`；扩展 `clinic_origin.py`、`clinic_traffic.py` 与 `test_idor_lab.py` O1–O4 场景 | 全量 `test_idor_lab.py`、`cargo test --workspace` |
 | **Org-3（控制台证据展示与有效性度量）** | `xshield-control`（`object_map.rs`）、`web/console`、`tests/security-lab/effectiveness/`、`docs/06`、`docs/07`、`CHANGELOG.md` | 提议列表增加机构证据字段与中文说明；对接（如确认的）档位翻倍重提门槛；更新 `score.py` 基线与有效性门槛 | 控制台全量（lint/test/build/e2e）、`measure_effectiveness.py` 快速+完整模式 |
 | **Org-4（可选二期：代理灰区辅助）** | `xshield-control/src/object_agent.rs`、`xshield-core/src/context/agent.rs` | 仅在缺 `identity: org` 或长期灰区位置为管理员提供辅助语义提示（不直接越过统计定档） | 模拟模型单测与人工评审 |
 
 ### 4.6 需要用户确认的开放取舍点
 
-请确认以下 6 项后再开实现线程。每项括号里是推荐；全部按推荐，则按 §4.5 的 Org-1 → Org-3 顺序实施，Org-4 不做。
+请确认以下 6 项后再开实现线程。每项括号里是推荐；全部按推荐，则按 §4.5 的 Org-1 → Org-3 顺序实施，Org-4 不做。实现分支 `claude/issue-259-impl` 已按全部推荐项（R2、选项 A、A、A、A）写出，评审本稿时请对照那条分支；用户若改选，实现要相应调整。
 
 0. **是否做、做到哪一步（推荐：做 Org-1 到 Org-3）**：Org-1 同时修复 §0.0 的现有缺陷（多用户机构被学成 `public`），即使不做 `org` 也建议单独先做这一块；Org-2（运行期换机构失效）取决于第 1 项；Org-3 只是展示与度量。若只批准 Org-1，`org` 仍可学出并由管理员确认，运行期判定语义与现在相同（等同第 1 项选 R1）。
 
 1. **运行期“换机构不重登”是否失效旧 `org` 证明（§2.5 方案 R1 vs R2）**：
-   - **R2（推荐）**：`Origin` 记 `seen_org`，`cache_key` 带 `session.org`，当会话切到新机构时旧机构 `tier: org (high)` 来源不再证明（回退给 Jev）。*代价*：改动涉及 `xshield-judge`、`object_impact.rs` 和 `tier_proves` 签名。
+   - **R2（推荐）**：`Origin` 记 `seen_org`，`cache_key` 带 `session.org`，当会话切到新机构时旧机构 `tier: org` 来源（可靠度不低于 `tightening_floor`）不再证明（回退给 Jev）。*代价*：改动涉及 `xshield-judge`、`object_impact.rs` 和 `tier_proves_at` 签名。
    - **R1**：暂不改判定器，仅学出 `tier: org` 并消除误学成 `public` 的缺陷。*代价*：不重登切机构的会话仍可能快速放行旧机构对象。
 2. **`org` 提议要求至少几个活跃机构与几个多用户机构（§2.3）**：
    - **选项 A（推荐，匹配 `clinic` 两机构现状）**：至少 **2 个机构**（`ORG_MIN = 2`），`high` 可靠度同时要求至少 **2 个机构各自存在多用户共享**（`multi_user_orgs >= 2`）且总单位数翻倍。
    - **选项 B（更严）**：`high` 要求 ≥ 3 个机构。*代价*：`clinic` 靶场只有 2 个机构，且不少 B2B 早期站点仅 2–3 家试运行租户，过严会导致长期停留在 `medium`。
 3. **`object_tier_judgements` 档位驳回是否补齐“翻倍重提门槛”（§3.2）**：
-   - **选项 A（推荐，与 PR #280 对齐）**：给 `object_tier_judgements` 加一列 `dismissed_values`，同档位驳回后，当有效不同值数翻倍（`seen_values >= 2 * dismissed_values`）时允许重新提议。
+   - **选项 A（推荐，与 PR #280 对齐）**：给 `object_tier_judgements` 加一列 `dismissed_values`（`NOT NULL DEFAULT 0`），同档位驳回后，当有效不同值数翻倍（`seen_values >= 2 * dismissed_values`）时允许重新提议。
    - **选项 B（做减法，不改表）**：维持现行 W3 语义——同一档位驳回后永不重提，仅当证据转向另一档位时才重提。
 4. **未配置 `identity: org` 时，学习代理是否介入提议 `org`（§1.3、§3.1）**：
    - **选项 A（推荐）**：规则和代理**都不在缺少 `identity: org` 时直接提议 `org`**；首期只通过规则 + `identity: org` 学习，代理辅助放到二期（Org-4）作为可选提醒。
@@ -349,24 +392,26 @@ docs/07 §7.9.16 写明：“`org` 与介于两者之间的情况：规则不判
 | R1 | 机构身份位置被管理员标错（标成了用户 ID 或部门 ID）或源站返回的机构值不稳定 | `orgs` 数与真实租户不符：机构数偏多时 `org` 被误判为 `None`；偏少时退回 `None`（`orgs < 2`）。不会产生放宽 | 提议里展示“机构数”“机构内/跨机构共享率”，管理员对不上就不确认；规则只在机构数、共享率同时达标时才提议 |
 | R2 | 源站多租户过滤有漏洞，跨机构共享率高 | 规则按事实提议 `public`，不会提议 `org` | 符合 docs/00 §0.6：源站把数据返回给前端，网关只能如实标；控制台展示跨机构共享率，提示管理员核查源站 |
 | R3 | 观察期有攻击会话跨机构偷看，拉高跨机构共享率 | 漏学 `org`（偏保守），不会误学成更宽松的档位 | 与 learning-quality §8.3 同一思路；提议要求跨机构共享 `<= 10‰`，超过即 `None` |
-| R4 | 确认 `org (high)` 后，同机构内的越权（机构里的医生 A 读医生 B 本该只有 B 能读的对象）被快速放行 | `org` 的语义就是机构内共享；若业务上其实只有科室内共享，这类值会被误当 `org` | “介于两者之间”要求机构内共享 `>= 900‰` 才提议；靶场加 `/api/dept/patients` 反例并要求误学为 `org` 的数量为 0（§4.4）。请求侧 `accepts_org` 首期不做，见 §2.5 |
+| R4 | 确认 `org (high)` 后，同机构内的越权（机构里的医生 A 读医生 B 本该只有 B 能读的对象）被快速放行 | `org` 的语义就是机构内共享；若业务上其实只有科室内共享，这类值会被误当 `org` | “介于两者之间”要求机构内共享 `>= 900‰` 才提议；靶场加 `/api/team/patients` 反例并要求误学为 `org` 的数量为 0（§4.4）。请求侧 `accepts_org` 首期不做，见 §2.5 |
 | R5 | 会话不重登切换机构（R1 方案下）仍能用旧机构来源快速放行 | 跨机构读写在该会话内被放行 | 第 1 项选 R2 可消除；选 R1 则要在 CHANGELOG 和 docs/07 写明这一局限 |
 | R6 | 每个机构只有 1 个用户，或列表为用户私有，机构内无共享 | 规则判 `self` 或 `None`，学不出 `org` | 保守方向，不放宽；管理员仍可手工标 `org` |
 | R7 | 会话还没读过机构身份接口就访问了业务接口，记录里没有机构标签 | 这些记录进 `unknown_org_units`，占比超过 100‰ 时不提议 `org` | 保守方向；设计里把 100‰ 写成代码常量，不做配置项 |
-| R8 | `object_response_evidence` 加一列并在 upsert 里加冲突降级 | 写入路径的 SQL 变化，若写错会污染证据 | 迁移新增可空列，不重写主键；`scripts/test_postgres.sh` 覆盖同日同单位换机构与世代失效（§4.2） |
+| R8 | `object_response_evidence` 加两列并在 upsert 里加冲突降级与取最小界 | 写入路径的 SQL 变化，若写错会污染证据（界取大了会让 `org` 多提议） | 迁移新增可空列，不重写主键；界写成 `LEAST` 且 `NULL` 不参与，回填把旧的截断行置为什么都证明不了；`scripts/test_postgres.sh` 覆盖同日同单位换机构、多天取最小与世代失效（§4.2） |
 | R9 | 选 R2 时 `cache_key` 纳入机构，放行缓存命中率略降 | 多机构站点上，同一用户切机构后需要重新判定 | 只有声明 `identity: org` 的站点才受影响；缓存只是优化，不影响正确性 |
 | R10 | 学习规则新增分支，阈值（10‰、900‰、100‰、`ORG_MIN`）来自本稿判断而非实测 | 真实站点的数据分布可能与靶场不同 | 靶场完整模式和 `measure_effectiveness.py` 度量（§4.4）；常量集中放在 `learning.rs`，调整是代码改动，不开配置项 |
+| R11 | 大列表被截断：每个单位每个位置只留最小 8 个指纹，2 个机构合计至多 16 个值 | 整页超过 8 条的机构列表在 2 个机构站点上学不出 `org`（少于 `votes`）；3 个及以上机构时取决于各机构值的分布 | 保守方向，只会少提议；列表分页（每页少于 8 条）即可学出；不提高 `FINGERPRINTS_PER_SLOT_MAX`（会放大每条记录的存储和证明所需的比较） |
+| R12 | 机构内两两判定的成本 | 一个机构有 n 个单位时要比较 n(n-1)/2 对，大机构耗时上升 | 每个单位至多 64 个指纹、用位集比较；只对至少 2 个单位的机构、每个位置每遍学习计算一次 |
 
 ### 5.2 回滚
 
-1. **学习侧**：新增列可空、旧代码忽略它，回滚代码不需要回滚迁移；7 天窗口滚出后旧行自然清除。
+1. **学习侧**：新增列可空（`dismissed_values` 为 `NOT NULL DEFAULT 0`），旧代码忽略它，回滚代码不需要回滚迁移；7 天窗口滚出后旧行自然清除。旧代码不读 `proven_below`，行为回到现在。
 2. **配置侧**：每次确认 `tier: org` 都在 `site_config_history` 生成一个版本，控制台可回滚到确认之前，立即恢复无档位判定。
 3. **判定侧**（选 R2 时）：`seen_org` 与 `cache_key` 的改动只影响声明了 `identity: org` 的站点；回滚代码后行为回到现在（`org` 一律证明）。
 4. **发布节奏**：先发 Org-1（学习与存储），线上站点先在观察模式下看提议和 `would_block` 日志，确认没有同机构误拦再切拦截模式；Org-2 在 Org-1 稳定后单独发布，两者互不依赖回滚。
 
 ### 5.3 本稿不做的事
 
-- 不改判定行为、不加迁移、不改测试和靶场；确认前仓库里没有任何实现代码。
+- 本 PR 只含设计文档：不改判定行为、不加迁移、不改测试和靶场。实现在另一个 PR（分支 `claude/issue-259-impl`），按本稿定稿；评审以本稿为准，两者不一致时改实现或再修本稿。
 - 不新增请求侧 `accepts_org`、不新增配置项或表。
 - 不让学习代理直接提议 `org`（见 §3.1 与第 4 项）。
 - 不处理“一个用户同时属于多个机构”的会话：同日出现多个机构的证据一律不归入任何机构（§2.2）。
