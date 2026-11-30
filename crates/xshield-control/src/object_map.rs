@@ -3440,7 +3440,7 @@ mod tests {
     #[test]
     fn an_organisation_proposal_lists_its_organisation_evidence() {
         let spec = site_with_slots(
-            r#"{"key": "GET /api/org/patients [].id", "class": "patient", "source": "admin", "tier": "public"}"#,
+            r#"{"key": "GET /api/org/patients [].id", "class": "doctor", "source": "admin", "tier": "public"}"#,
         );
         let listed = judgement_bodies(
             &spec,

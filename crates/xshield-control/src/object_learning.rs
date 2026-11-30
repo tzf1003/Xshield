@@ -241,23 +241,7 @@ async fn learn_site(
     tier_store::prune_tier_evidence(pool, site, oldest_day).await?;
     runs::prune_calls(pool, site, today.saturating_sub(CALLS_KEEP_DAYS)).await?;
     rejudge_proposals(run, pool, spec, generation, oldest_day, today, now_millis).await?;
-    let requested = runs::requested_slots(pool, site).await?;
-    if !requested.is_empty() {
-        let evidence = store::load_evidence(pool, site, &requested, oldest_day).await?;
-        let empty = Evidence::default();
-        for slot in &requested {
-            let evidence = evidence.get(slot).unwrap_or(&empty);
-            let place = Place {
-                spec,
-                generation,
-                slot,
-                evidence,
-                today,
-                now_millis,
-            };
-            settle_and_judge(run, pool, &place).await?;
-        }
-    }
+    judge_requested(run, pool, spec, generation, oldest_day, now_millis).await?;
     judge_sources(run, pool, site, generation, oldest_day, now_millis).await?;
     pause_drifted(run, pool, site, generation, oldest_day).await?;
     tighten_split(run, pool, site, generation, oldest_day).await?;
@@ -276,6 +260,38 @@ async fn learn_site(
     .await?;
     store::retire_unseen(pool, site, today.saturating_sub(RETIRE_DAYS), now_millis).await?;
     store::prune_retired(pool, site, today.saturating_sub(KEEP_RETIRED_DAYS)).await?;
+    Ok(())
+}
+
+/// Judges the positions the administrator asked to have judged again.
+async fn judge_requested(
+    run: &mut Run<'_>,
+    pool: &PgPool,
+    spec: &SiteSpec,
+    generation: DateTime<Utc>,
+    oldest_day: u64,
+    now_millis: i64,
+) -> Result<(), store::LearningStoreError> {
+    let site = spec.name();
+    let requested = runs::requested_slots(pool, site).await?;
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let today = day_of(u64::try_from(now_millis).unwrap_or(0));
+    let evidence = store::load_evidence(pool, site, &requested, oldest_day).await?;
+    let empty = Evidence::default();
+    for slot in &requested {
+        let evidence = evidence.get(slot).unwrap_or(&empty);
+        let place = Place {
+            spec,
+            generation,
+            slot,
+            evidence,
+            today,
+            now_millis,
+        };
+        settle_and_judge(run, pool, &place).await?;
+    }
     Ok(())
 }
 

@@ -1683,7 +1683,10 @@ impl<J: JevPort> Judge<J> {
             .collect();
         parts.sort_unstable();
         let org = org.map_or_else(String::new, |org| {
-            org.iter().map(|byte| format!("{byte:02x}")).collect()
+            org.iter().fold(String::new(), |mut hex, byte| {
+                let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+                hex
+            })
         });
         let text = format!(
             "{}\0{}\0{}\0{org}\0{}",
@@ -8118,7 +8121,7 @@ mod tests {
     const ORG_LIST_BODY: &[u8] = br#"{"patients":[{"id":"7005","name":"B"}]}"#;
 
     /// `alice`'s session, in organisation `org`.
-    fn home_in<'a>(judge: &Judge<FakeJev>, site: &SiteSpec, org: &'a str) {
+    fn home_in(judge: &Judge<FakeJev>, site: &SiteSpec, org: &str) {
         let body: &'static [u8] = if org == "o1" {
             br#"{"doctor":{"id":"DR-A"},"org":"o1"}"#
         } else {
