@@ -486,7 +486,9 @@ pub async fn load_tier_evidence(
 
     let admins = units_of_pairs(&admin)?;
     let refusals = units_of_pairs(&refused)?;
+    let org_units = org_units_of(pool, site, oldest).await?;
     for (slot, read) in &mut reads {
+        read.evidence.org_units.clone_from(&org_units);
         if let Some(units) = admins.get(slot) {
             read.evidence.admin_units = saturating_u32(units.len());
         }
@@ -495,6 +497,36 @@ pub async fn load_tier_evidence(
         }
     }
     Ok(reads)
+}
+
+/// How many distinct units each organisation had anywhere in the site's tier evidence from `oldest` on:
+/// the denominator of the share of an organisation's units that take part in the pair comparison. One read
+/// per learning pass. A unit that showed two organisations on different days counts in both, which only makes
+/// the denominator larger.
+async fn org_units_of(
+    pool: &PgPool,
+    site: &str,
+    oldest: i64,
+) -> Result<BTreeMap<String, u32>, LearningStoreError> {
+    let rows = sqlx::query(
+        "SELECT org_label, count(DISTINCT unit) AS units FROM object_response_evidence
+         WHERE site = $1 AND kind = 'seen' AND day >= $2 AND org_label IS NOT NULL AND org_label <> ''
+         GROUP BY org_label",
+    )
+    .bind(site)
+    .bind(oldest)
+    .fetch_all(pool)
+    .await?;
+    let mut units = BTreeMap::new();
+    for row in &rows {
+        let org: String = row.try_get("org_label")?;
+        let count: i64 = row.try_get("units")?;
+        units.insert(
+            org,
+            saturating_u32(usize::try_from(count).unwrap_or(usize::MAX)),
+        );
+    }
+    Ok(units)
 }
 
 /// Deletes the tier evidence of the site older than `oldest_day`. Returns the rows deleted.
@@ -752,6 +784,41 @@ mod tests {
             |wanted: Option<&str>| orgs.iter().filter(|org| org.as_deref() == wanted).count();
         assert_eq!(count(Some("o1")), 1, "only the unit that never changed");
         assert_eq!(count(None), 3, "moved, blank and later are unknown");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_URL)"]
+    async fn each_organisation_counts_its_distinct_units_over_the_window() {
+        let pool = connect_test_pool().await;
+        let site = unique_site("tier_org_units");
+        let generation = with_site(&pool, &site).await;
+        record_tier_facts(
+            &pool,
+            &site,
+            generation,
+            &[
+                seen_in("u1", &["a", "b", "c"], true, Some("o1"), None),
+                seen_in("u1", &["d"], false, Some("o1"), Some("")),
+                seen_in("u2", &["a"], true, Some("o1"), None),
+                seen_in("u3", &["a"], true, Some("o2"), None),
+                // No organisation, and a unit that showed two on one day: counted in neither.
+                seen_in("blank", &["a"], true, None, None),
+                seen_in("moved", &["a"], true, Some("o1"), None),
+                seen_in("moved", &["a"], true, Some("o2"), None),
+            ],
+        )
+        .await
+        .expect("record the facts");
+
+        let reads = load_tier_evidence(&pool, &site, &[SLOT.to_owned()], DAY)
+            .await
+            .expect("load the evidence");
+        let expected: BTreeMap<String, u32> = [("o1".to_owned(), 2), ("o2".to_owned(), 1)].into();
+        assert_eq!(reads[SLOT].evidence.org_units, expected);
+        let none = load_tier_evidence(&pool, &site, &[SLOT.to_owned()], DAY + 1)
+            .await
+            .expect("load a later window");
+        assert!(none[SLOT].evidence.org_units.is_empty());
     }
 
     #[tokio::test]

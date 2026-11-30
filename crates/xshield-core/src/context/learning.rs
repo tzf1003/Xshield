@@ -526,7 +526,8 @@ pub const ORG_MIN: u32 = 2;
 /// in thousandths.
 pub const ORG_CROSS_SHARE_MAX_PER_MILLE: u32 = 10;
 /// Two units of one organisation share a position when the values both kept overlap by at least this share of the
-/// shorter list, in thousandths: one public value mixed into two department lists does not make them one list.
+/// longer list, in thousandths: one public value mixed into two department lists does not make them one list,
+/// and a list that is a superset of the other with as many private entries again does not either.
 pub const ORG_PAIR_OVERLAP_MIN_PER_MILLE: u32 = 900;
 /// An `org` position needs at least this share of the pairs of units of each organisation with two units or more
 /// to share it, in thousandths: a list shared by a department only is not `org`. A separate constant from the
@@ -534,8 +535,15 @@ pub const ORG_PAIR_OVERLAP_MIN_PER_MILLE: u32 = 900;
 pub const ORG_PAIR_SHARE_MIN_PER_MILLE: u32 = 900;
 /// A unit with fewer kept fingerprints than this takes part in the pair comparison neither as a pair nor in
 /// the values it counts (`intra_org_values`): an almost empty list overlaps with every list in full, and ten of
-/// them would carry four department units over the line.
+/// them would carry four department units over the line. Such a unit still counts in the denominator of
+/// [`ORG_PARTICIPATION_MIN_PER_MILLE`].
 pub const ORG_PAIR_FINGERPRINTS_MIN: usize = 3;
+/// An organisation needs at least this share of its units, in thousandths, to take part in the pair comparison
+/// at a position, or its share there is zero. The units of the organisation are the ones seen anywhere on the
+/// site in the window (see [`TierEvidence::org_units`]), not only the ones at the position: a department list
+/// that three doctors of a twelve-doctor organisation opened is the same list in every pair, and says nothing
+/// about the organisation. At 900 a dominant department of 7 of 8 units fails and 8 of 8 passes.
+pub const ORG_PARTICIPATION_MIN_PER_MILLE: u32 = 900;
 /// At most this share of the units, in thousandths, may be without an organisation for an `org` judgement.
 pub const ORG_UNKNOWN_MAX_PER_MILLE: u32 = 100;
 /// At least this share of the values, in thousandths, must be decided for an `org` judgement: shared across
@@ -592,12 +600,12 @@ pub struct ResponseStats {
     /// Organisations with two units or more at the position.
     pub multi_user_orgs: u32,
     /// Distinct (organisation, value) pairs of the organisations with two units or more, over the units that
-    /// take part in the pair comparison (see [`ORG_PAIR_FINGERPRINTS_MIN`], [`ORG_PAIR_UNITS_MAX`]).
+    /// take part in the pair comparison (see `overlap_of`): zero for an organisation that abstains.
     pub intra_org_values: u32,
     /// How much the units of one organisation share the position, in thousandths, of the organisation that shares
     /// it least among those with two units or more. Of an organisation, it is the share of the pairs of its units
     /// that share: a pair shares when the values both kept overlap by [`ORG_PAIR_OVERLAP_MIN_PER_MILLE`] of the
-    /// shorter list. The minimum, not the sum, so that a large organisation sharing everything cannot hide a
+    /// longer list. The minimum, not the sum, so that a large organisation sharing everything cannot hide a
     /// small one whose lists are per department.
     pub intra_org_min_per_mille: u32,
 }
@@ -2122,6 +2130,10 @@ pub struct TierEvidence {
     pub admin_units: u32,
     /// The non-admin units refused a request on the position's route.
     pub refused_units: u32,
+    /// For each valid organisation, how many different units the site showed under it anywhere in the window:
+    /// the denominator of [`ORG_PARTICIPATION_MIN_PER_MILLE`]. An organisation missing from it counts the units
+    /// that hold values at the position, which never loosens the check.
+    pub org_units: BTreeMap<String, u32>,
 }
 
 /// The counts [`judge_tier`] reads, from the evidence of one response position. `org_declared` says whether the
@@ -2163,7 +2175,7 @@ pub fn response_stats(
         })
         .count();
     let by_org = if org_declared {
-        org_stats(&evidence.seen)
+        org_stats(&evidence.seen, &evidence.org_units)
     } else {
         ResponseStats::default()
     };
@@ -2193,22 +2205,41 @@ fn weakest_bound<'a>(group: &[&'a SeenUnit]) -> Option<&'a str> {
     })
 }
 
-/// The distinct values of the units of one organisation that take part in the comparison, and the share of the pairs of its units, in
-/// thousandths, that share the position. A pair shares when the values both kept overlap by
-/// [`ORG_PAIR_OVERLAP_MIN_PER_MILLE`] of the shorter list: one public value mixed into two department lists does
-/// not make them one list. A unit with fewer than [`ORG_PAIR_FINGERPRINTS_MIN`] values takes part in no pair and its values are not
-/// counted. With fewer
-/// than two units left, no pair shares and the share is zero. Units that hold the same list keep the same
-/// smallest fingerprints, so a cut list still overlaps. The cost is that of comparing every pair, at most 64
-/// fingerprints each, once per position and learning pass.
-fn overlap_of(group: &[&SeenUnit]) -> (usize, u32) {
-    // Units with too few values do not take part; a large group is cut to the first units by their label, so
-    // that the units compared do not depend on the lists they saw.
+/// The distinct values of the units of one organisation that take part in the comparison, and the share of the
+/// pairs of its units, in thousandths, that share the position (docs/design-records/designs/org-tier-learning.md
+/// section 2.3 (2)). `group` is the units of the organisation that hold values at the position and `org_units`
+/// the units the site showed under it anywhere in the window.
+///
+/// 1. The organisation abstains, with a share of zero, when any unit of it was cut (not `complete`): a cut unit
+///    keeps only its smallest fingerprints, and the smallest of two long department lists can be the same few
+///    organisation-wide values, so the overlap of what was kept can exceed the real one. Leaving the cut units
+///    out instead would let the whole lists of one department carry the organisation.
+/// 2. A unit with fewer than [`ORG_PAIR_FINGERPRINTS_MIN`] values takes part in no pair and counts no value. The
+///    units that take part must be [`ORG_PARTICIPATION_MIN_PER_MILLE`] of `org_units` (or of `group` when that
+///    is larger) and at least two, or the share is zero. Counted before the cut to
+///    [`ORG_PAIR_UNITS_MAX`] units, which are the first by label in byte order, so that the units compared do
+///    not depend on the lists they saw.
+/// 3. A pair shares when `|A ∩ B|` is [`ORG_PAIR_OVERLAP_MIN_PER_MILLE`] of the longer of the two lists.
+/// 4. The share is the sharing pairs of all pairs, rounded down.
+///
+/// Units without an organisation are in no group and not in `org_units`: they count against the position
+/// through [`ORG_UNKNOWN_MAX_PER_MILLE`] of all units, not in the denominator of this share.
+fn overlap_of(group: &[&SeenUnit], org_units: usize) -> (usize, u32) {
+    if group.iter().any(|unit| !unit.complete) {
+        return (0, 0);
+    }
     let mut units: Vec<&SeenUnit> = group
         .iter()
         .copied()
         .filter(|unit| unit.fingerprints.len() >= ORG_PAIR_FINGERPRINTS_MIN)
         .collect();
+    let denominator = org_units.max(group.len());
+    if units.len() < 2
+        || units.len() * 1_000
+            < denominator * usize::try_from(ORG_PARTICIPATION_MIN_PER_MILLE).unwrap_or(1_000)
+    {
+        return (0, 0);
+    }
     if units.len() > ORG_PAIR_UNITS_MAX {
         units.sort_by(|a, b| a.label.as_bytes().cmp(b.label.as_bytes()));
         units.truncate(ORG_PAIR_UNITS_MAX);
@@ -2223,14 +2254,14 @@ fn overlap_of(group: &[&SeenUnit]) -> (usize, u32) {
         let held: BTreeSet<&str> = first.fingerprints.iter().map(String::as_str).collect();
         for second in &units[index + 1..] {
             pairs += 1;
-            let shorter = held.len().min(second.fingerprints.len());
+            let longer = held.len().max(second.fingerprints.len());
             let common = second
                 .fingerprints
                 .iter()
                 .filter(|fingerprint| held.contains(fingerprint.as_str()))
                 .count();
             if common * 1_000
-                >= shorter * usize::try_from(ORG_PAIR_OVERLAP_MIN_PER_MILLE).unwrap_or(1_000)
+                >= longer * usize::try_from(ORG_PAIR_OVERLAP_MIN_PER_MILLE).unwrap_or(1_000)
             {
                 sharing += 1;
             }
@@ -2241,7 +2272,7 @@ fn overlap_of(group: &[&SeenUnit]) -> (usize, u32) {
 }
 
 /// The counts by organisation of the units at one response position. Only the organisation fields are set.
-fn org_stats(units: &[SeenUnit]) -> ResponseStats {
+fn org_stats(units: &[SeenUnit], org_units: &BTreeMap<String, u32>) -> ResponseStats {
     // The units of each organisation, and the units without one.
     let mut by_org: BTreeMap<&str, Vec<&SeenUnit>> = BTreeMap::new();
     let mut unknown: Vec<&SeenUnit> = Vec::new();
@@ -2302,9 +2333,12 @@ fn org_stats(units: &[SeenUnit]) -> ResponseStats {
     let mut multi_user_orgs = 0_usize;
     let mut intra_org_values = 0_usize;
     let mut intra_org_min_per_mille = 1_000_u32;
-    for group in by_org.values().filter(|group| group.len() >= 2) {
+    for (org, group) in by_org.iter().filter(|(_, group)| group.len() >= 2) {
         multi_user_orgs += 1;
-        let (values, share) = overlap_of(group);
+        let known = org_units
+            .get(*org)
+            .map_or(0, |count| usize::try_from(*count).unwrap_or(usize::MAX));
+        let (values, share) = overlap_of(group, known);
         intra_org_values += values;
         intra_org_min_per_mille = intra_org_min_per_mille.min(share);
     }
@@ -3144,6 +3178,7 @@ mod tier_evidence_tests {
             ],
             admin_units: 0,
             refused_units: 0,
+            org_units: BTreeMap::new(),
         };
         let stats = response_stats(&evidence, true, false);
         assert_eq!(
@@ -3318,6 +3353,7 @@ mod tier_evidence_tests {
             seen: vec![unit(&["a"], true), unit(&["b"], true), unit(&["c"], false)],
             admin_units: 0,
             refused_units: 0,
+            org_units: BTreeMap::new(),
         };
         let stats = response_stats(&evidence, true, false);
         assert_eq!(
@@ -3337,6 +3373,7 @@ mod tier_evidence_tests {
             seen: vec![unit(&["a", "b"], true), unit(&["b", "c"], true)],
             admin_units: 1,
             refused_units: 2,
+            org_units: BTreeMap::new(),
         };
         let stats = response_stats(&evidence, false, false);
         assert_eq!(
@@ -3366,6 +3403,7 @@ mod tier_evidence_tests {
                 .collect(),
             admin_units: 0,
             refused_units: 0,
+            org_units: BTreeMap::new(),
         };
         let judged =
             judge_tier(&response_stats(&own, true, false), Thresholds::default()).expect("judged");
@@ -3387,6 +3425,7 @@ mod tier_evidence_tests {
                 .collect(),
             admin_units: 0,
             refused_units: 0,
+            org_units: BTreeMap::new(),
         };
         let judged = judge_tier(&response_stats(&public, true, false), Thresholds::default())
             .expect("judged");
@@ -3432,6 +3471,7 @@ mod tier_evidence_tests {
             seen,
             admin_units: 0,
             refused_units: 0,
+            org_units: BTreeMap::new(),
         }
     }
 
@@ -3593,21 +3633,219 @@ mod tier_evidence_tests {
 
     #[test]
     fn units_with_almost_empty_lists_do_not_carry_the_departments_over_the_line() {
-        // Ten units saw only the two values of the whole organisation, which every department list holds too. They
-        // overlap with every unit in full, so counted they would put four department units at 956 per mille.
-        let common = list("c", 0, 2);
-        let mut seen: Vec<SeenUnit> = (0..10).map(|_| org_unit("O0", &common)).collect();
-        for department in 0..2 {
-            let mut values = list(&format!("0{department}"), 0, 10);
+        // A hundred units saw only the one value of the whole organisation, which every department list holds too.
+        // They overlap with every unit in full, so counted they would put four department units at 924 per mille
+        // (4950 of 5356 pairs). They take part in no pair, and four of 104 units are far below the participation.
+        let common = list("c", 0, 1);
+        let mut seen: Vec<SeenUnit> = (0..100).map(|_| org_unit("O0", &common)).collect();
+        for department in 0..4 {
+            let mut values = list(&format!("d{department}"), 0, 19);
             values.extend(common.clone());
-            for _ in 0..2 {
-                seen.push(org_unit("O0", &values));
-            }
+            seen.push(org_unit("O0", &values));
         }
         seen.extend((0..4).map(|_| org_unit("O1", &list("1", 0, 24))));
         let stats = response_stats(&evidence(seen.clone()), true, true);
-        // Only the four department units are compared: two of their six pairs share a department.
-        assert_eq!(stats.intra_org_per_mille(), 333);
+        assert_eq!(stats.intra_org_per_mille(), 0);
+        assert_eq!(judged(seen, true), None);
+    }
+
+    #[test]
+    fn a_unit_with_three_values_takes_part_and_one_with_two_does_not() {
+        // Ten units: nine saw the same three values. The tenth saw two other ones, so it takes part in no pair and
+        // takes nothing from the nine (9 of 10 is exactly the participation); with three values it would take part
+        // and share with none: 36 of 45 pairs, 800 per mille.
+        let nine = |tenth: Vec<String>| {
+            let mut seen: Vec<SeenUnit> =
+                (0..9).map(|_| org_unit("O0", &list("a", 0, 3))).collect();
+            seen.push(org_unit("O0", &tenth));
+            response_stats(&evidence(seen), true, true)
+        };
+        let two = nine(list("t", 0, 2));
+        assert_eq!(
+            (two.intra_org_per_mille(), two.intra_org_values),
+            (1_000, 3)
+        );
+        let three = nine(list("t", 0, 3));
+        assert_eq!(
+            (three.intra_org_per_mille(), three.intra_org_values),
+            (800, 6)
+        );
+    }
+
+    #[test]
+    fn a_single_participant_makes_no_pair() {
+        // Only one unit of the organisation keeps three values: no pair to judge, so no share.
+        let seen = vec![
+            org_unit("O0", &list("a", 0, 24)),
+            org_unit("O0", &list("n", 0, 2)),
+            org_unit("O1", &list("b", 0, 24)),
+            org_unit("O1", &list("b", 0, 24)),
+        ];
+        assert_eq!(
+            response_stats(&evidence(seen), true, true).intra_org_per_mille(),
+            0
+        );
+    }
+
+    /// The stats of `seen` when the site showed `org_units` units under the organisations named.
+    fn stats_over(seen: Vec<SeenUnit>, org_units: &[(&str, u32)]) -> ResponseStats {
+        let evidence = TierEvidence {
+            org_units: org_units
+                .iter()
+                .map(|(org, units)| ((*org).to_owned(), *units))
+                .collect(),
+            ..evidence(seen)
+        };
+        response_stats(&evidence, true, true)
+    }
+
+    /// The share of one organisation of two units, one holding `first` and the other `second`.
+    fn pair_of_lists(first: &[String], second: &[String]) -> u32 {
+        let seen = vec![org_unit("O0", first), org_unit("O0", second)];
+        response_stats(&evidence(seen), true, true).intra_org_per_mille()
+    }
+
+    #[test]
+    fn a_pair_is_judged_by_the_longer_list_so_a_private_superset_does_not_share() {
+        // 20 values against a superset of 22 share (20/22 = 909 per mille), against one of 23 they do not
+        // (20/23 = 869): the denominator is the longer list.
+        let base = list("a", 0, 20);
+        let superset = |extra: usize| -> Vec<String> {
+            base.iter().cloned().chain(list("p", 0, extra)).collect()
+        };
+        assert_eq!(pair_of_lists(&base, &superset(2)), 1_000);
+        assert_eq!(pair_of_lists(&base, &superset(3)), 0);
+        // The same at the boundary of two lists of 20 sharing 18 and 17 values.
+        let alike = |common: usize| -> Vec<String> {
+            list("a", 0, common)
+                .into_iter()
+                .chain(list("z", 0, 20 - common))
+                .collect()
+        };
+        assert_eq!(pair_of_lists(&base, &alike(18)), 1_000);
+        assert_eq!(pair_of_lists(&base, &alike(17)), 0);
+    }
+
+    #[test]
+    fn six_units_where_one_has_a_private_half_are_not_an_organisation_list() {
+        // Five units saw the same 14 values, the sixth those and 14 private ones: its five pairs overlap by 14/28,
+        // and 10 of 15 pairs is 666 per mille. Taking the shorter list in the denominator it was 1000.
+        let organisation = |name: &str| {
+            let mut seen: Vec<SeenUnit> =
+                (0..5).map(|_| org_unit(name, &list(name, 0, 14))).collect();
+            let mut private = list(name, 0, 14);
+            private.extend(list(&format!("{name}p"), 0, 14));
+            seen.push(org_unit(name, &private));
+            seen
+        };
+        let mut seen = organisation("a");
+        seen.extend(organisation("b"));
+        let stats = response_stats(&evidence(seen.clone()), true, true);
+        assert_eq!(stats.intra_org_per_mille(), 666);
+        assert_eq!(judged(seen, true), None);
+    }
+
+    #[test]
+    fn an_organisation_that_few_units_opened_the_position_of_is_not_shared() {
+        // The same 28 values in every unit that opened the position, but of the organisation's units on the site
+        // only these did: 3 of 30 is far below the participation of 900 per mille.
+        let opened = |count: usize, known: u32| {
+            let seen: Vec<SeenUnit> = (0..count)
+                .map(|_| org_unit("O0", &list("a", 0, 28)))
+                .chain((0..count).map(|_| org_unit("O1", &list("b", 0, 28))))
+                .collect();
+            stats_over(seen, &[("O0", known), ("O1", known)]).intra_org_per_mille()
+        };
+        assert_eq!(opened(3, 30), 0);
+        // 27 of 30 is exactly 900 per mille and passes, 26 of 30 (866) does not.
+        assert_eq!(opened(27, 30), 1_000);
+        assert_eq!(opened(26, 30), 0);
+    }
+
+    #[test]
+    fn a_dominant_department_is_not_the_organisation() {
+        // Eight active units per organisation, six of one department opened the list and the other two were seen
+        // only elsewhere: 6 of 8 is 750, 7 of 8 is 875, and only 8 of 8 passes.
+        let opened = |count: usize| {
+            let seen: Vec<SeenUnit> = (0..count)
+                .map(|_| org_unit("O0", &list("a", 0, 14)))
+                .chain((0..count).map(|_| org_unit("O1", &list("b", 0, 14))))
+                .collect();
+            stats_over(seen, &[("O0", 8), ("O1", 8)]).intra_org_per_mille()
+        };
+        assert_eq!((opened(6), opened(7), opened(8)), (0, 0, 1_000));
+    }
+
+    #[test]
+    fn an_organisation_the_site_did_not_count_is_judged_by_the_units_at_the_position() {
+        // No `org_units` entry: the units that hold values at the position are the denominator, so it never
+        // loosens the participation, but nothing is missing either.
+        let seen: Vec<SeenUnit> = (0..3)
+            .map(|_| org_unit("O0", &list("a", 0, 14)))
+            .chain((0..3).map(|_| org_unit("O1", &list("b", 0, 14))))
+            .collect();
+        assert_eq!(stats_over(seen.clone(), &[]).intra_org_per_mille(), 1_000);
+        // An entry smaller than the units at the position does not shrink the denominator.
+        assert_eq!(
+            stats_over(seen, &[("O0", 1), ("O1", 1)]).intra_org_per_mille(),
+            1_000
+        );
+    }
+
+    #[test]
+    fn the_participation_is_counted_before_the_cut_to_the_first_two_hundred_units() {
+        // 250 units saw the same list and 50 saw two values: 250 of 300 is 833 per mille. The 200 units kept
+        // by label are a larger share of themselves, but the share is counted before the cut.
+        let mut seen: Vec<SeenUnit> = (0..250)
+            .map(|index| labelled(index, "O0", &list("a", 0, 24)))
+            .collect();
+        seen.extend((250..300).map(|index| labelled(index, "O0", &list("n", 0, 2))));
+        seen.extend((0..6).map(|index| labelled(index, "O1", &list("x", 0, 24))));
+        let stats = response_stats(&evidence(seen), true, true);
+        assert_eq!(stats.intra_org_per_mille(), 0);
+    }
+
+    #[test]
+    fn one_cut_unit_makes_its_organisation_abstain_whatever_the_others_hold() {
+        // Five units saw the same whole list of 14 values, the sixth a cut list: the organisation abstains and the
+        // five are not judged without it.
+        let whole = list("a", 0, 14);
+        let mut seen: Vec<SeenUnit> = (0..5).map(|_| org_unit("O0", &whole)).collect();
+        seen.push(cut_unit("O0", &list("a", 0, 8)));
+        seen.extend((0..6).map(|_| org_unit("O1", &list("b", 0, 24))));
+        let stats = response_stats(&evidence(seen.clone()), true, true);
+        assert_eq!(stats.multi_user_orgs, 2);
+        assert_eq!(stats.intra_org_per_mille(), 0);
+        assert_eq!(stats.intra_org_values, 24);
+        assert_eq!(judged(seen, true), None);
+    }
+
+    #[test]
+    fn two_whole_department_lists_and_cut_ones_do_not_make_an_organisation_list() {
+        // Per organisation: two units saw the same whole 14-value list of a department, four saw lists of their
+        // own, cut to the smallest eight. Leaving the cut units out leaves one pair that shares in full.
+        let mut seen = Vec::new();
+        for org in ["O0", "O1"] {
+            seen.extend((0..2).map(|_| org_unit(org, &list(org, 0, 14))));
+            seen.extend((0..4).map(|index| cut_unit(org, &list(&format!("{org}u{index}"), 0, 8))));
+        }
+        let stats = response_stats(&evidence(seen.clone()), true, true);
+        assert_eq!(
+            (stats.intra_org_per_mille(), stats.intra_org_values),
+            (0, 0)
+        );
+        assert_eq!(judged(seen, true), None);
+    }
+
+    #[test]
+    fn one_organisation_that_abstains_stops_the_position_though_the_other_qualifies() {
+        let mut seen: Vec<SeenUnit> = (0..6).map(|_| org_unit("O0", &list("a", 0, 24))).collect();
+        seen.extend((0..5).map(|_| org_unit("O1", &list("b", 0, 24))));
+        let sound = response_stats(&evidence(seen.clone()), true, true);
+        assert_eq!(sound.intra_org_per_mille(), 1_000);
+        seen.push(cut_unit("O1", &list("b", 0, 8)));
+        let stats = response_stats(&evidence(seen.clone()), true, true);
+        assert_eq!(stats.intra_org_per_mille(), 0);
         assert_eq!(judged(seen, true), None);
     }
 
@@ -3657,26 +3895,67 @@ mod tier_evidence_tests {
 
     #[test]
     fn the_values_of_units_that_take_no_part_are_not_counted() {
-        // Two units share 24 values; five more saw two values each, which take part in no pair.
-        let mut seen = vec![
-            org_unit("O0", &list("a", 0, 24)),
-            org_unit("O0", &list("a", 0, 24)),
-        ];
-        seen.extend((0..5).map(|index| org_unit("O0", &list(&format!("n{index}"), 0, 2))));
+        // Ten units share 24 values; one more saw two values, which take part in no pair (10 of 11 is 909).
+        let mut seen: Vec<SeenUnit> = (0..10).map(|_| org_unit("O0", &list("a", 0, 24))).collect();
+        seen.push(org_unit("O0", &list("n", 0, 2)));
         seen.extend((0..2).map(|_| org_unit("O1", &list("b", 0, 24))));
         let stats = response_stats(&evidence(seen), true, true);
         assert_eq!(stats.multi_user_orgs, 2);
-        // O0: 24 values of the two units that take part; O1: 24.
+        // O0: 24 values of the units that take part; O1: 24.
         assert_eq!(stats.intra_org_values, 48);
-        // And with two units only that take part in one organisation, the others add nothing to its count.
-        let seen = vec![
-            org_unit("O0", &list("a", 0, 24)),
-            org_unit("O0", &list("a", 0, 24)),
-            org_unit("O0", &list("n", 0, 2)),
-            org_unit("O0", &list("m", 0, 2)),
-        ];
+    }
+
+    #[test]
+    fn cut_department_lists_that_share_their_smallest_values_are_not_an_organisation_list() {
+        // Each department list is the 8 values of the whole organisation and 100 of the department's own, and
+        // the shared ones are the smallest, so every record kept exactly them: every pair overlaps in full.
+        let shared = list("a", 0, 8);
+        let cut: Vec<SeenUnit> = (0..6)
+            .map(|index| labelled(index, "O0", &shared))
+            .map(|unit| SeenUnit {
+                complete: false,
+                proven_below: unit.fingerprints.last().cloned(),
+                ..unit
+            })
+            .chain((0..6).map(|index| {
+                let other = list("b", 0, 8);
+                SeenUnit {
+                    complete: false,
+                    proven_below: other.last().cloned(),
+                    ..labelled(index, "O1", &other)
+                }
+            }))
+            .collect();
+        let stats = response_stats(&evidence(cut.clone()), true, true);
+        // Cut units take part in no pair: no organisation list is learnt from them, and no value is counted.
+        assert_eq!((stats.multi_user_orgs, stats.intra_org_values), (2, 0));
+        assert_eq!(stats.intra_org_per_mille(), 0);
+        assert_eq!(judged(cut, true), None);
+        // The same lists, whole: they would be one list.
+        let whole: Vec<SeenUnit> = (0..6)
+            .map(|index| labelled(index, "O0", &shared))
+            .chain((0..6).map(|index| labelled(index, "O1", &list("b", 0, 8))))
+            .collect();
+        let stats = response_stats(&evidence(whole), true, true);
+        assert_eq!(stats.intra_org_per_mille(), 1_000);
+    }
+
+    #[test]
+    fn an_organisation_with_one_whole_unit_among_cut_ones_shares_nothing() {
+        let shared = list("a", 0, 8);
+        let mut seen: Vec<SeenUnit> = (0..5)
+            .map(|index| SeenUnit {
+                complete: false,
+                proven_below: shared.last().cloned(),
+                ..labelled(index, "O0", &shared)
+            })
+            .collect();
+        seen.push(labelled(5, "O0", &list("a", 0, 24)));
+        seen.extend((0..2).map(|index| labelled(index, "O1", &list("b", 0, 24))));
         let stats = response_stats(&evidence(seen), true, true);
-        assert_eq!(stats.intra_org_values, 24);
+        // O0 has one unit that takes part: no pair, so it shares nothing, and the organisations are judged by the
+        // one that shares least.
+        assert_eq!(stats.intra_org_per_mille(), 0);
     }
 
     #[test]
@@ -3711,7 +3990,7 @@ mod tier_evidence_tests {
     }
 
     #[test]
-    fn two_lists_overlapping_by_nine_tenths_of_the_shorter_one_share() {
+    fn two_lists_overlapping_by_nine_tenths_of_the_longer_one_share() {
         // Ten values against ten: nine of the ten alike is 900 per mille, which shares; eight is 800, which does not.
         let a: Vec<SeenUnit> = (0..2).map(|_| org_unit("O0", &list("a", 0, 10))).collect();
         let mut near = a.clone();
@@ -3728,7 +4007,7 @@ mod tier_evidence_tests {
     }
 
     #[test]
-    fn a_pair_shares_at_nine_tenths_of_the_shorter_list_exactly() {
+    fn a_pair_shares_at_nine_tenths_of_the_longer_list_exactly() {
         let pair = |common: usize| {
             let first = list("a", 0, 20);
             let second: Vec<String> = list("a", 0, common)
@@ -3834,7 +4113,7 @@ mod tier_evidence_tests {
     }
 
     #[test]
-    fn a_list_longer_than_a_record_keeps_is_learnable_by_organisation() {
+    fn a_list_longer_than_a_record_keeps_proves_its_values_but_the_organisations_abstain() {
         // Each unit's record kept only the eight smallest values of its organisation's list. Three organisations
         // and a unit each: the kept values lie below every other organisation's largest kept value.
         let mut seen = Vec::new();
@@ -3865,7 +4144,11 @@ mod tier_evidence_tests {
         assert_eq!(stats.complete_single_org, expected);
         assert_eq!(stats.cross_org_shared, 0);
         assert!(expected >= 20, "{expected}");
-        assert_eq!(judged(seen, true).expect("judged").tier, Tier::Org);
+        // The values are proved, but the units of every organisation were cut: each abstains, so the position
+        // is not `org` (the known limitation of docs/design-records/designs/org-tier-learning.md 2.3 (2)).
+        assert_eq!(stats.multi_user_orgs, 3);
+        assert_eq!(stats.intra_org_per_mille(), 0);
+        assert_eq!(judged(seen, true), None);
     }
 
     #[test]
