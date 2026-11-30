@@ -2,6 +2,9 @@
 members = ["crates/xshield-control", "crates/xshield-core", "crates/xshield-edge",
     "crates/xshield-judge", "crates/xshield-postgres"]
 resolver = "3"
+# vendor/pingora-core is Pingora with its request-body replay buffer raised from 64 KiB to 1 MiB + 64 KiB
+# (vendor/pingora-core/XSHIELD-VENDOR.md). It is a path patch below, not a workspace member.
+exclude = ["vendor/pingora-core"]
 
 [workspace.package]
 edition = "2024"
@@ -46,3 +49,6 @@ pedantic = { level = "warn", priority = -1 }
 # 1.99 asks `assert!(x.is_empty())` to become `assert_eq!(x, [] as [T; 0])` with the element type spelled out,
 # which is less readable in the async test code that uses it; the value shown on failure is the only gain.
 assert_is_empty = "allow"
+
+[patch.crates-io]
+pingora-core = { path = "vendor/pingora-core" }

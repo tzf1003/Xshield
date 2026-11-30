@@ -10,6 +10,7 @@ use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::prelude::{HttpPeer, ProxyHttp, Session};
 use pingora::proxy::FailToProxy;
 use pingora::{Error, ErrorSource, ErrorType, Result};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use xshield_core::context::{
     Body, DecisionPath, DecisionRecord, ObservationSummary, Outcome, RequestView, Resolved,
     SessionCredential, SiteSpec, Skip, header_names,
@@ -22,9 +23,18 @@ use xshield_judge::values::{RESPONSE_PARSE_MAX, is_json_media, media_kind};
 use crate::sink::DecisionSink;
 use crate::sites::{EdgeSite, SiteTable};
 
-/// Largest request body the edge buffers to judge it. Larger or unsized
-/// bodies on judged paths are refused; upload endpoints belong in `bypass`.
-pub const REQUEST_BODY_MAX: usize = 48 * 1024;
+/// Most request body bytes the edge reads to judge a request. A body that is larger, chunked or unsized
+/// is read up to this, judged by what was read, and forwarded whole: the part after it is never judged
+/// (docs/01 section 1.4).
+pub const REQUEST_BODY_MAX: usize = 1024 * 1024;
+/// A declared body up to this many bytes is read without a pre-read slot.
+const PREREAD_SMALL_MAX: usize = 64 * 1024;
+/// Requests whose body is declared larger than [`PREREAD_SMALL_MAX`], chunked or unsized, that may be
+/// read at the same time. Each holds up to about 3 MiB.
+const PREREAD_SLOTS: usize = 64;
+/// The longest the pre-read of one request may take, waiting for a slot included. Pingora's own read
+/// timeout is per read, and an HTTP/2 downstream has none.
+const PREREAD_WINDOW: Duration = Duration::from_secs(30);
 const ORIGIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const ORIGIN_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest `Host` value a decision row keeps (docs/07 section 7.4.2).
@@ -36,6 +46,13 @@ pub struct EdgeProxy<J: JevPort + 'static> {
     judge: Arc<Judge<J>>,
     sink: DecisionSink,
     edge: String,
+    preread: Preread,
+}
+
+/// How many large request bodies are read at once, and for how long.
+struct Preread {
+    slots: Arc<Semaphore>,
+    window: Duration,
 }
 
 impl<J: JevPort + 'static> EdgeProxy<J> {
@@ -53,7 +70,22 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             judge,
             sink,
             edge,
+            preread: Preread {
+                slots: Arc::new(Semaphore::new(PREREAD_SLOTS)),
+                window: PREREAD_WINDOW,
+            },
         }
+    }
+
+    /// Replaces the pre-read limits (64 slots, 30 seconds): a test that must reach them cannot wait
+    /// for the defaults, and they are not a setting.
+    #[must_use]
+    pub fn with_preread(mut self, slots: usize, window: Duration) -> Self {
+        self.preread = Preread {
+            slots: Arc::new(Semaphore::new(slots)),
+            window,
+        };
+        self
     }
 }
 
@@ -106,6 +138,30 @@ pub struct RequestContext {
     resolved: Option<Resolved>,
     /// The request was bypassed: forwarded as it arrived, never judged.
     bypass: bool,
+    /// The edge answered `100 Continue` itself, so the origin must not answer it again.
+    continued: bool,
+    /// Body bytes that passed the edge, counted only for a body that was over the read limit.
+    forwarded: Option<u64>,
+}
+
+/// A request body as the edge read it.
+struct Buffered {
+    /// The body, or its first [`REQUEST_BODY_MAX`] bytes when `over_limit`.
+    bytes: Bytes,
+    /// The body is larger than the edge reads: the rest goes to the origin unread.
+    over_limit: bool,
+    /// The pre-read slot, held until the request is judged.
+    _slot: Option<OwnedSemaphorePermit>,
+}
+
+impl Buffered {
+    fn whole(bytes: Bytes) -> Self {
+        Self {
+            bytes,
+            over_limit: false,
+            _slot: None,
+        }
+    }
 }
 
 /// A response body being copied for observation while it streams through.
@@ -281,36 +337,13 @@ async fn refuse(session: &mut Session, status: u16, request_id: &str, error: &st
     session.write_response_body(Some(body), true).await
 }
 
-/// Reads the whole request body if it is small enough to judge.
-///
-/// `Ok(None)` means the body is too large or of unknown size.
-async fn buffer_body(session: &mut Session) -> Result<Option<Bytes>> {
-    if session.as_downstream_mut().is_body_empty() {
-        return Ok(Some(Bytes::new()));
-    }
-    let length: Option<usize> = header_text(&session.req_header().headers, "content-length")
-        .and_then(|value| value.trim().parse().ok());
-    let chunked = session
-        .req_header()
-        .headers
-        .contains_key("transfer-encoding");
-    let Some(length) = length.filter(|length| !chunked && *length <= REQUEST_BODY_MAX) else {
-        return Ok(None);
-    };
-    // Pingora replays what was read through the retry buffer, which is how
-    // the origin still receives the body after the edge consumed it.
-    session.as_downstream_mut().enable_retry_buffering();
-    let mut body = Vec::with_capacity(length);
-    while let Some(chunk) = session.as_downstream_mut().read_request_body().await? {
-        body.extend_from_slice(&chunk);
-        if body.len() > REQUEST_BODY_MAX {
-            return Ok(None);
-        }
-    }
-    if session.as_downstream().retry_buffer_truncated() || body.len() != length {
-        return Ok(None);
-    }
-    Ok(Some(Bytes::from(body)))
+fn status_error(code: u16, why: &'static str) -> Error {
+    *Error::explain(ErrorType::HTTPStatus(code), why)
+}
+
+fn expects_continue(header: &RequestHeader) -> bool {
+    header_text(&header.headers, "expect")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("100-continue"))
 }
 
 /// The session credential the request carries, where the site says it is.
@@ -324,6 +357,88 @@ fn request_credential<J: JevPort>(site: &SiteSpec, header: &RequestHeader) -> Op
 }
 
 impl<J: JevPort + 'static> EdgeProxy<J> {
+    /// Reads the request body to judge it, up to [`REQUEST_BODY_MAX`] bytes (docs/01 section 1.4).
+    ///
+    /// A body that ends inside the limit is returned whole, whatever its framing. A longer one is
+    /// returned as its first [`REQUEST_BODY_MAX`] bytes with `over_limit` set. Either way Pingora
+    /// replays what was read, through its retry buffer, ahead of what is still to come, so the
+    /// origin receives the body byte for byte. A declared size over 64 KiB, chunked or unsized,
+    /// takes a pre-read slot, and the whole read, the wait for a slot included, has one time limit.
+    async fn buffer_body(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestContext,
+    ) -> Result<Buffered> {
+        if session.as_downstream_mut().is_body_empty() {
+            return Ok(Buffered::whole(Bytes::new()));
+        }
+        let header = session.req_header();
+        let length: Option<usize> = header_text(&header.headers, "content-length")
+            .and_then(|value| value.trim().parse().ok());
+        let chunked = header.headers.contains_key("transfer-encoding");
+        let expect = expects_continue(header);
+        let started = Instant::now();
+        let slot =
+            if chunked || length.is_none_or(|length| length > PREREAD_SMALL_MAX) {
+                let taken = tokio::time::timeout(
+                    self.preread.window,
+                    Arc::clone(&self.preread.slots).acquire_owned(),
+                )
+                .await
+                .map_err(|_| Box::new(status_error(503, "no pre-read slot free")))?;
+                Some(taken.map_err(|_| {
+                    Error::explain(ErrorType::InternalError, "pre-read slots closed")
+                })?)
+            } else {
+                None
+            };
+        let window = self.preread.window.saturating_sub(started.elapsed());
+        let read = tokio::time::timeout(window, async {
+            // The client that waits for 100 Continue sends nothing until it has it.
+            if expect {
+                session
+                    .as_downstream_mut()
+                    .write_continue_response()
+                    .await?;
+                ctx.continued = true;
+            }
+            // Pingora replays what was read through the retry buffer, which is how the origin still
+            // receives the body after the edge consumed it. The buffer holds the limit and one more
+            // read (vendor/pingora-core/XSHIELD-VENDOR.md).
+            session.as_downstream_mut().enable_retry_buffering();
+            let mut body =
+                Vec::with_capacity(length.map_or(0, |length| length.min(REQUEST_BODY_MAX)));
+            while let Some(chunk) = session.as_downstream_mut().read_request_body().await? {
+                body.extend_from_slice(&chunk);
+                if session.as_downstream().retry_buffer_truncated() {
+                    return Err(Error::explain(
+                        ErrorType::InternalError,
+                        "request body outgrew the replay buffer",
+                    ));
+                }
+                if body.len() > REQUEST_BODY_MAX {
+                    body.truncate(REQUEST_BODY_MAX);
+                    return Ok((body, true));
+                }
+            }
+            Ok((body, false))
+        })
+        .await
+        .map_err(|_| Box::new(status_error(408, "request body not received in time")))??;
+        let (body, over_limit) = read;
+        if !over_limit && !chunked && length.is_some_and(|length| length != body.len()) {
+            return Err(Box::new(status_error(
+                400,
+                "request body does not match Content-Length",
+            )));
+        }
+        Ok(Buffered {
+            bytes: Bytes::from(body),
+            over_limit,
+            _slot: slot,
+        })
+    }
+
     /// The row of a request refused before judging (docs/07 section 7.4.1): no
     /// site owns its host, or its body cannot be inspected. Nothing was judged,
     /// so no Jev call was made.
@@ -355,6 +470,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             request_headers: &names,
             headers: &[],
             method_overrides: &overrides,
+            body_over_limit: false,
         };
         let mut record = refused_row(site, &facts, decision_path, status);
         record.edge.clone_from(&self.edge);
@@ -435,6 +551,8 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             learning: Learning::default(),
             resolved: None,
             bypass: false,
+            continued: false,
+            forwarded: None,
         }
     }
 
@@ -461,36 +579,25 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         // named.
         let url_path = session.req_header().uri.path().to_owned();
         let read_first = if spec.names_from_body(&url_path) {
-            Some(buffer_body(session).await?)
+            Some(self.buffer_body(session, ctx).await?)
         } else {
             None
         };
-        let read_body = read_first.as_ref().and_then(|read| read.as_deref());
+        // A body over the read limit is too large to name the request from, as before it was read.
+        let read_body = read_first
+            .as_ref()
+            .filter(|read| !read.over_limit)
+            .map(|read| &read.bytes[..]);
         let resolved = resolve_request(spec, session.req_header(), read_body);
         let bypass = resolved
             .entry_path()
             .is_some_and(|path| spec.is_bypass(path));
-        let body = match read_first {
-            Some(Some(bytes)) => Some(bytes),
-            // The body was too large to read, so its name is unknown.
-            Some(None) => None,
-            None if bypass => Some(Bytes::new()),
-            None => buffer_body(session).await?,
+        let buffered = match read_first {
+            Some(read) => read,
+            None if bypass => Buffered::whole(Bytes::new()),
+            None => self.buffer_body(session, ctx).await?,
         };
-        let Some(body) = body else {
-            let mut record = self.refusal(
-                session,
-                ctx,
-                Some(spec),
-                DecisionPath::BodyNotInspectable,
-                413,
-                Some(&resolved),
-            );
-            record.site_version = Some(site.version());
-            ctx.record = Some(record);
-            refuse(session, 413, &ctx.request_id, "body_not_inspectable").await?;
-            return Ok(true);
-        };
+        let (body, over_limit) = (&buffered.bytes, buffered.over_limit);
         let names = request_header_names(session.req_header());
 
         let header = session.req_header();
@@ -511,7 +618,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
                     path: &path,
                     query: query.as_deref(),
                     content_type: content_type.as_deref(),
-                    body: &body,
+                    body,
                     credential: credential.as_deref(),
                     client: &ctx.client,
                     now_ms: now_ms(),
@@ -519,9 +626,11 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
                     request_headers: &names,
                     headers: &headers,
                     method_overrides: &overrides,
+                    body_over_limit: over_limit,
                 },
             )
             .await;
+        ctx.forwarded = over_limit.then_some(0);
         ctx.credential = credential;
         ctx.sent = judgement.sent;
         ctx.typed = judgement.typed;
@@ -588,6 +697,25 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             upstream.insert_header("X-Forwarded-For", forwarded)?;
         }
         upstream.insert_header("X-Xshield-Request-Id", &ctx.request_id)?;
+        // The edge has answered `100 Continue`: the origin must not send a second one.
+        if ctx.continued {
+            upstream.remove_header("Expect");
+        }
+        Ok(())
+    }
+
+    /// Counts the bytes of a body that was over the read limit, to record how much passed unjudged.
+    /// The body itself is never touched.
+    async fn request_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        if let (Some(total), Some(chunk)) = (ctx.forwarded.as_mut(), body.as_ref()) {
+            *total = total.saturating_add(chunk.len() as u64);
+        }
         Ok(())
     }
 
@@ -678,6 +806,9 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         record.status = session
             .response_written()
             .map(|response| response.status.as_u16());
+        if let Some(total) = ctx.forwarded {
+            record.trace.body_bytes = record.trace.body_bytes.max(total);
+        }
         record.trace.timing.total_ms = Some(millis_since(ctx.started));
         record.trace.timing.origin_ms = ctx.origin_ms;
         record.trace.upstream_error = error.map(|error| upstream_error_label(error).to_owned());
@@ -713,8 +844,10 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         if code > 0 {
             let reason = match code {
                 400 => "bad_request",
+                408 => "request_timeout",
                 500 => "internal_error",
                 502 => "bad_gateway",
+                503 => "busy",
                 504 => "gateway_timeout",
                 _ => "error",
             };

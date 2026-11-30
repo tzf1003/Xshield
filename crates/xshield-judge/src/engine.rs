@@ -41,9 +41,9 @@ use crate::trace::{
     Place, cut, entry_trace, recent_trace, redacted_path, redacted_query, value_entry,
 };
 use crate::values::{
-    ExtractedRequest, RequestValue, ResponseFacts, ResponseValue, extract_headers, extract_request,
-    extract_response_facts, is_header_at, is_id_like, json_unescape, path_segment, percent_decode,
-    value_kind,
+    ExtractedRequest, RequestValue, ResponseFacts, ResponseValue, extract_headers,
+    extract_request_prefix, extract_response_facts, is_header_at, is_id_like, json_unescape,
+    path_segment, percent_decode, value_kind,
 };
 
 /// Jev calls allowed per session per minute (docs/02 section 2.5).
@@ -99,6 +99,9 @@ pub struct RequestFacts<'a> {
     /// `X-HTTP-Method`, `X-Method-Override`), one per occurrence, as sent (docs/07 section 7.9.18).
     /// Empty when the request has none.
     pub method_overrides: &'a [String],
+    /// `body` is only the start of a request body larger than the edge reads: the rest was forwarded
+    /// unread (docs/01 section 1.4). The request is then judged as truncated, whatever the body holds.
+    pub body_over_limit: bool,
 }
 
 /// What to do with the request.
@@ -818,11 +821,12 @@ impl<J: JevPort> Judge<J> {
             self.key
                 .mac("value", credential_token(site, credential).as_bytes())
         });
-        let mut extracted = extract_request(
+        let mut extracted = extract_request_prefix(
             request.path,
             request.query,
             request.content_type,
             request.body,
+            request.body_over_limit,
         );
         settle_values(&mut extracted, resolved);
         let password = carries_password(&extracted);
@@ -912,6 +916,8 @@ impl<J: JevPort> Judge<J> {
         };
         record.trace.entry = entry.map(str::to_owned);
         record.trace.values_truncated = extracted.truncated;
+        record.trace.body_over_limit = request.body_over_limit;
+        record.trace.body_bytes = request.body.len() as u64;
         record.trace.unrecognized_credential = unrecognized;
         let turn = Turn {
             site: &site_entry,
@@ -2953,6 +2959,7 @@ mod tests {
             route: None,
             request_headers: &[],
             method_overrides: &[],
+            body_over_limit: false,
             headers: &[],
             request_id: "req_00000000000000000000000000000002",
             method: "GET",
@@ -3563,6 +3570,7 @@ mod tests {
             route: None,
             request_headers: &[],
             method_overrides: &[],
+            body_over_limit: false,
             headers: &[],
             method: "POST",
             content_type: Some("application/json"),
@@ -3633,6 +3641,7 @@ mod tests {
                     route: None,
                     request_headers: &[],
                     method_overrides: &[],
+                    body_over_limit: false,
                     headers: &[],
                     method: "POST",
                     ..get(
@@ -3696,6 +3705,7 @@ mod tests {
             route: None,
             request_headers: &[],
             method_overrides: &[],
+            body_over_limit: false,
             headers: &[],
             method: "POST",
             content_type: Some("text/xml"),
@@ -3815,6 +3825,7 @@ mod tests {
             route: None,
             request_headers: &[],
             method_overrides: &[],
+            body_over_limit: false,
             headers: &[],
             method: "POST",
             content_type: Some("text/plain"),
@@ -3859,6 +3870,7 @@ mod tests {
             route: None,
             request_headers: &[],
             method_overrides: &[],
+            body_over_limit: false,
             headers: &[],
             method: "POST",
             content_type: Some("text/plain"),
@@ -4635,6 +4647,7 @@ mod tests {
             route: None,
             request_headers: &[],
             method_overrides: &[],
+            body_over_limit: false,
             headers: &[],
             method: "POST",
             path: "/login",
@@ -4667,6 +4680,7 @@ mod tests {
             route: None,
             request_headers: &[],
             method_overrides: &[],
+            body_over_limit: false,
             headers: &[],
             method: "GET",
             path: "/login",
@@ -4678,6 +4692,7 @@ mod tests {
                 route: None,
                 request_headers: &[],
                 method_overrides: &[],
+                body_over_limit: false,
                 headers: &[],
                 now_ms: 1_000 + u64::from(index),
                 ..poll
@@ -4692,6 +4707,7 @@ mod tests {
             route: None,
             request_headers: &[],
             method_overrides: &[],
+            body_over_limit: false,
             headers: &[],
             query: Some("name=%27%20OR%201%3D1--"),
             now_ms: 9_000,
@@ -4715,6 +4731,7 @@ mod tests {
             route: None,
             request_headers: &[],
             method_overrides: &[],
+            body_over_limit: false,
             headers: &[],
             method: "POST",
             content_type: Some("application/json"),
@@ -4799,6 +4816,7 @@ mod tests {
             route: None,
             request_headers: &[],
             method_overrides: &[],
+            body_over_limit: false,
             headers: &[],
             client,
             ..get("/api/patients", Some("id=7"), None, 5_000)
@@ -6360,6 +6378,7 @@ mod tests {
             route: None,
             request_headers: &[],
             method_overrides: &[],
+            body_over_limit: false,
             headers: &[],
             request_id: RID,
             method: "POST",
@@ -6466,6 +6485,7 @@ mod tests {
             route: None,
             request_headers: &[],
             method_overrides: &[],
+            body_over_limit: false,
             headers: &[],
             method: "POST",
             content_type: Some("application/octet-stream"),
@@ -6827,6 +6847,7 @@ mod tests {
             route: None,
             request_headers: &[],
             method_overrides: &[],
+            body_over_limit: false,
             headers: &[],
             method: "POST",
             path: "/login",
@@ -6895,6 +6916,7 @@ mod tests {
                     route: None,
                     request_headers: &[],
                     method_overrides: &[],
+                    body_over_limit: false,
                     headers: &[],
                     now_ms: 2_000,
                     ..request.clone()
@@ -7146,6 +7168,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_over_limit_prefix_is_judged_as_truncated_and_never_allowed_from_the_cache() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let site = site(r#","mode":"enforce""#);
+        confirm(&judge, &site, "alice");
+        // A well-formed form prefix: only the flag from the gateway says that more follows. Each
+        // request is judged again, whatever the first answer was (docs/01 section 1.4).
+        for now_ms in [1_000, 2_000] {
+            let request = RequestFacts {
+                method: "POST",
+                content_type: Some("application/x-www-form-urlencoded"),
+                body: b"note=hello&q=1",
+                body_over_limit: true,
+                ..get("/api/patients/D4411", None, Some("alice"), now_ms)
+            };
+            let verdict = judge.judge(&site, &request).await;
+            assert!(verdict.record.trace.values_truncated);
+            assert!(verdict.record.trace.body_over_limit);
+            assert_eq!(verdict.record.trace.body_bytes, 14);
+            assert_eq!(verdict.record.decision_path, DecisionPath::JevAllow);
+        }
+        assert_eq!(fake.calls(), 2);
+        // The same bytes read whole are not truncated and carry no over-limit flag.
+        let request = RequestFacts {
+            method: "POST",
+            content_type: Some("application/x-www-form-urlencoded"),
+            body: b"note=hello&q=1",
+            ..get("/api/patients/D4411", None, Some("alice"), 3_000)
+        };
+        let verdict = judge.judge(&site, &request).await;
+        assert!(!verdict.record.trace.values_truncated);
+        assert!(!verdict.record.trace.body_over_limit);
+    }
+
+    #[tokio::test]
     async fn the_state_and_the_trace_line_up_value_by_value() {
         let fake = FakeJev::new();
         let judge = judge(&fake);
@@ -7156,6 +7213,7 @@ mod tests {
             route: None,
             request_headers: &[],
             method_overrides: &[],
+            body_over_limit: false,
             headers: &[],
             request_id: "req_00000000000000000000000000000003",
             method: "POST",
@@ -10612,6 +10670,7 @@ mod tests {
             route: None,
             request_headers: &[],
             method_overrides: &[],
+            body_over_limit: false,
             headers: &[],
             method: "POST",
             content_type: Some("text/plain"),

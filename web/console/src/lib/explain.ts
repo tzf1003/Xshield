@@ -127,7 +127,7 @@ function reasonOf(input: ExplainInput): string {
     case "unknown_site":
       return `Host ${input.host} 不属于任何站点。`;
     case "body_not_inspectable":
-      return "请求体超过 48 KiB 判定上限或没有 Content-Length，无法判定。需要上传大文件的接口可以加入绕过，但绕过后不做越权判定。";
+      return "旧版本的记录：当时请求体超过 48 KiB 判定上限或没有 Content-Length，无法判定，返回 413。现在的网关读到 1 MiB 为止，更长的请求体只判定前 1 MiB。";
     case "no_session":
       return "请求没有会话凭证，路径也不是入口。";
     case "fast_allow": {

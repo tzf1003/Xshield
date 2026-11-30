@@ -270,7 +270,11 @@ export function valuesNotice(trace: Trace): string | null {
     );
   }
   if (trace.values_truncated === true && !cleared) {
-    notes.push("请求体不是结构化数据，或含有文件部分（文件内容不拆值），拆出的值没有覆盖全部内容");
+    notes.push(
+      trace.body_over_limit === true
+        ? `请求体超过 1 MiB 的读取上限（共 ${trace.body_bytes ?? "?"} 字节），只判定了前 1 MiB，其余原样转发`
+        : "请求体不是结构化数据，或含有文件部分（文件内容不拆值），拆出的值没有覆盖全部内容",
+    );
   }
   return notes.length === 0 ? null : `${notes.join("。")}。`;
 }
@@ -763,7 +767,7 @@ export function pipelineSteps(
       name: "请求体",
       done: true,
       decisive: true,
-      reason: "超过 48 KiB 判定上限或没有 Content-Length，无法判定",
+      reason: "旧版本的记录：超过 48 KiB 判定上限或没有 Content-Length，无法判定",
     });
     return finish();
   }

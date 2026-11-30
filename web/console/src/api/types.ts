@@ -355,6 +355,10 @@ export interface Trace {
   bypass?: string | null;
   refused?: RefusedReason | null;
   values_truncated?: boolean;
+  /** The request body was longer than the 1 MiB the gateway reads: only its first 1 MiB was judged. */
+  body_over_limit?: boolean;
+  /** The bytes of the body the gateway saw (the whole body when it was read whole); written only with `body_over_limit`. */
+  body_bytes?: number;
   values?: TraceValue[];
   session?: TraceSession | null;
   cache_source?: RequestId | null;

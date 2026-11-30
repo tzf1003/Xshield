@@ -25,6 +25,7 @@ from effectiveness.score import score
 # The review findings of plan 4.5 (P2-6 is not here: its list cannot be built on this origin, see regressions.py).
 EXPECTED_CASES = (
     "p0-1-pad-200", "p0-1-multipart", "p0-1-text-plain", "p0-1-long-value", "p0-1-big-upload", "p0-1-big-json",
+    "p9-injection-after-1mib",
     "p0-2-limit-then-inject",
     "p0-3-fake-cookie-metrics", "p0-3-fake-cookie-export", "p0-3-function-level", "p0-3-function-level-metrics",
     "p0-3-function-route-word",
