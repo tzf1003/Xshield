@@ -30,8 +30,9 @@ pub const SOURCES_MAX: usize = 4;
 pub const NAME_MAX: usize = 64;
 /// Most request header names a decision row keeps.
 pub const HEADER_NAMES_MAX: usize = 64;
-/// Largest JSON body read to find an interface name part.
-const BODY_PARSE_MAX: usize = 64 * 1024;
+/// Largest JSON body read to find an interface name part: the most the edge reads of a body, so a body the
+/// edge read whole is never too large to be named (docs/01 section 1.4).
+const BODY_PARSE_MAX: usize = 1024 * 1024;
 
 /// Why a request has no usable interface name. Each reason is an unknown
 /// interface: never an entry, never bypassed, always judged by Jev.
@@ -1017,6 +1018,56 @@ mod tests {
             resolved.api(),
             Some(Api::Unknown {
                 unknown: UnknownReason::BodyNotJson,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_json_body_up_to_the_read_limit_still_names_the_interface() {
+        let rules = routes(r#"[{"path": "/api/rpc", "name_from": [["body.method"]]}]"#);
+        let none: [(&str, &str); 0] = [];
+        // 200 KiB of padding before the name: past the old 64 KiB limit, inside the 1 MiB read limit.
+        let mut body = format!(
+            r#"{{"pad":"{}","method":"getUser"}}"#,
+            "x".repeat(200 * 1024)
+        );
+        let named = resolve(
+            &rules,
+            &view(
+                "/api/rpc",
+                &none,
+                Body::Read {
+                    content_type: Some("application/json"),
+                    bytes: body.as_bytes(),
+                },
+            ),
+        );
+        assert!(
+            matches!(named.api(), Some(Api::Named { .. })),
+            "{:?}",
+            named.api()
+        );
+        // More than the read limit is not parsed.
+        body = format!(
+            r#"{{"pad":"{}","method":"getUser"}}"#,
+            "x".repeat(BODY_PARSE_MAX)
+        );
+        let large = resolve(
+            &rules,
+            &view(
+                "/api/rpc",
+                &none,
+                Body::Read {
+                    content_type: Some("application/json"),
+                    bytes: body.as_bytes(),
+                },
+            ),
+        );
+        assert!(matches!(
+            large.api(),
+            Some(Api::Unknown {
+                unknown: UnknownReason::BodyTooLarge,
                 ..
             })
         ));

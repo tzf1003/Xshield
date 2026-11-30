@@ -335,4 +335,10 @@ mod tests {
         let name = edge_name();
         assert!(!name.is_empty());
     }
+
+    #[test]
+    fn the_status_shows_the_one_mebibyte_read_limit() {
+        let value = params(Duration::from_millis(2000));
+        assert_eq!(value["fixed"]["request_body_max"], 1024 * 1024);
+    }
 }

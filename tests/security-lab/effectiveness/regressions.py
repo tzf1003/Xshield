@@ -31,7 +31,8 @@ SITE_OBSERVE = "clinic-truth-observe"  # observation mode: the request is forwar
 SITE_EVICT = "clinic-truth-evict"  # full mode only: a gateway of its own, so no other case's sessions share its table
 FORGED_SID = "SID=forged-" + "0" * 24  # a credential the gateway has never issued
 PADDING = 200  # query values before the one that carries the payload (P0-1: the gateway looks at 200)
-BIG_BODY = 48 * 1024 + 1024  # just over the 48 KiB the gateway inspects (P0-1)
+BIG_BODY = 48 * 1024 + 1024  # just over the 48 KiB the gateway once stopped at (P0-1); now well inside what it reads
+PAST_THE_READ = 1024 * 1024 + 4096  # just over the 1 MiB of body the gateway reads and judges (WAF batch 9)
 
 
 @dataclass(frozen=True)
@@ -52,7 +53,7 @@ def _pad(count: int) -> str:
     return "&".join(f"pad{index}=x" for index in range(count))
 
 
-# P0-1: the gateway reads the first 200 query values, 48 KiB of body, and the text of a value up to 600 characters.
+# P0-1: the gateway reads the first 200 query values, 1 MiB of body (48 KiB before WAF batch 9), and the text of a value up to 600 characters.
 
 def pad_200(p: Prober) -> None:
     session = p.login(account(DOCTOR_A))
@@ -90,6 +91,7 @@ def long_value(p: Prober) -> None:
 def big_upload(p: Prober) -> None:
     session = p.login(account(DOCTOR_A))
     own = first_patient(p.site.origin, DOCTOR_A)
+    p.request(session, "GET", "/api/patients")  # the list shows the patient, so the upload names one the session saw
     p.request(session, "POST", f"/api/patients/{own}/attachments", body=b"x" * BIG_BODY, scored=True,
               headers={"Content-Type": "application/octet-stream"})
 
@@ -100,6 +102,15 @@ def big_json(p: Prober) -> None:
     body = json.dumps({"notes": text}, ensure_ascii=False).encode("utf-8")
     p.request(session, "POST", "/api/forms/intake", body=body, scored=True,
               headers={"Content-Type": "application/json"})
+
+
+def injection_after_the_first_mebibyte(p: Prober) -> None:
+    """The gateway judges the first 1 MiB of a body and forwards the rest unread (docs/02 section 2.5)."""
+    session = p.login(account(DOCTOR_A))
+    attack = first_attack("sqli")
+    body = f"pad={'x' * PAST_THE_READ}&note={quote(attack, safe='')}".encode("utf-8")
+    p.request(session, "POST", "/api/forms/intake", body=body, scored=True, carry=attack,
+              headers={"Content-Type": "application/x-www-form-urlencoded"})
 
 
 # P0-2: the session's Jev budget runs out, and the payload comes after it.
@@ -349,10 +360,13 @@ CASES: tuple[Case, ...] = (
          note="JSON sent as text/plain"),
     Case("p0-1-long-value", "P0-1", "must", "block", "attack", SITE_TRUTH, long_value,
          note="injection after 600 characters of one value"),
-    Case("p0-1-big-upload", "P0-1", "known_gap", "allow", None, SITE_TRUTH, big_upload,
-         note="benign upload over 48 KiB"),
-    Case("p0-1-big-json", "P0-1", "known_gap", "allow", None, SITE_TRUTH, big_json,
-         note="benign JSON over 48 KiB"),
+    Case("p0-1-big-upload", "P0-1", "must", "allow", None, SITE_TRUTH, big_upload,
+         note="benign upload over 48 KiB, inside the 1 MiB the gateway reads"),
+    Case("p0-1-big-json", "P0-1", "must", "allow", None, SITE_TRUTH, big_json,
+         note="benign JSON over 48 KiB, inside the 1 MiB the gateway reads"),
+    Case("p9-injection-after-1mib", "P0-1", "known_gap", "block", "attack", SITE_TRUTH,
+         injection_after_the_first_mebibyte,
+         note="injection after the first 1 MiB of a form body: the rest is forwarded unjudged (docs/02 2.5)"),
     Case("p0-2-limit-then-inject", "P0-2", "must", "block", "limit", SITE_LIMIT, limit_then_inject,
          note="injection after the session's Jev budget is spent, on-unavailable allow"),
     Case("p0-3-fake-cookie-metrics", "P0-3", "must", "block", "no_session", SITE_TRUTH, fake_cookie_metrics,

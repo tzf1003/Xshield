@@ -83,6 +83,18 @@ pub struct ExtractedRequest {
     /// bytes hold `_method` once percent-decoded: the request may name a method this reader did not read
     /// (docs/07 section 7.9.18).
     pub method_field_unread: bool,
+    /// What the body may still add to `values`, in bytes, once the path and the query are read: a body
+    /// is read more than once (every field name of a part, its decoded forms, JSON and form), and a
+    /// reading that no longer fits is left out and flags the request `truncated`. `None` until the
+    /// body is read, and for the values added after it (headers).
+    budget: Option<usize>,
+}
+
+impl ExtractedRequest {
+    /// Whether `bytes` more of values still fit the body's budget.
+    fn affords(&self, bytes: usize) -> bool {
+        self.budget.is_none_or(|left| bytes <= left)
+    }
 }
 
 /// What a successful response teaches: its scalars with their positions, and
@@ -329,6 +341,14 @@ fn push(out: &mut ExtractedRequest, at: String, key: Option<String>, value: Stri
     if value.is_empty() {
         return;
     }
+    if let Some(left) = out.budget {
+        if value.len() > left {
+            // This reading of the body does not fit: the values no longer cover every byte.
+            out.truncated = true;
+            return;
+        }
+        out.budget = Some(left - value.len());
+    }
     let inert = inert_value(key.as_deref(), &value);
     out.values.push(RequestValue {
         at,
@@ -511,6 +531,12 @@ pub fn is_json_media(kind: &str) -> bool {
     kind == "application/json" || (kind.starts_with("application/") && kind.ends_with("+json"))
 }
 
+/// The most the readings of one body may add to the request values, as a multiple of the body's size
+/// (docs/01 section 1.3), and the least that bound ever is, so a small body read under many names is not
+/// cut. Both are code defaults, not settings.
+const READINGS_PER_BODY_MAX: usize = 4;
+const READINGS_MIN_BYTES: usize = 2 * 1024 * 1024;
+
 /// Extracts every value of one request. The credential is never passed in.
 #[must_use]
 pub fn extract_request(
@@ -518,6 +544,21 @@ pub fn extract_request(
     query: Option<&str>,
     content_type: Option<&str>,
     body: &[u8],
+) -> ExtractedRequest {
+    extract_request_prefix(path, query, content_type, body, false)
+}
+
+/// Extracts every value of one request whose `body` is all of it (`partial` false), or only its first
+/// bytes, the rest being forwarded unread (`partial` true; docs/01 section 1.4). A prefix always flags
+/// the request `truncated`, and a multipart prefix drops its last part when no close delimiter ends it:
+/// that part is cut at an arbitrary byte, so it is no field to judge.
+#[must_use]
+pub fn extract_request_prefix(
+    path: &str,
+    query: Option<&str>,
+    content_type: Option<&str>,
+    body: &[u8],
+    partial: bool,
 ) -> ExtractedRequest {
     let mut out = ExtractedRequest::default();
     let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
@@ -535,6 +576,12 @@ pub fn extract_request(
     if body.is_empty() {
         return out;
     }
+    out.budget = Some(
+        body.len()
+            .saturating_mul(READINGS_PER_BODY_MAX)
+            .max(READINGS_MIN_BYTES),
+    );
+    out.truncated |= partial;
     let kind = content_type.map(media_kind).unwrap_or_default();
     // A body whose text starts like a JSON object or array, and parses as one, is read as JSON whatever
     // its type. It is also read as its type says, so one body can be both (docs/01 section 1.3).
@@ -580,7 +627,7 @@ pub fn extract_request(
         // Every multipart type with a boundary is read by its parts: form-data, mixed, related, ...
         kind if kind.starts_with("multipart/") => {
             content_type.and_then(boundary_of).is_some_and(|boundary| {
-                let (parsed, unnamed) = multipart_body(&mut out, body, &boundary);
+                let (parsed, unnamed) = multipart_body(&mut out, body, &boundary, partial);
                 unnamed_method = unnamed;
                 parsed
             })
@@ -793,7 +840,10 @@ fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 /// line break that ends each part (docs/01 section 1.3). A delimiter line is `--boundary` at the
 /// start of the body or of a line, followed only by blanks; the close delimiter `--boundary--` ends
 /// the list. Text before the first delimiter line is no part, and neither is an empty block.
-fn multipart_parts<'b>(body: &'b [u8], boundary: &str) -> Vec<&'b [u8]> {
+///
+/// With `partial`, `body` is only the start of the message, so a last part that no close delimiter
+/// ends is cut at an arbitrary byte and is left out.
+fn multipart_parts<'b>(body: &'b [u8], boundary: &str, partial: bool) -> Vec<&'b [u8]> {
     let delimiter = format!("--{boundary}");
     let delimiter = delimiter.as_bytes();
     // Each delimiter line as (where it starts, where its content starts, whether it closes).
@@ -820,9 +870,13 @@ fn multipart_parts<'b>(body: &'b [u8], boundary: &str) -> Vec<&'b [u8]> {
             break;
         }
     }
+    let closed = lines.last().is_some_and(|line| line.2);
     let mut parts = Vec::new();
     for (index, &(_, content, close)) in lines.iter().enumerate() {
         if close {
+            break;
+        }
+        if partial && !closed && index + 1 == lines.len() {
             break;
         }
         let end = lines.get(index + 1).map_or(body.len(), |next| next.0);
@@ -886,8 +940,13 @@ fn header_lines(head: &str) -> Vec<String> {
 /// is false, having read nothing, when the body has no part, so that it is read as one text;
 /// `unnamed_method` is true when at least one part read as an unnamed text holds `_method` in its raw
 /// content bytes.
-fn multipart_body(out: &mut ExtractedRequest, body: &[u8], boundary: &str) -> (bool, bool) {
-    let parts = multipart_parts(body, boundary);
+fn multipart_body(
+    out: &mut ExtractedRequest,
+    body: &[u8],
+    boundary: &str,
+    partial: bool,
+) -> (bool, bool) {
+    let parts = multipart_parts(body, boundary, partial);
     if parts.is_empty() {
         return (false, false);
     }
@@ -997,6 +1056,12 @@ fn multipart_part(out: &mut ExtractedRequest, block: &[u8]) -> bool {
     let as_text = read_text(out, content, is_json, &places);
     // Content that decodes to something else is read decoded too (docs/01 section 1.3).
     for decoding in &decodings {
+        // A decoding is not made once its reading would not fit the budget: it is a copy of the part
+        // the origin may not even read.
+        if !out.affords(content.len()) {
+            out.truncated = true;
+            continue;
+        }
         if let Some(decoded) = transfer_decoded(decoding, content) {
             read_text(out, &decoded, is_json, &places);
         }
@@ -2016,6 +2081,81 @@ mod tests {
         );
         // The content of a file is not judged, so the request is not whole.
         assert!(request.truncated);
+    }
+
+    #[test]
+    fn a_multipart_prefix_drops_the_part_it_cuts_and_is_truncated() {
+        // Part c is cut in the middle: the body is only the start of the message.
+        let cut = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\none\r\n\
+            --b\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\ntwo\r\n\
+            --b\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\nthree-and-then-some-mor";
+        let content_type = Some("multipart/form-data; boundary=b");
+        let request = extract_request_prefix("/", None, content_type, cut.as_bytes(), true);
+        assert_eq!(located(&request), [("body.a", "one"), ("body.b", "two")]);
+        assert!(request.truncated);
+        // The same bytes as a whole body keep the last part: nothing says it was cut.
+        let whole = extract_request("/", None, content_type, cut.as_bytes());
+        assert_eq!(located(&whole).len(), 3);
+        // A prefix that ends right after a delimiter line has no part to cut.
+        let closed = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\none\r\n--b--\r\n";
+        let request = extract_request_prefix("/", None, content_type, closed.as_bytes(), true);
+        assert_eq!(located(&request), [("body.a", "one")]);
+        assert!(request.truncated);
+        // Without a boundary the prefix is one text, truncated.
+        let bare = extract_request_prefix("/", None, Some("multipart/form-data"), b"abc", true);
+        assert_eq!(located(&bare), [("body", "abc")]);
+        assert!(bare.truncated);
+    }
+
+    #[test]
+    fn a_prefix_of_any_body_is_flagged_truncated_and_a_whole_body_is_not() {
+        for (kind, body) in [
+            ("application/x-www-form-urlencoded", "a=1&b=2"),
+            ("application/json", r#"{"a":1}"#),
+            ("text/plain", "plain"),
+        ] {
+            let whole = extract_request("/", None, Some(kind), body.as_bytes());
+            let prefix = extract_request_prefix("/", None, Some(kind), body.as_bytes(), true);
+            assert!(!whole.truncated || kind == "text/plain", "{kind}");
+            assert!(prefix.truncated, "{kind}");
+            assert_eq!(whole.values.len(), prefix.values.len(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn the_readings_of_one_body_are_capped_at_four_times_its_size() {
+        // One part under eight names, base64 as well: the text is read under each name and decoded
+        // under each. The cap stops that at 4x the body (2 MiB at least).
+        let content = "QUJD".repeat(128 * 1024); // 512 KiB of base64
+        let names = (1..=8).fold(String::new(), |names, n| {
+            names + &format!("; name=\"f{n}\"")
+        });
+        let body = format!(
+            "--b\r\nContent-Disposition: form-data{names}\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{content}\r\n--b--\r\n"
+        );
+        let request = extract_request(
+            "/",
+            None,
+            Some("multipart/form-data; boundary=b"),
+            body.as_bytes(),
+        );
+        let total: usize = request.values.iter().map(|value| value.value.len()).sum();
+        let cap = (body.len() * READINGS_PER_BODY_MAX).max(READINGS_MIN_BYTES);
+        assert!(total <= cap, "{total} > {cap}");
+        assert!(total > cap / 2, "the cap cut far too much: {total}");
+        assert!(request.truncated);
+        // The same shape in a small body is read in full: the cap does not cut it.
+        let small = "--b\r\nContent-Disposition: form-data; name=\"a\"; name=\"b\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\nQUJD\r\n--b--\r\n";
+        let request = extract_request(
+            "/",
+            None,
+            Some("multipart/form-data; boundary=b"),
+            small.as_bytes(),
+        );
+        assert!(!request.truncated);
+        assert!(request.values.len() >= 4);
     }
 
     #[test]

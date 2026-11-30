@@ -16,6 +16,7 @@ bypass:                        # 不判定，只记一条简记录
   - /favicon.ico
 mode: observe                  # observe（默认）或 enforce
 on_jev_unavailable: deny       # deny（默认）或 allow
+# on_body_over_limit: reject   # 可选：请求体超过 1 MiB 时回 413；默认 allow（只判定前 1 MiB）
 advanced:                      # 可选：站点级判定参数，省略的项取代码默认值
   jev_timeout_ms: 3000
   secret_fields: [ssn, idcard]

@@ -17,7 +17,10 @@ use super::trace::Trace;
 pub enum DecisionPath {
     /// The path matches a bypass pattern and is forwarded unjudged.
     Bypass,
-    /// The body could not be judged (too large or of unknown size); refused with 413.
+    /// The body is over the read limit and the site's `on_body_over_limit` is `reject`; refused with 413
+    /// before any judgement. With the default `allow` a body over the limit is judged by its prefix
+    /// instead (docs/01 section 1.4). Rows written by older gateways (which refused every body over
+    /// 48 KiB or of unknown size) carry it too.
     BodyNotInspectable,
     /// The host belongs to no site; refused with 404.
     UnknownSite,
@@ -44,7 +47,7 @@ pub enum Outcome {
     /// Forwarded after a positive judgement, or as a bypass.
     Allowed,
     /// Refused with 403 (or 401 without a session, or 429 when the Jev calls of the session or
-    /// address for the minute are used up), or 404 and 413.
+    /// address for the minute are used up), or 404.
     Blocked,
     /// Observe mode: the request would have been refused but was forwarded.
     WouldBlock,

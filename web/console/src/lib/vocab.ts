@@ -50,7 +50,7 @@ export const DECISION_INFO: Record<DecisionPath, { name: string; icon: string; d
   body_not_inspectable: {
     name: "请求体不可判定",
     icon: "⊟",
-    desc: "请求体超过 48 KiB 或没有 Content-Length，返回 413",
+    desc: "请求体超过 1 MiB 且站点设为超限即拒绝，返回 413（旧版本的记录：超过 48 KiB 或没有 Content-Length）",
   },
   unknown_site: { name: "未知站点", icon: "⊗", desc: "Host 不属于任何站点，返回 404" },
 };
@@ -612,7 +612,7 @@ export const UNKNOWN_REASON_TEXT: Record<UnknownApiReason, string> = {
   invalid_name: "取到的值不是规整的名字（只允许字母、数字、. _ -，最长 64 个字符）",
   body_unsupported: "正文不是 JSON 或表单，或字段路径上是数组（批量调用）",
   body_not_json: "正文不是合法的 JSON（加密的正文也是这种情况）",
-  body_too_large: "正文超过解析上限（48 KiB），读不到名字",
+  body_too_large: "正文超过解析上限（1 MiB），读不到名字",
   route_subpath: "路径以 / 结尾，后面没有接口名",
 };
 

@@ -95,3 +95,16 @@ test("the values note names a trim, a cleared record and an unread request", () 
     "已裁剪：为满足 16 KiB 上限，这条记录的部分内容被去掉了。请求体不是结构化数据，或含有文件部分（文件内容不拆值），拆出的值没有覆盖全部内容。",
   );
 });
+
+test("the values note says when the body was longer than the read limit", () => {
+  assert.equal(
+    valuesNotice(
+      trace([traceValue("body.q")], {
+        values_truncated: true,
+        body_over_limit: true,
+        body_bytes: 3_145_728,
+      }),
+    ),
+    "请求体超过 1 MiB 的读取上限（共 3145728 字节），只判定了前 1 MiB，其余原样转发。",
+  );
+});

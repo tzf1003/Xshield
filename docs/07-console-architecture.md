@@ -10,7 +10,7 @@
 |---|---|
 | 保留高级配置 | 站点的全部字段都能在界面上改，包括会话凭证用请求头、`bypass`、`on_jev_unavailable`；可以直接编辑 YAML/JSON；每次修改有版本号、差异和回滚；新增站点级判定参数 `advanced`（Jev 超时、调用限额、放行缓存时长、追加脱敏字段、同义词，[7.6](#76-站点级判定参数advanced)）；其余运行参数只读展示网关的实际值 |
 | 兼顾便捷性 | 常用操作不进表单：从一条请求直接“登记为入口 / 加入绕过”，保存前给出影响预估；观察模式下自动汇总调优建议，建议可以一键应用（包括调整判定参数）；按请求 ID、会话、路径一个搜索框直达；批量粘贴请求 ID 对照结论 |
-| 每个请求都可追溯 | 网关处理的**每个**请求都有一条记录，包括目前不记录的绕过、413、未知站点（第四轮试跑里有两个探针因为命中 `/assets/*` 绕过而查不到记录，[04.5.4](04-deployment-testing.md#454-第四轮548-条记录)）；记录之间可以跳转：值从哪个响应学到（来源请求 ID）、缓存放行复用了哪次 Jev 结论、会话由哪个登录请求签发、判定时用的是哪个配置版本；网关队列拥堵时先丢绕过的简记录并计数，缺口在控制台如实显示（[7.4.1](#741-每个请求一条)） |
+| 每个请求都可追溯 | 网关处理的**每个**请求都有一条记录，包括目前不记录的绕过、未知站点（第四轮试跑里有两个探针因为命中 `/assets/*` 绕过而查不到记录，[04.5.4](04-deployment-testing.md#454-第四轮548-条记录)）；记录之间可以跳转：值从哪个响应学到（来源请求 ID）、缓存放行复用了哪次 Jev 结论、会话由哪个登录请求签发、判定时用的是哪个配置版本；网关队列拥堵时先丢绕过的简记录并计数，缺口在控制台如实显示（[7.4.1](#741-每个请求一条)） |
 | Jev 调用可查看详细上下文 | 保存发给 Jev 的 `state` 原文、指令版本（可还原完整请求）、原始响应、概率、耗时、超时、裁剪级别和失败码；控制台按结构化、JSON、原文三种视图展示，并把 `state` 里的每个值和最近访问链接到对应的请求 |
 
 ### 7.1.2 不变的约束
@@ -125,7 +125,7 @@ GET /api/patients ──响应里出现 id=7──┐
 | `decision_path` | 含义 | `outcome` | 记录级别 |
 |---|---|---|---|
 | `unknown_site` | Host 不属于任何站点，返回 404（新增） | `blocked` | 简记录 |
-| `body_not_inspectable` | 需判定的请求体超过 48 KiB 或没有 `Content-Length`，返回 413（新增） | `blocked` | 简记录 |
+| `body_not_inspectable` | 请求体超过 1 MiB 且站点设了 `on_body_over_limit: reject`，返回 413，不判定、不转发（默认的 `allow` 站点只判定前 1 MiB，不产生这个值）。旧版本的网关对超过 48 KiB 或没有 `Content-Length` 的请求体一律写这个值 | `blocked` | 简记录 |
 | `bypass` | 命中 `bypass`，直接转发（新增） | `allowed` | 简记录 |
 | `no_session` | 没有会话凭证且不是入口 | `blocked` / `would_block` | 判定记录 |
 | `fast_allow` | 全部请求值已核验 | `allowed` | 判定记录 |
@@ -136,11 +136,11 @@ GET /api/patients ──响应里出现 id=7──┐
 
 `jev_unavailable` 的拒绝不全由 `on_jev_unavailable` 决定：调用限额用完时回 429，`refused` 为 `rate_limited`；state 裁剪后仍超过 8 KiB 时回 403。两者都不论 `on_jev_unavailable`，观察模式下只记“本应拦截”并照常转发。其余失败按 `on_jev_unavailable`：`deny` 回 403，`allow` 记为 `unjudged` 并转发（7.5.4 列出每个失败码的处理）。
 
-`413` 和 `404` 与模式无关，观察模式下也拒绝（现有行为，[01.7](01-request-flow.md#17-网关对请求和响应的处理边界)）。源站不可达等转发错误不是新的判定路径：记录照常写，`status` 为网关返回的 502/504，`trace.upstream_error` 写原因。
+`404` 与模式无关，观察模式下也拒绝（现有行为，[01.7](01-request-flow.md#17-网关对请求和响应的处理边界)）。源站不可达等转发错误不是新的判定路径：记录照常写，`status` 为网关返回的 502/504，`trace.upstream_error` 写原因。
 
 “简记录”只有请求行、状态码、耗时和命中的规则；“判定记录”另有请求值、核验结果和会话摘要；“Jev 记录”再加 `jev` 交换内容和最近访问。
 
-**“已判定”的范围**：`bypass`（静态资源，常占流量的大半）和 `unknown_site`（公网网关会收到大量扫描器发来的任意 Host，没有站点可归属）不是对某个站点请求的判定。列表、计数和统计默认把它们排除在外，其余路径合称“已判定”（含 `body_not_inspectable`：拒绝本身是一次判定）。这两类记录照常保存、可以查到，API 用 `scope` 参数切换（[7.9.3](#793-请求列表)）。
+**“已判定”的范围**：`bypass`（静态资源，常占流量的大半）和 `unknown_site`（公网网关会收到大量扫描器发来的任意 Host，没有站点可归属）不是对某个站点请求的判定。列表、计数和统计默认把它们排除在外，其余路径合称“已判定”（含旧记录里的 `body_not_inspectable`：拒绝本身是一次判定）。这两类记录照常保存、可以查到，API 用 `scope` 参数切换（[7.9.3](#793-请求列表)）。
 
 **记录并非绝对不丢**：发送队列有界，整批写入失败只重试一次，仍失败就丢弃整批（[7.7.4](#774-日志发送)）。网关在队列超过 80% 时先丢弃 `bypass` 简记录并计入 `dropped_bypass`，判定记录只在队列满时才丢；丢失的区间通过心跳上报，控制台如实提示“这段时间的请求可能查不到”，而不是让用户误以为没有发生。
 
@@ -214,7 +214,7 @@ GET /api/patients ──响应里出现 id=7──┐
 | 字段 | 说明 |
 |---|---|
 | `entry` / `bypass` | 命中的入口、绕过模式原文（不止是布尔值，界面要显示“命中 `/share/*`”） |
-| `refused` | 网关自己回的错误码：`unauthenticated`（401）、`forbidden`（403）、`rate_limited`（429，Jev 调用限额用完）、`body_not_inspectable`（413）、`unknown_site`（404） |
+| `refused` | 网关自己回的错误码：`unauthenticated`（401）、`forbidden`（403）、`rate_limited`（429，Jev 调用限额用完）、`body_not_inspectable`（413，站点设了 `on_body_over_limit: reject` 且请求体超过 1 MiB；旧记录同）、`unknown_site`（404） |
 | `values[]` | 请求里拆出的**全部**值，按提取顺序，含惰性值（`inert: true`），不设数量上限（[01 §1.3](01-request-flow.md#13-请求值)）；记录写出前按 7.4.4 裁剪 |
 | `values[].kind` | `reference` / `route` / `privilege` / `input` / `header`（请求头或 Cookie 的值，位置 `header.<名>` / `cookie.<名>`），与 `state` 里的 `kind` 同一函数（`values::value_kind`） |
 | `values[].at`、`key`、`slot` | 位置、键名和位置标识超过 256 字节（`TRACE_NAME_BYTES_MAX`）时截到 256 字节，不切断字符；`values[].at_len` 记截断前的 `at` 长度（字节），只用于显示“已裁剪”，判定不看它。来源的字段名和请求不截，因为 `seen_as` 要逐字相同 |
@@ -224,7 +224,9 @@ GET /api/patients ──响应里出现 id=7──┐
 | `values[].attempt` | `over_privilege`：尝试越权。值只由公共档响应展示过，请求位置不接受公共来源，所以不快速放行、不查缓存，交 Jev 并要求 DENY（[01 1.4](01-request-flow.md#14-判定步骤) 第 4 步）。没有时不写 |
 | `values[].unplaced` | `true`：请求路径无法化为规范拼写（见 [7.4.7](#747-档位在判定中的使用)），且没有声明位置覆盖该值。这样的值不核验、不是尝试越权，请求交 Jev。没有时不写 |
 | `values[].sources[].tier` / `reliability` | 来源响应位置的档位和可靠性，与 `state` 里 `seen_as` 括号中的文字对应；位置没有标档位时不写 |
-| `values_truncated` | 请求体不是结构化数据、整段作为一个文本判定，或 multipart 含文件部分（文件内容不拆值，见 [01 §1.3](01-request-flow.md#13-请求值)），即 `ExtractedRequest::truncated`；或裁剪后仍超过 16 KiB 而清空了 `values`（见 7.4.4）。网关只拆 48 KiB 以内的请求体（`REQUEST_BODY_MAX`）：更大的请求在网关直接 413 拒绝、不拆值，所以体积不是这里的原因 |
+| `values_truncated` | 请求体不是结构化数据、整段作为一个文本判定，或 multipart 含文件部分（文件内容不拆值，见 [01 §1.3](01-request-flow.md#13-请求值)），即 `ExtractedRequest::truncated`；或裁剪后仍超过 16 KiB 而清空了 `values`（见 7.4.4）。请求体超过 1 MiB（`REQUEST_BODY_MAX`）时，网关只拆读到的前 1 MiB，同样置为真，同时 `body_over_limit` 为真；一个请求的值读出的总量超过请求体大小的 4 倍（至少 2 MiB）时多出的读法不再展开，也置为真 |
+| `body_over_limit` | 请求体超过网关读取的 1 MiB（`REQUEST_BODY_MAX`），只判定了前 1 MiB，其余原样转发；为假时不写 |
+| `body_bytes` | 网关看到的请求体字节数：整体读完时是整个请求体的长度，超过上限时是转发给源站的总字节数；为 0 时不写 |
 | `session` | 判定记录才有。`recent` 和 `entries_passed` 只在 Jev 记录里写（与 `state` 对应，最多 10 条和 16 条），其中的请求路径超过 256 字节时截到 256 字节（`TRACE_PATH_BYTES_MAX`）；`known_values` 是会话已见值数量 |
 | `session.identity` | 站点声明了身份位置且会话已见身份时才有：`user`、`org` 为键控哈希标签，`role` 为角色标签，规则见 [7.9.15](#7915-对象表的身份位置w1)。没有身份位置的站点不写这一段 |
 | `session.login_request_id` | JSON 凭证站点的会话由哪次登录建立时，那次登录请求的 ID。登录响应暂存的标量在那次绑定时记入会话（[01 1.7](01-request-flow.md#17-网关对请求和响应的处理边界)）。没有时不写 |
@@ -436,7 +438,7 @@ advanced:
 
 `field_kinds` 与 `synonyms` 不同：`synonyms` 是双向、全站的词对，`field_kinds` 只说明一个字段名装的是哪类对象，例如 `doc_id` 装的是医生，不说明 `doc` 和 `doctor` 是一回事。所以 `GET /docs/2` 这类文档路径仍按路径词 `doc` 判定，不会因为医生 id 在别处出现而放行。字段名比较时忽略大小写、`_` 和 `-`（`doc_id`、`docId`、`DocID` 是同一个）；裸 `id` 按父对象名比较（`doc.id` 看 `doc`）。
 
-其余代码默认值（上下文容量 5000 个值、来源 6 个、会话 24 小时过期、长值 8 个字符、请求体 48 KiB、响应解析 1 MiB、`state` 8 KiB）仍不做配置：它们影响网关内存或与 Jev 的输入契约，与单个站点的业务无关。控制台只读展示网关上报的实际值（[7.9.8](#798-系统)）；以后确有需要，可以按本节的方式逐项加入 `advanced`。
+其余代码默认值（上下文容量 5000 个值、来源 6 个、会话 24 小时过期、长值 8 个字符、请求体 1 MiB、响应解析 1 MiB、`state` 8 KiB）仍不做配置：它们影响网关内存或与 Jev 的输入契约，与单个站点的业务无关。控制台只读展示网关上报的实际值（[7.9.8](#798-系统)）；以后确有需要，可以按本节的方式逐项加入 `advanced`。
 
 ### 7.6.2 校验
 
@@ -492,7 +494,7 @@ advanced:
 
 `crates/xshield-edge/src/proxy.rs`：
 
-- `request_filter` 开始时记下时间；未知站点（404）和请求体不可判定（413）各写一条简记录，`site_version` 取匹配到的站点。
+- `request_filter` 开始时记下时间；未知站点（404）写一条简记录（请求体不可判定的 413 已取消；读取请求体时的 400、408、503、500 发生在判定之前，不写记录），`site_version` 取匹配到的站点。
 - `upstream_request_filter` 记下上游开始时间，`response_filter` 计算 `origin_ms`。
 - `response_body_filter` 结束时调用 `observe`，把摘要合入 `ctx.record.trace.response`；未转发的请求写 `skip: "not_forwarded"`。
 - `logging` 写 `status`、`total_ms`；`error` 参数非空时按 Pingora 错误类型写 `upstream_error`（`connect_refused`、`connect_timeout`、`read_timeout`、`tls`、`other`）。
@@ -519,7 +521,7 @@ advanced:
 ### 7.7.6 测试要求
 
 - judge：`state` 黄金样本不变；`trace.values` 与 `state.request.values` 能按 7.5.2 对齐；来源请求 ID、缓存来源、经过入口的 ID 正确；脱敏覆盖 `trace.values` 和 `query`；16 KiB 上限的裁剪顺序；7.6.3 的站点参数用例；来源去重只比较 `(field, request)`（7.7.1）。
-- edge（`tests/scenarios.rs`）：绕过、413、未知站点各产生一条记录；A1 的快速放行记录里值 `7` 的来源 ID 等于列表请求的 ID；登录请求的 `issued_session` 等于后续请求的 `session`；源站关闭时记录 502 和 `upstream_error`。
+- edge（`tests/scenarios.rs`）：绕过、未知站点各产生一条记录；A1 的快速放行记录里值 `7` 的来源 ID 等于列表请求的 ID；登录请求的 `issued_session` 等于后续请求的 `session`；源站关闭时记录 502 和 `upstream_error`。
 - edge（`sink.rs` 单元测试）：队列用到 80% 以上后 `bypass` 记录被丢弃并只增加 `dropped_bypass`，判定记录照常入队；队列满时增加 `dropped`；缺口按分钟合并成区间，最多 50 个。
 - edge（`tests/postgres.rs`）：批量写入、整批失败后重试一次、心跳 upsert、指令登记；目标日期没有分区时插入失败并计入 `write_errors`（没有默认分区兜底，7.8.2）。
 
@@ -661,7 +663,7 @@ CREATE TABLE jev_prompts (
 
 | 行类型 | 单行（含索引）约 |
 |---|---|
-| 简记录（绕过、413、404） | 0.3 KiB |
+| 简记录（绕过、404） | 0.3 KiB |
 | 判定记录（快速放行、缓存放行、无会话） | 1–2 KiB |
 | Jev 记录 | 5–10 KiB（`state` ≤ 8 KiB，`response` 通常 < 1 KiB） |
 
@@ -817,7 +819,7 @@ CREATE TABLE jev_prompts (
     },
     "fixed": {
       "seen_max": 5000, "sources_max": 6, "recent_max": 50, "idle_hours": 24, "sessions_max": 20000,
-      "long_value_chars": 8, "state_bytes_max": 8192, "request_body_max": 49152,
+      "long_value_chars": 8, "state_bytes_max": 8192, "request_body_max": 1048576,
       "response_parse_max": 1048576, "queue_capacity": 10000
     }
   }
@@ -883,7 +885,7 @@ CREATE TABLE jev_prompts (
 - `suggestions[]`：每条含 `id`、`kind`、`method`、`path`、`count`、`sample`（示例请求 ID）、`action`（应用后对配置的改动）、`reason`。规则：
   - `entry_candidate`：`no_session` 的路径，不像静态资源。默认推荐精确路径；同一父路径下 3 个以上时另给前缀模式，并标注“前缀入口会放大无会话可达的范围”。
   - `bypass_candidate`：被判定或因无会话被拒的静态资源路径（扩展名 `.js .css .map .png .jpg .jpeg .gif .svg .ico .woff .woff2 .ttf .webp .avif`，或位于 `/static/`、`/assets/`、`/public/`、`/fonts/`、`/images/` 下）。按目录合并为前缀；根目录下同前缀的打包文件（`/chunk-ABC.js`、`/chunk-DEF.js`）合并为 `/chunk-*`。
-  - `upload_candidate`：`body_not_inspectable` 的路径，推荐加入绕过并明确提示“绕过后该接口不做越权判定”。
+  - `upload_candidate`：`body_not_inspectable` 的路径（站点设为超限即拒绝，或来自旧记录），推荐加入绕过并明确提示“绕过后该接口不做越权判定”。
   - `raise_jev_timeout`：本站点 `JEV_TIMEOUT` 占 Jev 调用 1% 以上，或 p95 超过所用超时的 80%。推荐值为 p99 的 1.5 倍向上取整到 500 ms，不超过 30000。
   - `raise_call_limit`：出现 `JEV_CALL_LIMIT`。推荐值为观察到的每分钟最高调用数加 20%，不超过 600；理由里提醒先看触发的是不是未登录页面的轮询，那种情况把接口登记为入口或绕过通常更合适（[04.5.2](04-deployment-testing.md#452-第二轮修复后重跑572-条记录)）。
   - `secret_field_candidate`：Jev 记录的 `state` 里出现未脱敏、字段名明显是敏感个人信息的输入值（含 `ssn`、`idcard`、`id_card`、`passport`、`cardnum`、`card_number`、`cvc`、`iban`、`bankaccount`），推荐加入 `secret_fields`，理由里说明被脱敏的值 Jev 无法判断越权。

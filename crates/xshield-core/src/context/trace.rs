@@ -32,6 +32,7 @@ pub const FINGERPRINTS_PER_SLOT_MAX: usize = 8;
 /// The trace of one decision.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)] // the flags are the trace's own vocabulary (as on `TraceValue`)
 pub struct Trace {
     /// 1 for rows the gateway writes; 0 for rows imported from the earlier
     /// format, which carry no trace.
@@ -43,13 +44,24 @@ pub struct Trace {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bypass: Option<String>,
     /// The refusal the gateway answered itself: `unauthenticated`,
-    /// `forbidden`, `body_not_inspectable` or `unknown_site`.
+    /// `forbidden`, `rate_limited`, `unknown_site` or `body_not_inspectable`
+    /// (a body over the limit on a site with `on_body_over_limit: reject`, and
+    /// rows written by older gateways that refused large bodies).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
     /// The request was not fully read into values: the body was not
     /// structured, exceeded the parse limit, or had more values than the limit.
     #[serde(skip_serializing_if = "is_false")]
     pub values_truncated: bool,
+    /// The request body was longer than the gateway reads (`REQUEST_BODY_MAX`), so only its prefix was judged;
+    /// the rest was forwarded unjudged (docs/01 section 1.4). Absent when false.
+    #[serde(skip_serializing_if = "is_false")]
+    pub body_over_limit: bool,
+    /// The bytes of request body the gateway saw: the whole body when it was judged whole, and for a body over
+    /// the limit the bytes it forwarded (the prefix alone when the request was refused before the rest was read).
+    /// Absent when 0.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub body_bytes: u64,
     /// Every value the request was split into, in extraction order, inert
     /// ones included.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -633,6 +645,11 @@ pub struct FieldCount {
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[cfg(test)]

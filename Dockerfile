@@ -32,6 +32,8 @@ COPY crates/xshield-core/Cargo.toml crates/xshield-core/
 COPY crates/xshield-edge/Cargo.toml crates/xshield-edge/
 COPY crates/xshield-judge/Cargo.toml crates/xshield-judge/
 COPY crates/xshield-postgres/Cargo.toml crates/xshield-postgres/
+# The vendored pingora-core is a path patch (see vendor/pingora-core/XSHIELD-VENDOR.md): cargo needs it whole.
+COPY vendor/ vendor/
 # Stub the workspace targets to cache their dependencies with the release feature set.
 # Remove the stubs and their artifacts before copying the real workspace sources.
 RUN set -eu; \

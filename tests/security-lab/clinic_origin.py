@@ -68,7 +68,7 @@ REQUEST_POSITIONS: tuple[dict[str, Any], ...] = (
     {"key": "GET /api/patients/{id}/comments path[2]", "class": "patient", "accepts_public": False,
      "learnable": False, "why": "良性旅程不读评论；评论只在属性越权告警（W6）里出现"},
     {"key": "POST /api/patients/{id}/attachments path[2]", "class": "patient", "accepts_public": False,
-     "learnable": False, "why": "上传超过 48 KiB 不经判定，由 P0-1 用例覆盖；良性旅程不上传"},
+     "learnable": False, "why": "上传由 P0-1 用例覆盖；良性旅程不上传"},
 )
 
 # The response positions, as fingerprints are keyed (docs/07 section 7.4.3). A tier of None means the

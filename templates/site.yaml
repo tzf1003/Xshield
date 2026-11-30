@@ -11,5 +11,6 @@ entries:                       # 不需要会话即可访问的入口：登录�
 #   - /static/*
 mode: observe                  # 新站点先用 observe（只记录，本应拦截的也转发）；确认误判可接受后改为 enforce
 on_jev_unavailable: deny       # Jev 超时或不可用时：deny 拦截（默认）；allow 放行，并在判定日志里标注"未经判定"
+# on_body_over_limit: reject   # 可选：请求体超过 1 MiB 时回 413；默认 allow（只判定前 1 MiB，其余原样转发）
 # advanced:                    # 可选：站点级判定参数，省略的取代码默认值（见 docs/07 第 7.6 节）
 #   jev_timeout_ms: 2000

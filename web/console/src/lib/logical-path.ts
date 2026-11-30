@@ -6,8 +6,8 @@
 import type { ApiInfo, ApiUnknown, RouteRule, UnknownApiReason } from "../api/types.ts";
 import { matchesPattern, parsePattern } from "./patterns.ts";
 
-/** The most body bytes read to name a request (REQUEST_BODY_MAX, crates/xshield-edge/src/proxy.rs). */
-export const BODY_PARSE_LIMIT = 48 * 1024;
+/** The most body bytes read to name a request: the 1 MiB the gateway reads of a body (REQUEST_BODY_MAX, crates/xshield-edge/src/proxy.rs). */
+export const BODY_PARSE_LIMIT = 1024 * 1024;
 
 /** The eight reasons a name can be unknown, in the order the rules check them. */
 export const UNKNOWN_REASONS: readonly UnknownApiReason[] = [

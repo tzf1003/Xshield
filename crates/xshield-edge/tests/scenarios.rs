@@ -712,30 +712,33 @@ fn a_login_redirect_creates_the_session_the_next_requests_use() {
 }
 
 #[test]
-fn request_bodies_reach_the_origin_intact_and_oversized_ones_are_refused() {
+fn request_bodies_up_to_the_read_limit_reach_the_origin_intact() {
     get("enforce.test", "/api/patients?who=body", Some("s-body"));
     let body = br#"{"title":"visit notes 2024","text":"all good"}"#;
     let echoed = call("enforce.test", "POST", "/api/notes", Some("s-body"), body);
     assert_eq!(echoed.status, 200);
     assert_eq!(echoed.body, body);
 
+    // 60 000 bytes used to be refused with 413 (the old 48 KiB limit); the edge now reads up to 1 MiB.
     let big = vec![b'a'; 60_000];
-    let refused = call(
+    let forwarded = call(
         "enforce.test",
         "POST",
         "/api/notes-big",
         Some("s-body"),
         &big,
     );
-    assert_eq!(refused.status, 413);
-    assert_eq!(origin_saw("/api/notes-big"), 0);
-    let row = record(&refused);
-    assert_eq!(row.decision_path, DecisionPath::BodyNotInspectable);
-    assert_eq!(row.outcome, Outcome::Blocked);
-    assert_eq!(row.status, Some(413));
+    assert_eq!(forwarded.status, 200);
+    assert_eq!(forwarded.body, big);
+    assert_eq!(origin_saw("/api/notes-big"), 1);
+    let row = record(&forwarded);
+    assert_ne!(row.decision_path, DecisionPath::BodyNotInspectable);
+    assert_eq!(row.status, Some(200));
     assert_eq!(row.site.as_deref(), Some("enforce"));
     assert_eq!(row.site_version, Some(1));
-    assert_eq!(row.trace.refused.as_deref(), Some("body_not_inspectable"));
+    assert_eq!(row.trace.refused, None);
+    assert!(!row.trace.body_over_limit);
+    assert_eq!(row.trace.body_bytes, 60_000);
 
     // Bypass paths are not judged, so large uploads stream through untouched.
     let upload = call(

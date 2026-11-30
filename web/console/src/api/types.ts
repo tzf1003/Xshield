@@ -28,6 +28,8 @@ export type ContextKind = "session" | "address";
 
 export type SiteMode = "observe" | "enforce";
 export type OnJevUnavailable = "deny" | "allow";
+/** What to do with a request body over the 1 MiB read limit: judge its prefix (allow) or answer 413 (reject). */
+export type OnBodyOverLimit = "allow" | "reject";
 
 export type JevAccess = "ALLOW" | "DENY" | "UNKNOWN";
 export type JevAttack = "BENIGN" | "ATTACK" | "UNKNOWN";
@@ -355,6 +357,10 @@ export interface Trace {
   bypass?: string | null;
   refused?: RefusedReason | null;
   values_truncated?: boolean;
+  /** The request body was longer than the 1 MiB the gateway reads: only its first 1 MiB was judged. */
+  body_over_limit?: boolean;
+  /** The bytes of the body the gateway saw (the whole body when it was read whole); written only with `body_over_limit`. */
+  body_bytes?: number;
   values?: TraceValue[];
   session?: TraceSession | null;
   cache_source?: RequestId | null;
@@ -824,6 +830,8 @@ export interface SiteSpec {
   bypass?: string[];
   mode?: SiteMode;
   on_jev_unavailable?: OnJevUnavailable;
+  /** Absent means allow. */
+  on_body_over_limit?: OnBodyOverLimit;
   advanced?: Advanced;
   /** Route rules, in order; the first matching rule names the request (header-routes-design 2). */
   routes?: RouteRule[];

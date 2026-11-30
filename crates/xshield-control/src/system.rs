@@ -271,7 +271,7 @@ fn runtime_params(reported: Option<&Value>) -> ParamsBody {
             sessions_max: field(fixed, "sessions_max").unwrap_or(20_000),
             long_value_chars: field(fixed, "long_value_chars").unwrap_or(8),
             state_bytes_max: field(fixed, "state_bytes_max").unwrap_or(8_192),
-            request_body_max: field(fixed, "request_body_max").unwrap_or(49_152),
+            request_body_max: field(fixed, "request_body_max").unwrap_or(1_048_576),
             response_parse_max: field(fixed, "response_parse_max").unwrap_or(1_048_576),
             queue_capacity: field(fixed, "queue_capacity").unwrap_or(10_000),
         },

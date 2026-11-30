@@ -192,7 +192,7 @@
       "sessions_max": 20000,
       "long_value_chars": 8,
       "state_bytes_max": 8192,
-      "request_body_max": 49152,
+      "request_body_max": 1048576,
       "response_parse_max": 1048576,
       "queue_capacity": 10000
     }

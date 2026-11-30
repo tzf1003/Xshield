@@ -274,6 +274,8 @@ export function normalizeSpec(raw: unknown): Check<SiteSpec> {
   if (!mode.ok) return mode;
   const unavailable = enumOf(raw.on_jev_unavailable, ["deny", "allow"] as const, "Jev 不可用时");
   if (!unavailable.ok) return unavailable;
+  const overLimit = enumOf(raw.on_body_over_limit, ["allow", "reject"] as const, "请求体超限时");
+  if (!overLimit.ok) return overLimit;
   const advanced = advancedOf(raw.advanced);
   if (!advanced.ok) return advanced;
   const routes = routesOf(raw.routes);
@@ -290,6 +292,7 @@ export function normalizeSpec(raw: unknown): Check<SiteSpec> {
   };
   if (mode.value !== undefined) spec.mode = mode.value;
   if (unavailable.value !== undefined) spec.on_jev_unavailable = unavailable.value;
+  if (overLimit.value !== undefined) spec.on_body_over_limit = overLimit.value;
   if (advanced.value !== undefined) spec.advanced = advanced.value;
   if (routes.value !== undefined && routes.value.length > 0) spec.routes = routes.value;
   if (objects.value !== undefined) spec.objects = objects.value;
@@ -330,6 +333,7 @@ const CONFLICT_LABELS: Record<string, string> = {
   session: "会话凭证",
   mode: "模式",
   on_jev_unavailable: "Jev 不可用时",
+  on_body_over_limit: "请求体超限时",
   "advanced.jev_timeout_ms": "Jev 超时",
   "advanced.session_calls_per_minute": "会话调用上限",
   "advanced.address_calls_per_minute": "地址调用上限",
@@ -512,6 +516,12 @@ export function rebaseSpec(
       mine.on_jev_unavailable,
       latest.on_jev_unavailable,
     ),
+    on_body_over_limit: pick(
+      "on_body_over_limit",
+      base.on_body_over_limit,
+      mine.on_body_over_limit,
+      latest.on_body_over_limit,
+    ),
     advanced: Object.keys(advanced).length > 0 ? advanced : undefined,
     objects,
   };
@@ -543,6 +553,8 @@ export function valueText(field: string, value: unknown): string {
   }
   if (field === "mode") return value === "enforce" ? "拦截" : "观察";
   if (field === "on_jev_unavailable") return value === "allow" ? "放行" : "拒绝";
+  if (field === "on_body_over_limit")
+    return value === "reject" ? "拒绝（413）" : "判定前 1 MiB 并放行";
   if (Array.isArray(value)) {
     const items = value.map((item) => (Array.isArray(item) ? item.join(" ↔ ") : String(item)));
     return items.length > 0 ? items.join("、") : "无";

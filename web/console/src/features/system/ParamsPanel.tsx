@@ -76,7 +76,7 @@ const FIXED: Array<{
     key: "request_body_max",
     label: "请求体上限",
     value: sizeText,
-    note: "超过的请求体不可判定，返回 413",
+    note: "读到这个大小为止的请求体按值判定；更长的请求体只判定前这么多，其余原样转发，记录标明“超过上限”",
   },
   {
     key: "response_parse_max",

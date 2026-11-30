@@ -431,6 +431,30 @@ function ModeGroup({
           }
         />
       </Field>
+      <Field
+        label="请求体超过 1 MiB 时"
+        help={
+          spec.on_body_over_limit === "reject"
+            ? "请求体超过 1 MiB 的请求直接回 413，不判定、不转发，观察模式也拒绝；命中绕过的路径不受影响。"
+            : "只判定前 1 MiB，其余原样转发（默认）。1 MiB 之后的内容不被判定；不接受这个缺口时选“拒绝”。"
+        }
+        warnings={
+          spec.on_body_over_limit === "reject"
+            ? ["超过 1 MiB 的上传会被拒绝；确需上传大文件的路径请先加入绕过。"]
+            : []
+        }
+      >
+        <Segmented
+          value={spec.on_body_over_limit ?? "allow"}
+          options={[
+            { label: "判定前 1 MiB 并放行", value: "allow" },
+            { label: "拒绝（413）", value: "reject" },
+          ]}
+          onChange={(value) =>
+            onChange({ ...spec, on_body_over_limit: value === "reject" ? "reject" : undefined })
+          }
+        />
+      </Field>
     </div>
   );
 }
