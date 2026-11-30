@@ -46,7 +46,7 @@ v4 里没有其他需要单独安装或配置的 agent：
 | `XSHIELD_JEV_API_KEY` | 仅 `direct` 时必填 | 直连 TypeSafe 用的 key。 |
 | `XSHIELD_JEV_TIMEOUT_MS` | 否 | 单次 Jev 调用超时，默认 2000，允许 100 到 30000。链路慢、系统页看到超时时再调大。 |
 | `XSHIELD_JEV_ENDPOINT` / `XSHIELD_JEV_MODEL` | 否 | 只在换私有部署的模型时设。默认是 `https://ai-gateway.vercel.sh/typesafe/v1/systemone` 和 `typesafe-ai/jev`。 |
-| `XSHIELD_EDGE_TLS_CERT_PATH` / `XSHIELD_EDGE_TLS_KEY_PATH` | 否 | 要在网关上直接做 TLS 才设，且必须成对出现。家里局域网可以不设。 |
+| `XSHIELD_EDGE_TLS_CERT_PATH` / `XSHIELD_EDGE_TLS_KEY_PATH` | 否 | 要在网关上直接做 TLS 才设，且必须成对出现。内网部署可以不设。 |
 
 不要设置 `XSHIELD_EDGE_SITES_FILE`，它只给开发和测试用。
 

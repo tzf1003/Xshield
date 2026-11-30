@@ -1,7 +1,7 @@
 # 接口档位学习：并行工作交接说明
 
 - 日期：2026-11-03
-- 定稿讨论稿（含背景、误判分析）：https://claude.ai/artifact/Dvi6J8AUPvdPtDAUDFg3eV （“对象归属与会话身份：判定设计讨论稿”）
+- 定稿讨论稿（含背景、误判分析）：标题为“对象归属与会话身份：判定设计讨论稿”，存放在作者的 claude.ai 私人 artifact 里，链接没有入库。
 - 早先分析：`docs/design-records/answers/search-then-modify-idor.md`
 - 已暂停的旧草稿补丁（搜索来源标记，可复用其中的“来源标记”“写目标识别”）：`/mnt/project-files/answers/search-provenance-draft.patch`
 
