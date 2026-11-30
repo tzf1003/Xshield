@@ -622,6 +622,7 @@ mod tests {
         assert_eq!(
             after[slot].evidence.seen,
             vec![SeenUnit {
+                label: "s1".to_owned(),
                 fingerprints: vec!["a".to_owned(), "b".to_owned()],
                 complete: true,
                 org: None,

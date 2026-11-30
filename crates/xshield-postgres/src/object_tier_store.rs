@@ -165,11 +165,12 @@ fn row_of((kind, slot, unit, day): (&'static str, &str, &str, u64), merged: Merg
         org,
         bound,
     } = merged;
-    // The row keeps the smallest values only: it proves nothing above the largest it keeps.
+    // The row keeps the smallest values only: it proves nothing above the largest it keeps. A row of exactly
+    // `UNIT_FINGERPRINTS_MAX` values keeps them all and stays complete, but already proves no more than that
+    // largest one, as the merge in `write_chunk` does: the more conservative reading of the boundary.
     let cut = values
         .iter()
         .nth(UNIT_FINGERPRINTS_MAX.saturating_sub(1))
-        .filter(|_| values.len() > UNIT_FINGERPRINTS_MAX)
         .copied();
     let bound = weaker_bound(bound, cut);
     let seen = kind == "seen";
@@ -344,7 +345,7 @@ impl Window {
     }
 
     /// The unit the window shows, `capped` when the unit's records were cut before they were written.
-    fn into_unit(self, capped: bool) -> SeenUnit {
+    fn into_unit(self, label: String, capped: bool) -> SeenUnit {
         let Self {
             values,
             whole,
@@ -357,10 +358,12 @@ impl Window {
         // A unit one of whose records kept fewer positions than the response showed proves nothing.
         let mut bound = if capped { Some(String::new()) } else { bound };
         let mut fingerprints: Vec<String> = values.into_iter().collect();
-        if fingerprints.len() > UNIT_FINGERPRINTS_MAX {
-            fingerprints.truncate(UNIT_FINGERPRINTS_MAX);
-            complete = false;
-            // It proves nothing above the largest value it keeps.
+        if fingerprints.len() >= UNIT_FINGERPRINTS_MAX {
+            // It proves nothing above the largest value it keeps; one with more is also cut, and incomplete.
+            if fingerprints.len() > UNIT_FINGERPRINTS_MAX {
+                fingerprints.truncate(UNIT_FINGERPRINTS_MAX);
+                complete = false;
+            }
             let largest = fingerprints.last().cloned();
             bound = match (bound, largest) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -371,6 +374,7 @@ impl Window {
             bound = Some(String::new());
         }
         SeenUnit {
+            label,
             fingerprints,
             complete,
             org: if mixed { None } else { org },
@@ -471,13 +475,13 @@ pub async fn load_tier_evidence(
         read.last_day = read.last_day.max(u64::try_from(day).unwrap_or(0));
     }
     for ((slot, unit), window) in per_unit {
-        let capped = capped.contains(&unit);
+        let cut = capped.contains(&unit);
         reads
             .entry(slot)
             .or_default()
             .evidence
             .seen
-            .push(window.into_unit(capped));
+            .push(window.into_unit(unit, cut));
     }
 
     let admins = units_of_pairs(&admin)?;
@@ -629,12 +633,14 @@ mod tests {
             read.evidence.seen,
             vec![
                 SeenUnit {
+                    label: "s1".to_owned(),
                     fingerprints: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
                     complete: true,
                     org: None,
                     proven_below: None,
                 },
                 SeenUnit {
+                    label: "s2".to_owned(),
                     fingerprints: vec!["a".to_owned()],
                     complete: false,
                     // A cut record that names no bound proves nothing.
@@ -826,5 +832,62 @@ mod tests {
             reads[SLOT].evidence.seen[0].proven_below.as_deref(),
             Some("B")
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_URL)"]
+    async fn a_row_of_exactly_the_most_values_proves_up_to_its_largest_whether_written_whole_or_merged()
+     {
+        let pool = connect_test_pool().await;
+        let site = unique_site("tier_boundary");
+        let generation = with_site(&pool, &site).await;
+        let values: Vec<String> = (0..UNIT_FINGERPRINTS_MAX)
+            .map(|index| format!("v{index:03}"))
+            .collect();
+        let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+        let largest = values.last().cloned();
+        // One record of exactly the most values; and the same values as two records written one after the other.
+        record_tier_facts(&pool, &site, generation, &[seen("whole", &refs, true)])
+            .await
+            .expect("record the whole row");
+        record_tier_facts(
+            &pool,
+            &site,
+            generation,
+            &[seen("merged", &refs[..40], true)],
+        )
+        .await
+        .expect("record the first half");
+        record_tier_facts(
+            &pool,
+            &site,
+            generation,
+            &[seen("merged", &refs[24..], true)],
+        )
+        .await
+        .expect("record the second half");
+        // One value fewer: the row keeps every value and proves every absence.
+        record_tier_facts(&pool, &site, generation, &[seen("fewer", &refs[1..], true)])
+            .await
+            .expect("record the row of one value fewer");
+        let reads = load_tier_evidence(&pool, &site, &[SLOT.to_owned()], DAY)
+            .await
+            .expect("load the evidence");
+        let unit = |label: &str| {
+            reads[SLOT]
+                .evidence
+                .seen
+                .iter()
+                .find(|unit| unit.label == label)
+                .cloned()
+                .expect("the unit")
+        };
+        for label in ["whole", "merged"] {
+            let unit = unit(label);
+            assert_eq!(unit.fingerprints.len(), UNIT_FINGERPRINTS_MAX, "{label}");
+            assert!(unit.complete, "{label} keeps every value");
+            assert_eq!(unit.proven_below, largest, "{label}");
+        }
+        assert_eq!(unit("fewer").proven_below, None);
     }
 }

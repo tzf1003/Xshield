@@ -826,7 +826,7 @@ enum JudgementFields {
         /// The organisations the judgement counts, for a site that declares an organisation identity.
         #[serde(skip_serializing_if = "Option::is_none")]
         orgs: Option<u32>,
-        /// The share of pairs of units of one organisation whose values intersect, in thousandths.
+        /// How much the units of one organisation share the position, in thousandths: the share of pairs whose lists overlap, of the organisation that shares least.
         #[serde(skip_serializing_if = "Option::is_none")]
         intra_org_per_mille: Option<u32>,
         /// The share of values that units of two organisations or more saw, in thousandths.

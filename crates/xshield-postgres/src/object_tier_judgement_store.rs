@@ -19,7 +19,7 @@ use crate::object_learning_store::LearningStoreError;
 pub struct OrgEvidence {
     /// The organisations the judgement counts.
     pub orgs: u32,
-    /// The share of pairs of units of one organisation whose values intersect, in thousandths.
+    /// How much the units of one organisation share the position, in thousandths: the share of pairs whose lists overlap, of the organisation that shares least.
     pub intra_org_per_mille: u32,
     /// The share of values that units of two organisations or more saw, in thousandths.
     pub cross_org_per_mille: u32,
