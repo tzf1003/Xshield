@@ -179,6 +179,10 @@ pub struct Source<'a> {
     pub request_id: u128,
     /// When the response was observed, Unix milliseconds.
     pub at_ms: u64,
+    /// The keyed digest of the organisation the session was in when the response was observed: the
+    /// one the response itself declared, or else the one the session already held. `None` when it
+    /// had none.
+    pub org: Option<Digest16>,
 }
 
 /// Where a value was seen.
@@ -197,6 +201,9 @@ pub struct Origin {
     pub request_id: u128,
     /// When that response was observed, Unix milliseconds; 0 when unknown.
     pub at_ms: u64,
+    /// The organisation the session was in when that response was observed (see [`Source::org`]);
+    /// `None` when it had none or the value was learned before a restart.
+    pub seen_org: Option<Digest16>,
 }
 
 /// What this session knows about one request value.
@@ -224,14 +231,19 @@ impl Origin {
 
 impl Seen {
     /// Adds an origin. The same field at the same position of the same request
-    /// is one origin: the first sighting is kept and a repeat changes nothing
+    /// is one origin: the first sighting is kept and a repeat changes nothing but the organisation
     /// (docs/07 section 7.7.1). `(field, position, request)` decides a repeat,
     /// so the state's `seen_as` stays the same however often a list is fetched,
     /// while one field name at two positions of a response is two origins.
     fn note(&mut self, origin: Origin) {
-        if self.origins.iter().any(|known| {
+        if let Some(known) = self.origins.iter_mut().find(|known| {
             known.field == origin.field && known.at == origin.at && known.request == origin.request
         }) {
+            // The organisation is the one thing a repeat refreshes: a list fetched again after the
+            // session changed organisation no longer proves a right under the old one.
+            if origin.seen_org.is_some() {
+                known.seen_org = origin.seen_org;
+            }
             return;
         }
         if self.origins.len() >= SOURCES_MAX {
@@ -528,6 +540,12 @@ impl SessionIdentity {
         })
     }
 
+    /// The keyed digest of the session's declared organisation, if any.
+    #[must_use]
+    pub(crate) fn org_digest(&self) -> Option<Digest16> {
+        self.org
+    }
+
     /// The keyed digest of the session's declared user, if any.
     #[must_use]
     pub(crate) fn user_digest(&self) -> Option<Digest16> {
@@ -692,6 +710,7 @@ impl SessionContext {
                 shown: source.shown.map(str::to_owned),
                 request_id: source.request_id,
                 at_ms: source.at_ms,
+                seen_org: source.org.or(self.identity.org),
             };
             if self.learn(digest, origin) {
                 new += 1;
@@ -716,6 +735,7 @@ impl SessionContext {
                 shown: source.shown.map(str::to_owned),
                 request_id: source.request_id,
                 at_ms: source.at_ms,
+                seen_org: source.org.or(self.identity.org),
             };
             if self.learn(digest, origin) {
                 new += 1;
@@ -763,6 +783,7 @@ impl SessionContext {
                 shown: None,
                 request_id: login.request_id,
                 at_ms: login.at_ms,
+                seen_org: self.identity.org,
             };
             self.learn(value.digest, origin);
         }
@@ -1431,6 +1452,7 @@ mod tests {
             shown: None,
             request_id: 0,
             at_ms: 0,
+            org: None,
         }
     }
 
@@ -1756,6 +1778,7 @@ mod tests {
                 shown: None,
                 request_id: 0,
                 at_ms: 0,
+                seen_org: None,
             }],
         };
         assert!(
@@ -1931,6 +1954,7 @@ mod tests {
                 shown: None,
                 request_id: 100 + index,
                 at_ms: 1_000 + u64::try_from(index).unwrap(),
+                org: None,
             };
             session.remember(&key, &source, &[response("id", "7")]);
         }
@@ -1946,6 +1970,7 @@ mod tests {
             shown: None,
             request_id: 200,
             at_ms: 2_000,
+            org: None,
         };
         session.remember(&key, &other, &[response("id", "7")]);
         assert_eq!(session.lookup(&key, "7").unwrap().origins.len(), 2);

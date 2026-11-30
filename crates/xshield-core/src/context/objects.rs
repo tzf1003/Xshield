@@ -365,6 +365,15 @@ impl ObjectMap {
             .any(|slot| !slot.paused && slot.identity == Some(IdentityRole::User))
     }
 
+    /// Whether the site has an organisation identity position: an entry that states the organisation and is not
+    /// paused. Only such a site is judged by organisation (docs/07 section 7.9.16).
+    #[must_use]
+    pub fn declares_org_identity(&self) -> bool {
+        self.slots()
+            .iter()
+            .any(|slot| !slot.paused && slot.identity == Some(IdentityRole::Org))
+    }
+
     /// The map with the entries of `keys` paused. A key the map does not declare, and an
     /// entry already paused, change nothing. The index stays valid: keys and places do not move.
     #[must_use]
@@ -856,7 +865,7 @@ pub const ADMIN_ROLE: &str = "admin";
 /// is `admin` or not, when tightening requires `high` reliability (docs/07 section 7.4.7).
 #[must_use]
 pub fn tier_proves(tier: Option<(Tier, Reliability)>, closed: bool, admin: bool) -> bool {
-    tier_proves_at(tier, closed, admin, Reliability::High)
+    tier_proves_at(tier, closed, admin, Reliability::High, false)
 }
 
 /// Whether a response with this tier, and how sure the map is of it, proves a right to the object
@@ -868,18 +877,21 @@ pub fn tier_proves(tier: Option<(Tier, Reliability)>, closed: bool, admin: bool)
 /// is closed; a weaker public response proves it, as before tiers. An administrator's listing
 /// proves a value to an administrator session, as an ordinary response does, and to no other
 /// session: a role is not a reason to allow, so an object an administrator never saw is still
-/// blocked. A self label also keeps a value from being an attempt; that is judged in the judge's
-/// `tiers` module, not here.
+/// blocked. An org response at or above `floor` proves it unless `org_moved`: the session showed another
+/// organisation after the response, so the object may belong to the one it left. A self label also keeps a
+/// value from being an attempt; that is judged in the judge's `tiers` module, not here.
 #[must_use]
 pub fn tier_proves_at(
     tier: Option<(Tier, Reliability)>,
     closed: bool,
     admin: bool,
     floor: Reliability,
+    org_moved: bool,
 ) -> bool {
     match tier {
         Some((Tier::Admin, _)) => admin,
         Some((Tier::Public, reliability)) if reliability >= floor => !closed,
+        Some((Tier::Org, reliability)) if reliability >= floor => !org_moved,
         None | Some((Tier::Own | Tier::Org | Tier::Public, _)) => true,
     }
 }
@@ -2391,14 +2403,75 @@ mod tests {
             Some((Tier::Public, Reliability::Medium)),
             true,
             false,
-            Reliability::Medium
+            Reliability::Medium,
+            false
         ));
         assert!(tier_proves_at(
             Some((Tier::Public, Reliability::Low)),
             true,
             false,
-            Reliability::Medium
+            Reliability::Medium,
+            false
         ));
+    }
+
+    #[test]
+    fn an_org_response_stops_proving_when_the_session_moved_to_another_organisation() {
+        for admin in [false, true] {
+            for closed in [false, true] {
+                // The same organisation, or one the response or the session never showed: it proves.
+                assert!(tier_proves_at(
+                    Some((Tier::Org, Reliability::High)),
+                    closed,
+                    admin,
+                    Reliability::High,
+                    false
+                ));
+                // Another organisation: a high org response no longer proves.
+                assert!(!tier_proves_at(
+                    Some((Tier::Org, Reliability::High)),
+                    closed,
+                    admin,
+                    Reliability::High,
+                    true
+                ));
+                // A weaker one proves, as before tiers, as a weak public response does.
+                assert!(tier_proves_at(
+                    Some((Tier::Org, Reliability::Medium)),
+                    closed,
+                    admin,
+                    Reliability::High,
+                    true
+                ));
+                // Only an org response is tied to an organisation.
+                assert!(tier_proves_at(
+                    Some((Tier::Own, Reliability::High)),
+                    closed,
+                    admin,
+                    Reliability::High,
+                    true
+                ));
+            }
+        }
+        // With a medium tightening floor a medium org response stops proving too.
+        assert!(!tier_proves_at(
+            Some((Tier::Org, Reliability::Medium)),
+            false,
+            false,
+            Reliability::Medium,
+            true
+        ));
+    }
+
+    #[test]
+    fn only_an_unpaused_org_identity_makes_a_site_judged_by_organisation() {
+        let org = r#"{"classes":[{"id":"doctor","name":"医生"}],"slots":[
+            {"key":"GET /api/home doctor.org","class":"doctor","source":"admin","identity":"org"}]}"#;
+        assert!(map(org).unwrap().declares_org_identity());
+        let paused = org.replace(r#""identity":"org""#, r#""identity":"org","paused":true"#);
+        assert!(!map(&paused).unwrap().declares_org_identity());
+        let user = org.replace(r#""identity":"org""#, r#""identity":"user""#);
+        assert!(!map(&user).unwrap().declares_org_identity());
     }
 
     #[test]

@@ -823,6 +823,15 @@ enum JudgementFields {
         seen_values: u32,
         /// The share of values, in thousandths, that agree with the tier.
         agreement_per_mille: u32,
+        /// The organisations the judgement counts, for a site that declares an organisation identity.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        orgs: Option<u32>,
+        /// The share of pairs of units of one organisation whose values intersect, in thousandths.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        intra_org_per_mille: Option<u32>,
+        /// The share of values that units of two organisations or more saw, in thousandths.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cross_org_per_mille: Option<u32>,
     },
 }
 
@@ -876,6 +885,9 @@ fn judgement_bodies(
                 units: proposal.units,
                 seen_values: proposal.seen_values,
                 agreement_per_mille: proposal.agreement_per_mille,
+                orgs: proposal.org.map(|org| org.orgs),
+                intra_org_per_mille: proposal.org.map(|org| org.intra_org_per_mille),
+                cross_org_per_mille: proposal.org.map(|org| org.cross_org_per_mille),
             },
             reliability: proposal.reliability,
             last_seen: last_seen(i64::try_from(proposal.last_day).unwrap_or(i64::MAX)),
@@ -3392,6 +3404,7 @@ mod tests {
             seen_values: 12,
             agreement_per_mille: 950,
             last_day: 20_000,
+            org: None,
         };
         let listed = judgement_bodies(
             &spec,
@@ -3418,6 +3431,41 @@ mod tests {
             "a tier carries no acceptance"
         );
         assert!(row.get("votes").is_none(), "a tier counts units, not votes");
+        assert!(
+            row.get("orgs").is_none() && row.get("intra_org_per_mille").is_none(),
+            "a site without an organisation identity shows no organisation evidence"
+        );
+    }
+
+    #[test]
+    fn an_organisation_proposal_lists_its_organisation_evidence() {
+        let spec = site_with_slots(
+            r#"{"key": "GET /api/org/patients [].id", "class": "patient", "source": "admin", "tier": "public"}"#,
+        );
+        let listed = judgement_bodies(
+            &spec,
+            Vec::new(),
+            vec![TierProposal {
+                slot: "GET /api/org/patients [].id".to_owned(),
+                tier: Tier::Org,
+                reliability: Reliability::High,
+                units: 12,
+                seen_values: 40,
+                agreement_per_mille: 1_000,
+                last_day: 20_000,
+                org: Some(tier_judgements::OrgEvidence {
+                    orgs: 2,
+                    intra_org_per_mille: 1_000,
+                    cross_org_per_mille: 0,
+                }),
+            }],
+        );
+        assert_eq!(listed.len(), 1);
+        let row = serde_json::to_value(&listed[0]).expect("the row serializes");
+        assert_eq!(row["tier"], "org");
+        assert_eq!(row["orgs"], 2);
+        assert_eq!(row["intra_org_per_mille"], 1_000);
+        assert_eq!(row["cross_org_per_mille"], 0);
     }
 
     #[test]
@@ -4706,6 +4754,7 @@ mod live_tests {
             seen_values: 12,
             agreement_per_mille: 950,
             last_day: day_of(u64::try_from(now_millis()).unwrap_or(0)),
+            org: None,
         }
     }
 
@@ -4857,6 +4906,7 @@ mod live_tests {
                 seen_values: 0,
                 agreement_per_mille: 0,
                 last_day: day_of(u64::try_from(now_millis()).unwrap_or(0)),
+                org: None,
             },
             now_millis(),
         )

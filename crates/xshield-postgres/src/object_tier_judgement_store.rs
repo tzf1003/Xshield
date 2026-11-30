@@ -14,6 +14,17 @@ use xshield_core::context::{Reliability, Tier};
 
 use crate::object_learning_store::LearningStoreError;
 
+/// What an organisation proposal shows besides the counts every proposal has (docs/07 section 7.9.16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrgEvidence {
+    /// The organisations the judgement counts.
+    pub orgs: u32,
+    /// The share of pairs of units of one organisation whose values intersect, in thousandths.
+    pub intra_org_per_mille: u32,
+    /// The share of values that units of two organisations or more saw, in thousandths.
+    pub cross_org_per_mille: u32,
+}
+
 /// A tier the rules give a declared response position, and the evidence behind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TierProposal {
@@ -31,10 +42,14 @@ pub struct TierProposal {
     pub agreement_per_mille: u32,
     /// The last UTC day with a value the judgement counts.
     pub last_day: u64,
+    /// The organisation evidence, for an organisation or public proposal of a site that declares an
+    /// organisation identity. `None` otherwise.
+    pub org: Option<OrgEvidence>,
 }
 
 /// Writes the proposal of a response position of the site's `generation`. A dismissed proposal of the
-/// same tier is left as it is. A proposal of another tier, or one not dismissed, replaces the row.
+/// same tier is left as it is until the position shows twice the values it had when the administrator
+/// dismissed it. A proposal of another tier, or one not dismissed, replaces the row.
 ///
 /// # Errors
 /// Returns [`LearningStoreError`] on a database failure.
@@ -48,9 +63,9 @@ pub async fn put(
     sqlx::query(
         "INSERT INTO object_tier_judgements
              (site, slot, tier, reliability, units, seen_values, agreement_per_mille, last_day,
-              updated_millis, dismissed)
+              updated_millis, dismissed, orgs, intra_org_per_mille, cross_org_per_mille)
          SELECT $1::text, $2::text, $3::text, $4::text, $5::integer, $6::integer, $7::integer,
-             $8::bigint, $9::bigint, false
+             $8::bigint, $9::bigint, false, $11::integer, $12::integer, $13::integer
          WHERE EXISTS (SELECT 1 FROM site_configs WHERE name = $1 AND created_at = $10 FOR SHARE)
          ON CONFLICT (site, slot) DO UPDATE SET
              tier = EXCLUDED.tier,
@@ -60,8 +75,13 @@ pub async fn put(
              agreement_per_mille = EXCLUDED.agreement_per_mille,
              last_day = EXCLUDED.last_day,
              updated_millis = EXCLUDED.updated_millis,
-             dismissed = false
-         WHERE NOT (object_tier_judgements.dismissed AND object_tier_judgements.tier = EXCLUDED.tier)",
+             orgs = EXCLUDED.orgs,
+             intra_org_per_mille = EXCLUDED.intra_org_per_mille,
+             cross_org_per_mille = EXCLUDED.cross_org_per_mille,
+             dismissed = false,
+             dismissed_values = 0
+         WHERE NOT (object_tier_judgements.dismissed AND object_tier_judgements.tier = EXCLUDED.tier
+                    AND EXCLUDED.seen_values < 2 * object_tier_judgements.dismissed_values)",
     )
     .bind(site)
     .bind(&proposal.slot)
@@ -73,6 +93,21 @@ pub async fn put(
     .bind(day_i64(proposal.last_day))
     .bind(now_millis)
     .bind(generation)
+    .bind(
+        proposal
+            .org
+            .map(|org| i32::try_from(org.orgs).unwrap_or(i32::MAX)),
+    )
+    .bind(
+        proposal
+            .org
+            .map(|org| i32::try_from(org.intra_org_per_mille).unwrap_or(1_000)),
+    )
+    .bind(
+        proposal
+            .org
+            .map(|org| i32::try_from(org.cross_org_per_mille).unwrap_or(1_000)),
+    )
     .execute(pool)
     .await?;
     Ok(())
@@ -170,7 +205,8 @@ pub async fn dismiss(
     now_millis: i64,
 ) -> Result<bool, LearningStoreError> {
     let result = sqlx::query(
-        "UPDATE object_tier_judgements SET dismissed = true, updated_millis = $3
+        "UPDATE object_tier_judgements
+         SET dismissed = true, updated_millis = $3, dismissed_values = GREATEST(seen_values, 1)
          WHERE site = $1 AND slot = $2 AND NOT dismissed
            AND EXISTS (SELECT 1 FROM site_configs WHERE name = $1 AND created_at = $4 FOR SHARE)",
     )
@@ -216,7 +252,8 @@ pub async fn clear_confirmed(
 /// Returns [`LearningStoreError`] on a database failure, or when a stored row is not one this build reads.
 pub async fn proposals(pool: &PgPool, site: &str) -> Result<Vec<TierProposal>, LearningStoreError> {
     let rows = sqlx::query(
-        "SELECT slot, tier, reliability, units, seen_values, agreement_per_mille, last_day
+        "SELECT slot, tier, reliability, units, seen_values, agreement_per_mille, last_day,
+                orgs, intra_org_per_mille, cross_org_per_mille
          FROM object_tier_judgements WHERE site = $1 AND NOT dismissed ORDER BY slot",
     )
     .bind(site)
@@ -235,7 +272,8 @@ pub async fn proposal(
     slot: &str,
 ) -> Result<Option<TierProposal>, LearningStoreError> {
     let row = sqlx::query(
-        "SELECT slot, tier, reliability, units, seen_values, agreement_per_mille, last_day
+        "SELECT slot, tier, reliability, units, seen_values, agreement_per_mille, last_day,
+                orgs, intra_org_per_mille, cross_org_per_mille
          FROM object_tier_judgements WHERE site = $1 AND slot = $2 AND NOT dismissed",
     )
     .bind(site)
@@ -243,6 +281,20 @@ pub async fn proposal(
     .fetch_optional(pool)
     .await?;
     row.as_ref().map(proposal_of).transpose()
+}
+
+fn org_of(row: &PgRow) -> Result<Option<OrgEvidence>, LearningStoreError> {
+    let orgs: Option<i32> = row.try_get("orgs")?;
+    let intra: Option<i32> = row.try_get("intra_org_per_mille")?;
+    let cross: Option<i32> = row.try_get("cross_org_per_mille")?;
+    Ok(match (orgs, intra, cross) {
+        (Some(orgs), Some(intra), Some(cross)) => Some(OrgEvidence {
+            orgs: u32::try_from(orgs).unwrap_or(0),
+            intra_org_per_mille: u32::try_from(intra).unwrap_or(0),
+            cross_org_per_mille: u32::try_from(cross).unwrap_or(0),
+        }),
+        _ => None,
+    })
 }
 
 fn proposal_of(row: &PgRow) -> Result<TierProposal, LearningStoreError> {
@@ -257,6 +309,7 @@ fn proposal_of(row: &PgRow) -> Result<TierProposal, LearningStoreError> {
         agreement_per_mille: u32::try_from(row.try_get::<i32, _>("agreement_per_mille")?)
             .unwrap_or(0),
         last_day: u64::try_from(row.try_get::<i64, _>("last_day")?).unwrap_or(0),
+        org: org_of(row)?,
     })
 }
 
@@ -353,6 +406,7 @@ mod tests {
             seen_values: 30,
             agreement_per_mille: 960,
             last_day: 3,
+            org: None,
         }
     }
 
@@ -532,6 +586,7 @@ mod tests {
             seen_values: 0,
             agreement_per_mille: 0,
             last_day: 3,
+            org: None,
         };
         put(
             &pool,

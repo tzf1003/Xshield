@@ -53,6 +53,19 @@ const tier: ObjectTierJudgement = {
   agreement_per_mille: 950,
 };
 
+const orgTier: ObjectTierJudgement = {
+  ...tier,
+  key: "GET /api/org/patients [].id",
+  tier: "org",
+  reliability: "high",
+  units: 12,
+  seen_values: 40,
+  agreement_per_mille: 1000,
+  orgs: 2,
+  intra_org_per_mille: 1000,
+  cross_org_per_mille: 0,
+};
+
 test("a judgement reads in words: identity, tier, acceptance, then reliability", () => {
   assert.equal(judgementWords({ identity: "user" }), "身份 用户");
   assert.equal(judgementWords({ identity: "role" }), "身份 角色");
@@ -132,6 +145,25 @@ test("a proposal reads in words and in the figures it rests on", () => {
   assert.deepEqual(proposalFigures(tier), ["单位 12", "不同值 3", "一致 95%"]);
   assert.equal(isAcceptance(acceptance), true);
   assert.equal(isAcceptance(tier), false);
+});
+
+test("an organisation proposal names the organisations and the shares inside and across them", () => {
+  assert.equal(proposalWords(orgTier), "归属 机构 · 可靠性 高");
+  assert.deepEqual(proposalFigures(orgTier), [
+    "在 2 个机构内共享（机构内 100% · 跨机构 0.0%）",
+    "12 个单位",
+    "40 个不同值",
+  ]);
+  // A public proposal of a site that declares an organisation tells how far the values cross organisations.
+  assert.deepEqual(
+    proposalFigures({
+      ...orgTier,
+      tier: "public",
+      intra_org_per_mille: 0,
+      cross_org_per_mille: 950,
+    }),
+    ["跨 2 个机构共享（跨机构 95%）", "12 个单位", "40 个不同值"],
+  );
 });
 
 test("a share in thousandths reads as a percentage, to a tenth below one percent", () => {

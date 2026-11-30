@@ -36,7 +36,9 @@ use xshield_postgres::object_learning_store::{
     self as store, Cursor, Judgement, LearnedState, Source,
 };
 use xshield_postgres::object_public_share_store::{self as public_shares, PublicShare};
-use xshield_postgres::object_tier_judgement_store::{self as tier_judgements, TierProposal};
+use xshield_postgres::object_tier_judgement_store::{
+    self as tier_judgements, OrgEvidence, TierProposal,
+};
 use xshield_postgres::object_tier_store::{self as tier_store, TierRead};
 use xshield_postgres::site_spec_store::{self, Change, NOTE_MAX_CHARS, SiteRecord, WriteOutcome};
 
@@ -178,6 +180,7 @@ async fn learn_site(
         return Ok(());
     }
     let identified = identified_by(spec.objects());
+    let org_declared = spec.objects().declares_org_identity();
     let horizon = now_millis - LAG_MILLIS;
     // The cursor once a pass has read every row up to the horizon.
     let end = Cursor {
@@ -203,7 +206,15 @@ async fn learn_site(
         let batch = store::read_batch(pool, site, after, horizon, BATCH_ROWS).await?;
         let complete = batch.rows < usize::try_from(BATCH_ROWS).unwrap_or(usize::MAX);
         let next = next_cursor(after, end, complete, batch.newest);
-        let slots = record_batch(pool, site, generation, &batch.facts, identified).await?;
+        let slots = record_batch(
+            pool,
+            site,
+            generation,
+            &batch.facts,
+            identified,
+            org_declared,
+        )
+        .await?;
         if !slots.is_empty() {
             let evidence = store::load_evidence(pool, site, &slots, oldest_day).await?;
             for slot in &slots {
@@ -277,6 +288,7 @@ async fn record_batch(
     generation: DateTime<Utc>,
     facts: &[DecisionFacts],
     identified: bool,
+    org_declared: bool,
 ) -> Result<Vec<String>, store::LearningStoreError> {
     let mut votes = Vec::new();
     let mut denials = Vec::new();
@@ -286,7 +298,7 @@ async fn record_batch(
         let observed = observe(record);
         votes.extend(observed.votes);
         denials.extend(observed.denials);
-        tiers.extend(observe_tiers(record, identified));
+        tiers.extend(observe_tiers(record, identified, org_declared));
         functions.extend(observe_functions(record, identified));
     }
     store::record_evidence(pool, site, generation, &votes, &denials).await?;
@@ -824,6 +836,7 @@ async fn judge_tiers(
     let map = record.spec.objects();
     let thresholds = thresholds_of(map.learning());
     let identified = identified_by(map);
+    let org_declared = map.declares_org_identity();
     let slots: Vec<String> = map
         .slots()
         .iter()
@@ -838,7 +851,7 @@ async fn judge_tiers(
     let empty = TierRead::default();
     for slot in &slots {
         let read = reads.get(slot).unwrap_or(&empty);
-        let stats = response_stats(&read.evidence, identified);
+        let stats = response_stats(&read.evidence, identified, org_declared);
         match judge_tier(&stats, thresholds) {
             Some(judged)
                 if map.tier_of(slot) != Some(judged.tier)
@@ -852,6 +865,14 @@ async fn judge_tiers(
                     seen_values: stats.values,
                     agreement_per_mille: judged.agreement_per_mille,
                     last_day: read.last_day,
+                    // The evidence an organisation or public judgement of such a site rests on.
+                    org: (org_declared && matches!(judged.tier, Tier::Org | Tier::Public)).then(
+                        || OrgEvidence {
+                            orgs: stats.orgs,
+                            intra_org_per_mille: stats.intra_org_per_mille(),
+                            cross_org_per_mille: stats.cross_org_per_mille(),
+                        },
+                    ),
                 };
                 tier_judgements::put(pool, site, generation, &proposal, now_millis).await?;
             }
@@ -965,6 +986,7 @@ async fn judge_functions(
             seen_values: 0,
             agreement_per_mille: 0,
             last_day: evidence.last_day,
+            org: None,
         };
         tier_judgements::put(pool, site, generation, &proposal, now_millis).await?;
         judged.push(function.clone());

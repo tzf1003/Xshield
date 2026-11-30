@@ -1289,6 +1289,7 @@ mod tests {
             seen_values: 0,
             agreement_per_mille: 0,
             last_day: DAY,
+            org: None,
         };
         let rows = proposal_rows(
             &spec,
@@ -1771,6 +1772,7 @@ mod live_tests {
                 seen_values: 0,
                 agreement_per_mille: 0,
                 last_day,
+                org: None,
             },
             now,
         )

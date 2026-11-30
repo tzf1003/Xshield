@@ -37,11 +37,43 @@ struct TierRow {
     day: i64,
     fingerprints: Vec<String>,
     complete: bool,
+    org: Option<String>,
+    proven_below: Option<String>,
 }
 
-/// The merged facts of a batch, keyed by kind, position or route, unit and day: the values seen and
-/// whether every fact kept them all.
-type TierGroups<'a> = BTreeMap<(&'static str, &'a str, &'a str, u64), (BTreeSet<&'a str>, bool)>;
+/// The organisation the facts of one group showed: none yet, one (or none), or two that differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupOrg<'a> {
+    Unset,
+    One(Option<&'a str>),
+    Mixed,
+}
+
+impl<'a> GroupOrg<'a> {
+    fn merge(self, org: Option<&'a str>) -> Self {
+        match self {
+            Self::Unset => Self::One(org),
+            Self::One(seen) if seen == org => self,
+            Self::One(_) | Self::Mixed => Self::Mixed,
+        }
+    }
+}
+
+/// What a batch merged for one kind, position or route, unit and day.
+#[derive(Debug)]
+struct Merged<'a> {
+    /// The values seen.
+    values: BTreeSet<&'a str>,
+    /// Whether every fact kept all its values.
+    whole: bool,
+    /// The organisation the facts showed.
+    org: GroupOrg<'a>,
+    /// The weakest proof bound of the facts: the smallest, `None` when none had one.
+    bound: Option<&'a str>,
+}
+
+/// The merged facts of a batch, keyed by kind, position or route, unit and day.
+type TierGroups<'a> = BTreeMap<(&'static str, &'a str, &'a str, u64), Merged<'a>>;
 
 /// Records the tier facts of a batch of the site's `generation`. Facts of one kind, position, unit and
 /// day are merged before they are written: their values union, and a unit that any of them cut stays
@@ -58,13 +90,15 @@ pub async fn record_tier_facts(
 ) -> Result<(), LearningStoreError> {
     let mut grouped: TierGroups<'_> = BTreeMap::new();
     for fact in facts {
-        let (kind, slot, unit, day, digests, complete): (
+        let (kind, slot, unit, day, digests, complete, org, bound): (
             &'static str,
             &str,
             &str,
             u64,
             &[String],
             bool,
+            Option<&str>,
+            Option<&str>,
         ) = match fact {
             TierFact::Seen {
                 slot,
@@ -72,42 +106,99 @@ pub async fn record_tier_facts(
                 day,
                 fingerprints,
                 complete,
-            } => ("seen", slot, unit, *day, fingerprints, *complete),
-            TierFact::Admin { slot, unit, day } => ("admin", slot, unit, *day, &[], true),
-            TierFact::Refused { route, unit, day } => ("refused", route, unit, *day, &[], true),
-            TierFact::Capped { unit, day } => ("capped", "", unit, *day, &[], false),
+                org,
+                proven_below,
+            } => (
+                "seen",
+                slot,
+                unit,
+                *day,
+                fingerprints,
+                *complete,
+                org.as_deref(),
+                // A cut record that names no bound proves nothing, as a stored one does.
+                proven_below
+                    .as_deref()
+                    .or_else(|| (!*complete).then_some("")),
+            ),
+            TierFact::Admin { slot, unit, day } => {
+                ("admin", slot, unit, *day, &[], true, None, None)
+            }
+            TierFact::Refused { route, unit, day } => {
+                ("refused", route, unit, *day, &[], true, None, None)
+            }
+            TierFact::Capped { unit, day } => ("capped", "", unit, *day, &[], false, None, None),
         };
-        let (values, whole) = grouped
+        let merged = grouped
             .entry((kind, slot, unit, day))
-            .or_insert_with(|| (BTreeSet::new(), true));
-        values.extend(digests.iter().map(String::as_str));
-        *whole &= complete;
+            .or_insert_with(|| Merged {
+                values: BTreeSet::new(),
+                whole: true,
+                org: GroupOrg::Unset,
+                bound: None,
+            });
+        merged.values.extend(digests.iter().map(String::as_str));
+        merged.whole &= complete;
+        merged.org = merged.org.merge(org);
+        merged.bound = match (merged.bound, bound) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
     }
     let rows: Vec<TierRow> = grouped
         .into_iter()
-        .map(|((kind, slot, unit, day), (values, whole))| TierRow {
-            kind,
-            slot: slot.to_owned(),
-            unit: unit.to_owned(),
-            day: day_i64(day),
-            complete: whole && values.len() <= UNIT_FINGERPRINTS_MAX,
-            fingerprints: if kind == "seen" {
-                values
-                    .iter()
-                    .take(UNIT_FINGERPRINTS_MAX)
-                    .map(|value| (*value).to_owned())
-                    .collect()
-            } else {
-                Vec::new()
-            },
+        .map(|((kind, slot, unit, day), merged)| {
+            let Merged {
+                values,
+                whole,
+                org,
+                bound,
+            } = merged;
+            // The row keeps the smallest values only: it proves nothing above the largest it keeps.
+            let cut = values
+                .iter()
+                .nth(UNIT_FINGERPRINTS_MAX.saturating_sub(1))
+                .filter(|_| values.len() > UNIT_FINGERPRINTS_MAX)
+                .copied();
+            let bound = match (bound, cut) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            TierRow {
+                kind,
+                slot: slot.to_owned(),
+                unit: unit.to_owned(),
+                day: day_i64(day),
+                complete: whole && values.len() <= UNIT_FINGERPRINTS_MAX,
+                org: match org {
+                    GroupOrg::One(org) if kind == "seen" => org.map(str::to_owned),
+                    GroupOrg::Mixed if kind == "seen" => Some(String::new()),
+                    _ => None,
+                },
+                proven_below: if kind == "seen" {
+                    bound.map(str::to_owned)
+                } else {
+                    None
+                },
+                fingerprints: if kind == "seen" {
+                    values
+                        .iter()
+                        .take(UNIT_FINGERPRINTS_MAX)
+                        .map(|value| (*value).to_owned())
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+            }
         })
         .collect();
     let cap = i64::try_from(UNIT_FINGERPRINTS_MAX).unwrap_or(i64::MAX);
     for chunk in rows.chunks(TIER_CHUNK) {
         // One row per tuple, as the evidence writes do: a text[] column is one value per row.
         let mut builder = QueryBuilder::<Postgres>::new(
-            "INSERT INTO object_response_evidence (site, kind, slot, unit, day, fingerprints, complete)
-             SELECT site, kind, slot, unit, day, fingerprints, complete FROM (",
+            "INSERT INTO object_response_evidence
+                 (site, kind, slot, unit, day, fingerprints, complete, org_label, proven_below)
+             SELECT site, kind, slot, unit, day, fingerprints, complete, org_label, proven_below FROM (",
         );
         builder.push_values(chunk, |mut values, row| {
             values.push_bind(site);
@@ -124,10 +215,14 @@ pub async fn record_tier_facts(
             values.push_unseparated("::text[]");
             values.push_bind(row.complete);
             values.push_unseparated("::boolean");
+            values.push_bind(row.org.clone());
+            values.push_unseparated("::text");
+            values.push_bind(row.proven_below.clone());
+            values.push_unseparated("::text");
         });
         // The rows land only while the site still has the configuration of this generation.
         builder.push(
-            ") AS v(site, kind, slot, unit, day, fingerprints, complete)
+            ") AS v(site, kind, slot, unit, day, fingerprints, complete, org_label, proven_below)
              WHERE EXISTS (SELECT 1 FROM site_configs WHERE name = ",
         );
         builder.push_bind(site);
@@ -148,6 +243,20 @@ pub async fn record_tier_facts(
                          object_response_evidence.fingerprints || EXCLUDED.fingerprints) AS f)) <= ",
         );
         builder.push_bind(cap);
+        // Two writes that showed different organisations leave the unit's organisation unknown. The row proves
+        // what the weakest of its records proves, and nothing above the largest value it keeps.
+        builder.push(
+            ",
+                 org_label = CASE WHEN object_response_evidence.org_label IS NOT DISTINCT FROM EXCLUDED.org_label
+                     THEN object_response_evidence.org_label ELSE '' END,
+                 proven_below = LEAST(
+                     object_response_evidence.proven_below, EXCLUDED.proven_below,
+                     (SELECT f FROM (SELECT DISTINCT f FROM unnest(
+                         object_response_evidence.fingerprints || EXCLUDED.fingerprints) AS f) AS u
+                      ORDER BY f OFFSET ",
+        );
+        builder.push_bind(cap - 1);
+        builder.push(" LIMIT 1))");
         builder.build().execute(pool).await?;
     }
     Ok(())
@@ -190,7 +299,7 @@ pub async fn load_tier_evidence(
     .await?;
     let capped: BTreeSet<String> = capped.into_iter().collect();
     let seen = sqlx::query(
-        "SELECT slot, unit, day, fingerprints, complete FROM object_response_evidence
+        "SELECT slot, unit, day, fingerprints, complete, org_label, proven_below FROM object_response_evidence
          WHERE site = $1 AND kind = 'seen' AND day >= $2 AND slot = ANY($3::text[])",
     )
     .bind(site)
@@ -217,32 +326,85 @@ pub async fn load_tier_evidence(
     .fetch_all(pool)
     .await?;
 
-    // Per position and unit: the values seen over the window, and whether every record kept them all.
-    let mut per_unit: BTreeMap<(String, String), (BTreeSet<String>, bool)> = BTreeMap::new();
+    // Per position and unit: the values seen over the window, whether every record kept them all, the
+    // organisation the records showed, and how far the records prove what the unit did not see.
+    struct Window {
+        values: BTreeSet<String>,
+        whole: bool,
+        org: Option<Option<String>>,
+        mixed: bool,
+        bound: Option<String>,
+    }
+    let mut per_unit: BTreeMap<(String, String), Window> = BTreeMap::new();
     for row in &seen {
         let slot: String = row.try_get("slot")?;
         let unit: String = row.try_get("unit")?;
         let day: i64 = row.try_get("day")?;
         let fingerprints: Vec<String> = row.try_get("fingerprints")?;
         let complete: bool = row.try_get("complete")?;
-        let (values, whole) = per_unit
+        let org: Option<String> = row.try_get("org_label")?;
+        let bound: Option<String> = row.try_get("proven_below")?;
+        // A row that was cut and names no bound proves nothing, as the migration makes the old ones.
+        let bound = bound.or_else(|| (!complete).then(String::new));
+        let window = per_unit
             .entry((slot.clone(), unit))
-            .or_insert_with(|| (BTreeSet::new(), true));
-        values.extend(fingerprints);
-        *whole &= complete;
+            .or_insert_with(|| Window {
+                values: BTreeSet::new(),
+                whole: true,
+                org: None,
+                mixed: false,
+                bound: None,
+            });
+        window.values.extend(fingerprints);
+        window.whole &= complete;
+        // A row that showed no organisation, or two, makes the unit's organisation unknown.
+        let org = org.filter(|org| !org.is_empty());
+        match &window.org {
+            None => window.org = Some(org),
+            Some(first) if *first == org => {}
+            Some(_) => window.mixed = true,
+        }
+        window.bound = match (window.bound.take(), bound) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let read = reads.entry(slot).or_default();
         read.last_day = read.last_day.max(u64::try_from(day).unwrap_or(0));
     }
-    for ((slot, unit), (values, whole)) in per_unit {
+    for ((slot, unit), window) in per_unit {
+        let Window {
+            values,
+            whole,
+            org,
+            mixed,
+            bound,
+        } = window;
         let mut complete = whole && !capped.contains(&unit);
+        // A unit one of whose records kept fewer positions than the response showed proves nothing.
+        let mut bound = if capped.contains(&unit) {
+            Some(String::new())
+        } else {
+            bound
+        };
         let mut fingerprints: Vec<String> = values.into_iter().collect();
         if fingerprints.len() > UNIT_FINGERPRINTS_MAX {
             fingerprints.truncate(UNIT_FINGERPRINTS_MAX);
             complete = false;
+            // It proves nothing above the largest value it keeps.
+            let largest = fingerprints.last().cloned();
+            bound = match (bound, largest) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        if !complete && bound.is_none() {
+            bound = Some(String::new());
         }
         reads.entry(slot).or_default().evidence.seen.push(SeenUnit {
             fingerprints,
             complete,
+            org: if mixed { None } else { org.flatten() },
+            proven_below: bound,
         });
     }
 
@@ -339,6 +501,17 @@ mod tests {
 
     /// A unit's record that showed `fingerprints` at the position on `DAY`.
     fn seen(unit: &str, fingerprints: &[&str], complete: bool) -> TierFact {
+        seen_in(unit, fingerprints, complete, None, None)
+    }
+
+    /// As [`seen`], with the organisation the record showed and the bound it proves its absences to.
+    fn seen_in(
+        unit: &str,
+        fingerprints: &[&str],
+        complete: bool,
+        org: Option<&str>,
+        proven_below: Option<&str>,
+    ) -> TierFact {
         TierFact::Seen {
             slot: SLOT.to_owned(),
             unit: unit.to_owned(),
@@ -348,6 +521,8 @@ mod tests {
                 .map(|value| (*value).to_owned())
                 .collect(),
             complete,
+            org: org.map(str::to_owned),
+            proven_below: proven_below.map(str::to_owned),
         }
     }
 
@@ -394,10 +569,15 @@ mod tests {
                 SeenUnit {
                     fingerprints: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
                     complete: true,
+                    org: None,
+                    proven_below: None,
                 },
                 SeenUnit {
                     fingerprints: vec!["a".to_owned()],
                     complete: false,
+                    // A cut record that names no bound proves nothing.
+                    org: None,
+                    proven_below: Some(String::new()),
                 },
             ]
         );
@@ -451,5 +631,106 @@ mod tests {
             !units[0].complete,
             "a capped unit is incomplete at every position"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_URL)"]
+    async fn a_unit_keeps_its_organisation_until_a_record_shows_another() {
+        let pool = connect_test_pool().await;
+        let site = unique_site("tier_org");
+        let generation = with_site(&pool, &site).await;
+        record_tier_facts(
+            &pool,
+            &site,
+            generation,
+            &[
+                seen_in("same", &["a"], true, Some("o1"), None),
+                seen_in("same", &["b"], true, Some("o1"), None),
+                seen_in("moved", &["a"], true, Some("o1"), None),
+                seen_in("moved", &["b"], true, Some("o2"), None),
+                seen_in("blank", &["a"], true, None, None),
+            ],
+        )
+        .await
+        .expect("record the facts");
+        // The same unit across two batches: the second batch differs in organisation.
+        record_tier_facts(
+            &pool,
+            &site,
+            generation,
+            &[seen_in("later", &["a"], true, Some("o1"), None)],
+        )
+        .await
+        .expect("record the first batch");
+        record_tier_facts(
+            &pool,
+            &site,
+            generation,
+            &[seen_in("later", &["c"], true, Some("o2"), None)],
+        )
+        .await
+        .expect("record the second batch");
+
+        let reads = load_tier_evidence(&pool, &site, &[SLOT.to_owned()], DAY)
+            .await
+            .expect("load the evidence");
+        let orgs: Vec<Option<String>> = reads[SLOT]
+            .evidence
+            .seen
+            .iter()
+            .map(|unit| unit.org.clone())
+            .collect();
+        let count =
+            |wanted: Option<&str>| orgs.iter().filter(|org| org.as_deref() == wanted).count();
+        assert_eq!(count(Some("o1")), 1, "only the unit that never changed");
+        assert_eq!(count(None), 3, "moved, blank and later are unknown");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_URL)"]
+    async fn a_cut_unit_proves_its_absences_only_up_to_the_smallest_bound() {
+        let pool = connect_test_pool().await;
+        let site = unique_site("tier_bound");
+        let generation = with_site(&pool, &site).await;
+        record_tier_facts(
+            &pool,
+            &site,
+            generation,
+            &[
+                // Two records of one unit, the second cut lower: the unit proves up to the lower bound.
+                seen_in("s1", &["a", "m"], false, Some("o1"), Some("m")),
+                seen_in("s1", &["b", "f"], false, Some("o1"), Some("f")),
+                seen_in("s2", &["a"], true, Some("o1"), None),
+            ],
+        )
+        .await
+        .expect("record the facts");
+        // The same row again, with a bound that is higher: it does not loosen the stored one.
+        record_tier_facts(
+            &pool,
+            &site,
+            generation,
+            &[seen_in("s1", &["b", "z"], false, Some("o1"), Some("z"))],
+        )
+        .await
+        .expect("record a looser bound");
+
+        let reads = load_tier_evidence(&pool, &site, &[SLOT.to_owned()], DAY)
+            .await
+            .expect("load the evidence");
+        let cut = reads[SLOT]
+            .evidence
+            .seen
+            .iter()
+            .find(|unit| !unit.complete)
+            .expect("the cut unit");
+        assert_eq!(cut.proven_below.as_deref(), Some("f"));
+        let whole = reads[SLOT]
+            .evidence
+            .seen
+            .iter()
+            .find(|unit| unit.complete)
+            .expect("the whole unit");
+        assert_eq!(whole.proven_below, None);
     }
 }

@@ -111,6 +111,21 @@ export function proposalFigures(proposal: ObjectJudgement): string[] {
     ];
   }
   if (proposal.tier === "admin") return [OBJECT_JUDGEMENT.adminBasis];
+  if (
+    proposal.orgs !== undefined &&
+    proposal.intra_org_per_mille !== undefined &&
+    proposal.cross_org_per_mille !== undefined
+  ) {
+    // A site that declares an organisation: say how many organisations the evidence spans and how the
+    // values divide inside and across them.
+    const intra = shareOfMille(proposal.intra_org_per_mille);
+    const cross = shareOfMille(proposal.cross_org_per_mille);
+    const spread =
+      proposal.tier === "org"
+        ? `在 ${proposal.orgs} 个机构内共享（机构内 ${intra} · 跨机构 ${cross}）`
+        : `跨 ${proposal.orgs} 个机构共享（跨机构 ${cross}）`;
+    return [spread, `${proposal.units} 个单位`, `${proposal.seen_values} 个不同值`];
+  }
   return [
     `单位 ${proposal.units}`,
     `不同值 ${proposal.seen_values}`,

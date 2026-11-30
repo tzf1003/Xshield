@@ -26,8 +26,8 @@ pub const VALUE_MAX_CHARS: usize = 128;
 pub const CREDENTIAL_MAX_BYTES: usize = 8 * 1024;
 /// Most credential candidates taken from one response, in document order.
 pub const CREDENTIAL_CANDIDATES_MAX: usize = 16;
-/// Most values taken from one response.
-pub const RESPONSE_VALUES_MAX: usize = 2_000;
+/// Most values taken from one response. The learning reads the same bound (`xshield_core::context`).
+pub use xshield_core::context::RESPONSE_VALUES_MAX;
 /// Largest response body parsed for values (docs/01 section 1.2).
 pub const RESPONSE_PARSE_MAX: usize = 1024 * 1024;
 /// Deepest JSON container walked member by member. A container below it is one value: its JSON

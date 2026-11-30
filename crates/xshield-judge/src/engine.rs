@@ -845,6 +845,7 @@ impl<J: JevPort> Judge<J> {
         let mut unbound = None;
         let mut continued = None;
         let mut admin = false;
+        let mut org = None;
         if let (Some(id), Some(token)) = (credential_id, credential_token_digest) {
             let mut guard = site_entry.lock();
             // A credential the origin reissued to a live session is another key of that session: it
@@ -869,9 +870,12 @@ impl<J: JevPort> Judge<J> {
                         .start_from_login(site.name(), id, origin, token, request.now_ms);
                 session_id = guard.store.contains(&id, request.now_ms).then_some(id);
             }
-            admin = session_id
-                .and_then(|id| guard.store.existing(id, request.now_ms))
-                .is_some_and(|session| session.identity().is_admin());
+            if let Some(session) =
+                session_id.and_then(|id| guard.store.existing(id, request.now_ms))
+            {
+                admin = session.identity().is_admin();
+                org = session.identity().org_digest();
+            }
             self.sync_store(before, &mut guard.store);
         }
         let unrecognized = credential_id.is_some() && session_id.is_none();
@@ -899,7 +903,14 @@ impl<J: JevPort> Judge<J> {
                 }
             })
             .collect();
-        let cache_key = self.cache_key(request, resolved, &extracted.values, tuning.objects, admin);
+        let cache_key = self.cache_key(
+            request,
+            resolved,
+            &extracted.values,
+            tuning.objects,
+            admin,
+            org,
+        );
         let function = function_view(
             tuning.objects,
             request,
@@ -1202,6 +1213,7 @@ impl<J: JevPort> Judge<J> {
                 access,
                 tuning.objects,
                 admin,
+                session.identity().org_digest(),
                 turn.request.method,
             );
             // A value no position governs is neither verified nor an attempt: the map cannot say
@@ -1653,7 +1665,9 @@ impl<J: JevPort> Judge<J> {
     /// an allow made under the old map must not be reused under the new one. And it
     /// names whether the session is an administrator's: an administrator's admin-tier
     /// proofs stop proving once the role changes, so an allow made under one flag is
-    /// not reused under the other.
+    /// not reused under the other. And it names the session's organisation: an organisation
+    /// list proves a right only in the organisation it was shown in, so an allow made under
+    /// one organisation is not reused after the session switches to another.
     fn cache_key(
         &self,
         request: &RequestFacts<'_>,
@@ -1661,14 +1675,18 @@ impl<J: JevPort> Judge<J> {
         values: &[crate::values::RequestValue],
         objects: &ObjectMap,
         admin: bool,
+        org: Option<Digest16>,
     ) -> Digest16 {
         let mut parts: Vec<String> = values
             .iter()
             .map(|v| format!("{}={}", v.at, v.value))
             .collect();
         parts.sort_unstable();
+        let org = org.map_or_else(String::new, |org| {
+            org.iter().map(|byte| format!("{byte:02x}")).collect()
+        });
         let text = format!(
-            "{}\0{}\0{}\0{}",
+            "{}\0{}\0{}\0{org}\0{}",
             request.method,
             resolved.logical_path(),
             u8::from(admin),
@@ -1768,14 +1786,18 @@ impl<J: JevPort> Judge<J> {
         // built from the raw path could no longer be scrubbed of it.
         let shown_request = format!("{} {shown_path}", observation.method);
         let request_id = request_number(observation.request_id);
+        let claims = identity_claims(site.objects(), &request, &values);
+        let prepared_claims = SessionIdentity::prepare_claims(&self.key, &claims);
+        // The organisation this response declares, if it does: a list it shows belongs to that
+        // organisation even though the session takes the identity only after the values (docs/07
+        // section 7.4.7). Otherwise the organisation the session already holds stamps the origin.
         let source = Source {
             request: &request,
             shown: (shown_request != request).then_some(shown_request.as_str()),
             request_id,
             at_ms: observation.now_ms,
+            org: SessionIdentity::from_prepared(&prepared_claims).org_digest(),
         };
-        let claims = identity_claims(site.objects(), &request, &values);
-        let prepared_claims = SessionIdentity::prepare_claims(&self.key, &claims);
         let value_digests: Vec<Digest16> = values
             .iter()
             .map(|value| self.key.mac("value", value.value.as_bytes()))
@@ -3170,8 +3192,8 @@ mod tests {
         let request = get("/api/rpc", Some("id=7"), Some("alice"), 1_000);
         // Two interfaces at one URL path, taking the same values, never share an allow.
         assert_ne!(
-            judge.cache_key(&request, &login, &[], site.objects(), false),
-            judge.cache_key(&request, &other, &[], site.objects(), false)
+            judge.cache_key(&request, &login, &[], site.objects(), false, None),
+            judge.cache_key(&request, &other, &[], site.objects(), false, None)
         );
     }
 
@@ -8075,6 +8097,128 @@ mod tests {
         assert!(verdict.forward);
         assert_eq!(verdict.record.decision_path, DecisionPath::FastAllow);
         assert_eq!(fake.calls(), 0);
+    }
+
+    /// A site whose `GET /api/home` declares the user and the organisation of the session, whose
+    /// organisation list is tier `org` and whose public search is tier `public`.
+    fn org_site() -> SiteSpec {
+        site(
+            r#","mode":"enforce","objects":{
+                "classes":[{"id":"patient","name":"患者"},{"id":"doctor","name":"医生"},{"id":"org","name":"机构"}],
+                "slots":[
+                    {"key":"GET /api/home doctor.id","class":"doctor","source":"admin","identity":"user"},
+                    {"key":"GET /api/home org","class":"org","source":"admin","identity":"org"},
+                    {"key":"GET /api/search results[].id","class":"patient","source":"admin","tier":"public","reliability":"high"},
+                    {"key":"GET /api/org/patients patients[].id","class":"patient","source":"admin","tier":"org","reliability":"high"},
+                    {"key":"DELETE /api/patients/{id} path[2]","class":"patient","source":"admin","accepts_public":false,"reliability":"high"}
+                ]}"#,
+        )
+    }
+
+    const ORG_LIST_BODY: &[u8] = br#"{"patients":[{"id":"7005","name":"B"}]}"#;
+
+    /// `alice`'s session, in organisation `org`.
+    fn home_in<'a>(judge: &Judge<FakeJev>, site: &SiteSpec, org: &'a str) {
+        let body: &'static [u8] = if org == "o1" {
+            br#"{"doctor":{"id":"DR-A"},"org":"o1"}"#
+        } else {
+            br#"{"doctor":{"id":"DR-A"},"org":"o2"}"#
+        };
+        judge.observe(site, &home_for("alice", body));
+    }
+
+    #[tokio::test]
+    async fn an_organisation_list_proves_a_value_to_the_organisation_it_was_shown_in() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let site = org_site();
+        home_in(&judge, &site, "o1");
+        judge.observe(&site, &shown_by("/api/org/patients", ORG_LIST_BODY));
+        let verdict = judge
+            .judge(&site, &call("DELETE", "/api/patients/7005", 1_000))
+            .await;
+        assert!(verdict.forward);
+        assert_eq!(verdict.record.decision_path, DecisionPath::FastAllow);
+        assert_eq!(fake.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_changes_organisation_is_no_longer_proved_by_the_old_list() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let site = org_site();
+        home_in(&judge, &site, "o1");
+        judge.observe(&site, &shown_by("/api/org/patients", ORG_LIST_BODY));
+        let before = judge
+            .judge(&site, &call("DELETE", "/api/patients/7005", 1_000))
+            .await;
+        assert_eq!(before.record.decision_path, DecisionPath::FastAllow);
+        // The same user and credential, now in another organisation: no fresh session, but the list
+        // shown under `o1` proves nothing in `o2`, so Jev decides, and it is not an attempt.
+        let moved = judge.observe(
+            &site,
+            &home_for("alice", br#"{"doctor":{"id":"DR-A"},"org":"o2"}"#),
+        );
+        assert_eq!(moved.fresh, None);
+        fake.answer("DENY", "BENIGN");
+        let after = judge
+            .judge(&site, &call("DELETE", "/api/patients/7005", 2_000))
+            .await;
+        assert!(!after.forward);
+        assert_eq!(after.record.decision_path, DecisionPath::JevDeny);
+        assert_eq!(fake.calls(), 1);
+        let sent = fake.sent.lock().unwrap()[0].clone();
+        assert!(!state_of(&sent).contains(r#""attempt""#), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_list_fetched_again_in_the_new_organisation_proves_the_value_again() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let site = org_site();
+        home_in(&judge, &site, "o1");
+        judge.observe(&site, &shown_by("/api/org/patients", ORG_LIST_BODY));
+        home_in(&judge, &site, "o2");
+        judge.observe(&site, &shown_by("/api/org/patients", ORG_LIST_BODY));
+        let verdict = judge
+            .judge(&site, &call("DELETE", "/api/patients/7005", 2_000))
+            .await;
+        assert_eq!(verdict.record.decision_path, DecisionPath::FastAllow);
+        assert_eq!(fake.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_public_search_and_an_organisation_list_are_not_an_attempt() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let site = org_site();
+        home_in(&judge, &site, "o1");
+        judge.observe(&site, &shown_by("/api/search", ORG_LIST_BODY_SEARCH));
+        judge.observe(&site, &shown_by("/api/org/patients", ORG_LIST_BODY));
+        let verdict = judge
+            .judge(&site, &call("DELETE", "/api/patients/7005", 1_000))
+            .await;
+        assert_eq!(verdict.record.decision_path, DecisionPath::FastAllow);
+        assert_eq!(fake.calls(), 0);
+    }
+
+    const ORG_LIST_BODY_SEARCH: &[u8] = br#"{"results":[{"id":"7005","name":"B"}]}"#;
+
+    #[test]
+    fn the_allow_cache_key_names_the_organisation() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let site = org_site();
+        let login = resolved(&site, "/api/patients/7", None);
+        let request = get("/api/patients/7", None, Some("alice"), 1_000);
+        let key = |org: Option<Digest16>| {
+            judge.cache_key(&request, &login, &[], site.objects(), false, org)
+        };
+        let o1 = Some(judge.key.mac("identity.org", b"o1"));
+        let o2 = Some(judge.key.mac("identity.org", b"o2"));
+        assert_ne!(key(o1), key(o2));
+        assert_ne!(key(o1), key(None));
+        assert_eq!(key(o1), key(o1));
     }
 
     #[tokio::test]

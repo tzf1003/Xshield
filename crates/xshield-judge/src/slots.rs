@@ -365,6 +365,7 @@ mod tests {
             shown: None,
             request_id: 0,
             at_ms: 0,
+            seen_org: None,
         };
         assert_eq!(
             origin_slot(&origin).as_deref(),
