@@ -13,7 +13,7 @@
 ## 做减法
 新增配置项、角色、表、crate 或环境变量之前，先确认现有机制确实不够用。能用代码默认值解决的不做成配置。同样适用于 agent 配置本身：新增 skill、hook、子代理或 MCP 服务之前，先确认本文件加一句话解决不了。
 
-删功能或接口时一并删：调用方、测试、测试数据、文档（含 CHANGELOG 对应章节）、`.github/workflows/ci.yml` 里指向它的路径过滤。路径过滤随之调整属于正当改动，在 PR 里单独写明；其余 workflow 仍按下文不动。
+删功能或接口时一并删：调用方、测试、测试数据、文档（含 `CHANGELOG.md` 的 `Unreleased` 下对应条目；已发布版本的章节不改写）、`.github/workflows/ci.yml` 里指向它的路径过滤。路径过滤随之调整属于正当改动，在 PR 里单独写明；其余 workflow 仍按下文不动。
 
 文档不堆积：不新增与现有文档重复的文档。`plans/` 下的计划完成后更新成现状或删掉。
 
@@ -42,11 +42,11 @@
 
 `scripts/verify_all.sh [rust] [console]` 一次跑完整组并按步骤留日志；工具缺失的步骤报告为 SKIP，不算通过。
 
-测试分层：开发中只跑改动涉及的部分（`cargo test -p <crate>`、`test_idor_lab.py --only`），不反复跑全量。草稿 PR 的 CI 由 `ci.yml` 的 `changes` 作业按改动路径选作业（`validate` 与 `supply-chain` 总是跑），不为多触发作业而夹带无关改动。转 Ready 前在本地跑一次全量（`scripts/verify_all.sh`），再等 CI 全绿。
+测试分层：开发中只跑改动涉及的部分（`cargo test -p <crate>`、`test_idor_lab.py --only`），不反复跑全量。`ci.yml` 对每个 PR（不分草稿或 Ready）的每次推送触发，`changes` 作业按改动路径选作业（`validate` 与 `supply-chain` 总是跑），不为多触发作业而夹带无关改动。转 Ready 前在本地跑一次全量（`scripts/verify_all.sh`），再等 CI 全绿。
 
 环境注意：
 - 调试构建加测试约 16 GB。磁盘紧张时设 `CARGO_INCREMENTAL=0`、`CARGO_PROFILE_DEV_DEBUG=line-tables-only`（CI 的做法），并把 `CARGO_TARGET_DIR` 指向大容量卷。先用 `-p <crate>` 跑相关 crate，提交前再跑整个工作区。
-- `/tmp` 是 tmpfs，容易写满：大体积临时文件（构建产物、`XSHIELD_VERIFY_LOG_DIR` 日志、录制数据）写到磁盘目录，如 `TMPDIR=$HOME/.cache/tmp`，不写 `/tmp`。
+- `/tmp` 是 tmpfs，容易写满：大体积临时文件（构建产物、`XSHIELD_VERIFY_LOG_DIR` 日志、录制数据）写到磁盘目录，如 `mkdir -p $HOME/.cache/tmp && export TMPDIR=$HOME/.cache/tmp`，不写 `/tmp`。
 - Rust 工具链固定在 `rust-toolchain.toml`（与 `.github/workflows/ci.yml` 同步）。升级工具链是单独的改动，不要为了消除 lint 顺手升级。
 - 脚本需要 bash ≥ 4.1（macOS 自带 3.2，会少检查）。
 
@@ -75,7 +75,7 @@
 3. 每个 PR 在描述里写 `Closes #编号` 关联 issue。没有 issue 的先补一个。
 4. PR 先开成草稿；交叉评审前改为 ready，状态改为 `状态/待评审`。
 5. 每个 PR 由另一个会话交叉评审。同账号 PR 无法 approve，评审会话以 PR 评论写结论，只有写明无阻塞的评审评论才视为评审通过。评审评论注明所评的 head SHA，并逐项写明：
-   - 业务确实跑得通，有截图或 e2e 为证；
+   - 业务确实跑得通，有截图或 e2e 为证（纯文档 PR 填「不适用」）；
    - 没有冗余或重复实现；
    - 没有只为覆盖率写的机械测试；
    - 复用了已有组件和工具。
