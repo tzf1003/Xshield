@@ -185,6 +185,15 @@ test("the objects section of a configuration is read strictly", () => {
   assert.equal(parseObjects({ learnng: {} }).ok, false);
   // Field kinds belong to the advanced section, so the objects section refuses them.
   assert.equal(parseObjects({ field_kinds: [] }).ok, false);
+  // The learned small-body routes are a list of route templates.
+  assert.deepEqual(parseObjects({ small_bodies: ["/api/survey"] }), {
+    ok: true,
+    value: { small_bodies: ["/api/survey"] },
+  });
+  assert.deepEqual(parseObjects({ small_bodies: "/api/survey" }), {
+    ok: false,
+    message: DECLARE_TEXT.smallBodiesShape,
+  });
   // The gateway's classes and slots come through exactly as they are.
   assert.deepEqual(parseObjects({ classes: [{ id: "doctor", name: "医生" }], slots: [] }), {
     ok: true,

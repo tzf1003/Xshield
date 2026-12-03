@@ -213,6 +213,7 @@ pub fn apply(map: &ObjectMap, splits: &[Split]) -> Option<ObjectMap> {
         functions: map.functions().to_vec(),
         ask_unknown_functions: map.asks_unknown_functions(),
         learning: *map.learning(),
+        small_bodies: map.small_bodies().iter().cloned().collect(),
     };
     for split in splits {
         for (id, name) in &split.new_classes {
@@ -290,6 +291,7 @@ mod tests {
             functions: Vec::new(),
             ask_unknown_functions: false,
             learning: LearningSettings::default(),
+            small_bodies: Vec::new(),
         })
         .expect("a valid test map")
     }

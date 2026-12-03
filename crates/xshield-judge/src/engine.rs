@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use futures_util::{StreamExt, stream};
+use xshield_core::context::learning::body_route_key;
 use xshield_core::context::trace::{TRACE_PATH_BYTES_MAX, TraceFunction};
 use xshield_core::context::{
     Attempt, Conclusion, ContextKind, Continued, DecisionPath, DecisionRecord,
@@ -1348,13 +1349,14 @@ impl<J: JevPort> Judge<J> {
             .iter()
             .map(|entry| entry.path.clone())
             .collect();
+        let logical = redacted_path(turn.resolved.logical_path(), turn.secret);
         let input = StateInput {
             entry_matched: turn.entry,
             session_age_seconds: snapshot.age,
             entries_passed: &entries,
             recent: snapshot.recent.iter().collect(),
             method: request.method,
-            path: &redacted_path(turn.resolved.logical_path(), turn.secret),
+            path: &logical,
             values,
             truncated: turn.extracted.truncated,
             credential: turn.secret,
@@ -1371,6 +1373,17 @@ impl<J: JevPort> Judge<J> {
             }
             Err(error) => return unjudged(row, &error.to_string()),
         };
+        // The values do not fit the 16-batch budget, and the route usually carries small request
+        // bodies (learned by the learning pass, docs/02 section 2.5): the request is refused with
+        // 403 whatever the site allows. No call is made. A route not learned as small keeps the
+        // allow of the batch budget.
+        if batched.left_out > 0
+            && body_route_key(&logical).is_some_and(|route| tuning.objects.is_small_body(&route))
+        {
+            row.left_out = Some(batched.left_out);
+            row.failure = Some(JudgeError::StateTooLarge.to_string());
+            return (Verdict::Unsafe(DecisionPath::JevUnavailable), row);
+        }
         self.call_batches(turn, session_id, &row, batched).await
     }
 
@@ -5250,6 +5263,85 @@ mod tests {
             2 * calls,
             "a partly judged request is judged again"
         );
+    }
+
+    /// Ten thousand distinct numbers as a JSON array: more values than sixteen batches hold.
+    fn many_numbers() -> String {
+        let numbers: Vec<String> = (0..10_000).map(|n| n.to_string()).collect();
+        format!("[{}]", numbers.join(","))
+    }
+
+    #[tokio::test]
+    async fn a_route_usually_large_keeps_the_allow_past_the_budget() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        // Only another route is learned as usually small, so `/api/survey` keeps batch 9's allow.
+        let enforced = site(r#","mode":"enforce","objects":{"small_bodies":["/api/other"]}"#);
+        confirm(&judge, &enforced, "alice");
+        let body = many_numbers();
+        let verdict = judge
+            .judge(&enforced, &survey_request(body.as_bytes(), 1_000))
+            .await;
+        assert!(verdict.forward, "{:?}", verdict.record.decision_path);
+        assert_eq!(verdict.record.decision_path, DecisionPath::JevAllow);
+        let jev = verdict.record.jev.as_ref().expect("the request was judged");
+        assert!(jev.left_out.is_some_and(|left| left > 0));
+        assert_eq!(fake.calls(), crate::state::JEV_BATCHES_MAX);
+    }
+
+    #[tokio::test]
+    async fn a_route_usually_small_refuses_a_burst_past_the_budget_without_a_call() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let enforced = site(r#","mode":"enforce","objects":{"small_bodies":["/api/survey"]}"#);
+        confirm(&judge, &enforced, "alice");
+        let body = many_numbers();
+        let verdict = judge
+            .judge(&enforced, &survey_request(body.as_bytes(), 1_000))
+            .await;
+        assert!(!verdict.forward);
+        assert_eq!(verdict.refuse_status, 403);
+        assert_eq!(verdict.record.decision_path, DecisionPath::JevUnavailable);
+        let jev = verdict
+            .record
+            .jev
+            .as_ref()
+            .expect("the record keeps the Jev part");
+        assert_eq!(jev.failure.as_deref(), Some("JEV_STATE_TOO_LARGE"));
+        assert!(jev.left_out.is_some_and(|left| left > 0));
+        assert_eq!(fake.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_listed_route_keeps_the_allow_once_learning_is_off() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let enforced = site(
+            r#","mode":"enforce","objects":{"small_bodies":["/api/survey"],"learning":{"auto_learn":false}}"#,
+        );
+        confirm(&judge, &enforced, "alice");
+        let body = many_numbers();
+        let verdict = judge
+            .judge(&enforced, &survey_request(body.as_bytes(), 1_000))
+            .await;
+        assert!(verdict.forward, "{:?}", verdict.record.decision_path);
+        assert_eq!(verdict.record.decision_path, DecisionPath::JevAllow);
+        assert_eq!(fake.calls(), crate::state::JEV_BATCHES_MAX);
+    }
+
+    #[tokio::test]
+    async fn a_route_usually_small_is_only_recorded_in_observe_mode() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let observed = site(r#","mode":"observe","objects":{"small_bodies":["/api/survey"]}"#);
+        confirm(&judge, &observed, "alice");
+        let body = many_numbers();
+        let verdict = judge
+            .judge(&observed, &survey_request(body.as_bytes(), 1_000))
+            .await;
+        assert!(verdict.forward);
+        assert_eq!(verdict.record.outcome, Outcome::WouldBlock);
+        assert_eq!(fake.calls(), 0);
     }
 
     #[tokio::test]

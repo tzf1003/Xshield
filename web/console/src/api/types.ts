@@ -819,6 +819,8 @@ export interface ObjectsSpec {
   functions?: ObjectFunctionEntry[];
   /** Send the functions the table does not list to the judge (docs/07 7.9.18). Needs a table that is not empty. */
   ask_unknown_functions?: boolean;
+  /** Routes whose request bodies are usually small (docs/02 2.4). The learning task writes them; the console keeps them. */
+  small_bodies?: string[];
 }
 
 export interface SiteSpec {
@@ -884,7 +886,7 @@ export interface SiteDetail extends SiteSummary {
   created_at: string;
 }
 
-/** `auto_tighten` and `auto_pause` are written by the learning task and can be undone (docs 5). */
+/** `auto_tighten`, `auto_pause` and `auto_body` are written by the learning task and can be undone (docs 5). */
 export type ChangeKind =
   | "create"
   | "update"
@@ -892,7 +894,8 @@ export type ChangeKind =
   | "delete"
   | "import"
   | "auto_tighten"
-  | "auto_pause";
+  | "auto_pause"
+  | "auto_body";
 
 export interface SiteVersion {
   version: number;

@@ -27,6 +27,8 @@ pub const CLASSES_MAX: usize = 64;
 pub const SLOTS_MAX: usize = 2_048;
 /// Most functions one site declares (docs/07 section 7.9.18).
 pub const FUNCTIONS_MAX: usize = 2_048;
+/// Most routes one site holds with a learned request-body size (docs/02 section 2.4).
+pub const BODY_ROUTES_MAX: usize = 2_048;
 /// Largest uses or sessions a site may require before the rules propose a kind.
 pub const THRESHOLD_MAX: u32 = 10_000;
 /// Largest number of questions a site may allow the learning agent each day.
@@ -267,6 +269,10 @@ pub struct ObjectMapDto {
     /// is not written.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ask_unknown_functions: bool,
+    /// Routes whose request bodies the learning pass found usually small (docs/02 section 2.4),
+    /// at `objects.small_bodies`. Written by the learning pass; absent when none is learned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub small_bodies: Vec<String>,
     /// Learning settings, at `objects.learning`. Absent or default settings are not written.
     #[serde(default, skip_serializing_if = "LearningSettings::is_default")]
     pub learning: LearningSettings,
@@ -287,6 +293,8 @@ pub struct ObjectMap {
     guards: bool,
     /// The learning settings. The default when the site sets none.
     learning: LearningSettings,
+    /// Routes whose request bodies are usually small, sorted. Only read while learning is on.
+    small_bodies: BTreeSet<String>,
     /// Position key to its place in `slots`, built once when the map is validated.
     #[serde(skip)]
     index: BTreeMap<String, usize>,
@@ -305,6 +313,28 @@ impl ObjectMap {
             && self.functions.is_empty()
             && !self.ask_unknown_functions
             && self.learning.is_default()
+            && self.small_bodies.is_empty()
+    }
+
+    /// The routes whose request bodies are learned to be usually small (docs/02 section 2.4).
+    #[must_use]
+    pub fn small_bodies(&self) -> &BTreeSet<String> {
+        &self.small_bodies
+    }
+
+    /// Whether a request body on this route is learned to be usually small. The learned set
+    /// counts only while learning is on (`objects.learning.auto_learn`).
+    #[must_use]
+    pub fn is_small_body(&self, route: &str) -> bool {
+        self.learning.auto_learn && self.small_bodies.contains(route)
+    }
+
+    /// The map with the learned small-body routes replaced by `routes`. The learning pass checks
+    /// the routes are valid keys before it writes them.
+    #[must_use]
+    pub fn with_small_bodies(mut self, routes: BTreeSet<String>) -> Self {
+        self.small_bodies = routes;
+        self
     }
 
     /// The learning settings; the defaults when the site sets none.
@@ -674,6 +704,8 @@ impl ObjectsIssue {
             ObjectsPlace::Functions => "objects.functions".to_owned(),
             ObjectsPlace::Function(index) => format!("objects.functions[{index}]"),
             ObjectsPlace::AskUnknownFunctions => "objects.ask_unknown_functions".to_owned(),
+            ObjectsPlace::SmallBodies => "objects.small_bodies".to_owned(),
+            ObjectsPlace::SmallBody(index) => format!("objects.small_bodies[{index}]"),
         }
     }
 }
@@ -699,6 +731,10 @@ pub enum ObjectsPlace {
     Function(usize),
     /// The switch `objects.ask_unknown_functions`.
     AskUnknownFunctions,
+    /// The list of learned small-body routes, `objects.small_bodies`.
+    SmallBodies,
+    /// One learned small-body route, `objects.small_bodies[n]`.
+    SmallBody(usize),
 }
 
 /// The reasons an object map entry is refused, as their stable codes name them.
@@ -814,6 +850,7 @@ impl TryFrom<ObjectMapDto> for ObjectMap {
             ));
         }
         let guards = dto.ask_unknown_functions || dto.functions.iter().any(admin_and_high);
+        let small_bodies = check_small_bodies(&dto.small_bodies)?;
         Ok(Self {
             classes: dto.classes,
             slots: dto.slots,
@@ -821,6 +858,7 @@ impl TryFrom<ObjectMapDto> for ObjectMap {
             ask_unknown_functions: dto.ask_unknown_functions,
             guards,
             learning: dto.learning,
+            small_bodies,
             index,
             shapes,
         })
@@ -834,6 +872,7 @@ impl From<ObjectMap> for ObjectMapDto {
             slots: map.slots,
             functions: map.functions,
             ask_unknown_functions: map.ask_unknown_functions,
+            small_bodies: map.small_bodies.into_iter().collect(),
             learning: map.learning,
         }
     }
@@ -1066,7 +1105,14 @@ fn valid_function_key(key: &str) -> bool {
         && (3..=7).contains(&method.len())
         && method.bytes().all(|byte| byte.is_ascii_uppercase())
         && !matches!(method, "HEAD" | "OPTIONS")
-        && template.starts_with('/')
+        && valid_route_template(template)
+}
+
+/// Whether a route template is in the spelling the judge keys routes by (docs/07 section 7.9.18):
+/// a path from `/` with no query, fragment or matrix mark, in its canonical form, and with each
+/// brace segment `{id}` or `{name}` only.
+pub(crate) fn valid_route_template(template: &str) -> bool {
+    template.starts_with('/')
         && !template.contains(['?', '#', ';'])
         && !template.bytes().any(|byte| byte.is_ascii_control())
         && canonical_path(template).as_deref() == Some(template)
@@ -1074,6 +1120,28 @@ fn valid_function_key(key: &str) -> bool {
         && template
             .split('/')
             .all(|segment| !segment.contains(['{', '}']) || matches!(segment, "{id}" | "{name}"))
+}
+
+/// Checks the learned small-body routes: at most [`BODY_ROUTES_MAX`], each a valid route
+/// template of at most `KEY_MAX` bytes, and each written once.
+fn check_small_bodies(routes: &[String]) -> Result<BTreeSet<String>, ConfigError> {
+    if routes.len() > BODY_ROUTES_MAX {
+        return Err(refused(
+            ObjectsPlace::SmallBodies,
+            Some(ObjectsReason::TooMany),
+        ));
+    }
+    let mut set = BTreeSet::new();
+    for (at, route) in routes.iter().enumerate() {
+        let place = ObjectsPlace::SmallBody(at);
+        if route.len() > KEY_MAX || !valid_route_template(route) {
+            return Err(refused(place, Some(ObjectsReason::KeyInvalid)));
+        }
+        if !set.insert(route.clone()) {
+            return Err(refused(place, Some(ObjectsReason::DuplicateKey)));
+        }
+    }
+    Ok(set)
 }
 
 /// Checks the functions of a map in the order they were written, and adds each to the shapes the
@@ -1515,6 +1583,56 @@ mod function_tests {
             refusal(&with(keyed(FUNCTIONS_MAX + 1))),
             ObjectsIssue {
                 place: ObjectsPlace::Functions,
+                reason: Some(ObjectsReason::TooMany),
+            }
+        );
+    }
+
+    #[test]
+    fn small_bodies_are_read_checked_and_apply_only_while_learning() {
+        let section = json!({"small_bodies": ["/api/survey", "/api/patients/{id}/notes"]});
+        let loaded = map_of(&section);
+        assert!(loaded.is_small_body("/api/survey"));
+        assert!(loaded.is_small_body("/api/patients/{id}/notes"));
+        assert!(!loaded.is_small_body("/api/other"));
+        // Without learned routes the key is not written at all.
+        let plain = map_of(&json!({"slots": []}));
+        assert!(plain.small_bodies().is_empty());
+        let text = serde_json::to_string(&plain).expect("the map writes");
+        assert!(!text.contains("small_bodies"), "{text}");
+        // With learning off the routes are kept, but they do not apply.
+        let off =
+            map_of(&json!({"small_bodies": ["/api/survey"], "learning": {"auto_learn": false}}));
+        assert!(!off.is_small_body("/api/survey"));
+        // A route is a template: a method, a matrix parameter or a repeated route is refused.
+        assert_eq!(
+            refusal(&json!({"small_bodies": ["POST /api/survey"]})),
+            ObjectsIssue {
+                place: ObjectsPlace::SmallBody(0),
+                reason: Some(ObjectsReason::KeyInvalid),
+            }
+        );
+        assert_eq!(
+            refusal(&json!({"small_bodies": ["/api/survey;x=1"]})),
+            ObjectsIssue {
+                place: ObjectsPlace::SmallBody(0),
+                reason: Some(ObjectsReason::KeyInvalid),
+            }
+        );
+        assert_eq!(
+            refusal(&json!({"small_bodies": ["/api/survey", "/api/survey"]})),
+            ObjectsIssue {
+                place: ObjectsPlace::SmallBody(1),
+                reason: Some(ObjectsReason::DuplicateKey),
+            }
+        );
+        let too_many: Vec<String> = (0..=BODY_ROUTES_MAX)
+            .map(|index| format!("/api/route{index}"))
+            .collect();
+        assert_eq!(
+            refusal(&json!({"small_bodies": too_many})),
+            ObjectsIssue {
+                place: ObjectsPlace::SmallBodies,
                 reason: Some(ObjectsReason::TooMany),
             }
         );

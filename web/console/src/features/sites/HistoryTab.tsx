@@ -26,6 +26,7 @@ const KIND_LABEL: Record<ChangeKind, string> = {
   import: "导入",
   auto_tighten: "自动收紧",
   auto_pause: "自动暂停",
+  auto_body: "自动学习正文大小",
 };
 
 type Props = {
@@ -42,7 +43,7 @@ function parsePair(text: string | undefined): [number, number] | null {
 }
 
 function isAutomatic(change: ChangeKind): boolean {
-  return change === "auto_tighten" || change === "auto_pause";
+  return change === "auto_tighten" || change === "auto_pause" || change === "auto_body";
 }
 
 /** The first three changes, then how many there are in all. */

@@ -588,7 +588,16 @@ export function parseObjects(
   if (value === undefined || value === null) return { ok: true, value: undefined };
   if (!isRecord(value)) return { ok: false, message: DECLARE_TEXT.shape("objects") };
   for (const key of Object.keys(value)) {
-    if (!["learning", "classes", "slots", "functions", "ask_unknown_functions"].includes(key))
+    if (
+      ![
+        "learning",
+        "classes",
+        "slots",
+        "functions",
+        "ask_unknown_functions",
+        "small_bodies",
+      ].includes(key)
+    )
       return { ok: false, message: DECLARE_TEXT.unknownKey(key) };
   }
   const out: ObjectsSpec = {};
@@ -632,6 +641,15 @@ export function parseObjects(
       return { ok: false, message: DECLARE_TEXT.askShape };
     }
     out.ask_unknown_functions = value.ask_unknown_functions;
+  }
+  if (value.small_bodies !== undefined && value.small_bodies !== null) {
+    if (
+      !Array.isArray(value.small_bodies) ||
+      !value.small_bodies.every((route) => typeof route === "string")
+    ) {
+      return { ok: false, message: DECLARE_TEXT.smallBodiesShape };
+    }
+    out.small_bodies = value.small_bodies;
   }
   return { ok: true, value: out };
 }

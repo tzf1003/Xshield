@@ -1307,6 +1307,7 @@ export const DECLARE_TEXT = {
     `对象表第 ${index} 个功能的档位只能是 admin，对所有会话开放的功能不写档位`,
   functionReliabilityAlone: (index: number) => `对象表第 ${index} 个功能只有可靠性，没有档位`,
   askShape: "对象表的 ask_unknown_functions 只能是真或假",
+  smallBodiesShape: "对象表的 small_bodies 只能是路由模板的列表",
   askWithoutFunctions:
     "要让未知功能送 Jev 判定，功能表不能是空的：先列出站点的接口功能，或关闭这个开关",
   slotClassUnknown: (key: string, cls: string) => `位置 ${key} 的类别 ${cls} 还没有声明`,

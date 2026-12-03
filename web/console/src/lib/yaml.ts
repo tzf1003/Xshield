@@ -98,6 +98,10 @@ function orderObjects(objects: ObjectsSpec | undefined): ObjectsSpec | undefined
   }
   // The switch is written only when it is on, after the table it needs; off is the gateway's default and is left out.
   if (objects.ask_unknown_functions === true) out.ask_unknown_functions = true;
+  // The learned routes with small bodies, written by the learning task (docs/02 2.4); absent when there are none.
+  if (objects.small_bodies !== undefined && objects.small_bodies.length > 0) {
+    out.small_bodies = objects.small_bodies;
+  }
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
