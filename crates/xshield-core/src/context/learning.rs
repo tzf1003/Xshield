@@ -2852,6 +2852,22 @@ mod body_tests {
         );
         assert_eq!(tallies.len(), 1);
     }
+
+    #[test]
+    fn a_body_of_exactly_the_budget_is_not_oversized() {
+        let records = vec![
+            record("/api/survey", BODY_OVER_BYTES, Outcome::Allowed),
+            record("/api/survey", BODY_OVER_BYTES + 1, Outcome::Allowed),
+        ];
+        let tallies = tally_bodies(&records);
+        assert_eq!(
+            tallies.get(&("/api/survey".to_owned(), 3)),
+            Some(&BodyTally {
+                bodies: 2,
+                oversized: 1
+            })
+        );
+    }
 }
 
 #[cfg(test)]
