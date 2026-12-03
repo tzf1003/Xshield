@@ -604,8 +604,9 @@ pub struct SessionContext {
     /// The credentials the origin reissued to this session, oldest first (see
     /// [`ContextStore::add_alias`]). The credential that founded the context is its id, not an alias.
     aliases: Vec<Alias>,
-    /// The key the session's Jev calls are counted under once it has an alias: the budget key of
-    /// the credential it had then. `None` while it has none, so the key follows the request.
+    /// The key the session's Jev calls are counted under, besides each credential's own, once it
+    /// has an alias: the budget key of the credential it had then. `None` while it has none, so
+    /// the calls are counted under the requesting credential's key only.
     budget: Option<Digest16>,
 }
 
@@ -636,7 +637,8 @@ impl SessionContext {
         }
     }
 
-    /// The key the session's Jev calls are counted under, once it has been reissued a credential.
+    /// The key the session's Jev calls are counted under, besides each credential's own, once it
+    /// has been reissued a credential.
     #[must_use]
     pub(crate) fn budget(&self) -> Option<Digest16> {
         self.budget
@@ -1145,8 +1147,9 @@ impl ContextStore {
 
     /// Makes `alias` another key of the live context `context`. Nothing happens unless the key has
     /// no owner (neither a live context nor a live context's alias), so a credential another
-    /// session holds is never taken over. The context counts `budget` as the key its Jev calls are
-    /// counted under from now on, unless it has one. At [`ALIASES_MAX`] aliases the oldest goes.
+    /// session holds is never taken over. From now on the context counts its Jev calls under
+    /// `budget` as well as under each credential's own key, unless it has one already. At
+    /// [`ALIASES_MAX`] aliases the oldest goes.
     pub fn add_alias(
         &mut self,
         context: Digest16,

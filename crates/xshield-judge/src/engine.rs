@@ -293,7 +293,7 @@ enum Plan {
     Done(Verdict),
     Ask {
         session_id: Option<Digest16>,
-        limit_key: Digest16,
+        limit_keys: Vec<Digest16>,
         values: Vec<StateValue>,
     },
 }
@@ -956,11 +956,17 @@ impl<J: JevPort> Judge<J> {
             Plan::Done(verdict) => verdict,
             Plan::Ask {
                 session_id: active_session,
-                limit_key,
+                limit_keys,
                 values,
             } => {
                 let (verdict, row) = self
-                    .ask_jev(&turn, active_session, limit_key, values, &mut record.trace)
+                    .ask_jev(
+                        &turn,
+                        active_session,
+                        &limit_keys,
+                        values,
+                        &mut record.trace,
+                    )
                     .await;
                 jev = Some(row);
                 verdict
@@ -1041,16 +1047,20 @@ impl<J: JevPort> Judge<J> {
         // start of `judge`. An evicted non-entry request is refused rather than restoring an empty
         // session; an evicted entry request falls back to its address context.
         let mut effective_session = turn.session_id;
-        let (session, limit_key): (&SessionContext, Digest16) = match turn.session_id {
+        let (session, limit_keys): (&SessionContext, Vec<Digest16>) = match turn.session_id {
             Some(id) => {
                 if let Some(existing) = guard.store.existing(id, request.now_ms) {
-                    // A session that was reissued a credential counts its calls under one key,
-                    // whichever of its credentials the request carries (docs/02 section 2.5).
-                    let key = existing
-                        .budget()
-                        .or(session_limit_key)
-                        .unwrap_or(address_limit_key);
-                    (existing, key)
+                    // A call counts under the credential the request carries. A session that was
+                    // reissued a credential also counts it under its budget key, so a credential
+                    // that is an alias on one site and has its own session on another spends one
+                    // budget across both (docs/02 section 2.5).
+                    let mut keys = vec![session_limit_key.unwrap_or(address_limit_key)];
+                    if let Some(budget) = existing.budget()
+                        && !keys.contains(&budget)
+                    {
+                        keys.push(budget);
+                    }
+                    (existing, keys)
                 } else {
                     effective_session = None;
                     record.session.clear();
@@ -1070,7 +1080,7 @@ impl<J: JevPort> Judge<J> {
                         guard
                             .store
                             .session(turn.address, turn.origin, request.now_ms),
-                        address_limit_key,
+                        vec![address_limit_key],
                     )
                 }
             }
@@ -1078,7 +1088,7 @@ impl<J: JevPort> Judge<J> {
                 guard
                     .store
                     .session(turn.address, turn.origin, request.now_ms),
-                address_limit_key,
+                vec![address_limit_key],
             ),
         };
         let planned = Self::finish_plan(turn, session, &mut record.trace, sent, typed, echo);
@@ -1086,7 +1096,7 @@ impl<J: JevPort> Judge<J> {
         match planned {
             Ok(values) => Plan::Ask {
                 session_id: effective_session,
-                limit_key,
+                limit_keys,
                 values,
             },
             Err(verdict) => Plan::Done(verdict),
@@ -1307,7 +1317,7 @@ impl<J: JevPort> Judge<J> {
         &self,
         turn: &Turn<'_>,
         session_id: Option<Digest16>,
-        limit_key: Digest16,
+        limit_keys: &[Digest16],
         values: Vec<StateValue>,
         trace: &mut Trace,
     ) -> (Verdict, JevRecord) {
@@ -1320,7 +1330,7 @@ impl<J: JevPort> Judge<J> {
             timeout_ms: millis_u32(tuning.jev_timeout),
             ..JevRecord::default()
         };
-        let snapshot = match self.admit(turn.site, request, session_id, limit_key, tuning) {
+        let snapshot = match self.admit(turn.site, request, session_id, limit_keys, tuning) {
             Ok(snapshot) => snapshot,
             // The budget is spent: no call is made, and the request is refused with 429 whatever
             // the site allows (docs/02 section 2.5).
@@ -1563,7 +1573,7 @@ impl<J: JevPort> Judge<J> {
         site_entry: &SiteEntry,
         request: &RequestFacts<'_>,
         session_id: Option<Digest16>,
-        limit_key: Digest16,
+        limit_keys: &[Digest16],
         tuning: &Tuning<'_>,
     ) -> Result<Snapshot, &'static str> {
         let (origin, snapshot) = self.with_site(site_entry, |state| {
@@ -1586,22 +1596,23 @@ impl<J: JevPort> Judge<J> {
         let origin_budget_key = origin.map(|origin| self.key.mac("address-sessions", &origin));
         let allowed = {
             let mut limiter = self.limiter.lock().unwrap_or_else(PoisonError::into_inner);
-            match origin_budget_key {
-                // A session's call also counts against all the sessions of the address that created
-                // it. Either budget being spent refuses the call and neither is charged, so a session
-                // that used up its own does not use up its neighbours' share of the address's.
-                Some(origin_key) => limiter.allow_all(
-                    &[
-                        (
-                            origin_key,
-                            tuning.session_calls.saturating_mul(ADDRESS_SESSIONS_FACTOR),
-                        ),
-                        (limit_key, tuning.session_calls),
-                    ],
-                    request.now_ms,
-                ),
-                None => limiter.allow_all(&[(limit_key, tuning.address_calls)], request.now_ms),
-            }
+            // A session's call also counts against all the sessions of the address that created
+            // it, and against each of `limit_keys`. Any of these being spent refuses the call and
+            // none is charged, so a session that used up its own does not use up its neighbours'
+            // share of the address's.
+            let wanted: Vec<(Digest16, u32)> = match origin_budget_key {
+                Some(origin_key) => std::iter::once((
+                    origin_key,
+                    tuning.session_calls.saturating_mul(ADDRESS_SESSIONS_FACTOR),
+                ))
+                .chain(limit_keys.iter().map(|key| (*key, tuning.session_calls)))
+                .collect(),
+                None => limit_keys
+                    .iter()
+                    .map(|key| (*key, tuning.address_calls))
+                    .collect(),
+            };
+            limiter.allow_all(&wanted, request.now_ms)
         };
         if !allowed {
             return Err("JEV_CALL_LIMIT");
@@ -12452,6 +12463,41 @@ mod tests {
             .judge(
                 &site,
                 &get("/api/search", Some("q=over1x"), Some(OLD), 4_000),
+            )
+            .await;
+        assert!(!over.forward);
+        assert_eq!(over.refuse_status, 429);
+        assert_eq!(
+            over.record.jev.unwrap().failure.as_deref(),
+            Some("JEV_CALL_LIMIT")
+        );
+        assert_eq!(fake.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_alias_on_one_site_and_an_own_session_on_another_spend_one_budget() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let emr = site(r#","mode":"enforce","advanced":{"session_calls_per_minute":2}"#);
+        let clinic = SiteSpec::from_json(
+            r#"{"name":"clinic","hosts":["clinic.test"],"origin":"http://o:2","session":{"cookie":"SID"},
+               "entries":["/login","/api/home"],"mode":"enforce","advanced":{"session_calls_per_minute":2}}"#,
+        )
+        .unwrap();
+        // NEW is an alias of OLD's session on emr, and founds a session of its own on clinic.
+        judge.observe(&emr, &list_response(OLD, 0));
+        judge.observe(&emr, &reissue(OLD, NEW, "/api/ping", 200));
+        confirm(&judge, &clinic, NEW);
+        for query in ["q=a0x", "q=a1x"] {
+            let verdict = judge
+                .judge(&emr, &get("/api/search", Some(query), Some(NEW), 3_000))
+                .await;
+            assert!(verdict.forward, "{query}");
+        }
+        let over = judge
+            .judge(
+                &clinic,
+                &get("/api/search", Some("q=b0x"), Some(NEW), 4_000),
             )
             .await;
         assert!(!over.forward);
