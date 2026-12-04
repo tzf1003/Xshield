@@ -787,6 +787,10 @@ const JUDGEMENT_NOTE: &str = "管理员确认了请求位置是否接受公共�
 /// The note the configuration history keeps for a confirmed tier judgement.
 const TIER_NOTE: &str = "管理员确认了响应位置的归属层级判定";
 
+/// The note the configuration history keeps for a cleared body-size learning.
+const BODY_LEARNING_CLEAR_NOTE: &str =
+    "管理员清除了正文大小学习：平时较小的路由清单和超预算拒绝设置已清除";
+
 /// One proposal the console lists: `ObjectJudgement`. A request position's proposal says whether normal
 /// traffic sends public sources to it; a response position's says whose objects it shows.
 #[derive(Debug, Serialize)]
@@ -1019,7 +1023,7 @@ async fn confirm_acceptance(
             .clone()
             .with_accepts_public(key, accepts_public, confirmation.reliability)
             .ok_or_else(slot_state_conflict)?;
-        write_judgement(state, name, record, objects, JUDGEMENT_NOTE).await?;
+        write_objects(state, name, record, objects, JUDGEMENT_NOTE).await?;
     }
     // Either the configuration carries the judgement already, or the write above put it there.
     judgements::clear_confirmed(
@@ -1057,7 +1061,7 @@ async fn confirm_tier(
             .clone()
             .with_tier(key, tier, confirmation.reliability)
             .ok_or_else(slot_state_conflict)?;
-        write_judgement(state, name, record, objects, TIER_NOTE).await?;
+        write_objects(state, name, record, objects, TIER_NOTE).await?;
     }
     // Either the configuration carries the tier already, or the write above put it there.
     tier_judgements::clear_confirmed(&state.pool, name, key, tier, confirmation.reliability)
@@ -1065,13 +1069,13 @@ async fn confirm_tier(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Writes a configuration that carries a confirmed judgement as one new version, with the note the history
-/// keeps for it. The write names the version the administrator's record was read at.
+/// Writes the object map of a site as one new version, with the note the history keeps for it. The write
+/// names the version the administrator's record was read at.
 ///
 /// # Errors
 /// `SITE_NOT_FOUND` (404) when the site is gone, `VERSION_CONFLICT` (409, with `current_version`) when a
 /// save moved the site on meanwhile, and a 500 when the write fails.
-async fn write_judgement(
+async fn write_objects(
     state: &ControlState,
     name: &str,
     record: &SiteRecord,
@@ -1120,6 +1124,32 @@ pub async fn dismiss_judgement(
     } else {
         Err(judgement_not_found())
     }
+}
+
+/// `POST /api/sites/{name}/objects/body-learning/clear`: clears the body-size learning of the site, that is
+/// the routes listed as usually small, the refusal of over-budget bodies and the tallies behind them
+/// (docs/02 section 2.4). It needs the learning off first: a pass on a site with learning on would list the
+/// routes again.
+///
+/// # Errors
+/// `SITE_NOT_FOUND` (404) when the site is gone, `LEARNING_ON` (409) while `objects.learning.auto_learn` is
+/// on, `VERSION_CONFLICT` (409, with `current_version`) when a save moved the site on meanwhile (the tallies
+/// are then kept, and the clear can be run again), and a 500 when a write fails.
+pub async fn clear_body_learning(
+    State(state): State<Arc<ControlState>>,
+    Path(name): Path<String>,
+) -> ApiResult<StatusCode> {
+    let record = site_of(&state, &name).await?;
+    let objects = record.spec.objects();
+    if objects.learning().auto_learn {
+        return Err(ApiError::new(StatusCode::CONFLICT, "LEARNING_ON"));
+    }
+    let cleared = objects.clone().without_body_learning();
+    if cleared != *objects {
+        write_objects(&state, &name, &record, cleared, BODY_LEARNING_CLEAR_NOTE).await?;
+    }
+    store::clear_bodies(&state.pool, &name).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The filters of the events list: whether it lists the open events only, a kind, and the earliest

@@ -90,11 +90,29 @@ test("learning settings at their defaults are left out of a saved configuration"
         agent: { enabled: false, daily_limit: 200 },
         thresholds: { uses: 20, sessions: 5 },
         auto_pause: true,
+        over_budget_bodies: "observe",
       },
     },
   };
   assert.equal(orderSpec(defaults).objects, undefined);
   assert.equal(JSON.parse(specToJson(defaults)).objects, undefined);
+});
+
+test("the over-budget refusal is written when it is on, and survives the YAML and JSON the editor shows", () => {
+  const refusing: SiteSpec = {
+    ...site,
+    objects: { ...site.objects, learning: { ...learning, over_budget_bodies: "refuse" } },
+  };
+  const parsed = parseSpecText(specToYaml(refusing));
+  if (!parsed.ok) assert.fail(parsed.message);
+  assert.equal(parsed.spec.objects?.learning?.over_budget_bodies, "refuse");
+  assert.equal(JSON.parse(specToJson(refusing)).objects.learning.over_budget_bodies, "refuse");
+
+  const observing: SiteSpec = {
+    ...site,
+    objects: { ...site.objects, learning: { ...learning, over_budget_bodies: "observe" } },
+  };
+  assert.equal(JSON.parse(specToJson(observing)).objects.learning.over_budget_bodies, undefined);
 });
 
 test("a save that rebases over a newer version keeps the object map and the field kinds", () => {

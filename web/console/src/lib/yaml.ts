@@ -10,7 +10,7 @@ import type {
   ObjectsSpec,
   SiteSpec,
 } from "../api/types.ts";
-import { DEFAULT_LEARNING } from "./objects-validate.ts";
+import { DEFAULT_LEARNING, storedLearning } from "./objects-validate.ts";
 import { shapeIssues } from "./site-validate.ts";
 
 const TOP_KEYS = [
@@ -114,13 +114,14 @@ function orderFunction(item: ObjectFunctionEntry): ObjectFunctionEntry {
 }
 
 function orderLearning(learning: LearningSettings): LearningSettings {
-  return {
+  return storedLearning({
     auto_learn: learning.auto_learn,
     auto_tighten: learning.auto_tighten,
     agent: { enabled: learning.agent.enabled, daily_limit: learning.agent.daily_limit },
     thresholds: { uses: learning.thresholds.uses, sessions: learning.thresholds.sessions },
     auto_pause: learning.auto_pause,
-  };
+    over_budget_bodies: learning.over_budget_bodies,
+  });
 }
 
 export function specToYaml(spec: SiteSpec): string {

@@ -186,6 +186,10 @@ pub struct LearningSettings {
     /// Confirmed positions that turn abnormal are paused on their own. Stored now,
     /// acted on once the judge reads the learned states.
     pub auto_pause: bool,
+    /// What happens to a body over the Jev batch budget on a route learned as usually small
+    /// (docs/02 section 2.4). Observe by default. Written only when it is `refuse`.
+    #[serde(default, skip_serializing_if = "OverBudgetBodies::is_default")]
+    pub over_budget_bodies: OverBudgetBodies,
     /// How much evidence a position needs before the rules may propose a kind.
     pub thresholds: LearningThresholds,
     /// The learning agent's settings.
@@ -219,6 +223,7 @@ impl Default for LearningSettings {
             auto_learn: true,
             auto_tighten: false,
             auto_pause: true,
+            over_budget_bodies: OverBudgetBodies::Observe,
             thresholds: LearningThresholds::default(),
             agent: LearningAgent::default(),
         }
@@ -227,6 +232,28 @@ impl Default for LearningSettings {
 
 impl LearningSettings {
     /// Whether every setting holds its default, in which case nothing is written.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// What the judge does with a body over the Jev batch budget on a route learned as usually
+/// small (docs/02 section 2.4). `Observe` forwards the request and logs it as `would_block`, so
+/// a site that has not chosen refusal is never blocked by this rule. `Refuse` refuses it with
+/// 403 in enforce mode, and makes no Jev call for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverBudgetBodies {
+    /// Forwarded and logged as `would_block`. The default, which is not written.
+    #[default]
+    Observe,
+    /// Refused. Written only when it is set.
+    Refuse,
+}
+
+impl OverBudgetBodies {
+    /// Whether the setting holds its default, in which case it is not written.
     #[must_use]
     pub fn is_default(&self) -> bool {
         *self == Self::default()
@@ -334,6 +361,16 @@ impl ObjectMap {
     #[must_use]
     pub fn with_small_bodies(mut self, routes: BTreeSet<String>) -> Self {
         self.small_bodies = routes;
+        self
+    }
+
+    /// The map with the body-size learning cleared: no route is listed as usually small, and the refusal
+    /// of over-budget bodies is off. Both keys are then left out of the written configuration, so a
+    /// build that predates them loads the site again (docs/02 section 2.4).
+    #[must_use]
+    pub fn without_body_learning(mut self) -> Self {
+        self.small_bodies.clear();
+        self.learning.over_budget_bodies = OverBudgetBodies::Observe;
         self
     }
 
@@ -1589,6 +1626,30 @@ mod function_tests {
     }
 
     #[test]
+    fn a_cleared_body_learning_writes_neither_new_key() {
+        let learned = map_of(&json!({
+            "small_bodies": ["/api/survey"],
+            "learning": {"over_budget_bodies": "refuse"}
+        }));
+        assert!(learned.is_small_body("/api/survey"));
+        assert_eq!(
+            learned.learning().over_budget_bodies,
+            OverBudgetBodies::Refuse
+        );
+        let cleared = learned.without_body_learning();
+        assert!(cleared.small_bodies().is_empty());
+        assert_eq!(
+            cleared.learning().over_budget_bodies,
+            OverBudgetBodies::Observe
+        );
+        // The other learning settings stay as they were.
+        assert!(cleared.learning().auto_learn);
+        let text = serde_json::to_string(&cleared).expect("the map writes");
+        assert!(!text.contains("small_bodies"), "{text}");
+        assert!(!text.contains("over_budget_bodies"), "{text}");
+    }
+
+    #[test]
     fn small_bodies_are_read_checked_and_apply_only_while_learning() {
         let section = json!({"small_bodies": ["/api/survey", "/api/patients/{id}/notes"]});
         let loaded = map_of(&section);
@@ -2371,6 +2432,29 @@ mod tests {
         assert!(!tightening.is_empty());
         let text = serde_json::to_string(&tightening).unwrap();
         assert!(text.contains(r#""auto_tighten":true"#), "{text}");
+    }
+
+    #[test]
+    fn the_over_budget_refusal_is_observe_by_default_and_written_only_when_refuse() {
+        assert_eq!(
+            map(VALID).unwrap().learning().over_budget_bodies,
+            OverBudgetBodies::Observe
+        );
+        // Observe is the default and is not written, so a map an older binary loads stays loadable.
+        let observe = map(r#"{"learning":{"over_budget_bodies":"observe"}}"#).unwrap();
+        assert!(observe.is_empty());
+        let text = serde_json::to_string(&observe).unwrap();
+        assert!(!text.contains("over_budget_bodies"), "{text}");
+        // Refuse is written, and reads back the same.
+        let refuse = map(r#"{"learning":{"over_budget_bodies":"refuse"}}"#).unwrap();
+        assert_eq!(
+            refuse.learning().over_budget_bodies,
+            OverBudgetBodies::Refuse
+        );
+        let text = serde_json::to_string(&refuse).unwrap();
+        assert!(text.contains(r#""over_budget_bodies":"refuse""#), "{text}");
+        let back: ObjectMap = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, refuse);
     }
 
     #[test]

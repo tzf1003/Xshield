@@ -65,6 +65,11 @@ pub struct Trace {
     /// Absent when 0.
     #[serde(skip_serializing_if = "is_zero")]
     pub body_bytes: u64,
+    /// Jev judged only part of the body: it needed more batches than the budget allows, and the rest
+    /// was forwarded unjudged (docs/02 section 2.4). Such a body is not counted in the learned body
+    /// sizes. Absent when false.
+    #[serde(skip_serializing_if = "is_false")]
+    pub partly_judged: bool,
     /// Every value the request was split into, in extraction order, inert
     /// ones included.
     #[serde(skip_serializing_if = "Vec::is_empty")]

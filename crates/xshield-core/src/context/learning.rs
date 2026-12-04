@@ -2756,16 +2756,18 @@ pub fn body_route_key(path: &str) -> Option<String> {
     (template.len() <= KEY_MAX && valid_route_template(&template)).then_some(template)
 }
 
-/// The tallies one batch of decisions adds, by route and day. A decision counts when its body
-/// reached the origin: the body is not empty, the decision was not a bypass, and Xshield did not
-/// refuse it (a refused body must not move the size of its route).
+/// The tallies one batch of decisions adds, by route and day. A decision counts when its body was
+/// judged whole and the request went through as a normal allow: not a bypass, not an empty body,
+/// not refused, not forwarded unjudged, not an observe-mode would-block, and not partly judged
+/// (docs/02 section 2.4). A flood of refused or partly judged bodies cannot move a route's size.
 #[must_use]
 pub fn tally_bodies(records: &[DecisionFacts]) -> BTreeMap<(String, u64), BodyTally> {
     let mut tallies: BTreeMap<(String, u64), BodyTally> = BTreeMap::new();
     for record in records {
         if record.trace.bypass.is_some()
             || record.trace.body_bytes == 0
-            || matches!(record.outcome, Outcome::Blocked)
+            || record.trace.partly_judged
+            || record.outcome != Outcome::Allowed
         {
             continue;
         }
@@ -2832,14 +2834,19 @@ mod body_tests {
     }
 
     #[test]
-    fn tally_counts_bodies_that_reached_the_origin_by_route_and_day() {
+    fn tally_counts_only_normal_allows_by_route_and_day() {
         let mut bypassed = record("/api/survey", 9_000, Outcome::Allowed);
         bypassed.trace.bypass = Some("tenant".to_owned());
+        let mut partly_judged = record("/api/survey", 9_000, Outcome::Allowed);
+        partly_judged.trace.partly_judged = true;
         let records = vec![
             record("/api/survey", 100, Outcome::Allowed),
+            record("/api/survey", 9_000, Outcome::Allowed),
             record("/api/survey", 9_000, Outcome::WouldBlock),
-            record("/api/survey", 0, Outcome::Allowed),
             record("/api/survey", 9_000, Outcome::Blocked),
+            record("/api/survey", 9_000, Outcome::Unjudged),
+            record("/api/survey", 0, Outcome::Allowed),
+            partly_judged,
             bypassed,
         ];
         let tallies = tally_bodies(&records);
@@ -2851,6 +2858,31 @@ mod body_tests {
             })
         );
         assert_eq!(tallies.len(), 1);
+    }
+
+    #[test]
+    fn huge_bodies_not_judged_whole_cannot_flip_a_small_route() {
+        let huge = BODY_OVER_BYTES * 25;
+        let mut records: Vec<DecisionFacts> = (0..BODY_SAMPLES_MIN)
+            .map(|_| record("/api/survey", 100, Outcome::Allowed))
+            .collect();
+        for _ in 0..1_000 {
+            let mut partly_judged = record("/api/survey", huge, Outcome::Allowed);
+            partly_judged.trace.partly_judged = true;
+            records.push(partly_judged);
+            records.push(record("/api/survey", huge, Outcome::Blocked));
+            records.push(record("/api/survey", huge, Outcome::WouldBlock));
+        }
+        let tallies = tally_bodies(&records);
+        let tally = tallies.get(&("/api/survey".to_owned(), 3)).copied();
+        assert_eq!(
+            tally,
+            Some(BodyTally {
+                bodies: BODY_SAMPLES_MIN,
+                oversized: 0
+            })
+        );
+        assert!(tally.is_some_and(|tally| usually_small(tally.bodies, tally.oversized)));
     }
 
     #[test]

@@ -671,7 +671,14 @@ export interface LearningSettings {
   thresholds: { uses: number; sessions: number };
   /** Confirmed slots that turn abnormal are paused automatically. */
   auto_pause: boolean;
+  /**
+   * What happens to a request over the Jev batch budget on a route learned as usually small (docs/02 2.4): `observe`
+   * (the default) forwards it and logs it; `refuse` answers 403. The gateway writes the key only when it refuses.
+   */
+  over_budget_bodies?: OverBudgetBodies;
 }
+
+export type OverBudgetBodies = "observe" | "refuse";
 
 /** Hand declaration of a field's class (field-kinds design 3; the object map's manual entry). */
 export interface FieldKindDeclaration {

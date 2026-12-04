@@ -507,10 +507,12 @@ async fn judge_sources(
 }
 
 /// Writes the routes whose request bodies are usually small (`usually_small`) as the site's learned
-/// small-body routes. The judge refuses an over-budget request only on these routes (docs/02
-/// section 2.5). The set is one new configuration version recorded as an automatic change, written
-/// only when it differs from the one the site holds. A site that has moved on since the pass began
-/// gets no write; a write refused by a newer version is compared again by the next pass.
+/// small-body routes. The judge records an over-budget request on these routes as a would-block, and
+/// refuses it only where the site turns the refusal on (docs/02
+/// section 2.4). The set is one new configuration version recorded as an automatic change, written
+/// only when it differs from the one the site holds. A site that has moved on since the pass began,
+/// or has turned learning off, gets no write; a write refused by a newer version is compared again by
+/// the next pass.
 async fn judge_bodies(
     pool: &PgPool,
     site: &str,
@@ -525,6 +527,10 @@ async fn judge_bodies(
             return Ok(());
         }
     };
+    // A pass that began with learning on must not list routes once an administrator has turned it off.
+    if !record.spec.objects().learning().auto_learn {
+        return Ok(());
+    }
     let small: BTreeSet<String> = store::body_totals(pool, site, oldest_day)
         .await?
         .into_iter()
@@ -533,7 +539,7 @@ async fn judge_bodies(
         .collect();
     if small.len() > BODY_ROUTES_MAX {
         eprintln!(
-            "xshield-control: body size learning skipped for site {site}, more than {BODY_ROUTES_MAX} routes have bodies"
+            "xshield-control: body size learning skipped for site {site}, more than {BODY_ROUTES_MAX} routes are usually small"
         );
         return Ok(());
     }
@@ -4309,22 +4315,25 @@ mod body_pass_tests {
     use super::pass_tests::{clinic_with, drop_scratch, partitions, scratch};
     use super::{judge_bodies, learn_once};
 
-    /// Inserts one decision row of `POST path` at `at_millis`, whose body was `body_bytes` long, with
-    /// the given decision path and outcome. `n` names the row, so no two rows share a request id.
-    async fn insert_decision(
-        pool: &PgPool,
+    /// One decision row of `POST path` for the learner's tests. `n` names the row, so no two rows
+    /// share a request id.
+    struct Row<'a> {
         at_millis: i64,
         n: u32,
-        path: &str,
+        path: &'a str,
         body_bytes: u64,
-        decision_path: &str,
-        outcome: &str,
-    ) {
+        decision_path: &'a str,
+        outcome: &'a str,
+        partly_judged: bool,
+    }
+
+    async fn insert_decision(pool: &PgPool, row: Row<'_>) {
         let trace = json!({
             "v": 1,
             "values_truncated": false,
             "values": [],
-            "body_bytes": body_bytes,
+            "body_bytes": row.body_bytes,
+            "partly_judged": row.partly_judged,
             "timing": {"judge_ms": 1},
             "session": {
                 "age_seconds": 1,
@@ -4338,11 +4347,11 @@ mod body_pass_tests {
              VALUES ($1, $2, 'clinic', 'edge-1', 'clinic.example.com', '10.0.0.1', 'body',
                 'POST', $3, 200, $4, $5, $6)",
         )
-        .bind(at_millis)
-        .bind(format!("body_{n:05}"))
-        .bind(path)
-        .bind(decision_path)
-        .bind(outcome)
+        .bind(row.at_millis)
+        .bind(format!("body_{:05}", row.n))
+        .bind(row.path)
+        .bind(row.decision_path)
+        .bind(row.outcome)
         .bind(trace)
         .execute(pool)
         .await
@@ -4351,16 +4360,16 @@ mod body_pass_tests {
 
     /// Inserts one allowed decision row of `POST path` at `at_millis`, whose body was `body_bytes` long.
     async fn insert_body(pool: &PgPool, at_millis: i64, n: u32, path: &str, body_bytes: u64) {
-        insert_decision(
-            pool,
+        let row = Row {
             at_millis,
             n,
             path,
             body_bytes,
-            "fast_allow",
-            "allowed",
-        )
-        .await;
+            decision_path: "fast_allow",
+            outcome: "allowed",
+            partly_judged: false,
+        };
+        insert_decision(pool, row).await;
     }
 
     /// Creates the clinic site with its learning settings left at the defaults, except that it
@@ -4656,16 +4665,98 @@ mod body_pass_tests {
         // about the route's usual size.
         let at = now - 5 * 60_000;
         for n in 300..900 {
-            insert_decision(
-                &pool,
-                at,
+            let row = Row {
+                at_millis: at,
                 n,
-                "/api/survey",
-                9_000,
-                "jev_unavailable",
-                "blocked",
-            )
-            .await;
+                path: "/api/survey",
+                body_bytes: 9_000,
+                decision_path: "jev_unavailable",
+                outcome: "blocked",
+                partly_judged: false,
+            };
+            insert_decision(&pool, row).await;
+        }
+        learn_once(&pool, None, now + 30 * 60_000).await;
+        let (after_version, listed) = site_listing(&pool).await;
+        assert_eq!(listed, ["/api/survey"], "the route stays listed");
+        assert_eq!(
+            after_version, version,
+            "no configuration version is written"
+        );
+        drop_scratch(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
+    async fn judge_bodies_writes_nothing_once_learning_is_off() {
+        let (admin, pool, name) = scratch("body_off").await;
+        let now = crate::params::now_millis();
+        create_clinic(&pool).await;
+        let today = day_of(u64::try_from(now).unwrap_or(0));
+        let day = i64::try_from(today).expect("a day fits in i64");
+        insert_tally(&pool, "/api/survey", day, 300, 0).await;
+        // The pass reads the site with learning on; the administrator turns it off before the pass
+        // gets to write, so the record the pass reads again says learning is off.
+        let held = site_spec_store::get(&pool, "clinic")
+            .await
+            .expect("read the site")
+            .expect("the site exists");
+        let off =
+            clinic_with(json!({"auto_learn": false, "auto_tighten": false, "auto_pause": false}));
+        site_spec_store::write(&pool, "clinic", &off, held.version, Change::Update, None)
+            .await
+            .expect("turn learning off");
+        let (version, _) = site_listing(&pool).await;
+        let oldest_day = today.saturating_sub(WINDOW_DAYS - 1);
+        judge_bodies(&pool, "clinic", held.created_at, oldest_day)
+            .await
+            .expect("judge the bodies");
+        let (after_version, listed) = site_listing(&pool).await;
+        assert!(
+            listed.is_empty(),
+            "no route is listed while learning is off"
+        );
+        assert_eq!(
+            after_version, version,
+            "no configuration version is written"
+        );
+        drop_scratch(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
+    async fn partly_judged_and_would_block_bodies_do_not_flip_a_listed_route() {
+        let (admin, pool, name) = scratch("body_partial").await;
+        let now = crate::params::now_millis();
+        listed_by_one_pass(&pool, now).await;
+        let (version, _) = site_listing(&pool).await;
+        // Six hundred large bodies the judge only partly judged, and six hundred large ones that
+        // observe mode would have refused: neither is a normal allow, so neither counts. Counted,
+        // the 1200 large bodies would outnumber the 300 small ones and drop the route.
+        let at = now - 5 * 60_000;
+        for n in 300..900 {
+            let row = Row {
+                at_millis: at,
+                n,
+                path: "/api/survey",
+                body_bytes: 200 * 1024,
+                decision_path: "jev_allow",
+                outcome: "allowed",
+                partly_judged: true,
+            };
+            insert_decision(&pool, row).await;
+        }
+        for n in 900..1500 {
+            let row = Row {
+                at_millis: at,
+                n,
+                path: "/api/survey",
+                body_bytes: 9_000,
+                decision_path: "jev_unavailable",
+                outcome: "would_block",
+                partly_judged: false,
+            };
+            insert_decision(&pool, row).await;
         }
         learn_once(&pool, None, now + 30 * 60_000).await;
         let (after_version, listed) = site_listing(&pool).await;

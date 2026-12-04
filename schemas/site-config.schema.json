@@ -229,6 +229,7 @@
             "auto_learn": {"type": "boolean"},
             "auto_tighten": {"type": "boolean"},
             "auto_pause": {"type": "boolean"},
+            "over_budget_bodies": {"type": "string", "enum": ["observe", "refuse"]},
             "thresholds": {"type": "object"},
             "agent": {"type": "object"}
           }

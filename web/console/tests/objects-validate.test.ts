@@ -42,10 +42,14 @@ import {
   functionRefusalWords,
   inScope,
   kindKey,
+  DEFAULT_LEARNING,
+  effectiveLearning,
   objectChanges,
+  parseLearning,
   parseObjects,
   patternsOverlap,
   scopesOverlap,
+  storedLearning,
 } from "../src/lib/objects-validate.ts";
 import { DECLARE_TEXT, errorText } from "../src/lib/vocab.ts";
 
@@ -159,6 +163,15 @@ test("the save dialog reads declarations and learning changes in words", () => {
   };
   assert.deepEqual(objectChanges(before, after), ["学习设置 自动收紧 关 → 开"]);
   assert.deepEqual(objectChanges(after, before), ["学习设置 自动收紧 开 → 关"]);
+  const refusing: SiteSpec["objects"] = {
+    learning: { ...DEFAULT_LEARNING, over_budget_bodies: "refuse" },
+  };
+  assert.deepEqual(objectChanges(before, refusing), [
+    "超预算的大请求 只记录 → 拒绝：平时较小的路由上，超预算的请求会被拦截（拦截模式下返回 403）",
+  ]);
+  assert.deepEqual(objectChanges(refusing, { learning: DEFAULT_LEARNING }), [
+    "超预算的大请求 拒绝 → 只记录：超预算的请求照常放行，只记日志",
+  ]);
   assert.deepEqual(objectChanges(undefined, undefined), []);
   assert.deepEqual(objectChanges({}, { learning: undefined }), []);
 
@@ -220,6 +233,31 @@ test("the objects section of a configuration is read strictly", () => {
     },
   });
   assert.equal(learning.ok, false);
+});
+
+test("the over-budget choice is stored only when it refuses, and an absent one reads as observe", () => {
+  // An absent key and observe mean the same thing: the default is written as nothing (docs/02 2.4).
+  assert.equal("over_budget_bodies" in storedLearning(DEFAULT_LEARNING), false);
+  assert.equal(
+    storedLearning({ ...DEFAULT_LEARNING, over_budget_bodies: "observe" }).over_budget_bodies,
+    undefined,
+  );
+  assert.equal(
+    storedLearning({ ...DEFAULT_LEARNING, over_budget_bodies: "refuse" }).over_budget_bodies,
+    "refuse",
+  );
+
+  const { over_budget_bodies: _absent, ...withoutKey } = DEFAULT_LEARNING;
+  const readBack = parseLearning(withoutKey);
+  assert.equal(readBack.ok && "over_budget_bodies" in readBack.value, false);
+  assert.equal(
+    effectiveLearning(readBack.ok ? readBack.value : undefined).over_budget_bodies,
+    "observe",
+  );
+  const refused = parseLearning({ ...withoutKey, over_budget_bodies: "refuse" });
+  assert.equal(refused.ok && refused.value.over_budget_bodies, "refuse");
+  assert.equal(parseLearning({ ...withoutKey, over_budget_bodies: "sometimes" }).ok, false);
+  assert.equal(parseLearning({ ...withoutKey, over_budget_bodies: true }).ok, false);
 });
 
 test("a position key reads as its field and scope, and a path position has no field", () => {

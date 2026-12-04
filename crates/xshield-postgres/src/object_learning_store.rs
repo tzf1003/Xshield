@@ -940,6 +940,19 @@ pub async fn prune_bodies(
     Ok(result.rows_affected())
 }
 
+/// Deletes every body tally of `site`, and returns the rows deleted. The clear of the body-size
+/// learning calls it, so a later pass starts from no evidence.
+///
+/// # Errors
+/// Returns [`LearningStoreError`] on a database failure.
+pub async fn clear_bodies(pool: &PgPool, site: &str) -> Result<u64, LearningStoreError> {
+    let result = sqlx::query("DELETE FROM object_body_evidence WHERE site = $1")
+        .bind(site)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected())
+}
+
 /// The request positions with a proposal, in key order. A response position's proposal is judged by its own
 /// rules (`learning::propose_source`), so it is left out here.
 ///
