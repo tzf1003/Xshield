@@ -215,6 +215,13 @@
           }
         },
         "ask_unknown_functions": {"type": "boolean", "description": "为真时，功能表里没有的功能送 Jev 判定，见 docs/07 7.9.18。需要功能表非空。"},
+        "small_bodies": {
+          "type": "array",
+          "maxItems": 2048,
+          "uniqueItems": true,
+          "description": "平时正文较小的路由模板（不含方法），由学习任务写入，见 docs/02 2.4。",
+          "items": {"type": "string", "minLength": 1, "maxLength": 256}
+        },
         "learning": {
           "type": "object",
           "additionalProperties": false,
@@ -222,6 +229,7 @@
             "auto_learn": {"type": "boolean"},
             "auto_tighten": {"type": "boolean"},
             "auto_pause": {"type": "boolean"},
+            "over_budget_bodies": {"type": "string", "enum": ["observe", "refuse"]},
             "thresholds": {"type": "object"},
             "agent": {"type": "object"}
           }

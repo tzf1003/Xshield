@@ -49,7 +49,9 @@ pub enum Outcome {
     /// Refused with 403 (or 401 without a session, or 429 when the Jev calls of the session or
     /// address for the minute are used up), or 404.
     Blocked,
-    /// Observe mode: the request would have been refused but was forwarded.
+    /// Forwarded although it would have been refused: in observe mode, or a body over the Jev
+    /// batch budget on a route learned as usually small while `over_budget_bodies` is `observe`
+    /// (docs/02 section 2.4).
     WouldBlock,
     /// Forwarded without a judgement because `on_jev_unavailable` is `allow`.
     Unjudged,

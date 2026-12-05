@@ -48,6 +48,8 @@ pub enum Change {
     AutoTighten,
     /// The learning task paused a confirmed object position on its own.
     AutoPause,
+    /// The learning task changed which routes carry small request bodies on its own.
+    AutoBody,
 }
 
 impl Change {
@@ -62,6 +64,7 @@ impl Change {
             Self::Import => "import",
             Self::AutoTighten => "auto_tighten",
             Self::AutoPause => "auto_pause",
+            Self::AutoBody => "auto_body",
         }
     }
 
@@ -76,6 +79,7 @@ impl Change {
             "import" => Self::Import,
             "auto_tighten" => Self::AutoTighten,
             "auto_pause" => Self::AutoPause,
+            "auto_body" => Self::AutoBody,
             _ => return None,
         })
     }

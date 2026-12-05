@@ -604,3 +604,15 @@ export function useDismissJudgement() {
     },
   });
 }
+
+/** Clears the body-size learning of a site. Writes one new version of the site, so the site and the map are refreshed. */
+export function useClearBodyLearning() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (args: { name: string }) => api.clearBodyLearning(args.name),
+    onSettled: (_result, _error, args) => {
+      void client.invalidateQueries({ queryKey: keys.site(args.name) });
+      void client.invalidateQueries({ queryKey: ["objects", args.name] });
+    },
+  });
+}

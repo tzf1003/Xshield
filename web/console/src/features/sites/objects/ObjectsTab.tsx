@@ -412,6 +412,7 @@ export function ObjectsTab({ site, working, now, dialogOpen, onAdd, onApply }: P
         <LearningSettings
           site={site.name}
           working={working}
+          savedAutoLearn={autoLearn}
           agentConfigured={data.agent_configured}
           agentHealth={data.agent_health}
           features={data.features}

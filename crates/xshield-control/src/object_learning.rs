@@ -18,13 +18,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use xshield_core::context::learning::{
-    DecisionFacts, Evidence, FUNCTION_KEYS_MAX, FunctionEvidence, KEEP_RETIRED_DAYS, RETIRE_DAYS,
-    SourceTier, Thresholds, WINDOW_DAYS, contradicting_kind, contradicts, day_of,
-    judge_accepts_public, judge_function, judge_tier, kind_share, merge_functions, observe,
-    observe_functions, observe_tiers, propose, propose_source, response_stats,
-    undecided_public_share,
+    BODY_OVER_BYTES, DecisionFacts, Evidence, FUNCTION_KEYS_MAX, FunctionEvidence,
+    KEEP_RETIRED_DAYS, RETIRE_DAYS, SourceTier, Thresholds, WINDOW_DAYS, contradicting_kind,
+    contradicts, day_of, judge_accepts_public, judge_function, judge_tier, kind_share,
+    merge_functions, observe, observe_functions, observe_tiers, propose, propose_source,
+    response_stats, tally_bodies, undecided_public_share, usually_small,
 };
-use xshield_core::context::objects::KEY_MAX;
+use xshield_core::context::objects::{BODY_ROUTES_MAX, KEY_MAX};
 use xshield_core::context::position::PositionState;
 use xshield_core::context::{LearningSettings, ObjectMap, SiteSpec, Tier};
 use xshield_core::kind::Rules;
@@ -196,9 +196,10 @@ async fn learn_site(
         at_millis: horizon.saturating_sub(window),
         id: 0,
     };
-    let mut after = store::cursor(pool, site)
-        .await?
-        .map_or(window_start, |cursor| cursor.max(window_start));
+    // The cursor this pass read. Each move starts from the cursor the previous move left, so a
+    // pass that another pass overtook stops (see `store::advance_cursor`).
+    let mut expected = store::cursor(pool, site).await?;
+    let mut after = expected.map_or(window_start, |cursor| cursor.max(window_start));
     for _ in 0..BATCHES_PER_PASS {
         if after >= end {
             break;
@@ -231,13 +232,21 @@ async fn learn_site(
                 }
             }
         }
-        store::advance_cursor(pool, site, generation, next, now_millis).await?;
+        // The body tallies of these rows move with the cursor, so each row is counted once.
+        let tallies = tally_bodies(&batch.facts);
+        if !store::advance_cursor(pool, site, generation, expected, next, now_millis, &tallies)
+            .await?
+        {
+            break;
+        }
+        expected = Some(next);
         after = next;
         if complete {
             break;
         }
     }
     store::prune_evidence(pool, site, oldest_day).await?;
+    store::prune_bodies(pool, site, oldest_day).await?;
     tier_store::prune_tier_evidence(pool, site, oldest_day).await?;
     runs::prune_calls(pool, site, today.saturating_sub(CALLS_KEEP_DAYS)).await?;
     rejudge_proposals(run, pool, spec, generation, oldest_day, today, now_millis).await?;
@@ -258,6 +267,7 @@ async fn learn_site(
         now_millis,
     )
     .await?;
+    judge_bodies(pool, site, generation, oldest_day).await?;
     store::retire_unseen(pool, site, today.saturating_sub(RETIRE_DAYS), now_millis).await?;
     store::prune_retired(pool, site, today.saturating_sub(KEEP_RETIRED_DAYS)).await?;
     Ok(())
@@ -492,6 +502,72 @@ async fn judge_sources(
             source: Source::Rule,
         };
         store::put_judgement(pool, site, generation, &judgement, now_millis).await?;
+    }
+    Ok(())
+}
+
+/// Writes the routes whose request bodies are usually small (`usually_small`) as the site's learned
+/// small-body routes. The judge records an over-budget request on these routes as a would-block, and
+/// refuses it only where the site turns the refusal on (docs/02
+/// section 2.4). The set is one new configuration version recorded as an automatic change, written
+/// only when it differs from the one the site holds. A site that has moved on since the pass began,
+/// or has turned learning off, gets no write; a write refused by a newer version is compared again by
+/// the next pass.
+async fn judge_bodies(
+    pool: &PgPool,
+    site: &str,
+    generation: DateTime<Utc>,
+    oldest_day: u64,
+) -> Result<(), store::LearningStoreError> {
+    let record = match site_spec_store::get(pool, site).await {
+        Ok(Some(record)) if record.created_at == generation => record,
+        Ok(_) => return Ok(()),
+        Err(error) => {
+            eprintln!("xshield-control: body size learning skipped for site {site}, {error}");
+            return Ok(());
+        }
+    };
+    // A pass that began with learning on must not list routes once an administrator has turned it off.
+    if !record.spec.objects().learning().auto_learn {
+        return Ok(());
+    }
+    let small: BTreeSet<String> = store::body_totals(pool, site, oldest_day)
+        .await?
+        .into_iter()
+        .filter(|(_, tally)| usually_small(tally.bodies, tally.oversized))
+        .map(|(route, _)| route)
+        .collect();
+    if small.len() > BODY_ROUTES_MAX {
+        eprintln!(
+            "xshield-control: body size learning skipped for site {site}, more than {BODY_ROUTES_MAX} routes are usually small"
+        );
+        return Ok(());
+    }
+    let map = record.spec.objects();
+    if &small == map.small_bodies() {
+        return Ok(());
+    }
+    let note = format!(
+        "学习任务更新了平时较小的路由（共 {} 个）：正文超过 {} 字节时，超出 Jev 预算的请求不放行",
+        small.len(),
+        BODY_OVER_BYTES,
+    );
+    let updated = record
+        .spec
+        .clone()
+        .with_objects(map.clone().with_small_bodies(small));
+    // A write refused by a newer version, or to a site that is gone, writes nothing.
+    if let Err(error) = site_spec_store::write(
+        pool,
+        site,
+        &updated,
+        record.version,
+        Change::AutoBody,
+        Some(&note),
+    )
+    .await
+    {
+        eprintln!("xshield-control: body size learning skipped for site {site}, {error}");
     }
     Ok(())
 }
@@ -4221,6 +4297,473 @@ mod function_pass_tests {
         assert!(
             proposed(&pool, EXPORT).await,
             "with every key read, the second function is proposed"
+        );
+        drop_scratch(admin, pool, name).await;
+    }
+}
+
+#[cfg(test)]
+mod body_pass_tests {
+    use crate::params::DAY_MILLIS;
+    use serde_json::json;
+    use sqlx::PgPool;
+    use xshield_core::context::learning::{WINDOW_DAYS, day_of};
+    use xshield_core::context::objects::BODY_ROUTES_MAX;
+    use xshield_postgres::object_learning_store as store;
+    use xshield_postgres::site_spec_store::{self, Change};
+
+    use super::pass_tests::{clinic_with, drop_scratch, partitions, scratch};
+    use super::{judge_bodies, learn_once};
+
+    /// One decision row of `POST path` for the learner's tests. `n` names the row, so no two rows
+    /// share a request id.
+    struct Row<'a> {
+        at_millis: i64,
+        n: u32,
+        path: &'a str,
+        body_bytes: u64,
+        decision_path: &'a str,
+        outcome: &'a str,
+        partly_judged: bool,
+    }
+
+    async fn insert_decision(pool: &PgPool, row: Row<'_>) {
+        let trace = json!({
+            "v": 1,
+            "values_truncated": false,
+            "values": [],
+            "body_bytes": row.body_bytes,
+            "partly_judged": row.partly_judged,
+            "timing": {"judge_ms": 1},
+            "session": {
+                "age_seconds": 1,
+                "known_values": 0,
+                "identity": {"user": "u1", "role": null}
+            }
+        });
+        sqlx::query(
+            "INSERT INTO decision_log (at_millis, request_id, site, edge, host, client, session,
+                method, path, status, decision_path, outcome, trace)
+             VALUES ($1, $2, 'clinic', 'edge-1', 'clinic.example.com', '10.0.0.1', 'body',
+                'POST', $3, 200, $4, $5, $6)",
+        )
+        .bind(row.at_millis)
+        .bind(format!("body_{:05}", row.n))
+        .bind(row.path)
+        .bind(row.decision_path)
+        .bind(row.outcome)
+        .bind(trace)
+        .execute(pool)
+        .await
+        .expect("insert a decision row");
+    }
+
+    /// Inserts one allowed decision row of `POST path` at `at_millis`, whose body was `body_bytes` long.
+    async fn insert_body(pool: &PgPool, at_millis: i64, n: u32, path: &str, body_bytes: u64) {
+        let row = Row {
+            at_millis,
+            n,
+            path,
+            body_bytes,
+            decision_path: "fast_allow",
+            outcome: "allowed",
+            partly_judged: false,
+        };
+        insert_decision(pool, row).await;
+    }
+
+    /// Creates the clinic site with its learning settings left at the defaults, except that it
+    /// neither tightens nor pauses, so a pass changes only the learned small-body list.
+    async fn create_clinic(pool: &PgPool) {
+        site_spec_store::create(
+            pool,
+            &clinic_with(json!({"auto_tighten": false, "auto_pause": false})),
+            None,
+        )
+        .await
+        .expect("create the site");
+    }
+
+    /// Records `bodies` bodies of `route` on `day`, `oversized` of them over the budget.
+    async fn insert_tally(pool: &PgPool, route: &str, day: i64, bodies: i64, oversized: i64) {
+        sqlx::query(
+            "INSERT INTO object_body_evidence (site, route, day, bodies, oversized)
+             VALUES ('clinic', $1, $2, $3, $4)",
+        )
+        .bind(route)
+        .bind(day)
+        .bind(bodies)
+        .bind(oversized)
+        .execute(pool)
+        .await
+        .expect("record the bodies");
+    }
+
+    /// The clinic site's configuration version, and the routes it lists as usually small.
+    async fn site_listing(pool: &PgPool) -> (i64, Vec<String>) {
+        let site = site_spec_store::get(pool, "clinic")
+            .await
+            .expect("read the site")
+            .expect("the site exists");
+        let listed = site.spec.objects().small_bodies().iter().cloned().collect();
+        (site.version, listed)
+    }
+
+    /// Creates the clinic site, then runs one pass over 300 small bodies on `/api/survey`, an hour
+    /// old. The pass lists the route.
+    async fn listed_by_one_pass(pool: &PgPool, now: i64) {
+        create_clinic(pool).await;
+        partitions(pool, now).await;
+        let at = now - 60 * 60_000;
+        for n in 0..300 {
+            insert_body(pool, at, n, "/api/survey", 100).await;
+        }
+        learn_once(pool, None, now).await;
+        assert_eq!(site_listing(pool).await.1, ["/api/survey"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
+    async fn a_route_with_enough_small_bodies_is_listed_and_the_others_are_not() {
+        let (admin, pool, name) = scratch("body_writer").await;
+        let now = crate::params::now_millis();
+        site_spec_store::create(
+            &pool,
+            &clinic_with(json!({"auto_tighten": false, "auto_pause": false})),
+            None,
+        )
+        .await
+        .expect("create the site");
+        let today = day_of(u64::try_from(now).unwrap_or(0));
+        let day = i64::try_from(today).expect("a day fits in i64");
+        // Survey: 300 bodies, a third of them over the cap, so usually small. Big: 300 bodies, two
+        // thirds over, so usually large. Few: 299 bodies, none over, one short of the sample minimum.
+        for (route, bodies, oversized) in [
+            ("/api/survey", 300_i64, 100_i64),
+            ("/api/big", 300, 200),
+            ("/api/few", 299, 0),
+        ] {
+            sqlx::query(
+                "INSERT INTO object_body_evidence (site, route, day, bodies, oversized)
+                 VALUES ('clinic', $1, $2, $3, $4)",
+            )
+            .bind(route)
+            .bind(day)
+            .bind(bodies)
+            .bind(oversized)
+            .execute(&pool)
+            .await
+            .expect("record the bodies");
+        }
+        let before = site_spec_store::get(&pool, "clinic")
+            .await
+            .expect("read the site")
+            .expect("the site exists");
+        let oldest_day = today.saturating_sub(WINDOW_DAYS - 1);
+        judge_bodies(&pool, "clinic", before.created_at, oldest_day)
+            .await
+            .expect("judge the bodies");
+
+        let after = site_spec_store::get(&pool, "clinic")
+            .await
+            .expect("read the site")
+            .expect("the site exists");
+        let listed: Vec<&str> = after
+            .spec
+            .objects()
+            .small_bodies()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(listed, ["/api/survey"]);
+        assert_eq!(
+            after.version,
+            before.version + 1,
+            "the new list is one configuration version"
+        );
+        let newest = site_spec_store::history(&pool, "clinic", None, 1)
+            .await
+            .expect("read the history");
+        assert_eq!(
+            newest.first().map(|entry| entry.change),
+            Some(Change::AutoBody)
+        );
+
+        // A list that has not changed writes nothing.
+        judge_bodies(&pool, "clinic", before.created_at, oldest_day)
+            .await
+            .expect("judge the bodies");
+        let again = site_spec_store::get(&pool, "clinic")
+            .await
+            .expect("read the site")
+            .expect("the site exists");
+        assert_eq!(again.version, after.version);
+        drop_scratch(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
+    async fn a_pass_counts_each_body_once_and_lists_a_route_usually_small() {
+        let (admin, pool, name) = scratch("body_pass").await;
+        let now = crate::params::now_millis();
+        site_spec_store::create(
+            &pool,
+            &clinic_with(json!({"auto_tighten": false, "auto_pause": false})),
+            None,
+        )
+        .await
+        .expect("create the site");
+        partitions(&pool, now).await;
+        // Rows an hour old, past the lag the pass leaves: 300 small bodies on /api/survey and 20
+        // oversized bodies on /api/big.
+        let at = now - 60 * 60_000;
+        for n in 0..320 {
+            if n < 300 {
+                insert_body(&pool, at, n, "/api/survey", 100).await;
+            } else {
+                insert_body(&pool, at, n, "/api/big", 9_000).await;
+            }
+        }
+        learn_once(&pool, None, now).await;
+        // A second pass reads none of the rows again: the cursor has moved past them.
+        learn_once(&pool, None, now).await;
+
+        let today = day_of(u64::try_from(now).unwrap_or(0));
+        let oldest_day = today.saturating_sub(WINDOW_DAYS - 1);
+        let totals = store::body_totals(&pool, "clinic", oldest_day)
+            .await
+            .expect("read the tallies");
+        let survey = totals
+            .get("/api/survey")
+            .copied()
+            .expect("the survey route is counted");
+        assert_eq!(
+            (survey.bodies, survey.oversized),
+            (300, 0),
+            "each body is counted once, across two passes"
+        );
+        let big = totals
+            .get("/api/big")
+            .copied()
+            .expect("the big route is counted");
+        assert_eq!((big.bodies, big.oversized), (20, 20));
+
+        let site = site_spec_store::get(&pool, "clinic")
+            .await
+            .expect("read the site")
+            .expect("the site exists");
+        let listed: Vec<&str> = site
+            .spec
+            .objects()
+            .small_bodies()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            listed,
+            ["/api/survey"],
+            "only the route with enough small bodies is listed"
+        );
+        drop_scratch(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
+    async fn a_route_leaves_the_list_once_its_bodies_leave_the_window() {
+        let (admin, pool, name) = scratch("body_window").await;
+        let now = crate::params::now_millis();
+        create_clinic(&pool).await;
+        let today =
+            i64::try_from(day_of(u64::try_from(now).unwrap_or(0))).expect("a day fits in i64");
+        // Six days back is inside the seven-day window; seven days back is outside it.
+        insert_tally(&pool, "/api/aged", today - 6, 300, 0).await;
+        insert_tally(&pool, "/api/stale", today - 7, 300, 0).await;
+        learn_once(&pool, None, now).await;
+        assert_eq!(site_listing(&pool).await.1, ["/api/aged"]);
+
+        // A day later the aged bodies are outside the window too, and the list empties.
+        learn_once(&pool, None, now + DAY_MILLIS).await;
+        assert!(site_listing(&pool).await.1.is_empty());
+        drop_scratch(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
+    async fn a_list_longer_than_the_route_cap_is_not_written() {
+        let (admin, pool, name) = scratch("body_cap").await;
+        let now = crate::params::now_millis();
+        create_clinic(&pool).await;
+        let today =
+            i64::try_from(day_of(u64::try_from(now).unwrap_or(0))).expect("a day fits in i64");
+        let cap = i64::try_from(BODY_ROUTES_MAX).expect("the cap fits in i64");
+        sqlx::query(
+            "INSERT INTO object_body_evidence (site, route, day, bodies, oversized)
+             SELECT 'clinic', '/api/r' || lpad(n::text, 5, '0'), $1, 300, 0
+             FROM generate_series(1::bigint, $2::bigint) AS n",
+        )
+        .bind(today)
+        .bind(cap)
+        .execute(&pool)
+        .await
+        .expect("record the routes");
+        learn_once(&pool, None, now).await;
+        let (version, listed) = site_listing(&pool).await;
+        assert_eq!(
+            listed.len(),
+            BODY_ROUTES_MAX,
+            "a list at the cap is written"
+        );
+
+        // One route more makes the list too long to write: the pass writes nothing, and the site
+        // keeps the list it holds.
+        insert_tally(&pool, "/api/extra", today, 300, 0).await;
+        learn_once(&pool, None, now).await;
+        let (after_version, after_listed) = site_listing(&pool).await;
+        assert_eq!(
+            after_version, version,
+            "no configuration version is written"
+        );
+        assert_eq!(after_listed, listed);
+        drop_scratch(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
+    async fn a_listed_route_is_dropped_once_its_oversized_bodies_reach_half() {
+        let (admin, pool, name) = scratch("body_flip").await;
+        let now = crate::params::now_millis();
+        listed_by_one_pass(&pool, now).await;
+        let (version, _) = site_listing(&pool).await;
+        // Three hundred more bodies, each over the budget, five minutes before the next pass: 600
+        // in all, 300 of them large. A tie counts as large, so the route is dropped.
+        let at = now - 5 * 60_000;
+        for n in 300..600 {
+            insert_body(&pool, at, n, "/api/survey", 9_000).await;
+        }
+        learn_once(&pool, None, now + 30 * 60_000).await;
+        let (after_version, listed) = site_listing(&pool).await;
+        assert!(
+            listed.is_empty(),
+            "a tie counts as large, so the route is dropped"
+        );
+        assert_eq!(
+            after_version,
+            version + 1,
+            "the change is one configuration version"
+        );
+        drop_scratch(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
+    async fn refused_large_bodies_do_not_flip_a_listed_route() {
+        let (admin, pool, name) = scratch("body_refused").await;
+        let now = crate::params::now_millis();
+        listed_by_one_pass(&pool, now).await;
+        let (version, _) = site_listing(&pool).await;
+        // Six hundred large bodies the judge refused never reached the origin, so they say nothing
+        // about the route's usual size.
+        let at = now - 5 * 60_000;
+        for n in 300..900 {
+            let row = Row {
+                at_millis: at,
+                n,
+                path: "/api/survey",
+                body_bytes: 9_000,
+                decision_path: "jev_unavailable",
+                outcome: "blocked",
+                partly_judged: false,
+            };
+            insert_decision(&pool, row).await;
+        }
+        learn_once(&pool, None, now + 30 * 60_000).await;
+        let (after_version, listed) = site_listing(&pool).await;
+        assert_eq!(listed, ["/api/survey"], "the route stays listed");
+        assert_eq!(
+            after_version, version,
+            "no configuration version is written"
+        );
+        drop_scratch(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
+    async fn judge_bodies_writes_nothing_once_learning_is_off() {
+        let (admin, pool, name) = scratch("body_off").await;
+        let now = crate::params::now_millis();
+        create_clinic(&pool).await;
+        let today = day_of(u64::try_from(now).unwrap_or(0));
+        let day = i64::try_from(today).expect("a day fits in i64");
+        insert_tally(&pool, "/api/survey", day, 300, 0).await;
+        // The pass reads the site with learning on; the administrator turns it off before the pass
+        // gets to write, so the record the pass reads again says learning is off.
+        let held = site_spec_store::get(&pool, "clinic")
+            .await
+            .expect("read the site")
+            .expect("the site exists");
+        let off =
+            clinic_with(json!({"auto_learn": false, "auto_tighten": false, "auto_pause": false}));
+        site_spec_store::write(&pool, "clinic", &off, held.version, Change::Update, None)
+            .await
+            .expect("turn learning off");
+        let (version, _) = site_listing(&pool).await;
+        let oldest_day = today.saturating_sub(WINDOW_DAYS - 1);
+        judge_bodies(&pool, "clinic", held.created_at, oldest_day)
+            .await
+            .expect("judge the bodies");
+        let (after_version, listed) = site_listing(&pool).await;
+        assert!(
+            listed.is_empty(),
+            "no route is listed while learning is off"
+        );
+        assert_eq!(
+            after_version, version,
+            "no configuration version is written"
+        );
+        drop_scratch(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
+    async fn partly_judged_and_would_block_bodies_do_not_flip_a_listed_route() {
+        let (admin, pool, name) = scratch("body_partial").await;
+        let now = crate::params::now_millis();
+        listed_by_one_pass(&pool, now).await;
+        let (version, _) = site_listing(&pool).await;
+        // Six hundred large bodies the judge only partly judged, and six hundred large ones that
+        // observe mode would have refused: neither is a normal allow, so neither counts. Counted,
+        // the 1200 large bodies would outnumber the 300 small ones and drop the route.
+        let at = now - 5 * 60_000;
+        for n in 300..900 {
+            let row = Row {
+                at_millis: at,
+                n,
+                path: "/api/survey",
+                body_bytes: 200 * 1024,
+                decision_path: "jev_allow",
+                outcome: "allowed",
+                partly_judged: true,
+            };
+            insert_decision(&pool, row).await;
+        }
+        for n in 900..1500 {
+            let row = Row {
+                at_millis: at,
+                n,
+                path: "/api/survey",
+                body_bytes: 9_000,
+                decision_path: "jev_unavailable",
+                outcome: "would_block",
+                partly_judged: false,
+            };
+            insert_decision(&pool, row).await;
+        }
+        learn_once(&pool, None, now + 30 * 60_000).await;
+        let (after_version, listed) = site_listing(&pool).await;
+        assert_eq!(listed, ["/api/survey"], "the route stays listed");
+        assert_eq!(
+            after_version, version,
+            "no configuration version is written"
         );
         drop_scratch(admin, pool, name).await;
     }

@@ -24,7 +24,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction};
-use xshield_core::context::learning::{DecisionFacts, Denial, Evidence, Vote};
+use xshield_core::context::learning::{BodyTally, DecisionFacts, Denial, Evidence, Vote};
 use xshield_core::context::log::{DecisionPath, Outcome};
 use xshield_core::context::position::{Handling, PositionEvent, PositionState};
 use xshield_core::context::trace::Trace;
@@ -809,8 +809,11 @@ pub async fn cursor(pool: &PgPool, site: &str) -> Result<Option<Cursor>, Learnin
     }
 }
 
-/// Moves the site's cursor to `after`, for a pass of the site's `generation`. The cursor
-/// never moves back, and a site with no configuration of that generation keeps none.
+/// Moves the site's cursor from `expected` to `after`, and adds the body `tallies` of the rows up to
+/// `after` in the same transaction. `expected` is the cursor the pass read, `None` when the site has
+/// none. The move happens only while the stored cursor still equals `expected`: when another pass of
+/// the site moved it first, this one stops with `Ok(false)` and adds nothing, so each row is counted
+/// once. The cursor never moves back, and a site with no configuration of `generation` keeps none.
 ///
 /// # Errors
 /// Returns [`LearningStoreError`] on a database failure.
@@ -818,28 +821,136 @@ pub async fn advance_cursor(
     pool: &PgPool,
     site: &str,
     generation: DateTime<Utc>,
+    expected: Option<Cursor>,
     after: Cursor,
     now_millis: i64,
-) -> Result<(), LearningStoreError> {
-    sqlx::query(
-        "INSERT INTO object_learning_cursor (site, after_millis, after_id, updated_millis)
-         SELECT $1::text, $2::bigint, $3::bigint, $4::bigint
-         WHERE EXISTS (SELECT 1 FROM site_configs WHERE name = $1 AND created_at = $5 FOR SHARE)
-         ON CONFLICT (site) DO UPDATE SET
-             after_millis = EXCLUDED.after_millis,
-             after_id = EXCLUDED.after_id,
-             updated_millis = EXCLUDED.updated_millis
-         WHERE (object_learning_cursor.after_millis, object_learning_cursor.after_id)
-             <= (EXCLUDED.after_millis, EXCLUDED.after_id)",
+    tallies: &BTreeMap<(String, u64), BodyTally>,
+) -> Result<bool, LearningStoreError> {
+    let mut transaction = pool.begin().await?;
+    let moved = match expected {
+        None => {
+            sqlx::query(
+                "INSERT INTO object_learning_cursor (site, after_millis, after_id, updated_millis)
+                 SELECT $1::text, $2::bigint, $3::bigint, $4::bigint
+                 WHERE EXISTS (SELECT 1 FROM site_configs WHERE name = $1 AND created_at = $5 FOR SHARE)
+                 ON CONFLICT (site) DO NOTHING",
+            )
+            .bind(site)
+            .bind(after.at_millis)
+            .bind(after.id)
+            .bind(now_millis)
+            .bind(generation)
+            .execute(&mut *transaction)
+            .await?
+        }
+        Some(expected) => {
+            sqlx::query(
+                "UPDATE object_learning_cursor
+                 SET after_millis = $2, after_id = $3, updated_millis = $4
+                 WHERE site = $1
+                   AND (after_millis, after_id) = ($6, $7)
+                   AND (after_millis, after_id) <= ($2, $3)
+                   AND EXISTS (SELECT 1 FROM site_configs WHERE name = $1 AND created_at = $5 FOR SHARE)",
+            )
+            .bind(site)
+            .bind(after.at_millis)
+            .bind(after.id)
+            .bind(now_millis)
+            .bind(generation)
+            .bind(expected.at_millis)
+            .bind(expected.id)
+            .execute(&mut *transaction)
+            .await?
+        }
+    };
+    if moved.rows_affected() == 0 {
+        transaction.rollback().await?;
+        return Ok(false);
+    }
+    if !tallies.is_empty() {
+        let mut insert = QueryBuilder::<Postgres>::new(
+            "INSERT INTO object_body_evidence (site, route, day, bodies, oversized) ",
+        );
+        insert.push_values(tallies, |mut row, ((route, day), tally)| {
+            row.push_bind(site)
+                .push_bind(route.as_str())
+                .push_bind(day_i64(*day))
+                .push_bind(count_i64(tally.bodies))
+                .push_bind(count_i64(tally.oversized));
+        });
+        insert.push(
+            " ON CONFLICT (site, route, day) DO UPDATE SET
+                 bodies = object_body_evidence.bodies + EXCLUDED.bodies,
+                 oversized = object_body_evidence.oversized + EXCLUDED.oversized",
+        );
+        insert.build().execute(&mut *transaction).await?;
+    }
+    transaction.commit().await?;
+    Ok(true)
+}
+
+/// The body tallies of each route of `site` over the days from `oldest_day`, summed over the days.
+///
+/// # Errors
+/// Returns [`LearningStoreError`] on a database failure.
+pub async fn body_totals(
+    pool: &PgPool,
+    site: &str,
+    oldest_day: u64,
+) -> Result<BTreeMap<String, BodyTally>, LearningStoreError> {
+    let rows = sqlx::query(
+        "SELECT route, SUM(bodies)::bigint AS bodies, SUM(oversized)::bigint AS oversized
+         FROM object_body_evidence
+         WHERE site = $1 AND day >= $2
+         GROUP BY route",
     )
     .bind(site)
-    .bind(after.at_millis)
-    .bind(after.id)
-    .bind(now_millis)
-    .bind(generation)
-    .execute(pool)
+    .bind(day_i64(oldest_day))
+    .fetch_all(pool)
     .await?;
-    Ok(())
+    let mut totals = BTreeMap::new();
+    for row in rows {
+        let bodies: i64 = row.try_get("bodies")?;
+        let oversized: i64 = row.try_get("oversized")?;
+        totals.insert(
+            row.try_get::<String, _>("route")?,
+            BodyTally {
+                bodies: u64::try_from(bodies).unwrap_or(0),
+                oversized: u64::try_from(oversized).unwrap_or(0),
+            },
+        );
+    }
+    Ok(totals)
+}
+
+/// Deletes the body tallies of `site` older than `oldest_day`, and returns the rows deleted.
+///
+/// # Errors
+/// Returns [`LearningStoreError`] on a database failure.
+pub async fn prune_bodies(
+    pool: &PgPool,
+    site: &str,
+    oldest_day: u64,
+) -> Result<u64, LearningStoreError> {
+    let result = sqlx::query("DELETE FROM object_body_evidence WHERE site = $1 AND day < $2")
+        .bind(site)
+        .bind(day_i64(oldest_day))
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected())
+}
+
+/// Deletes every body tally of `site`, and returns the rows deleted. The clear of the body-size
+/// learning calls it, so a later pass starts from no evidence.
+///
+/// # Errors
+/// Returns [`LearningStoreError`] on a database failure.
+pub async fn clear_bodies(pool: &PgPool, site: &str) -> Result<u64, LearningStoreError> {
+    let result = sqlx::query("DELETE FROM object_body_evidence WHERE site = $1")
+        .bind(site)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected())
 }
 
 /// The request positions with a proposal, in key order. A response position's proposal is judged by its own
@@ -1483,6 +1594,7 @@ pub async fn forget_site(
         "DELETE FROM object_public_shares WHERE site = $1",
         "DELETE FROM object_tier_judgements WHERE site = $1",
         "DELETE FROM object_response_evidence WHERE site = $1",
+        "DELETE FROM object_body_evidence WHERE site = $1",
     ] {
         sqlx::query(statement)
             .bind(site)
@@ -1509,6 +1621,11 @@ pub async fn forget_site(
 /// saturates, which no real day reaches.
 fn day_i64(day: u64) -> i64 {
     i64::try_from(day).unwrap_or(i64::MAX)
+}
+
+/// A body count as the column stores it. A value out of range saturates, which no real count reaches.
+fn count_i64(count: u64) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
@@ -2313,18 +2430,124 @@ mod tests {
         let pool = connect_test_pool().await;
         let site = unique_site("cursor");
         let generation = with_site(&pool, &site).await;
+        let none = BTreeMap::new();
         assert_eq!(cursor(&pool, &site).await.unwrap(), None);
-        advance_cursor(&pool, &site, generation, cursor_at(100, 0), 1_000)
+        assert!(
+            advance_cursor(
+                &pool,
+                &site,
+                generation,
+                None,
+                cursor_at(100, 0),
+                1_000,
+                &none
+            )
             .await
-            .unwrap();
-        advance_cursor(&pool, &site, generation, cursor_at(250, 4), 2_000)
+            .unwrap()
+        );
+        assert!(
+            advance_cursor(
+                &pool,
+                &site,
+                generation,
+                Some(cursor_at(100, 0)),
+                cursor_at(250, 4),
+                2_000,
+                &none
+            )
             .await
-            .unwrap();
+            .unwrap()
+        );
         // The cursor never moves back, not even within one millisecond.
-        advance_cursor(&pool, &site, generation, cursor_at(250, 2), 3_000)
+        assert!(
+            !advance_cursor(
+                &pool,
+                &site,
+                generation,
+                Some(cursor_at(250, 4)),
+                cursor_at(250, 2),
+                3_000,
+                &none
+            )
             .await
-            .unwrap();
+            .unwrap()
+        );
         assert_eq!(cursor(&pool, &site).await.unwrap(), Some(cursor_at(250, 4)));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_URL)"]
+    async fn body_tallies_move_with_the_cursor_and_count_each_row_once() {
+        let pool = connect_test_pool().await;
+        let site = unique_site("bodies");
+        let generation = with_site(&pool, &site).await;
+        let first = BTreeMap::from([(
+            ("/api/survey".to_owned(), 3),
+            BodyTally {
+                bodies: 2,
+                oversized: 1,
+            },
+        )]);
+        assert!(
+            advance_cursor(
+                &pool,
+                &site,
+                generation,
+                None,
+                cursor_at(100, 0),
+                1_000,
+                &first
+            )
+            .await
+            .unwrap()
+        );
+        let second = BTreeMap::from([(
+            ("/api/survey".to_owned(), 3),
+            BodyTally {
+                bodies: 1,
+                oversized: 0,
+            },
+        )]);
+        assert!(
+            advance_cursor(
+                &pool,
+                &site,
+                generation,
+                Some(cursor_at(100, 0)),
+                cursor_at(250, 4),
+                2_000,
+                &second
+            )
+            .await
+            .unwrap()
+        );
+        // A pass that read the cursor before the move stops, and its rows are not counted again.
+        assert!(
+            !advance_cursor(
+                &pool,
+                &site,
+                generation,
+                Some(cursor_at(100, 0)),
+                cursor_at(250, 4),
+                2_000,
+                &second
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            body_totals(&pool, &site, 0)
+                .await
+                .unwrap()
+                .get("/api/survey"),
+            Some(&BodyTally {
+                bodies: 3,
+                oversized: 1
+            })
+        );
+        // Days before the window are pruned, and a later window sums nothing from them.
+        assert_eq!(prune_bodies(&pool, &site, 4).await.unwrap(), 1);
+        assert!(body_totals(&pool, &site, 0).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2340,9 +2563,20 @@ mod tests {
         put_judgement(&pool, &site, generation, &proposal(), 1)
             .await
             .unwrap();
-        advance_cursor(&pool, &site, generation, cursor_at(100, 0), 1)
+        // The site has no configuration, so the cursor does not move and nothing is counted.
+        assert!(
+            !advance_cursor(
+                &pool,
+                &site,
+                generation,
+                None,
+                cursor_at(100, 0),
+                1,
+                &BTreeMap::new()
+            )
             .await
-            .unwrap();
+            .unwrap()
+        );
         assert_eq!(learning_rows(&pool, &site).await, 0);
         assert_eq!(cursor(&pool, &site).await.unwrap(), None);
     }
@@ -2359,9 +2593,19 @@ mod tests {
         put_judgement(&pool, &site, generation, &proposal(), 1)
             .await
             .unwrap();
-        advance_cursor(&pool, &site, generation, cursor_at(100, 0), 1)
+        assert!(
+            advance_cursor(
+                &pool,
+                &site,
+                generation,
+                None,
+                cursor_at(100, 0),
+                1,
+                &BTreeMap::new()
+            )
             .await
-            .unwrap();
+            .unwrap()
+        );
         assert_eq!(learning_rows(&pool, &site).await, 3);
         let mut transaction = pool.begin().await.unwrap();
         forget_site(&mut transaction, &site, 500).await.unwrap();
@@ -2399,9 +2643,20 @@ mod tests {
         put_judgement(&pool, &site, earlier, &proposal(), 1)
             .await
             .unwrap();
-        advance_cursor(&pool, &site, earlier, cursor_at(600, 0), 1)
+        // The cursor the deletion left is not the one this pass read, and the generation is gone.
+        assert!(
+            !advance_cursor(
+                &pool,
+                &site,
+                earlier,
+                None,
+                cursor_at(600, 0),
+                1,
+                &BTreeMap::new()
+            )
             .await
-            .unwrap();
+            .unwrap()
+        );
         // Only the cursor the deletion left remains, still at the deletion time.
         assert_eq!(learning_rows(&pool, &site).await, 1);
         assert_eq!(

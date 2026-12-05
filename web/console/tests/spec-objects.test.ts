@@ -90,11 +90,29 @@ test("learning settings at their defaults are left out of a saved configuration"
         agent: { enabled: false, daily_limit: 200 },
         thresholds: { uses: 20, sessions: 5 },
         auto_pause: true,
+        over_budget_bodies: "observe",
       },
     },
   };
   assert.equal(orderSpec(defaults).objects, undefined);
   assert.equal(JSON.parse(specToJson(defaults)).objects, undefined);
+});
+
+test("the over-budget refusal is written when it is on, and survives the YAML and JSON the editor shows", () => {
+  const refusing: SiteSpec = {
+    ...site,
+    objects: { ...site.objects, learning: { ...learning, over_budget_bodies: "refuse" } },
+  };
+  const parsed = parseSpecText(specToYaml(refusing));
+  if (!parsed.ok) assert.fail(parsed.message);
+  assert.equal(parsed.spec.objects?.learning?.over_budget_bodies, "refuse");
+  assert.equal(JSON.parse(specToJson(refusing)).objects.learning.over_budget_bodies, "refuse");
+
+  const observing: SiteSpec = {
+    ...site,
+    objects: { ...site.objects, learning: { ...learning, over_budget_bodies: "observe" } },
+  };
+  assert.equal(JSON.parse(specToJson(observing)).objects.learning.over_budget_bodies, undefined);
 });
 
 test("a save that rebases over a newer version keeps the object map and the field kinds", () => {
@@ -353,6 +371,29 @@ const defaultsPlain: SiteSpec = {
     },
   },
 };
+
+test("the learned small-body routes survive the YAML, the JSON and a save over a newer version", () => {
+  const learned: SiteSpec = {
+    ...site,
+    objects: { functions: [exported], small_bodies: ["/api/survey"] },
+  };
+  const parsed = parseSpecText(specToYaml(learned));
+  if (!parsed.ok) assert.fail(parsed.message);
+  assert.deepEqual(parsed.spec.objects, learned.objects);
+  const back = normalizeSpec(JSON.parse(specToJson(learned)));
+  if (!back.ok) assert.fail(back.message);
+  assert.deepEqual(back.value.objects, learned.objects);
+  // The console does not edit the list: a save over a newer version keeps the list the learning task wrote last.
+  const started: SiteSpec = { ...learned };
+  const mine: SiteSpec = { ...started, entries: [...started.entries, "/api/mine"] };
+  const latest: SiteSpec = {
+    ...started,
+    objects: { functions: [exported], small_bodies: ["/api/survey", "/api/new"] },
+  };
+  const { spec, conflicts } = rebaseSpec(started, mine, latest);
+  assert.deepEqual(conflicts, []);
+  assert.deepEqual(spec.objects?.small_bodies, ["/api/survey", "/api/new"]);
+});
 
 test("a configuration without a function table is written byte for byte as before", () => {
   assert.equal(specToYaml(emrPlain), EMR_YAML);

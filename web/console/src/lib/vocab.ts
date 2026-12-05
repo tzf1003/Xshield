@@ -280,6 +280,7 @@ export const ERROR_TEXT: Record<string, string> = {
   SITE_NAME_MISMATCH: "配置里的站点名与地址中的不一致",
   SITE_HOST_TAKEN: "Host 已属于其他站点",
   VERSION_CONFLICT: "配置已被修改",
+  LEARNING_ON: "先关闭自动学习，再清除正文大小学习",
   ROLLBACK_TARGET_DELETED: "目标版本是删除操作，不能回滚到它",
   SITE_CONFIG_MALFORMED: "配置不是有效的 JSON 对象，或含有不认识的字段",
   SITE_CONFIG_NAME_INVALID: "站点名只能用小写字母、数字、-、_，最长 64 个字符",
@@ -1112,6 +1113,12 @@ export const OBJECT_TEXT = {
       name: "自动暂停（推荐）",
       help: "已确认的位置出现异常时自动停用，判定退回名字推断。异常包括：证据转向别的类别、按它快速放行后源站 403/404 比例升高、同一位置 Jev 拒绝增多。恢复属于放宽，需要你确认。关闭后只提示，不停用。",
     },
+    overBudget: {
+      name: "超预算的大请求",
+      help: "平时正文很小的路由突然来了超过 Jev 批数预算的请求。只记录：照常放行，只在日志里留下记录，这是默认。拒绝：不再调用 Jev，拦截模式下返回 403。",
+      observe: "只记录",
+      refuse: "拒绝",
+    },
     agent: {
       name: "学习代理",
       help: "规则判不了的位置交给学习代理。",
@@ -1137,6 +1144,16 @@ export const OBJECT_TEXT = {
     off: "关",
     unchanged: "没有改动",
     save: "保存…",
+    clear: {
+      name: "清除正文大小学习",
+      help: "删除学到的平时较小路由清单和累计的样本，超预算的大请求恢复为只记录。需要先关闭自动学习。写成一个新版本，历史版本保持原样；回滚到旧版本的网关时用它。",
+      needOff: "先关闭自动学习并保存，才能清除。",
+      unsaved: "先保存或放弃本页的改动，再清除。",
+      button: "清除…",
+      confirm: "确认清除？清单和样本会被删除。",
+      confirmYes: "确认清除",
+      confirmNo: "取消",
+    },
   },
   coldStart: {
     title: "还没有对象表",
@@ -1307,6 +1324,7 @@ export const DECLARE_TEXT = {
     `对象表第 ${index} 个功能的档位只能是 admin，对所有会话开放的功能不写档位`,
   functionReliabilityAlone: (index: number) => `对象表第 ${index} 个功能只有可靠性，没有档位`,
   askShape: "对象表的 ask_unknown_functions 只能是真或假",
+  smallBodiesShape: "对象表的 small_bodies 只能是路由模板的列表",
   askWithoutFunctions:
     "要让未知功能送 Jev 判定，功能表不能是空的：先列出站点的接口功能，或关闭这个开关",
   slotClassUnknown: (key: string, cls: string) => `位置 ${key} 的类别 ${cls} 还没有声明`,
@@ -1497,6 +1515,9 @@ export const LEARNING_TEXT = {
   uses: "学习门槛 使用次数",
   sessions: "学习门槛 会话数",
   autoPause: "自动暂停",
+  overBudget: "超预算的大请求",
+  budgetObserve: "只记录",
+  budgetRefuse: "拒绝",
   on: "开",
   off: "关",
 } as const;

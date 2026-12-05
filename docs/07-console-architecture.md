@@ -35,7 +35,7 @@ AGENTS.md 要求新增配置项、表、依赖之前先确认现有机制不够�
 | `decision_log` 按天分区 | 绕过请求也要记录后行数会增加一个数量级，7 天保留用删分区代替大批量 `DELETE` |
 | 前端依赖 `yaml`、`@codemirror/*`（懒加载） | YAML 编辑需要解析器和带行号、错误标记的编辑器；见 [7.10.1](#7101-技术栈与依赖) |
 | 后端依赖 `rust-embed`（或等价方案） | 控制面同端口提供控制台静态文件，部署少一个服务、少一组 CORS 配置；见 [7.2.3](#723-部署) |
-| `objects.learning` 段（学习开关、阈值、代理上限） | 学习要按站点调：低流量站点需要更少的使用次数，个别站点要能暂停学习而不发版。默认值写在代码里，与默认全部相同时不写入配置；`auto_tighten` 默认关闭，开启后学习任务按证据拆分类别；`auto_pause` 同样由学习任务生效（两者都以新版本写入，学习设置见 [06](06-console-ui.md)；自动暂停的备注写出与被暂停位置矛盾的类别，以及那一类中票数最多的来源位置，LQ-7）；`agent` 段要到学习代理（PR-5）合并、并且控制台配置了学习代理模型之后才提问，在此之前只保存、不起作用 |
+| `objects.learning` 段（学习开关、阈值、代理上限） | 学习要按站点调：低流量站点需要更少的使用次数，个别站点要能暂停学习而不发版。默认值写在代码里，与默认全部相同时不写入配置；`auto_tighten` 默认关闭，开启后学习任务按证据拆分类别；`auto_pause` 同样由学习任务生效（两者都以新版本写入，学习设置见 [06](06-console-ui.md)；自动暂停的备注写出与被暂停位置矛盾的类别，以及那一类中票数最多的来源位置，LQ-7）；`objects.small_bodies` 由学习任务写入（`auto_body` 版本，同样受 `auto_learn` 控制，见 [02](02-jev.md) 2.4；控制台不编辑它，保存时原样保留，只能由“清除正文大小学习”（`POST /api/sites/{name}/objects/body-learning/clear`，须先关闭 `auto_learn`，否则 409 `LEARNING_ON`）清掉）；`learning.over_budget_bodies`（默认 `observe`，只在 `refuse` 时写入）决定超预算的大请求是拦截还是只记 `WouldBlock`；`agent` 段要到学习代理（PR-5）合并、并且控制台配置了学习代理模型之后才提问，在此之前只保存、不起作用 |
 | 表 `object_evidence`（学习证据） | 判定要数 7 天窗口内的会话和拒绝，控制面可能多实例运行，证据必须在库里共享且重启不丢；放进站点配置会让每次投票都产生一个配置版本 |
 | 表 `object_positions`（位置判定状态） | 管理员对提议的确认、驳回和歧义标记要跨重启保留；提议只是建议，写进 `site_configs` 会改变网关轮询的版本号，每个提议都触发一次配置变更 |
 | `object_positions` 的 `id`、`side`、`dismissed`、`dismissed_class`、`dismissed_votes` 列，状态 `pending` 取代 `dismissed` 状态（迁移 0004） | 控制台按行号寻址学习位置（`s<id>`），不用键，键很长且含路径模板；`side` 区分请求和响应两侧，两侧的位置都要列出；驳回是一个标记而不是一种状态，它记住驳回时的类别和票数，证据有实质变化（类别不同，或票数到驳回时的两倍）才会再次提议，否则同一个提议每次学习都会回来 |
@@ -388,7 +388,7 @@ GET /api/patients ──响应里出现 id=7──┐
 | `JEV_RESPONSE_INVALID` | 响应结构不符合约定，原文在 `response` | 有 | 按 `on_jev_unavailable` |
 | `JEV_UNKNOWN` | 最高项是 UNKNOWN 或两项并列 | 有 | 按 `on_jev_unavailable` |
 | `JEV_NOT_CONFIGURED` | 没有加载任何 Jev 配置：控制台没有保存密钥，环境变量也没有可用的配置。没有发出调用 | 无 | 按 `on_jev_unavailable` |
-| `JEV_STATE_TOO_LARGE` | 分批后仍有单个值放不进 8 KiB（级别 4 也放不下），或没核验的非输入值（含片段）在 16 批内装不完。正常不出现。没有发出调用 | 无 | 403（`forbidden`），不论 `on_jev_unavailable` |
+| `JEV_STATE_TOO_LARGE` | 分批后仍有单个值放不进 8 KiB（级别 4 也放不下），或没核验的非输入值（含片段）在 16 批内装不完，或路由在 `objects.small_bodies` 里（平时正文较小，见 [02](02-jev.md) 2.4）且超出 16 批（`over_budget_bodies` 为 `refuse` 时没有发出调用；默认的 `observe` 下，送出的批次全部放行时只记 `WouldBlock`，请求照常转发）。正常不出现 | 无 | 403（`forbidden`），不论 `on_jev_unavailable`；观察模式下的超预算放行照常转发 |
 | `JEV_CALL_LIMIT` | 会话或地址每分钟调用次数用完（默认 60 / 30，站点可调）。没有发出调用 | 无 | 429（`rate_limited`），不论 `on_jev_unavailable` |
 
 ### 7.5.5 指令版本表

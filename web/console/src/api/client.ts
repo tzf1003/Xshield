@@ -192,6 +192,9 @@ export const api = {
   /** Dismisses a proposal: the same judgement is not proposed again until the rules give another one (7.9.16). */
   dismissJudgement: (site: string, id: string) =>
     post<void>(`/sites/${name(site)}/objects/slots/${encodeURIComponent(id)}/judgement/dismiss`),
+  /** Clears the body-size learning and its tallies; refused while learning is on (docs/02 2.4). One new version of the site. */
+  clearBodyLearning: (site: string) =>
+    post<void>(`/sites/${name(site)}/objects/body-learning/clear`),
   bootstrap: (site: string) => get<BootstrapResponse>(`/sites/${name(site)}/objects/bootstrap`),
   /** The function table: its functions, the candidates the learning saw, the proposals and the unlearned traffic (7.9.20). */
   functions: (site: string) => get<SiteFunctions>(`/sites/${name(site)}/objects/functions`),

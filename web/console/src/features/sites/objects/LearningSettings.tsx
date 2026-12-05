@@ -6,6 +6,8 @@
 
 import { Drawer, Switch } from "antd";
 import { type ReactNode, useState } from "react";
+import { ApiError } from "../../../api/client.ts";
+import { useClearBodyLearning } from "../../../api/queries.ts";
 import type {
   LearningSettings as Learning,
   ObjectAgentHealth,
@@ -16,8 +18,8 @@ import type {
   SiteSpec,
 } from "../../../api/types.ts";
 import { hm } from "../../../features/system/clock.ts";
-import { effectiveLearning } from "../../../lib/objects-validate.ts";
-import { OBJECT_AGENT_TEXT, OBJECT_TEXT } from "../../../lib/vocab.ts";
+import { effectiveLearning, storedLearning } from "../../../lib/objects-validate.ts";
+import { errorText, OBJECT_AGENT_TEXT, OBJECT_TEXT } from "../../../lib/vocab.ts";
 import { AgentSampleDialog } from "./AgentSampleDialog.tsx";
 import { ModelsLink } from "./ModelsLink.tsx";
 import { withLearning } from "./objects-model.ts";
@@ -26,6 +28,8 @@ type Props = {
   /** The site's name: the sample of the agent's question is read for it. */
   site: string;
   working: SiteSpec;
+  /** The saved configuration's auto_learn. The clear action needs it off, because the gateway checks the saved state. */
+  savedAutoLearn: boolean;
   /** A model is configured: its address, its name and its key are all there (console design 3.1). */
   agentConfigured: boolean;
   agentHealth: ObjectAgentHealth;
@@ -60,6 +64,7 @@ function sameLearning(a: Learning, b: Learning): boolean {
     a.auto_learn === b.auto_learn &&
     a.auto_tighten === b.auto_tighten &&
     a.auto_pause === b.auto_pause &&
+    (a.over_budget_bodies ?? "observe") === (b.over_budget_bodies ?? "observe") &&
     a.agent.enabled === b.agent.enabled &&
     a.agent.daily_limit === b.agent.daily_limit &&
     a.thresholds.uses === b.thresholds.uses &&
@@ -100,6 +105,7 @@ function NumberField({
 export function LearningSettings({
   site,
   working,
+  savedAutoLearn,
   agentConfigured,
   agentHealth,
   features,
@@ -112,6 +118,8 @@ export function LearningSettings({
   const saved = effectiveLearning(working.objects?.learning);
   const [value, setValue] = useState<Learning>(saved);
   const [sampleOpen, setSampleOpen] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const clearBodies = useClearBodyLearning();
   const editable = LEARNING_SAVE_READY;
   const changed = !sameLearning(value, saved);
   // The gateway's ranges (objects.learning in #124): thresholds 1 to 10000, the daily cap 0 to 100000.
@@ -126,6 +134,15 @@ export function LearningSettings({
     value.agent.daily_limit >= 0 &&
     value.agent.daily_limit <= 100000;
   const canSave = editable && changed && countsOk;
+  // The clear works on the saved configuration, so it waits for the drawer's own unsaved edits to be saved or dropped.
+  const clearReady = !savedAutoLearn && !changed;
+  let clearHint: string | null = null;
+  if (savedAutoLearn) clearHint = text.clear.needOff;
+  else if (changed) clearHint = text.clear.unsaved;
+  const clearError =
+    clearBodies.error instanceof ApiError
+      ? errorText(clearBodies.error.code)
+      : errorText(undefined);
   const agentOn = value.agent.enabled;
   const canTurnOn = AGENT_SAVE_READY && agentConfigured;
   const agentSwitchDisabled = !editable || (!agentOn && !canTurnOn);
@@ -292,13 +309,70 @@ export function LearningSettings({
           </span>
         </div>
 
+        <div className="obj-learning-row">
+          <span>{text.overBudget.name}</span>
+          <select
+            className="native-input"
+            aria-label={text.overBudget.name}
+            value={value.over_budget_bodies ?? "observe"}
+            disabled={!editable}
+            onChange={(event) =>
+              setValue({
+                ...value,
+                over_budget_bodies: event.target.value === "refuse" ? "refuse" : "observe",
+              })
+            }
+          >
+            <option value="observe">{text.overBudget.observe}</option>
+            <option value="refuse">{text.overBudget.refuse}</option>
+          </select>
+          <span className="obj-learning-help">{text.overBudget.help}</span>
+        </div>
+
+        <div className="obj-learning-row">
+          <span>{text.clear.name}</span>
+          {confirmClear ? (
+            <span className="row small">
+              <span>{text.clear.confirm}</span>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={clearBodies.isPending}
+                onClick={() =>
+                  clearBodies.mutate(
+                    { name: site },
+                    { onSuccess: onClose, onError: () => setConfirmClear(false) },
+                  )
+                }
+              >
+                {text.clear.confirmYes}
+              </button>
+              <button type="button" className="btn" onClick={() => setConfirmClear(false)}>
+                {text.clear.confirmNo}
+              </button>
+            </span>
+          ) : (
+            <button
+              type="button"
+              className="btn"
+              disabled={!clearReady || clearBodies.isPending}
+              onClick={() => setConfirmClear(true)}
+            >
+              {text.clear.button}
+            </button>
+          )}
+          <span className="obj-learning-help">{text.clear.help}</span>
+          {clearHint === null ? null : <span className="small muted">{clearHint}</span>}
+          {clearBodies.isError ? <span className="field-warn">{clearError}</span> : null}
+        </div>
+
         <div className="obj-foot">
           {changed ? null : <span className="small muted">{text.unchanged}</span>}
           <button
             type="button"
             className="btn-primary"
             disabled={!canSave}
-            onClick={() => onApply(withLearning(working, value))}
+            onClick={() => onApply(withLearning(working, storedLearning(value)))}
           >
             {text.save}
           </button>

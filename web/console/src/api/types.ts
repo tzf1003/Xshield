@@ -671,7 +671,14 @@ export interface LearningSettings {
   thresholds: { uses: number; sessions: number };
   /** Confirmed slots that turn abnormal are paused automatically. */
   auto_pause: boolean;
+  /**
+   * What happens to a request over the Jev batch budget on a route learned as usually small (docs/02 2.4): `observe`
+   * (the default) forwards it and logs it; `refuse` answers 403. The gateway writes the key only when it refuses.
+   */
+  over_budget_bodies?: OverBudgetBodies;
 }
+
+export type OverBudgetBodies = "observe" | "refuse";
 
 /** Hand declaration of a field's class (field-kinds design 3; the object map's manual entry). */
 export interface FieldKindDeclaration {
@@ -819,6 +826,8 @@ export interface ObjectsSpec {
   functions?: ObjectFunctionEntry[];
   /** Send the functions the table does not list to the judge (docs/07 7.9.18). Needs a table that is not empty. */
   ask_unknown_functions?: boolean;
+  /** Routes whose request bodies are usually small (docs/02 2.4). The learning task writes them; the console keeps them. */
+  small_bodies?: string[];
 }
 
 export interface SiteSpec {
@@ -884,7 +893,7 @@ export interface SiteDetail extends SiteSummary {
   created_at: string;
 }
 
-/** `auto_tighten` and `auto_pause` are written by the learning task and can be undone (docs 5). */
+/** `auto_tighten`, `auto_pause` and `auto_body` are written by the learning task and can be undone (docs 5). */
 export type ChangeKind =
   | "create"
   | "update"
@@ -892,7 +901,8 @@ export type ChangeKind =
   | "delete"
   | "import"
   | "auto_tighten"
-  | "auto_pause";
+  | "auto_pause"
+  | "auto_body";
 
 export interface SiteVersion {
   version: number;

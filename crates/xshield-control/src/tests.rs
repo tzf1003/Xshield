@@ -425,6 +425,24 @@ async fn the_function_table_routes_need_a_valid_session() {
 }
 
 #[tokio::test]
+async fn the_body_learning_clear_needs_a_valid_session() {
+    let app = router(test_state());
+    let response = send(
+        &app,
+        request(
+            "POST",
+            "/api/sites/emr/objects/body-learning/clear",
+            None,
+            Some("application/json"),
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(response).await["error"], "UNAUTHENTICATED");
+}
+
+#[tokio::test]
 async fn the_session_endpoint_reflects_the_cookie() {
     let state = test_state();
     let app = router(Arc::clone(&state));
@@ -681,6 +699,122 @@ async fn a_site_is_created_reported_with_its_rollout_and_guarded_by_versions() {
             &format!("/api/sites/{name}"),
             Some(&cookie),
             &json!({ "expected_version": 2 }),
+        ),
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::OK);
+}
+
+/// Posts the body-learning clear of a site: an empty JSON body, as the console sends it.
+async fn post_clear(app: &Router, uri: &str, cookie: &str) -> Response {
+    send(
+        app,
+        request(
+            "POST",
+            uri,
+            Some(cookie),
+            Some("application/json"),
+            Body::empty(),
+        ),
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires a reachable PostgreSQL database (XSHIELD_DATABASE_URL)"]
+async fn the_body_learning_clear_needs_learning_off_and_drops_the_list_and_tallies() {
+    let state = connect_live_state().await;
+    let app = router(Arc::clone(&state));
+    let cookie = session_cookie(&state);
+    let name = format!("body-clear-{}", std::process::id());
+    let spec = json!({
+        "name": name,
+        "hosts": [format!("{name}.example.com")],
+        "origin": "http://10.0.0.9:8080",
+        "session": {"cookie": "SESSIONID"},
+        "entries": ["/login"],
+        "objects": {
+            "small_bodies": ["/api/survey"],
+            "learning": {"over_budget_bodies": "refuse"}
+        }
+    });
+    let create = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/sites",
+            Some(&cookie),
+            &json!({ "spec": spec, "note": "first version" }),
+        ),
+    )
+    .await;
+    assert_eq!(create.status(), StatusCode::CREATED);
+    sqlx::query(
+        "INSERT INTO object_body_evidence (site, route, day, bodies, oversized)
+         VALUES ($1, '/api/survey', 0, 300, 0)",
+    )
+    .bind(&name)
+    .execute(&state.pool)
+    .await
+    .expect("record the bodies");
+    let clear_uri = format!("/api/sites/{name}/objects/body-learning/clear");
+
+    // Learning is on: the clear is refused, and nothing is cleared.
+    let refused = post_clear(&app, &clear_uri, &cookie).await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(refused).await["error"], "LEARNING_ON");
+
+    let mut off_spec = spec.clone();
+    off_spec["objects"]["learning"]["auto_learn"] = json!(false);
+    let off = send(
+        &app,
+        json_request(
+            "PUT",
+            &format!("/api/sites/{name}"),
+            Some(&cookie),
+            &json!({ "spec": off_spec, "expected_version": 1 }),
+        ),
+    )
+    .await;
+    assert_eq!(off.status(), StatusCode::OK);
+
+    let cleared = post_clear(&app, &clear_uri, &cookie).await;
+    assert_eq!(cleared.status(), StatusCode::NO_CONTENT);
+    let record = xshield_postgres::site_spec_store::get(&state.pool, &name)
+        .await
+        .expect("read the site")
+        .expect("the site exists");
+    assert_eq!(record.version, 3, "the clear writes one version");
+    assert!(record.spec.objects().small_bodies().is_empty());
+    assert_eq!(
+        record.spec.objects().learning().over_budget_bodies,
+        xshield_core::context::OverBudgetBodies::Observe
+    );
+    assert!(!record.spec.objects().learning().auto_learn);
+    let tallies: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM object_body_evidence WHERE site = $1")
+            .bind(&name)
+            .fetch_one(&state.pool)
+            .await
+            .expect("count the tallies");
+    assert_eq!(tallies, 0);
+
+    // Nothing left to clear: the clear is repeated without a new version.
+    let again = post_clear(&app, &clear_uri, &cookie).await;
+    assert_eq!(again.status(), StatusCode::NO_CONTENT);
+    let repeated = xshield_postgres::site_spec_store::get(&state.pool, &name)
+        .await
+        .expect("read the site")
+        .expect("the site exists");
+    assert_eq!(repeated.version, 3);
+
+    let deleted = send(
+        &app,
+        json_request(
+            "DELETE",
+            &format!("/api/sites/{name}"),
+            Some(&cookie),
+            &json!({ "expected_version": 3 }),
         ),
     )
     .await;

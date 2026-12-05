@@ -263,6 +263,10 @@ fn object_routes() -> Router<Arc<ControlState>> {
             get(object_map::bootstrap),
         )
         .route(
+            "/api/sites/{name}/objects/body-learning/clear",
+            post(object_map::clear_body_learning),
+        )
+        .route(
             "/api/sites/{name}/objects/slots/{id}",
             get(object_map::slot),
         )

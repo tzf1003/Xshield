@@ -18,7 +18,7 @@ use crate::kind::is_id_like;
 use crate::path_template::{function_template, is_plain_word};
 
 use super::log::{DecisionPath, Outcome};
-use super::objects::{KEY_MAX, ObjectMap, Reliability, Tier};
+use super::objects::{KEY_MAX, ObjectMap, Reliability, Tier, valid_route_template};
 use super::trace::{
     FINGERPRINT_SLOTS_MAX, FINGERPRINTS_PER_SLOT_MAX, RESPONSE_VALUES_MAX, Trace, TraceIdentity,
 };
@@ -2720,6 +2720,186 @@ pub fn judge_function(
     }
     let strong = support >= doubled(thresholds.sessions) && evidence.admin_days >= 2;
     grade(strong, identified)
+}
+
+/// A request body over this many bytes does not fit one call to Jev: the state of one call is
+/// `STATE_BYTES_MAX`, 8 KiB (docs/02 section 2.4). Bodies are counted against it.
+pub const BODY_OVER_BYTES: u64 = 8 * 1024;
+
+/// Fewest bodies a route must show in the window before its body size is learned
+/// (docs/02 section 2.4). A route with fewer keeps the rule of batch 9.
+pub const BODY_SAMPLES_MIN: u64 = 300;
+
+/// The request bodies one route showed on one day: how many were counted, and how many of them were
+/// over `BODY_OVER_BYTES`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BodyTally {
+    /// Bodies counted.
+    pub bodies: u64,
+    /// Bodies over `BODY_OVER_BYTES`.
+    pub oversized: u64,
+}
+
+/// Whether a route is usually small: it shows at least `BODY_SAMPLES_MIN` bodies, and fewer than
+/// half of them are over `BODY_OVER_BYTES`. A tie counts as large.
+#[must_use]
+pub fn usually_small(bodies: u64, oversized: u64) -> bool {
+    bodies >= BODY_SAMPLES_MIN && oversized.saturating_mul(2) < bodies
+}
+
+/// The route a body is counted under: the function template of its path, without the method, so a
+/// method the window has not seen yet still shares its route's size. `None` when the path has no
+/// valid route template.
+#[must_use]
+pub fn body_route_key(path: &str) -> Option<String> {
+    let template = function_template(path)?;
+    (template.len() <= KEY_MAX && valid_route_template(&template)).then_some(template)
+}
+
+/// The tallies one batch of decisions adds, by route and day. A decision counts when its body was
+/// judged whole and the request went through as a normal allow: not a bypass, not an empty body,
+/// not refused, not forwarded unjudged, not an observe-mode would-block, and not partly judged
+/// (docs/02 section 2.4). A flood of refused or partly judged bodies cannot move a route's size.
+#[must_use]
+pub fn tally_bodies(records: &[DecisionFacts]) -> BTreeMap<(String, u64), BodyTally> {
+    let mut tallies: BTreeMap<(String, u64), BodyTally> = BTreeMap::new();
+    for record in records {
+        if record.trace.bypass.is_some()
+            || record.trace.body_bytes == 0
+            || record.trace.partly_judged
+            || record.outcome != Outcome::Allowed
+        {
+            continue;
+        }
+        let Some(route) = body_route_key(&record.path) else {
+            continue;
+        };
+        let tally = tallies
+            .entry((route, day_of(record.at_millis)))
+            .or_default();
+        tally.bodies = tally.bodies.saturating_add(1);
+        if record.trace.body_bytes > BODY_OVER_BYTES {
+            tally.oversized = tally.oversized.saturating_add(1);
+        }
+    }
+    tallies
+}
+
+#[cfg(test)]
+mod body_tests {
+    use super::*;
+
+    const DAY: u64 = 86_400_000;
+
+    fn record(path: &str, body_bytes: u64, outcome: Outcome) -> DecisionFacts {
+        DecisionFacts {
+            at_millis: 3 * DAY + 1_000,
+            session: String::new(),
+            status: Some(200),
+            decision_path: DecisionPath::JevAllow,
+            outcome,
+            trace: Trace {
+                body_bytes,
+                ..Trace::default()
+            },
+            method: "POST".to_owned(),
+            path: path.to_owned(),
+            client: "10.0.0.1".to_owned(),
+        }
+    }
+
+    #[test]
+    fn usually_small_needs_samples_and_a_small_majority() {
+        assert!(!usually_small(299, 0));
+        assert!(usually_small(300, 0));
+        assert!(!usually_small(300, 150), "a tie counts as large");
+        assert!(usually_small(300, 149));
+        assert!(!usually_small(0, 0));
+    }
+
+    #[test]
+    fn body_route_key_is_the_template_without_method_or_matrix_params() {
+        assert_eq!(
+            body_route_key("/api/survey").as_deref(),
+            Some("/api/survey")
+        );
+        assert_eq!(
+            body_route_key("/api/survey;x=1").as_deref(),
+            Some("/api/survey")
+        );
+        assert_eq!(
+            body_route_key("/api/patients/42/records").as_deref(),
+            Some("/api/patients/{id}/records")
+        );
+    }
+
+    #[test]
+    fn tally_counts_only_normal_allows_by_route_and_day() {
+        let mut bypassed = record("/api/survey", 9_000, Outcome::Allowed);
+        bypassed.trace.bypass = Some("tenant".to_owned());
+        let mut partly_judged = record("/api/survey", 9_000, Outcome::Allowed);
+        partly_judged.trace.partly_judged = true;
+        let records = vec![
+            record("/api/survey", 100, Outcome::Allowed),
+            record("/api/survey", 9_000, Outcome::Allowed),
+            record("/api/survey", 9_000, Outcome::WouldBlock),
+            record("/api/survey", 9_000, Outcome::Blocked),
+            record("/api/survey", 9_000, Outcome::Unjudged),
+            record("/api/survey", 0, Outcome::Allowed),
+            partly_judged,
+            bypassed,
+        ];
+        let tallies = tally_bodies(&records);
+        assert_eq!(
+            tallies.get(&("/api/survey".to_owned(), 3)),
+            Some(&BodyTally {
+                bodies: 2,
+                oversized: 1
+            })
+        );
+        assert_eq!(tallies.len(), 1);
+    }
+
+    #[test]
+    fn huge_bodies_not_judged_whole_cannot_flip_a_small_route() {
+        let huge = BODY_OVER_BYTES * 25;
+        let mut records: Vec<DecisionFacts> = (0..BODY_SAMPLES_MIN)
+            .map(|_| record("/api/survey", 100, Outcome::Allowed))
+            .collect();
+        for _ in 0..1_000 {
+            let mut partly_judged = record("/api/survey", huge, Outcome::Allowed);
+            partly_judged.trace.partly_judged = true;
+            records.push(partly_judged);
+            records.push(record("/api/survey", huge, Outcome::Blocked));
+            records.push(record("/api/survey", huge, Outcome::WouldBlock));
+        }
+        let tallies = tally_bodies(&records);
+        let tally = tallies.get(&("/api/survey".to_owned(), 3)).copied();
+        assert_eq!(
+            tally,
+            Some(BodyTally {
+                bodies: BODY_SAMPLES_MIN,
+                oversized: 0
+            })
+        );
+        assert!(tally.is_some_and(|tally| usually_small(tally.bodies, tally.oversized)));
+    }
+
+    #[test]
+    fn a_body_of_exactly_the_budget_is_not_oversized() {
+        let records = vec![
+            record("/api/survey", BODY_OVER_BYTES, Outcome::Allowed),
+            record("/api/survey", BODY_OVER_BYTES + 1, Outcome::Allowed),
+        ];
+        let tallies = tally_bodies(&records);
+        assert_eq!(
+            tallies.get(&("/api/survey".to_owned(), 3)),
+            Some(&BodyTally {
+                bodies: 2,
+                oversized: 1
+            })
+        );
+    }
 }
 
 #[cfg(test)]

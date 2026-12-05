@@ -488,12 +488,16 @@ export function rebaseSpec(
     mine.objects?.ask_unknown_functions === true,
     latest.objects?.ask_unknown_functions === true,
   );
+  // The learned list of routes with small bodies is not edited here, so the latest stored value is kept and a save
+  // never drops it (docs/02 2.4).
+  const smallBodies = latest.objects?.small_bodies ?? [];
   const objects: ObjectsSpec | undefined =
     learning === undefined &&
     classes.length === 0 &&
     slots.length === 0 &&
     functions.length === 0 &&
-    !askUnknown
+    !askUnknown &&
+    smallBodies.length === 0
       ? undefined
       : {
           ...(learning === undefined ? {} : { learning }),
@@ -501,6 +505,7 @@ export function rebaseSpec(
           ...(slots.length === 0 ? {} : { slots }),
           ...(functions.length === 0 ? {} : { functions }),
           ...(askUnknown ? { ask_unknown_functions: true } : {}),
+          ...(smallBodies.length === 0 ? {} : { small_bodies: smallBodies }),
         };
   const spec: SiteSpec = {
     name: latest.name,

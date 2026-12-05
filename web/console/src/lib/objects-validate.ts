@@ -44,6 +44,7 @@ export const DEFAULT_LEARNING: LearningSettings = {
   agent: { enabled: false, daily_limit: 200 },
   thresholds: { uses: 20, sessions: 5 },
   auto_pause: true,
+  over_budget_bodies: "observe",
 };
 
 /** The name a field is compared by: case, `_` and `-` are ignored, so `doc_id`, `docId` and `DocID` are one. */
@@ -186,6 +187,15 @@ export function effectiveLearning(learning: LearningSettings | undefined): Learn
   };
 }
 
+/**
+ * The learning settings as a configuration stores them. `observe` is the default and is left out, so a site that does
+ * not refuse writes nothing new: a gateway that predates the setting loads the site (docs/02 2.4).
+ */
+export function storedLearning(learning: LearningSettings): LearningSettings {
+  const { over_budget_bodies: budget, ...rest } = learning;
+  return budget === "refuse" ? { ...rest, over_budget_bodies: budget } : rest;
+}
+
 /** The learning settings in one line, for the version conflict choice. */
 export function learningText(learning: LearningSettings | undefined): string {
   const value = effectiveLearning(learning);
@@ -197,6 +207,7 @@ export function learningText(learning: LearningSettings | undefined): string {
     `${LEARNING_TEXT.uses} ${value.thresholds.uses}`,
     `${LEARNING_TEXT.sessions} ${value.thresholds.sessions}`,
     `${LEARNING_TEXT.autoPause} ${on(value.auto_pause)}`,
+    `${LEARNING_TEXT.overBudget} ${value.over_budget_bodies === "refuse" ? LEARNING_TEXT.budgetRefuse : LEARNING_TEXT.budgetObserve}`,
   ].join("、");
 }
 
@@ -259,6 +270,13 @@ export function objectChanges(
       now.auto_pause
         ? `${LEARNING_TEXT.autoPause} 关 → 开：之后出现异常的位置会自动暂停`
         : `${LEARNING_TEXT.autoPause} 开 → 关：已暂停的位置保持暂停，之后的异常只提示`,
+    );
+  }
+  if (was.over_budget_bodies !== now.over_budget_bodies) {
+    changes.push(
+      now.over_budget_bodies === "refuse"
+        ? `${LEARNING_TEXT.overBudget} ${LEARNING_TEXT.budgetObserve} → ${LEARNING_TEXT.budgetRefuse}：平时较小的路由上，超预算的请求会被拦截（拦截模式下返回 403）`
+        : `${LEARNING_TEXT.overBudget} ${LEARNING_TEXT.budgetRefuse} → ${LEARNING_TEXT.budgetObserve}：超预算的请求照常放行，只记日志`,
     );
   }
   if (was.agent.daily_limit !== now.agent.daily_limit) {
@@ -411,15 +429,27 @@ export function parseLearning(
 ): { ok: true; value: LearningSettings } | { ok: false; message: string } {
   if (!isRecord(value)) return { ok: false, message: DECLARE_TEXT.learningShape };
   for (const key of Object.keys(value)) {
-    if (!["auto_learn", "auto_tighten", "agent", "thresholds", "auto_pause"].includes(key)) {
+    if (
+      ![
+        "auto_learn",
+        "auto_tighten",
+        "agent",
+        "thresholds",
+        "auto_pause",
+        "over_budget_bodies",
+      ].includes(key)
+    ) {
       return { ok: false, message: DECLARE_TEXT.unknownKey(key) };
     }
   }
-  const { auto_learn, auto_tighten, agent, thresholds, auto_pause } = value;
+  const { auto_learn, auto_tighten, agent, thresholds, auto_pause, over_budget_bodies } = value;
   if (
     typeof auto_learn !== "boolean" ||
     typeof auto_tighten !== "boolean" ||
     typeof auto_pause !== "boolean" ||
+    (over_budget_bodies !== undefined &&
+      over_budget_bodies !== "observe" &&
+      over_budget_bodies !== "refuse") ||
     !isRecord(agent) ||
     typeof agent.enabled !== "boolean" ||
     !isCount(agent.daily_limit) ||
@@ -437,6 +467,10 @@ export function parseLearning(
       agent: { enabled: agent.enabled, daily_limit: agent.daily_limit },
       thresholds: { uses: thresholds.uses, sessions: thresholds.sessions },
       auto_pause,
+      // Absent stays absent: effectiveLearning supplies observe, and a normalised spec keeps what was written.
+      ...(over_budget_bodies === undefined
+        ? {}
+        : { over_budget_bodies: over_budget_bodies === "refuse" ? "refuse" : "observe" }),
     },
   };
 }
@@ -588,7 +622,16 @@ export function parseObjects(
   if (value === undefined || value === null) return { ok: true, value: undefined };
   if (!isRecord(value)) return { ok: false, message: DECLARE_TEXT.shape("objects") };
   for (const key of Object.keys(value)) {
-    if (!["learning", "classes", "slots", "functions", "ask_unknown_functions"].includes(key))
+    if (
+      ![
+        "learning",
+        "classes",
+        "slots",
+        "functions",
+        "ask_unknown_functions",
+        "small_bodies",
+      ].includes(key)
+    )
       return { ok: false, message: DECLARE_TEXT.unknownKey(key) };
   }
   const out: ObjectsSpec = {};
@@ -632,6 +675,15 @@ export function parseObjects(
       return { ok: false, message: DECLARE_TEXT.askShape };
     }
     out.ask_unknown_functions = value.ask_unknown_functions;
+  }
+  if (value.small_bodies !== undefined && value.small_bodies !== null) {
+    if (
+      !Array.isArray(value.small_bodies) ||
+      !value.small_bodies.every((route) => typeof route === "string")
+    ) {
+      return { ok: false, message: DECLARE_TEXT.smallBodiesShape };
+    }
+    out.small_bodies = value.small_bodies;
   }
   return { ok: true, value: out };
 }
