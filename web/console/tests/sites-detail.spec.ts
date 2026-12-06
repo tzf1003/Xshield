@@ -2,8 +2,10 @@
 // the tuning suggestions can be added to the draft, and every tab passes axe in both themes.
 
 import { expect, type Locator, type Page, test } from "@playwright/test";
+import type { Suggestion } from "../src/api/types.ts";
 import { expectNoAxeViolations, setTheme, type Theme } from "./helpers/axe.ts";
-import { mockApi, reply } from "./helpers/mock-api.ts";
+import { insights, siteJuice } from "./helpers/fixtures.ts";
+import { mockApi, type MockOptions, reply } from "./helpers/mock-api.ts";
 import {
   callsTo,
   expectDialogNoAxeViolations,
@@ -23,9 +25,9 @@ async function expectUnoccluded(locator: Locator): Promise<void> {
   expect(hit).toBe(true);
 }
 
-async function openSite(page: Page, path: string): Promise<void> {
+async function openSite(page: Page, path: string, options?: MockOptions): Promise<void> {
   await freezeClock(page);
-  await mockApi(page);
+  await mockApi(page, options);
   await page.goto(path);
   await expect(page.getByRole("tablist")).toBeVisible();
 }
@@ -194,6 +196,48 @@ test("the tuning suggestions show each change and can be added to the draft", as
   await expect(page.getByRole("list", { name: "入口" })).toContainText(
     "/rest/admin/application-configuration",
   );
+});
+
+test("an upload candidate on a body-named route offers no bypass, the other keeps its change", async ({
+  page,
+}) => {
+  // The route names the request from its body, so the over-limit body of POST /api/files cannot be named.
+  const juice = structuredClone(siteJuice);
+  juice.spec.routes = [{ path: "/api/files", name_from: [["body.file.name"]] }];
+  const upload = (method: string, path: string, count: number): Suggestion => ({
+    id: `upload_candidate:${method}:${path}`,
+    kind: "upload_candidate",
+    method,
+    path,
+    count,
+    sample: null,
+    actions: [{ label: "exact", add_bypass: path, matches: count }],
+    reason: "请求体无法检查（过大或长度未知）。加入绕过后，该接口不做越权判定。",
+  });
+  await openSite(page, "/sites/juice?tab=insights", {
+    overrides: {
+      "/api/sites/juice": juice,
+      "/api/sites/juice/insights": {
+        ...insights,
+        suggestions: [upload("POST", "/api/files", 7), upload("PUT", "/api/upload", 5)],
+      },
+    },
+  });
+
+  const uploads = page.getByRole("region", { name: "上传接口加入绕过", exact: true });
+  const named = uploads.getByRole("article").filter({ hasText: "POST /api/files" });
+  await expect(named).toContainText("体式路由不支持按路径绕过超限请求体");
+  await expect(named).not.toContainText("加入绕过后，该接口不做越权判定");
+  await expect(named.getByRole("list", { name: "改动" })).toHaveCount(0);
+  await expect(named.getByRole("button", { name: "加入草稿" })).toHaveCount(0);
+  await expect(named.getByRole("button", { name: "应用…" })).toHaveCount(0);
+  await expect(named.getByRole("link", { name: "查看请求" })).toBeVisible();
+
+  const plain = uploads.getByRole("article").filter({ hasText: "PUT /api/upload" });
+  await expect(plain).toContainText("加入绕过后，该接口不做越权判定。");
+  await expect(plain).toContainText("绕过后该接口不做越权判定，只在确实需要上传大文件时使用。");
+  await expect(plain.getByRole("list", { name: "改动" })).toContainText("绕过 ＋ /api/upload");
+  await expect(plain.getByRole("button", { name: "加入草稿" })).toBeVisible();
 });
 
 test("the history lists every version with its note and kind", async ({ page }) => {

@@ -63,6 +63,19 @@ export function ruleFor(routes: readonly RouteRule[], path: string): RouteRule |
   return null;
 }
 
+/**
+ * Whether the gateway reads the request body to name a request on this path: the first rule covering the path
+ * has a `body.` source (`names_from_body`, crates/xshield-core/src/context/route.rs). A body over the limit cannot
+ * be read, so such a request cannot be named and a bypass by its path does not reach it (docs/01 1.7).
+ */
+export function namesFromBody(routes: readonly RouteRule[], path: string): boolean {
+  const rule = ruleFor(routes, path);
+  return (
+    rule !== null &&
+    rule.name_from.some((group) => group.some((source) => source.startsWith("body.")))
+  );
+}
+
 /** Computes the logical path of a request under the route rules. Without a covering rule it is the URL path. */
 export function logicalPath(routes: readonly RouteRule[], request: LogicalRequest): LogicalResult {
   const rule = ruleFor(routes, request.path);

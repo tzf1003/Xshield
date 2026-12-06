@@ -10,6 +10,7 @@ import {
   MASK,
   maskRequestText,
   nameAfter,
+  namesFromBody,
   parseRawRequest,
   type RecentRow,
   recentPaths,
@@ -339,4 +340,23 @@ test("输入在规则之下时才补全：路径要延伸到规则之后的 /", 
   assert.equal(typedUnderRule("/gw/a", prefix), true);
   assert.equal(nameAfter("/gw/a/b/c", "/gw/"), "a/b/c");
   assert.equal(nameAfter("/gw/x/bus.a", "/gw/x"), "bus.a");
+});
+
+test("namesFromBody：取名要读请求体的路由，由第一条覆盖该路径的规则决定", () => {
+  const body: RouteRule = { path: "/api/files", name_from: [["body.file.name"]] };
+  const header: RouteRule = { path: "/api/files", name_from: [["header.X-Op"]] };
+  const prefix: RouteRule = { path: "/api/*", name_from: [["body.op"]] };
+  assert.equal(namesFromBody([], "/api/files"), false);
+  assert.equal(namesFromBody([header], "/api/files"), false);
+  assert.equal(namesFromBody([body], "/api/files"), true);
+  // A name read from a header and a body field together still reads the body.
+  const mixed: RouteRule = { path: "/api/files", name_from: [["header.X-Op"], ["body.kind"]] };
+  assert.equal(namesFromBody([mixed], "/api/files"), true);
+  assert.equal(namesFromBody([prefix], "/api/x/y"), true);
+  // An exact rule covers no sub-path, so the sub-path names nothing from the body.
+  assert.equal(namesFromBody([body], "/api/files/1"), false);
+  assert.equal(namesFromBody([body], "/api/other"), false);
+  // The first rule that covers the path decides, in the order of the rules.
+  assert.equal(namesFromBody([header, prefix], "/api/files"), false);
+  assert.equal(namesFromBody([prefix, header], "/api/files"), true);
 });

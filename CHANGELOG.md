@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- 控制台的上传接口建议不再对接口名从请求体取的路由（体式路由）给出无效的“加入绕过”（#311，[docs/06](docs/06-console-ui.md) 6.4.9、6.4.11）：这类路由超限的请求体读不到接口名，按路径绕过不生效。现在这类建议只说明“体式路由不支持按路径绕过超限请求体”，保留“忽略”和“查看请求”；其他路由的建议不变，服务端的判定与绕过语义也不变。
 - 平时正文较小的路由超出 Jev 批数预算时可以拒绝（#265，[docs/02](docs/02-jev.md) 2.4）：学习开启时，学习任务按路由统计请求正文大小；窗口 7 天内正文至少 300 个、且超过 8 KiB 的不到一半的路由，写入站点配置的 `objects.small_bodies`（每次变化写一条历史 `auto_body`）。这些路由上超过 16 批的请求默认只记为 `WouldBlock` 并照常转发；站点设 `learning.over_budget_bodies: refuse` 且为拦截模式时，返回 403（`JEV_STATE_TOO_LARGE`），不调用 Jev。平时就大的路由保持原行为。控制台学习设置新增“超预算的大请求”选择和“清除正文大小学习”（须先关闭自动学习），清掉 `objects.small_bodies` 并复位该键。阈值取 8 KiB、300 个样本、过半。控制台的历史、YAML 与 JSON Schema 同步。
 - 换发凭证后，凭证自己的额度跨站共用（#296，[docs/02](docs/02-jev.md) 2.5）：此前凭证在一站是别名（调用计入会话的额度，与原凭证共用）、在另一站有自己的会话时，它在另一站的调用计入自己的额度，于是两站合计能用的额度超过一份。现在换发过凭证的会话，每次调用同时计入会话额度和请求所带凭证自己的额度，任一满了即 429；没有换发过凭证的会话，额度计法不变。
 - 站点配置新增 `on_body_over_limit`（`allow` 默认 / `reject`，#269，[docs/03](docs/03-admin-config-audit.md) 3.2、[docs/01](docs/01-request-flow.md) 1.7）：默认 `allow`，超过 1 MiB 的请求体只判定前 1 MiB、其余原样转发，与不设该项的老配置行为一致；设为 `reject` 的站点，超过 1 MiB 的请求回 413，不判定、不转发，观察模式也拒绝，判定记录为 `body_not_inspectable`（带 `trace.body_over_limit`、`trace.body_bytes`），不进缓存；恰为 1 MiB 的请求不算超限，命中 `bypass` 的路径不读请求体，不受影响，但路由要从请求体取名的请求不免于此规则。声明的 `Content-Length` 超过 1 MiB 且没有 `Transfer-Encoding` 的请求，请求头到达后即回 413、不读请求体（HTTP/1.1 随之关闭连接，HTTP/2 只结束该流，连接保留）；分块，或 `Content-Length` 写成 `N, N` 的请求读满 1 MiB 后才回 413。控制台站点表单、YAML、差异、JSON Schema 同步。另：`bypass` 路径带 `Expect: 100-continue` 时由网关先回 `100 Continue` 并去掉该头再转发。
