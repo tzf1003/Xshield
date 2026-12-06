@@ -5,7 +5,7 @@ import { expect, type Locator, type Page, test } from "@playwright/test";
 import type { Suggestion } from "../src/api/types.ts";
 import { expectNoAxeViolations, setTheme, type Theme } from "./helpers/axe.ts";
 import { insights, siteJuice } from "./helpers/fixtures.ts";
-import { mockApi, type MockOptions, reply } from "./helpers/mock-api.ts";
+import { mockApi, type MockOptions, reply, servedRequests } from "./helpers/mock-api.ts";
 import {
   callsTo,
   expectDialogNoAxeViolations,
@@ -198,13 +198,9 @@ test("the tuning suggestions show each change and can be added to the draft", as
   );
 });
 
-test("an upload candidate on a body-named route offers no bypass, the other keeps its change", async ({
-  page,
-}) => {
-  // The route names the request from its body, so the over-limit body of POST /api/files cannot be named.
-  const juice = structuredClone(siteJuice);
-  juice.spec.routes = [{ path: "/api/files", name_from: [["body.file.name"]] }];
-  const upload = (method: string, path: string, count: number): Suggestion => ({
+/** An upload candidate of the insights report: the over-limit requests of one method and path. */
+function uploadCandidate(method: string, path: string, count: number): Suggestion {
+  return {
     id: `upload_candidate:${method}:${path}`,
     kind: "upload_candidate",
     method,
@@ -213,13 +209,24 @@ test("an upload candidate on a body-named route offers no bypass, the other keep
     sample: null,
     actions: [{ label: "exact", add_bypass: path, matches: count }],
     reason: "请求体无法检查（过大或长度未知）。加入绕过后，该接口不做越权判定。",
-  });
+  };
+}
+
+test("an upload candidate on a body-named route offers no bypass, the other keeps its change", async ({
+  page,
+}) => {
+  // The route names the request from its body, so the over-limit body of POST /api/files cannot be named.
+  const juice = structuredClone(siteJuice);
+  juice.spec.routes = [{ path: "/api/files", name_from: [["body.file.name"]] }];
   await openSite(page, "/sites/juice?tab=insights", {
     overrides: {
       "/api/sites/juice": juice,
       "/api/sites/juice/insights": {
         ...insights,
-        suggestions: [upload("POST", "/api/files", 7), upload("PUT", "/api/upload", 5)],
+        suggestions: [
+          uploadCandidate("POST", "/api/files", 7),
+          uploadCandidate("PUT", "/api/upload", 5),
+        ],
       },
     },
   });
@@ -238,6 +245,58 @@ test("an upload candidate on a body-named route offers no bypass, the other keep
   await expect(plain).toContainText("绕过后该接口不做越权判定，只在确实需要上传大文件时使用。");
   await expect(plain.getByRole("list", { name: "改动" })).toContainText("绕过 ＋ /api/upload");
   await expect(plain.getByRole("button", { name: "加入草稿" })).toBeVisible();
+
+  // The link opens the request list on exactly the refused requests the card counts.
+  await named.getByRole("link", { name: "查看请求" }).click();
+  await expect(page).toHaveURL(/\/requests\?/);
+  expect(new URL(page.url()).searchParams.get("q")).toBe(
+    "decision:body_not_inspectable path:/api/files method:POST",
+  );
+  await expect
+    .poll(() =>
+      servedRequests(page).some((call) => {
+        const params = new URLSearchParams(call.query);
+        return (
+          call.path === "/api/requests" &&
+          params.get("decision_path") === "body_not_inspectable" &&
+          params.get("method") === "POST" &&
+          params.get("path") === "/api/files" &&
+          params.get("site") === "juice" &&
+          !params.has("outcome")
+        );
+      }),
+    )
+    .toBe(true);
+});
+
+test("a body-named route only the unsaved draft names leaves the card on the saved routes", async ({
+  page,
+}) => {
+  await openSite(page, "/sites/juice?tab=config&group=routes", {
+    overrides: {
+      "/api/sites/juice/insights": {
+        ...insights,
+        suggestions: [uploadCandidate("POST", "/api/files", 7)],
+      },
+    },
+  });
+  await page.getByRole("button", { name: "＋ 添加规则" }).click();
+  const rule = page.getByRole("region", { name: "接口名规则 1" });
+  await rule.getByRole("textbox", { name: "路径", exact: true }).fill("/api/files");
+  await rule
+    .getByRole("combobox", { name: "接口名第 1 段的第 1 个位置的来源" })
+    .selectOption("body");
+  await rule.getByRole("textbox", { name: "接口名第 1 段的第 1 个位置的名称" }).fill("file.name");
+  await expect(page.getByText("未保存的改动")).toBeVisible();
+
+  await page.getByRole("tab", { name: /调优建议/ }).click();
+  const card = page
+    .getByRole("region", { name: "上传接口加入绕过", exact: true })
+    .getByRole("article")
+    .filter({ hasText: "POST /api/files" });
+  await expect(card).toContainText("加入绕过后，该接口不做越权判定。");
+  await expect(card).not.toContainText("体式路由不支持按路径绕过超限请求体");
+  await expect(card.getByRole("button", { name: "加入草稿" })).toBeVisible();
 });
 
 test("the history lists every version with its note and kind", async ({ page }) => {

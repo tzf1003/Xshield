@@ -14,6 +14,7 @@ import type {
   SuggestionKind,
 } from "../../api/types.ts";
 import { hrefFor } from "../../app/href.ts";
+import { refusedBodyCondition } from "../../lib/filter-dsl.ts";
 import { fmtInt, pct } from "../../lib/format.ts";
 import { namesFromBody } from "../../lib/logical-path.ts";
 import { PARAM_INFO, SUGGESTION_INFO } from "../../lib/vocab.ts";
@@ -131,10 +132,12 @@ function SuggestionCard({
   onApply,
   onIgnore,
 }: CardProps) {
-  // A body-named route offers no change: the card says why, and the requests stay one link away.
+  // A body-named route offers no change: the card says why. Its refused requests stay one link away when the
+  // request list can name them exactly (docs/06 6.4.9).
   const options: SuggestionAction[] = bodyNamed ? [] : suggestion.actions;
   const selected = options[choice] ?? options[0];
   const note = bodyNamed ? null : costNote(suggestion, selected);
+  const refused = bodyNamed ? refusedBodyCondition(suggestion.method, suggestion.path) : null;
   const target =
     suggestion.path === null
       ? ""
@@ -198,6 +201,12 @@ function SuggestionCard({
               应用…
             </button>
           </>
+        ) : bodyNamed ? (
+          refused !== null && (
+            <Link to="/requests" search={{ site: siteName, q: refused }} className="btn">
+              查看请求
+            </Link>
+          )
         ) : (
           <Link
             to="/requests"
