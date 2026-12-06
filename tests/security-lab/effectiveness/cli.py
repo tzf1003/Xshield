@@ -14,7 +14,8 @@ protection segments; `--mode full` adds the full mode of batch 7 (full.py), whic
 `site` (effectiveness.site) reads the suite output and the decision records and sends no traffic.
 
 Exit status: 0 when every gate passes (a gate with no data does not fail), 1 when a gate
-fails, 2 for a usage or environment error.
+fails, 2 for a usage or environment error. A replay (`--jev replay`) exits 2 when a request had no recorded
+reply and otherwise 0, whatever its gate verdict: that verdict is the recorded one and is only reported.
 """
 
 from __future__ import annotations

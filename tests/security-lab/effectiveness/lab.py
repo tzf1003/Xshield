@@ -37,7 +37,9 @@ input. The key is never written to a file, and it is redacted from the edge logs
 
 `--jev record` does the same against the real Jev and keeps every reply in jev-recording.jsonl in the output folder
 (jev_relay.py). `--jev replay` reads the committed recording (recordings/quick.jsonl) and needs neither an endpoint nor
-a key: it sends nothing, and a request without a recorded reply gets UNKNOWN and is counted in the report.
+a key: it sends nothing, and a request without a recorded reply gets UNKNOWN and is counted in the report. A replay
+exits 2 when any request had no recorded reply; its gate verdict is reported but does not set the exit code, because
+the verdict of a replay is the verdict its recording was made with.
 """
 
 from __future__ import annotations
@@ -185,6 +187,16 @@ def _recording_incomplete(relay: jev_relay.JevRelay | None) -> bool:
     return True
 
 
+def _replay_misses(relay: jev_relay.JevRelay | None) -> bool:
+    """True, with a message on stderr, when a replay had to answer a call from no recorded reply: the recording no
+    longer matches the judgements the code makes (docs/04 4.6), so the check of its misses fails."""
+    if relay is None or not relay.misses:
+        return False
+    print(f"error: 回放未命中 {relay.misses} 次（共 {relay.calls} 次调用）：录制已过期，判定路径或指令文本变了，"
+          "按 tests/security-lab/effectiveness/recordings/README.md 重录，不要放宽未命中", file=sys.stderr)
+    return True
+
+
 def execute(options: Options, *, live: Live | None = None) -> int:
     """One run of the lab. The full mode runs the whole measurement a second time, in a folder of its own, and the
     deterministic part of the two reports must be equal (batch 7, the two-pass gate)."""
@@ -221,10 +233,12 @@ def execute(options: Options, *, live: Live | None = None) -> int:
         (out / "report.md").write_text(render_markdown(result, meta), encoding="utf-8")
         print(render_terminal(result, meta))
         print(f"报告：{out / 'report.md'}")
-        if _recording_incomplete(relay):
+        if _recording_incomplete(relay) or _replay_misses(relay):
             return 2
         if options.update_baseline:
             return _update_baseline(options, result, meta)
+        if relay is not None and relay.mode == jev_relay.REPLAY:
+            return 0  # a replay asserts its misses only: the recorded verdict is the replay's verdict (docs/04 4.6)
         return 0 if result["passed"] else 1
     except ContractError as error:
         print(f"error: {error}", file=sys.stderr)

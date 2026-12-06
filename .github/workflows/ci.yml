@@ -120,11 +120,15 @@ jobs:
       # docs/04 section 4.6: last in the job, so the checks above still run when a gate here fails. The unit
       # tests of the measurement, then the quick measurement with its learning segment (PostgreSQL runs for the
       # whole job). A failed gate fails the job. The report goes to the step summary and the output directory
-      # is kept whatever the outcome.
+      # is kept whatever the outcome. The replay of the committed recording runs whatever the outcome too, and
+      # fails the job when a request had no recorded reply (a stale recording); its gate verdict is only reported.
       - name: Measurement unit tests (docs/04 4.6)
         run: python -m unittest discover -s tests/security-lab -p "test_*.py"
       - name: Effectiveness measurement, quick mode (docs/04 4.6)
         run: python scripts/measure_effectiveness.py --mode quick --out "$RUNNER_TEMP/effectiveness"
+      - name: Replay of the recording, misses must be 0 (docs/04 4.6)
+        if: always()
+        run: python scripts/measure_effectiveness.py --mode quick --jev replay --out "$RUNNER_TEMP/effectiveness-replay"
       - name: Effectiveness report
         if: always()
         run: |

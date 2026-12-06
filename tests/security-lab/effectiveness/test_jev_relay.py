@@ -235,6 +235,18 @@ class ReplayTests(unittest.TestCase):
         relay.answer(judgement(), {})  # a miss: UNKNOWN, and no call to the sender (which would raise)
         self.assertEqual(relay.misses, 1)
 
+    def test_the_check_of_misses_fails_only_when_a_call_had_no_recorded_reply(self):
+        digest = jev_relay.request_digest(judgement())
+        hit = self.replay(self.write_recording([{"digest": digest, "status": 200, "body": reply("ALLOW").decode()}]))
+        hit.answer(judgement(), {})
+        miss = self.replay(self.write_recording([{"digest": "e" * 64, "status": 200, "body": "{}"}]))
+        miss.answer(judgement(), {})
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertFalse(lab._replay_misses(hit))
+            self.assertFalse(lab._replay_misses(None))
+            self.assertTrue(lab._replay_misses(miss))
+        self.assertIn("回放未命中 1 次（共 1 次调用）", stderr.getvalue())
+
     def test_the_http_round_trip_gives_the_recorded_reply_to_the_edge(self):
         digest = jev_relay.request_digest(judgement())
         relay = self.replay(self.write_recording([{"digest": digest, "status": 200, "body": reply("DENY").decode()}]))
@@ -329,7 +341,7 @@ class RecordThenReplayTests(unittest.TestCase):
             replay_text = (root / "replay" / "report.md").read_text(encoding="utf-8")
             record_text = (record_out / "report.md").read_text(encoding="utf-8")
 
-        self.assertEqual(replay_code, record_code)
+        self.assertEqual(replay_code, 0)  # no miss: a replay exits 0 whatever its recorded gate verdict (docs/04 4.6)
         self.assertEqual(replay["metrics"], record["metrics"])
         self.assertEqual(replay["gates"], record["gates"])
         self.assertEqual(replay["counts"], record["counts"])
