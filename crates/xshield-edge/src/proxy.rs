@@ -186,6 +186,23 @@ fn header_text<'a>(header: &'a http::HeaderMap, name: &str) -> Option<&'a str> {
     header.get(name).and_then(|value| value.to_str().ok())
 }
 
+/// The declared body length and whether the request is chunked. The length is set only when every
+/// `Content-Length` line is the same plain number: a comma list such as `5, 5` is left unset, so its body is
+/// read up to the limit as before. Refusing a declared over-limit body early relies on this, and that is sound
+/// because Pingora's `validate_content_length` has already answered a `+N`, a non-digit or a conflicting
+/// `Content-Length` with 400 before the filter runs. (`str::parse` alone would accept `+N`.)
+fn declared_body_framing(headers: &http::HeaderMap) -> (Option<usize>, bool) {
+    let mut lengths = headers.get_all("content-length").iter().map(|value| {
+        value
+            .to_str()
+            .ok()
+            .and_then(|text| text.trim().parse::<usize>().ok())
+    });
+    let first = lengths.next().flatten();
+    let declared = first.filter(|&length| lengths.all(|next| next == Some(length)));
+    (declared, headers.contains_key("transfer-encoding"))
+}
+
 /// The headers an origin may read a method from instead of the transport method (docs/07 section 7.9.18).
 const METHOD_OVERRIDE_HEADERS: [&str; 3] = [
     "x-http-method-override",
@@ -390,9 +407,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             return Ok(Buffered::whole(Bytes::new()));
         }
         let header = session.req_header();
-        let length: Option<usize> = header_text(&header.headers, "content-length")
-            .and_then(|value| value.trim().parse().ok());
-        let chunked = header.headers.contains_key("transfer-encoding");
+        let (length, chunked) = declared_body_framing(&header.headers);
         let expect = expects_continue(header);
         let started = Instant::now();
         let slot =
@@ -454,6 +469,46 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             over_limit,
             _slot: slot,
         })
+    }
+
+    /// The interface name comes from the URL, the headers and the query, and from the body only when
+    /// a route names the request from it. A bypassed request is forwarded as it arrives: its body is
+    /// never read, so an upload of any size reaches the origin untouched, unless it had to be read to
+    /// be named. Returns the route, the body to judge, and whether the route is bypassed.
+    async fn resolve_and_read(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestContext,
+        spec: &SiteSpec,
+        unread: Resolved,
+    ) -> Result<(Resolved, Buffered, bool)> {
+        let url_path = session.req_header().uri.path().to_owned();
+        let read_first = if spec.names_from_body(&url_path) {
+            Some(self.buffer_body(session, ctx).await?)
+        } else {
+            None
+        };
+        // A body over the read limit is too large to name the request from, as before it was read.
+        let resolved = match &read_first {
+            Some(read) => resolve_request(
+                spec,
+                session.req_header(),
+                (!read.over_limit).then_some(&read.bytes[..]),
+            ),
+            None => unread,
+        };
+        let bypass = resolved
+            .entry_path()
+            .is_some_and(|path| spec.is_bypass(path));
+        let buffered = match read_first {
+            Some(read) => read,
+            None if bypass => {
+                answer_continue_without_reading(session, ctx).await?;
+                Buffered::whole(Bytes::new())
+            }
+            None => self.buffer_body(session, ctx).await?,
+        };
+        Ok((resolved, buffered, bypass))
     }
 
     /// A site that asked for it refuses what it cannot judge whole, as the gateway once did for
@@ -614,34 +669,26 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         ctx.site = Some(Arc::clone(&site));
         let spec = site.spec();
 
-        // The interface name comes from the URL, the headers and the query, and
-        // from the body only when a route names the request from it. A bypassed
-        // request is forwarded as it arrives: its body is never read, so an upload
-        // of any size reaches the origin untouched, unless it had to be read to be
-        // named.
-        let url_path = session.req_header().uri.path().to_owned();
-        let read_first = if spec.names_from_body(&url_path) {
-            Some(self.buffer_body(session, ctx).await?)
-        } else {
-            None
-        };
-        // A body over the read limit is too large to name the request from, as before it was read.
-        let read_body = read_first
-            .as_ref()
-            .filter(|read| !read.over_limit)
-            .map(|read| &read.bytes[..]);
-        let resolved = resolve_request(spec, session.req_header(), read_body);
-        let bypass = resolved
-            .entry_path()
-            .is_some_and(|path| spec.is_bypass(path));
-        let buffered = match read_first {
-            Some(read) => read,
-            None if bypass => {
-                answer_continue_without_reading(session, ctx).await?;
-                Buffered::whole(Bytes::new())
-            }
-            None => self.buffer_body(session, ctx).await?,
-        };
+        // Resolved before any body is read. A request whose route names it from the body is
+        // resolved again once that body is read; every other request keeps this resolution.
+        let unread = resolve_request(spec, session.req_header(), None);
+        // A site that refuses a body over the limit does not read one whose declared size is
+        // already over it: the 413 goes out before any of the body, and nothing is judged or
+        // forwarded. A bypassed request is forwarded as it arrives, so it is exempt. A request
+        // whose route is named from the body is not known to be bypassed until that body is
+        // read, so it is refused too.
+        let (declared, chunked) = declared_body_framing(&session.req_header().headers);
+        if spec.on_body_over_limit() == OnBodyOverLimit::Reject
+            && !chunked
+            && declared.is_some_and(|length| length > REQUEST_BODY_MAX)
+            && !unread.entry_path().is_some_and(|path| spec.is_bypass(path))
+        {
+            self.refuse_over_limit(session, ctx, spec, unread, 0)
+                .await?;
+            return Ok(true);
+        }
+        let (resolved, buffered, bypass) =
+            self.resolve_and_read(session, ctx, spec, unread).await?;
         let (body, over_limit) = (&buffered.bytes, buffered.over_limit);
         if over_limit && spec.on_body_over_limit() == OnBodyOverLimit::Reject {
             self.refuse_over_limit(session, ctx, spec, resolved, body.len())
@@ -908,5 +955,43 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             error_code: code,
             can_reuse_downstream: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::declared_body_framing;
+
+    fn framing(content_lengths: &[&str], chunked: bool) -> (Option<usize>, bool) {
+        let mut headers = http::HeaderMap::new();
+        for value in content_lengths {
+            headers.append(
+                "content-length",
+                http::HeaderValue::from_str(value).expect("a header value"),
+            );
+        }
+        if chunked {
+            headers.insert(
+                "transfer-encoding",
+                http::HeaderValue::from_static("chunked"),
+            );
+        }
+        declared_body_framing(&headers)
+    }
+
+    #[test]
+    fn a_declared_length_is_trusted_only_when_every_line_agrees() {
+        assert_eq!(framing(&["5"], false), (Some(5), false));
+        assert_eq!(framing(&["5", "5"], false), (Some(5), false));
+        assert_eq!(framing(&["5, 5"], false), (None, false));
+        assert_eq!(framing(&["5", "6"], false), (None, false));
+        assert_eq!(framing(&["x"], false), (None, false));
+        assert_eq!(framing(&[], false), (None, false));
+    }
+
+    #[test]
+    fn transfer_encoding_is_reported_with_the_length() {
+        assert_eq!(framing(&["5"], true), (Some(5), true));
+        assert_eq!(framing(&[], true), (None, true));
     }
 }

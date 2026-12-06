@@ -226,7 +226,7 @@ GET /api/patients ──响应里出现 id=7──┐
 | `values[].sources[].tier` / `reliability` | 来源响应位置的档位和可靠性，与 `state` 里 `seen_as` 括号中的文字对应；位置没有标档位时不写 |
 | `values_truncated` | 请求体不是结构化数据、整段作为一个文本判定，或 multipart 含文件部分（文件内容不拆值，见 [01 §1.3](01-request-flow.md#13-请求值)），即 `ExtractedRequest::truncated`；或裁剪后仍超过 16 KiB 而清空了 `values`（见 7.4.4）。请求体超过 1 MiB（`REQUEST_BODY_MAX`）时，网关只拆读到的前 1 MiB，同样置为真，同时 `body_over_limit` 为真；一个请求的值读出的总量超过请求体大小的 4 倍（至少 2 MiB）时多出的读法不再展开，也置为真 |
 | `body_over_limit` | 请求体超过网关读取的 1 MiB（`REQUEST_BODY_MAX`），只判定了前 1 MiB，其余原样转发；为假时不写 |
-| `body_bytes` | 网关看到的请求体字节数：整体读完时是整个请求体的长度，超过上限时是转发给源站的总字节数；为 0 时不写 |
+| `body_bytes` | 网关看到的请求体字节数：整体读完时是整个请求体的长度，超过上限时是转发给源站的总字节数，`reject` 站点回 413 时是读到的字节数（请求头声明超限、早拒时为 0）；为 0 时不写 |
 | `session` | 判定记录才有。`recent` 和 `entries_passed` 只在 Jev 记录里写（与 `state` 对应，最多 10 条和 16 条），其中的请求路径超过 256 字节时截到 256 字节（`TRACE_PATH_BYTES_MAX`）；`known_values` 是会话已见值数量 |
 | `session.identity` | 站点声明了身份位置且会话已见身份时才有：`user`、`org` 为键控哈希标签，`role` 为角色标签，规则见 [7.9.15](#7915-对象表的身份位置w1)。没有身份位置的站点不写这一段 |
 | `session.login_request_id` | JSON 凭证站点的会话由哪次登录建立时，那次登录请求的 ID。登录响应暂存的标量在那次绑定时记入会话（[01 1.7](01-request-flow.md#17-网关对请求和响应的处理边界)）。没有时不写 |
@@ -494,7 +494,7 @@ advanced:
 
 `crates/xshield-edge/src/proxy.rs`：
 
-- `request_filter` 开始时记下时间；未知站点（404）写一条简记录（请求体不可判定的 413 已取消；读取请求体时的 400、408、503、500 发生在判定之前，不写记录），`site_version` 取匹配到的站点。
+- `request_filter` 开始时记下时间；未知站点（404）写一条简记录（站点设 `on_body_over_limit: reject` 时请求体超限的 413 写简记录，见 [03 §3.4](03-admin-config-audit.md)；读取请求体时的 400、408、503、500 发生在判定之前，不写记录），`site_version` 取匹配到的站点。
 - `upstream_request_filter` 记下上游开始时间，`response_filter` 计算 `origin_ms`。
 - `response_body_filter` 结束时调用 `observe`，把摘要合入 `ctx.record.trace.response`；未转发的请求写 `skip: "not_forwarded"`。
 - `logging` 写 `status`、`total_ms`；`error` 参数非空时按 Pingora 错误类型写 `upstream_error`（`connect_refused`、`connect_timeout`、`read_timeout`、`tls`、`other`）。
