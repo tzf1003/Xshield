@@ -360,3 +360,14 @@ test("namesFromBody：取名要读请求体的路由，由第一条覆盖该路�
   assert.equal(namesFromBody([header, prefix], "/api/files"), false);
   assert.equal(namesFromBody([prefix, header], "/api/files"), true);
 });
+
+test("namesFromBody：路径写法不规范时不取名，与网关对它的匹配一致", () => {
+  const prefix: RouteRule = { path: "/api/*", name_from: [["body.op"]] };
+  const body: RouteRule = { path: "/api/files", name_from: [["body.file.name"]] };
+  // A double slash, an encoded dot segment or a semicolon is not one spelling the origin resolves to,
+  // so no rule covers it, not even a prefix that the same characters would otherwise match.
+  assert.equal(namesFromBody([prefix], "/api//x"), false);
+  assert.equal(namesFromBody([prefix], "/api/%2e%2e/x"), false);
+  assert.equal(namesFromBody([prefix], "/api/a;b"), false);
+  assert.equal(namesFromBody([body], "//api/files"), false);
+});

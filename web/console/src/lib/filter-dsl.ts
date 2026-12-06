@@ -322,3 +322,15 @@ export function serializeFilter(params: FilterParams): string {
   }
   return terms.join(" ");
 }
+
+/**
+ * The bar's text for the refused rows one body-named upload candidate counts (docs/06 6.4.9): the requests
+ * refused over the body limit (decision `body_not_inspectable`) on its method and path. Null when the bar
+ * cannot name them exactly: no method or path, a path ending in `*` (the server reads that as a prefix), or
+ * a method or path the bar does not accept.
+ */
+export function refusedBodyCondition(method: string | null, path: string | null): string | null {
+  if (!method || !path || path.endsWith("*")) return null;
+  const text = serializeFilter({ decision_path: "body_not_inspectable", method, path });
+  return parseFilter(text).errors.length === 0 ? text : null;
+}

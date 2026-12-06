@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parseFilter, serializeFilter } from "../src/lib/filter-dsl.ts";
+import { parseFilter, refusedBodyCondition, serializeFilter } from "../src/lib/filter-dsl.ts";
 
 test("keys in one term are alternatives, separate terms are combined", () => {
   const parsed = parseFilter("outcome:blocked,would_block path:/rest/* site:juice");
@@ -10,6 +10,25 @@ test("keys in one term are alternatives, separate terms are combined", () => {
     path: "/rest/*",
     site: "juice",
   });
+});
+
+test("the refused-body condition names one method and path exactly, or nothing", () => {
+  const text = refusedBodyCondition("POST", "/api/files");
+  assert.equal(text, "decision:body_not_inspectable path:/api/files method:POST");
+  assert.deepEqual(parseFilter(text ?? "").params, {
+    decision_path: "body_not_inspectable",
+    method: "POST",
+    path: "/api/files",
+  });
+  // A trailing * is a prefix to the list, a method outside the bar's seven is not a key it writes, a path
+  // with a space splits into two terms, and a path past 256 characters is refused by the bar.
+  assert.equal(refusedBodyCondition("POST", "/api/files*"), null);
+  assert.equal(refusedBodyCondition("PROPFIND", "/api/files"), null);
+  assert.equal(refusedBodyCondition(null, "/api/files"), null);
+  assert.equal(refusedBodyCondition("POST", null), null);
+  assert.equal(refusedBodyCondition("POST", "/api/my files"), null);
+  assert.ok(refusedBodyCondition("POST", `/${"a".repeat(255)}`) !== null);
+  assert.equal(refusedBodyCondition("POST", `/${"a".repeat(256)}`), null);
 });
 
 test("comparisons map to the numeric parameters", () => {
