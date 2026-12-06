@@ -3117,6 +3117,7 @@ mod judgement_pass_tests {
 mod tier_pass_tests {
     use serde_json::{Value, json};
     use sqlx::PgPool;
+    use xshield_core::context::learning::UNIT_FINGERPRINTS_MAX;
     use xshield_core::context::{Reliability, SiteSpec, Tier};
     use xshield_postgres::{object_tier_judgement_store as tier_judgements, site_spec_store};
 
@@ -3130,6 +3131,8 @@ mod tier_pass_tests {
     const OWN: &str = "GET /api/patients [].id";
     /// A response position shown the same values as `SHARED`, whose entry already says so.
     const CARRIED: &str = "GET /api/feed [].id";
+    /// A response position listing the patients of the user's organisation, in pages of seven.
+    const ORG_LIST: &str = "GET /api/org/patients patients[].id";
 
     /// A clinic whose response positions are declared as given, each with the fields its entry states.
     fn clinic(positions: &[(&str, Value)]) -> SiteSpec {
@@ -3323,46 +3326,58 @@ mod tier_pass_tests {
         .expect("insert a decision row");
     }
 
-    #[tokio::test]
-    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
-    async fn a_list_each_organisation_keeps_to_itself_is_proposed_org_with_its_evidence() {
-        const ORG_LIST: &str = "GET /api/org/patients patients[].id";
-        let (admin, pool, name) = scratch("tiers_org").await;
-        let now = crate::params::now_millis();
-        site_spec_store::create(
-            &pool,
-            &clinic(&[
-                ("GET /api/me user.id", json!({"identity": "user"})),
-                ("GET /api/me user.org", json!({"identity": "org"})),
-                (ORG_LIST, json!({})),
-                (SHARED, json!({})),
-            ]),
-            None,
-        )
-        .await
-        .expect("create the site");
-        partitions(&pool, now).await;
-        // Three organisations of four users. Each user lists the 21 patients of the organisation in three
-        // pages of seven, and searches the same 25 patients as everybody.
+    /// The values `count` patients of organisation `org` are listed with. They are numbered by index first
+    /// (`v07-org1`, not `org1-7`), so that the organisations' values interleave in byte order, as hashes do.
+    fn org_values(org: usize, count: usize) -> Vec<String> {
+        (0..count)
+            .map(|index| format!("v{index:02}-org{org}"))
+            .collect()
+    }
+
+    /// The clinic of the organisation tests: a user and an organisation identity, the list, and the search.
+    fn org_clinic() -> SiteSpec {
+        clinic(&[
+            ("GET /api/me user.id", json!({"identity": "user"})),
+            ("GET /api/me user.org", json!({"identity": "org"})),
+            (ORG_LIST, json!({})),
+            (SHARED, json!({})),
+        ])
+    }
+
+    /// Each user of each organisation lists the organisation's values in pages of seven, and searches the 25
+    /// values everybody searches, in chunks of five.
+    async fn each_user_lists(pool: &PgPool, now: i64, lists: &[Vec<String>]) {
         let search: Vec<String> = (0..25).map(|index| format!("shared-{index}")).collect();
         let mut index = 0;
-        for org in 0..3_usize {
+        for (org, values) in lists.iter().enumerate() {
             for user in 0..4_usize {
-                let who = (format!("u{org}-{user}"), format!("o{org}"));
-                let who = (who.0.as_str(), who.1.as_str());
-                for page in 0..3_usize {
-                    let values: Vec<String> = (0..7)
-                        .map(|value| format!("org{org}-{}", page * 7 + value))
-                        .collect();
+                let name = format!("u{org}-{user}");
+                let organisation = format!("o{org}");
+                let who = (name.as_str(), organisation.as_str());
+                for page in values.chunks(7) {
                     index += 1;
-                    shown_by(&pool, index, who, now - 2 * DAY_MILLIS, ORG_LIST, &values).await;
+                    shown_by(pool, index, who, now - 2 * DAY_MILLIS, ORG_LIST, page).await;
                 }
                 for chunk in search.chunks(5) {
                     index += 1;
-                    shown_by(&pool, index, who, now - 2 * DAY_MILLIS, SHARED, chunk).await;
+                    shown_by(pool, index, who, now - 2 * DAY_MILLIS, SHARED, chunk).await;
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
+    async fn a_list_each_organisation_keeps_to_itself_is_proposed_org_with_its_evidence() {
+        let (admin, pool, name) = scratch("tiers_org").await;
+        let now = crate::params::now_millis();
+        site_spec_store::create(&pool, &org_clinic(), None)
+            .await
+            .expect("create the site");
+        partitions(&pool, now).await;
+        // Three organisations of four users, each user listing the 21 patients of its organisation.
+        let lists: Vec<Vec<String>> = (0..3).map(|org| org_values(org, 21)).collect();
+        each_user_lists(&pool, now, &lists).await;
         learn_once(&pool, None, now).await;
 
         let listed = tier_judgements::proposal(&pool, "clinic", ORG_LIST)
@@ -3394,6 +3409,89 @@ mod tier_pass_tests {
             searched.org.map(|org| org.orgs),
             Some(3),
             "a public proposal of such a site names the organisations that share it"
+        );
+        drop_scratch(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
+    async fn an_organisation_with_65_values_abstains_so_its_list_is_not_proposed_as_org() {
+        let (admin, pool, name) = scratch("tiers_org_over").await;
+        let now = crate::params::now_millis();
+        site_spec_store::create(&pool, &org_clinic(), None)
+            .await
+            .expect("create the site");
+        partitions(&pool, now).await;
+        // Organisation 0 lists 65 patients, one more than a unit keeps. Each of its four units is cut and
+        // incomplete, so the organisation abstains: its share of sharing within it is zero, and the list is not
+        // judged org. The other two organisations list 21 each. The control with exactly 64 is the test below.
+        let lists = vec![org_values(0, 65), org_values(1, 21), org_values(2, 21)];
+        each_user_lists(&pool, now, &lists).await;
+        learn_once(&pool, None, now).await;
+
+        let listed = tier_judgements::proposal(&pool, "clinic", ORG_LIST)
+            .await
+            .expect("read the proposal");
+        assert!(
+            listed.is_none_or(|judgement| judgement.tier != Tier::Org),
+            "an organisation that abstains keeps its list from being proposed as org"
+        );
+
+        let searched = tier_judgements::proposal(&pool, "clinic", SHARED)
+            .await
+            .expect("read the proposal")
+            .expect("the search is proposed");
+        assert_eq!(searched.tier, Tier::Public);
+        assert_eq!(
+            searched.org.map(|org| org.orgs),
+            Some(3),
+            "the search is still public, shared by the three organisations"
+        );
+        drop_scratch(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
+    async fn an_organisation_with_exactly_64_values_is_still_proposed_as_org() {
+        let (admin, pool, name) = scratch("tiers_org_most").await;
+        let now = crate::params::now_millis();
+        site_spec_store::create(&pool, &org_clinic(), None)
+            .await
+            .expect("create the site");
+        partitions(&pool, now).await;
+        // The control for the test above: 64 values is the most a unit keeps, so no unit is cut, and the three
+        // organisations of four users are proposed as org. The values are numbered by index first (`org_values`).
+        // Numbered by organisation first (`org{org}-{index}`), organisation 0's largest value in byte order is
+        // `org0-9`, not `org0-63`, and that bound sorts below every value of the other two organisations. By the
+        // bound rule only organisation 0's 64 values are then proven: 64 of 192, 333 per mille, under the 500 the
+        // rules need. With that naming the list is not proposed at all.
+        let lists: Vec<Vec<String>> = (0..3)
+            .map(|org| org_values(org, UNIT_FINGERPRINTS_MAX))
+            .collect();
+        each_user_lists(&pool, now, &lists).await;
+        learn_once(&pool, None, now).await;
+
+        let listed = tier_judgements::proposal(&pool, "clinic", ORG_LIST)
+            .await
+            .expect("read the proposal")
+            .expect("the organisation list is proposed");
+        assert_eq!(listed.tier, Tier::Org);
+        assert_eq!(listed.reliability, Reliability::High);
+        // All 192 values count in seen_values. Each unit keeps its 64 values and is complete, so its largest value
+        // is its bound. Organisation 0's 64 values are proven, the other two organisations' 63 each (their 64th
+        // value sorts above organisation 0's bound), 190 of 192, 989 per mille: above the 500 per mille the rule needs.
+        assert_eq!((listed.units, listed.seen_values), (12, 192));
+        assert_eq!(listed.agreement_per_mille, 1000);
+        let evidence = listed
+            .org
+            .expect("an organisation proposal carries evidence");
+        assert_eq!(
+            (
+                evidence.orgs,
+                evidence.intra_org_per_mille,
+                evidence.cross_org_per_mille
+            ),
+            (3, 1000, 0)
         );
         drop_scratch(admin, pool, name).await;
     }

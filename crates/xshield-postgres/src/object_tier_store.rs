@@ -957,4 +957,61 @@ mod tests {
         }
         assert_eq!(unit("fewer").proven_below, None);
     }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_URL)"]
+    async fn a_row_of_one_value_more_keeps_the_smallest_and_proves_up_to_the_64th_whole_or_merged()
+    {
+        let pool = connect_test_pool().await;
+        let site = unique_site("tier_overflow");
+        let generation = with_site(&pool, &site).await;
+        let values: Vec<String> = (0..=UNIT_FINGERPRINTS_MAX)
+            .map(|index| format!("v{index:03}"))
+            .collect();
+        let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+        // One record of one value more than the most, and the same 65 values as two overlapping records. The
+        // unit keeps its smallest values and is cut, so it is incomplete.
+        record_tier_facts(&pool, &site, generation, &[seen("whole", &refs, true)])
+            .await
+            .expect("record the whole row");
+        record_tier_facts(
+            &pool,
+            &site,
+            generation,
+            &[seen("merged", &refs[..40], true)],
+        )
+        .await
+        .expect("record the first half");
+        record_tier_facts(
+            &pool,
+            &site,
+            generation,
+            &[seen("merged", &refs[24..], true)],
+        )
+        .await
+        .expect("record the second half");
+        let reads = load_tier_evidence(&pool, &site, &[SLOT.to_owned()], DAY)
+            .await
+            .expect("load the evidence");
+        for label in ["whole", "merged"] {
+            let unit = reads[SLOT]
+                .evidence
+                .seen
+                .iter()
+                .find(|unit| unit.label == label)
+                .expect("the unit");
+            assert_eq!(
+                unit.fingerprints,
+                values[..UNIT_FINGERPRINTS_MAX].to_vec(),
+                "{label} keeps the smallest {UNIT_FINGERPRINTS_MAX} values"
+            );
+            assert!(!unit.complete, "{label} is cut, so it is incomplete");
+            // It proves absences only below the 64th smallest value, which is the bound.
+            assert_eq!(
+                unit.proven_below.as_deref(),
+                Some(values[UNIT_FINGERPRINTS_MAX - 1].as_str()),
+                "{label}"
+            );
+        }
+    }
 }
