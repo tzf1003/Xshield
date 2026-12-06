@@ -435,6 +435,11 @@ docs/07 §7.9.16 写明：“`org` 与介于两者之间的情况：规则不判
 | R14 | R2 里来源或会话没有机构（`seen_org` 为空，或会话尚未读过机构身份接口） | 这类来源不因换机构而失效，行为与现在相同（`org` 来源照常证明） | 取不到机构就不引入无依据的拒绝（保守地不改变现状）；学习侧这类单位计入 `unknown_org_units`，占比超过 100‰ 就不提议 `org`，所以多数来源在已判 `org` 的位置上都带机构；靶场 O4 覆盖有机构的切换 |
 | R15 | 参与比例要读 `org_units`，每个站点每遍学习多一次聚合查询 | 一个站点窗口内行数很大时，`GROUP BY org_label` 要扫窗口内该站点的 `seen` 行 | 学习一遍在控制面后台跑，不在判定热路径上；每个站点每遍只读一次；主键前缀 `(site, kind, …)` 可定位该站点的行，窗口只有 7 天；若度量显示过慢，再考虑按天缓存，本稿不预先加表 |
 
+**2026-12-07 注记（#303，上表原文保留）**：
+
+- R11：表中“每个单位每个位置只留最小 8 个指纹”指一次响应里每个位置的上限：判定侧只保留最小的 8 个（`FINGERPRINTS_PER_SLOT_MAX = 8`，`crates/xshield-judge/src/engine.rs:2786`），学习侧一条记录收到 8 个及以上指纹即记为不完整（`crates/xshield-core/src/context/learning.rs:2054`）。学习窗口内，同一单位在同一位置上见到的值超过 `UNIT_FINGERPRINTS_MAX = 64` 个时，该单位在该位置记为不完整（`load_tier_evidence`，`crates/xshield-postgres/src/object_tier_store.rs`）；单条存储行也只保留最小的 64 个，界为第 64 小（见 §2.2、§2.3 (2)、§2.6）。因此单位值不超过 64 个、每页不超过 7 条的机构列表可以学出（其余判定条件照常）；运维做法见 [07.9.16 运维小节](../../07-console-architecture.md#大机构弃权与分页的运维做法)。
+- R12：`ORG_PAIR_UNITS_MAX = 200` 已实现（`crates/xshield-core/src/context/learning.rs:557`；超过时按单位标签字节序取前 200，见 `learning.rs:2243–2245`），上表“实现分支目前没有这个上限，需要补上”一句已过时。
+
 ### 5.2 回滚
 
 1. **学习侧**：新增列可空（`dismissed_values` 为 `NOT NULL DEFAULT 0`），旧代码忽略它，回滚代码不需要回滚迁移；7 天窗口滚出后旧行自然清除。旧代码不读 `proven_below`，行为回到现在。
