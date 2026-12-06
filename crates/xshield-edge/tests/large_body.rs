@@ -235,17 +235,29 @@ fn origin(hits: Arc<Mutex<Vec<Seen>>>, stale: bool) -> u16 {
 /// The site every test but the refusal ones use, and the same site with `on_body_over_limit: reject`.
 const HOST: &str = "big.test";
 const REJECT_HOST: &str = "reject.test";
+const OBSERVE_REJECT_HOST: &str = "observe-reject.test";
 
 fn site(host: &str, origin_port: u16) -> Arc<EdgeSite> {
-    let (name, extra) = if host == REJECT_HOST {
-        ("bigreject", r#""on_body_over_limit":"reject","#)
-    } else {
-        ("big", "")
+    // The rejecting site also names one route from the body (AC-7); the observing one only watches.
+    let (name, mode, extra, bypass) = match host {
+        REJECT_HOST => (
+            "bigreject",
+            "enforce",
+            r#""on_body_over_limit":"reject","routes":[{"path":"/api/rpc","name_from":[["body.method"]]}],"#,
+            r#"["/static/*","/api/rpc/*"]"#,
+        ),
+        OBSERVE_REJECT_HOST => (
+            "bigobserve",
+            "observe",
+            r#""on_body_over_limit":"reject","#,
+            r#"["/static/*"]"#,
+        ),
+        _ => ("big", "enforce", "", r#"["/static/*"]"#),
     };
     let json = format!(
         r#"{{"name":"{name}","hosts":["{host}"],"origin":"http://127.0.0.1:{origin_port}",
-           "session":{{"cookie":"SID"}},"mode":"enforce",{extra}
-           "entries":["/api/home"],"bypass":["/static/*"]}}"#
+           "session":{{"cookie":"SID"}},"mode":"{mode}",{extra}
+           "entries":["/api/home"],"bypass":{bypass}}}"#
     );
     Arc::new(EdgeSite::new(SiteSpec::from_json(&json).expect("spec"), 1, 1_700).expect("site"))
 }
@@ -263,6 +275,7 @@ fn start(
     table.replace(vec![
         site(HOST, origin_port),
         site(REJECT_HOST, origin_port),
+        site(OBSERVE_REJECT_HOST, origin_port),
     ]);
     let (sink, mut rx) = DecisionSink::channel(10_000);
     let records = Arc::new(Mutex::new(Vec::new()));
@@ -390,6 +403,11 @@ fn chunked(body: &[u8]) -> Vec<u8> {
 fn read_reply(stream: &mut TcpStream) -> Reply {
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
+    parse_reply(&raw)
+}
+
+/// The status, head and request id of the first answer in `raw`.
+fn parse_reply(raw: &[u8]) -> Reply {
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -407,6 +425,28 @@ fn read_reply(stream: &mut TcpStream) -> Reply {
             .to_owned(),
         head,
     }
+}
+
+/// A keep-alive POST head with the `Content-Length` or `Transfer-Encoding` lines given as they are, for
+/// the framings [`request_head`] cannot write. The body is whatever the test sends after it.
+fn raw_head(host: &str, target: &str, cookie: &str, lines: &[&str]) -> Vec<u8> {
+    let mut head = format!("POST {target} HTTP/1.1\r\nHost: {host}\r\nCookie: SID={cookie}\r\n");
+    for line in lines {
+        write!(head, "{line}\r\n").unwrap();
+    }
+    head.push_str("\r\n");
+    head.into_bytes()
+}
+
+/// Writes `bytes` on a new connection and reads what the edge answers until it closes, with how long
+/// that took. A write the edge cut short is not an error: a refusing edge may answer and close first.
+fn answer(env: &Env, bytes: &[u8]) -> (Vec<u8>, Duration) {
+    let mut stream = connect(env);
+    let started = Instant::now();
+    let _ = stream.write_all(bytes);
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    (raw, started.elapsed())
 }
 
 fn connect(env: &Env) -> TcpStream {
@@ -476,7 +516,7 @@ fn post_to(
         Framing::Chunked => chunked(body),
     };
     let wrote = stream.write_all(&payload);
-    if host != REJECT_HOST {
+    if ![REJECT_HOST, OBSERVE_REJECT_HOST].contains(&host) {
         wrote.expect("write body");
     }
     read_reply(&mut stream)
@@ -691,15 +731,20 @@ fn an_over_limit_request_is_judged_every_time() {
 }
 
 /// What a site with `on_body_over_limit: reject` answers for a body over the read limit: 413, a
-/// row that says so, no Jev call, nothing at the origin.
-fn assert_refused_as_too_large(env: &Env, reply: &Reply, marker: &str, label: &str) {
+/// row that says so, no Jev call, and nothing at the origin under the target prefix `origin`. `read`
+/// is the body bytes the edge read before it refused: 0 when the declared size was refused first,
+/// the limit when it had to read.
+fn assert_refused_as_too_large(
+    env: &Env,
+    reply: &Reply,
+    marker: &str,
+    origin: &str,
+    label: &str,
+    read: u64,
+) {
     assert_eq!(reply.status, 413, "{label}: {}", reply.head);
     assert_eq!(jev_calls_for(env, marker), 0, "{label}: Jev was asked");
-    assert_eq!(
-        origin_hits_for(env, &format!("/api/{marker}")),
-        0,
-        "{label}"
-    );
+    assert_eq!(origin_hits_for(env, origin), 0, "{label}");
     let row = record(env, &reply.request_id);
     assert_eq!(
         row.decision_path,
@@ -714,7 +759,7 @@ fn assert_refused_as_too_large(env: &Env, reply: &Reply, marker: &str, label: &s
         "{label}"
     );
     assert!(row.trace.body_over_limit, "{label}");
-    assert_eq!(row.trace.body_bytes, REQUEST_BODY_MAX as u64, "{label}");
+    assert_eq!(row.trace.body_bytes, read, "{label}");
 }
 
 /// `on_body_over_limit: reject`, Content-Length and chunked: a body over the limit is refused
@@ -766,7 +811,20 @@ fn a_site_that_rejects_refuses_a_body_over_the_limit_with_413() {
                 None,
                 &body,
             );
-            assert_refused_as_too_large(env, &reply, &marker, &format!("{tag} {size}"));
+            // A declared size is refused before any of the body is read; a chunked one is read to the limit.
+            let read = if framing == Framing::Length {
+                0
+            } else {
+                REQUEST_BODY_MAX as u64
+            };
+            assert_refused_as_too_large(
+                env,
+                &reply,
+                &marker,
+                &format!("/api/{marker}"),
+                &format!("{tag} {size}"),
+                read,
+            );
         }
     }
 }
@@ -1229,10 +1287,375 @@ fn h2_reject_site(
             );
             assert_eq!(row.status, Some(413), "{name}");
             assert!(row.trace.body_over_limit, "{name}");
-            assert_eq!(row.trace.body_bytes, REQUEST_BODY_MAX as u64, "{name}");
+            // The upload declares its size, so it is refused before any of it is read.
+            assert_eq!(row.trace.body_bytes, 0, "{name}");
         } else {
             assert_eq!(status, 200, "{name}: {text}");
         }
+    }
+}
+
+/// A declared size over the limit is refused from the head alone: 413 before any of the body is
+/// read, and the connection closes.
+#[test]
+fn an_early_refusal_answers_before_the_body_and_closes_the_connection() {
+    let _serial = serial();
+    let env = env();
+    let cookie = "s-early";
+    confirm_on(env, REJECT_HOST, cookie);
+    let target = "/api/mk-early";
+    let declared = format!("Content-Length: {}", MIB + 1);
+    let head = raw_head(REJECT_HOST, target, cookie, &[declared.as_str()]);
+    let (raw, elapsed) = answer(env, &head);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "answered after {elapsed:?}"
+    );
+    let reply = parse_reply(&raw);
+    assert_refused_as_too_large(env, &reply, "mk-early", target, "early", 0);
+    assert_eq!(
+        header_of(&reply.head, "connection"),
+        Some("close"),
+        "{}",
+        reply.head
+    );
+}
+
+/// The body is never read after an early refusal, so bytes that follow the head are not answered as
+/// a second request: the connection closes after the 413 and the origin never sees them.
+#[test]
+fn bytes_after_an_early_refusal_are_never_answered_as_a_request() {
+    let _serial = serial();
+    let env = env();
+    let cookie = "s-early-after";
+    confirm_on(env, REJECT_HOST, cookie);
+    let target = "/api/mk-early-first";
+    let declared = format!("Content-Length: {}", MIB + 1);
+    let mut bytes = raw_head(REJECT_HOST, target, cookie, &[declared.as_str()]);
+    bytes.extend_from_slice(
+        format!(
+            "GET /api/mk-early-second HTTP/1.1\r\nHost: {REJECT_HOST}\r\nCookie: SID={cookie}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    let (raw, _) = answer(env, &bytes);
+    let text = String::from_utf8_lossy(&raw);
+    assert_eq!(text.matches("HTTP/1.1 ").count(), 1, "{text}");
+    let reply = parse_reply(&raw);
+    assert_refused_as_too_large(env, &reply, "mk-early-first", target, "first", 0);
+    assert_eq!(origin_hits_for(env, "/api/mk-early-second"), 0);
+}
+
+/// A client that asks for `100 Continue` and declares an over-limit size gets the 413 in its place:
+/// the edge sends no interim response for a body it refuses.
+#[test]
+fn an_early_refusal_of_an_expect_request_sends_no_continue() {
+    let _serial = serial();
+    let env = env();
+    let cookie = "s-early-expect";
+    confirm_on(env, REJECT_HOST, cookie);
+    let target = "/api/mk-early-expect";
+    let declared = format!("Content-Length: {}", MIB + 1);
+    let head = raw_head(
+        REJECT_HOST,
+        target,
+        cookie,
+        &[declared.as_str(), "Expect: 100-continue"],
+    );
+    let (raw, _) = answer(env, &head);
+    let text = String::from_utf8_lossy(&raw);
+    assert!(!text.contains("100 Continue"), "{text}");
+    let reply = parse_reply(&raw);
+    assert_refused_as_too_large(env, &reply, "mk-early-expect", target, "expect", 0);
+}
+
+/// A chunked body has no declared size to refuse on, so the edge reads it to the limit, answers 413
+/// and closes the connection.
+#[test]
+fn a_chunked_body_over_the_limit_is_read_to_the_limit_then_refused_and_closed() {
+    let _serial = serial();
+    let env = env();
+    let cookie = "s-early-chunked";
+    confirm_on(env, REJECT_HOST, cookie);
+    let target = "/api/mk-early-chunked";
+    let mut bytes = raw_head(REJECT_HOST, target, cookie, &["Transfer-Encoding: chunked"]);
+    bytes.extend_from_slice(&chunked(&filler(MIB + 8 * KIB)));
+    let (raw, _) = answer(env, &bytes);
+    let reply = parse_reply(&raw);
+    assert_refused_as_too_large(
+        env,
+        &reply,
+        "mk-early-chunked",
+        target,
+        "chunked",
+        REQUEST_BODY_MAX as u64,
+    );
+    assert_eq!(
+        header_of(&reply.head, "connection"),
+        Some("close"),
+        "{}",
+        reply.head
+    );
+}
+
+/// A bypassed path is not read, so an upload over the limit there is forwarded whole even without
+/// `Expect`, and it is judged as bypassed.
+#[test]
+fn a_bypassed_declared_upload_over_the_limit_is_forwarded_whole() {
+    let _serial = serial();
+    let env = env();
+    let body = filler(MIB + 8 * KIB);
+    let target = "/static/mk-bypass-plain";
+    let reply = post_to(
+        env,
+        REJECT_HOST,
+        "POST",
+        target,
+        "none",
+        Framing::Length,
+        None,
+        &body,
+    );
+    assert_eq!(reply.status, 200, "{}", reply.head);
+    assert_eq!(origin_body(env, target).as_deref(), Some(body.as_slice()));
+    assert_eq!(
+        record(env, &reply.request_id).decision_path,
+        DecisionPath::Bypass
+    );
+}
+
+/// On a rejecting site the route reads the method from a JSON body, so a body that names a bypassed
+/// method is not bypassed until it is read. Over the limit it is refused with 413 and never judged;
+/// the same method in a JSON body that fits is forwarded as bypassed.
+#[test]
+fn a_body_over_the_limit_that_would_name_a_bypassed_request_is_refused() {
+    let _serial = serial();
+    let env = env();
+    let cookie = "s-rpc";
+    confirm_on(env, REJECT_HOST, cookie);
+    let small_target = "/api/rpc?mk-rpc-small=1";
+    let small: &[u8] = br#"{"method":"ping"}"#;
+    let reply = post_to(
+        env,
+        REJECT_HOST,
+        "POST",
+        small_target,
+        cookie,
+        Framing::Length,
+        Some("application/json"),
+        small,
+    );
+    assert_eq!(reply.status, 200, "{}", reply.head);
+    assert_eq!(origin_body(env, small_target).as_deref(), Some(small));
+    assert_eq!(
+        record(env, &reply.request_id).decision_path,
+        DecisionPath::Bypass
+    );
+    for (tag, framing, read) in [
+        ("cl", Framing::Length, 0),
+        ("ck", Framing::Chunked, REQUEST_BODY_MAX as u64),
+    ] {
+        let marker = format!("mk-rpc-over-{tag}");
+        let target = format!("/api/rpc?{marker}=1");
+        let mut body = b"{\"method\":\"ping\",\"pad\":\"".to_vec();
+        body.extend(filler(MIB + 8 * KIB));
+        body.extend_from_slice(b"\"}");
+        let reply = post_to(
+            env,
+            REJECT_HOST,
+            "POST",
+            &target,
+            cookie,
+            framing,
+            Some("application/json"),
+            &body,
+        );
+        assert_refused_as_too_large(env, &reply, &marker, &target, tag, read);
+    }
+}
+
+/// The observing mode changes only whether a verdict blocks: an over-limit body on an observing site
+/// that rejects is refused with 413 as well.
+#[test]
+fn an_observing_site_that_rejects_refuses_a_body_over_the_limit_too() {
+    let _serial = serial();
+    let env = env();
+    let cookie = "s-observe-reject";
+    confirm_on(env, OBSERVE_REJECT_HOST, cookie);
+    let target = "/api/mk-observe-over";
+    let reply = post_to(
+        env,
+        OBSERVE_REJECT_HOST,
+        "POST",
+        target,
+        cookie,
+        Framing::Length,
+        None,
+        &filler(MIB + 1),
+    );
+    assert_refused_as_too_large(env, &reply, "mk-observe-over", target, "observe", 0);
+}
+
+/// Two identical `Content-Length` lines name one size, so the edge refuses on it before reading, as it
+/// does for one line. A single line listing the size twice is not split by the edge, so it reads to
+/// the limit and then refuses, with the same 413.
+#[test]
+fn a_repeated_content_length_is_refused_early_and_a_comma_list_is_read_to_the_limit() {
+    let _serial = serial();
+    let env = env();
+    let cookie = "s-dup";
+    confirm_on(env, REJECT_HOST, cookie);
+    let target = "/api/mk-dup";
+    let declared = format!("Content-Length: {}", MIB + 1);
+    let head = raw_head(
+        REJECT_HOST,
+        target,
+        cookie,
+        &[declared.as_str(), declared.as_str()],
+    );
+    let (raw, _) = answer(env, &head);
+    let reply = parse_reply(&raw);
+    assert_refused_as_too_large(env, &reply, "mk-dup", target, "duplicate", 0);
+
+    let target = "/api/mk-comma";
+    let size = MIB + 1;
+    let listed = format!("Content-Length: {size}, {size}");
+    let mut bytes = raw_head(REJECT_HOST, target, cookie, &[listed.as_str()]);
+    bytes.extend_from_slice(&filler(size));
+    let (raw, _) = answer(env, &bytes);
+    let text = String::from_utf8_lossy(&raw);
+    assert_eq!(text.matches("HTTP/1.1 ").count(), 1, "{text}");
+    let reply = parse_reply(&raw);
+    assert_refused_as_too_large(
+        env,
+        &reply,
+        "mk-comma",
+        target,
+        "comma",
+        REQUEST_BODY_MAX as u64,
+    );
+}
+
+/// Framing the edge cannot trust is answered 400 by Pingora before the site's rules run: differing
+/// lengths, a signed or non-digit length, and a length too large to parse. Nothing reaches the origin.
+#[test]
+fn a_contradictory_or_malformed_content_length_is_answered_400() {
+    let _serial = serial();
+    let env = env();
+    let cookie = "s-bad-length";
+    confirm_on(env, REJECT_HOST, cookie);
+    let over = MIB + 1;
+    let cases: [(&str, Vec<String>); 4] = [
+        (
+            "differing",
+            vec![
+                "Content-Length: 5".to_owned(),
+                format!("Content-Length: {over}"),
+            ],
+        ),
+        ("signed", vec![format!("Content-Length: +{over}")]),
+        ("word", vec!["Content-Length: abc".to_owned()]),
+        (
+            "overflow",
+            vec!["Content-Length: 99999999999999999999999999".to_owned()],
+        ),
+    ];
+    for (index, (label, lines)) in cases.iter().enumerate() {
+        let target = format!("/api/mk-bad-length-{index}");
+        let mut all: Vec<&str> = lines.iter().map(String::as_str).collect();
+        all.push("Connection: close");
+        let (raw, _) = answer(env, &raw_head(REJECT_HOST, &target, cookie, &all));
+        let reply = parse_reply(&raw);
+        assert_eq!(reply.status, 400, "{label}: {}", reply.head);
+        assert_eq!(origin_hits_for(env, &target), 0, "{label}");
+    }
+}
+
+/// Over HTTP/2 an early refusal ends one stream and leaves the connection: one curl run sends a GET,
+/// three over-limit uploads and a GET again, and only the first GET opens a connection.
+#[test]
+fn http2_an_early_refusal_keeps_the_connection_for_the_next_request() {
+    let _serial = serial();
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("large_body_h2_early");
+    let Some(tls) = self_signed(&dir) else {
+        return;
+    };
+    let env = Box::leak(Box::new(start(None, Some(&tls), false)));
+    let base = format!("https://{REJECT_HOST}:{}", env.edge_port);
+    let resolve = format!("{REJECT_HOST}:{}:127.0.0.1", env.edge_port);
+    let cookie = "SID=s-h2-early";
+    let upload_file = dir.join("over");
+    std::fs::write(&upload_file, filler(MIB + 1)).unwrap();
+    let upload = format!("@{}", upload_file.to_str().unwrap());
+    // Every transfer carries its own options: `--next` starts a fresh set for the URL after it.
+    let transfer = |name: &str, path: &str, body: Option<&str>| -> Vec<String> {
+        let dump = dir.join(format!("{name}.headers"));
+        let mut args = vec![
+            "--silent".to_owned(),
+            "--show-error".to_owned(),
+            "--http2".to_owned(),
+            "--insecure".to_owned(),
+            "--max-time".to_owned(),
+            "120".to_owned(),
+            "--cookie".to_owned(),
+            cookie.to_owned(),
+            "--resolve".to_owned(),
+            resolve.clone(),
+            "--output".to_owned(),
+            "/dev/null".to_owned(),
+            "--dump-header".to_owned(),
+            dump.to_str().unwrap().to_owned(),
+            "--write-out".to_owned(),
+            "%{http_version} %{http_code} %{num_connects}\n".to_owned(),
+        ];
+        if let Some(file) = body {
+            args.extend(
+                [
+                    "--request",
+                    "POST",
+                    "--data-binary",
+                    file,
+                    "--header",
+                    "Content-Type: application/octet-stream",
+                ]
+                .map(str::to_owned),
+            );
+        }
+        args.push(format!("{base}{path}"));
+        args
+    };
+    let mut args = transfer("home-first", "/api/home", None);
+    for index in 0..3 {
+        args.push("--next".to_owned());
+        args.extend(transfer(
+            &format!("refused-{index}"),
+            &format!("/api/mk-h2-early-{index}"),
+            Some(upload.as_str()),
+        ));
+    }
+    args.push("--next".to_owned());
+    args.extend(transfer("home-last", "/api/home", None));
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = tool("curl", &refs).expect("curl");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines,
+        ["2 200 1", "2 413 0", "2 413 0", "2 413 0", "2 200 0"],
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    for index in 0..3 {
+        let marker = format!("mk-h2-early-{index}");
+        let raw = std::fs::read(dir.join(format!("refused-{index}.headers"))).unwrap();
+        let reply = parse_reply(&raw);
+        assert!(!reply.request_id.is_empty(), "{}", reply.head);
+        assert!(
+            header_of(&reply.head, "connection").is_none(),
+            "{}",
+            reply.head
+        );
+        assert_refused_as_too_large(env, &reply, &marker, &format!("/api/{marker}"), &marker, 0);
     }
 }
 
