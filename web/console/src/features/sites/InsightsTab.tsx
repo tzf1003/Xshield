@@ -15,6 +15,7 @@ import type {
 } from "../../api/types.ts";
 import { hrefFor } from "../../app/href.ts";
 import { fmtInt, pct } from "../../lib/format.ts";
+import { namesFromBody } from "../../lib/logical-path.ts";
 import { PARAM_INFO, SUGGESTION_INFO } from "../../lib/vocab.ts";
 import { Card, Empty, ErrorBar, Loading } from "../../ui/Page.tsx";
 import { RequestLink } from "../../ui/RequestRef.tsx";
@@ -44,6 +45,9 @@ const KIND_ORDER: SuggestionKind[] = [
 ];
 
 const UPLOAD_NOTE = "绕过后该接口不做越权判定，只在确实需要上传大文件时使用。";
+/** Replaces the reason of an upload candidate on a body-named route: its over-limit body cannot be named (docs/06 6.4.11). */
+const BODY_NAMED_NOTE =
+  "体式路由不支持按路径绕过超限请求体。接口名要从请求体里取，超限时取不到，加入绕过不会生效。";
 
 /** What the change costs, in the words of the parameter it changes (the "?" help of docs/06 6.4.9). */
 function costNote(suggestion: Suggestion, option: SuggestionAction | undefined): string | null {
@@ -107,6 +111,8 @@ type CardProps = {
   siteName: string;
   suggestion: Suggestion;
   working: SiteSpec;
+  /** The route names the request from its body, so an over-limit body of it cannot be named. */
+  bodyNamed: boolean;
   choice: number;
   onChoice: (index: number) => void;
   onAdd: (spec: SiteSpec) => void;
@@ -118,15 +124,17 @@ function SuggestionCard({
   siteName,
   suggestion,
   working,
+  bodyNamed,
   choice,
   onChoice,
   onAdd,
   onApply,
   onIgnore,
 }: CardProps) {
-  const options = suggestion.actions;
+  // A body-named route offers no change: the card says why, and the requests stay one link away.
+  const options: SuggestionAction[] = bodyNamed ? [] : suggestion.actions;
   const selected = options[choice] ?? options[0];
-  const note = costNote(suggestion, selected);
+  const note = bodyNamed ? null : costNote(suggestion, selected);
   const target =
     suggestion.path === null
       ? ""
@@ -139,7 +147,7 @@ function SuggestionCard({
         {target ? <span className="mono">{target}</span> : null}
         <span className="sugg-meta">{fmtInt(suggestion.count)} 次</span>
       </div>
-      <div className="sugg-body">{suggestion.reason}</div>
+      <div className="sugg-body">{bodyNamed ? BODY_NAMED_NOTE : suggestion.reason}</div>
       {options.length > 1 ? (
         <div className="adv-choice" role="radiogroup" aria-label="改动的写法">
           {options.map((option, index) => (
@@ -362,12 +370,17 @@ export function InsightsTab({ site, working, now, onAdd, onApply }: Props) {
                 />
               );
             }
+            const bodyNamed =
+              suggestion.kind === "upload_candidate" &&
+              suggestion.path !== null &&
+              namesFromBody(site.spec.routes ?? [], suggestion.path);
             return (
               <SuggestionCard
                 key={suggestion.id}
                 siteName={site.name}
                 suggestion={suggestion}
                 working={working}
+                bodyNamed={bodyNamed}
                 choice={picked[suggestion.id] ?? 0}
                 onChoice={(index) =>
                   setPicked((previous) => ({ ...previous, [suggestion.id]: index }))
