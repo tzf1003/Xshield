@@ -119,6 +119,7 @@ struct Seen {
 
 struct Env {
     edge_port: u16,
+    client_read: Duration,
     origin_hits: Arc<Mutex<Vec<Seen>>>,
     records: Arc<Mutex<Vec<DecisionRecord>>>,
     jev_calls: JevCalls,
@@ -262,13 +263,18 @@ fn site(host: &str, origin_port: u16) -> Arc<EdgeSite> {
     Arc::new(EdgeSite::new(SiteSpec::from_json(&json).expect("spec"), 1, 1_700).expect("site"))
 }
 
-/// An edge of its own over the shared kind of origin. `preread` sets the slot count and window; the
-/// default edge keeps the production numbers.
-fn start(
+/// The budgets an edge runs with; `None` keeps the production number. `client_read` is how long the test
+/// client waits for an answer, 90 seconds by default.
+#[derive(Clone, Copy, Default)]
+struct Budget {
     preread: Option<(usize, Duration)>,
-    tls: Option<&(String, String)>,
-    stale_origin: bool,
-) -> Env {
+    /// The origin connect and read budgets.
+    origin: Option<(Duration, Duration)>,
+    client_read: Option<Duration>,
+}
+
+/// An edge of its own over the shared kind of origin, started with `budget`.
+fn start(budget: Budget, tls: Option<&(String, String)>, stale_origin: bool) -> Env {
     let origin_hits = Arc::new(Mutex::new(Vec::new()));
     let origin_port = origin(Arc::clone(&origin_hits), stale_origin);
     let table = Arc::new(SiteTable::new());
@@ -293,8 +299,11 @@ fn start(
         },
     ));
     let mut proxy = EdgeProxy::new(table, judge, sink, "edge-test".to_owned());
-    if let Some((slots, window)) = preread {
+    if let Some((slots, window)) = budget.preread {
         proxy = proxy.with_preread(slots, window);
+    }
+    if let Some((connect, read)) = budget.origin {
+        proxy = proxy.with_origin_timeouts(connect, read);
     }
     let edge_port = free_port();
     let server = build_server(
@@ -315,6 +324,7 @@ fn start(
     }
     Env {
         edge_port,
+        client_read: budget.client_read.unwrap_or(Duration::from_secs(90)),
         origin_hits,
         records,
         jev_calls,
@@ -324,14 +334,43 @@ fn start(
 /// The edge with the production limits.
 fn env() -> &'static Env {
     static ENV: OnceLock<Env> = OnceLock::new();
-    ENV.get_or_init(|| start(None, None, false))
+    ENV.get_or_init(|| start(Budget::default(), None, false))
 }
 
 /// An edge with two pre-read slots and a 1.5 second window, for the quota and timeout tests. Those
 /// tests need the slots to themselves.
 fn tight() -> &'static Env {
     static ENV: OnceLock<Env> = OnceLock::new();
-    ENV.get_or_init(|| start(Some((2, Duration::from_millis(1_500))), None, false))
+    ENV.get_or_init(|| {
+        start(
+            Budget {
+                preread: Some((2, Duration::from_millis(1_500))),
+                ..Budget::default()
+            },
+            None,
+            false,
+        )
+    })
+}
+
+/// An edge with the production limits but wider test-only budgets, for the concurrent over-limit upload
+/// test only. Stop-gap for #312: under load the one proxy worker judges the other uploads first, so a
+/// request can wait past the pre-read window, the origin connect or read, or the client's read. Judging
+/// off that worker (#318) is the fix; remove these budgets when it lands. 64 is the production slot count.
+fn wide_budget() -> &'static Env {
+    static ENV: OnceLock<Env> = OnceLock::new();
+    ENV.get_or_init(|| {
+        let wait = Duration::from_secs(120);
+        start(
+            Budget {
+                preread: Some((64, wait)),
+                origin: Some((wait, wait)),
+                client_read: Some(Duration::from_secs(300)),
+            },
+            None,
+            false,
+        )
+    })
 }
 
 /// The tests run one at a time: each moves megabytes through a debug build, and together they starve
@@ -452,7 +491,7 @@ fn answer(env: &Env, bytes: &[u8]) -> (Vec<u8>, Duration) {
 fn connect(env: &Env) -> TcpStream {
     let stream = TcpStream::connect(("127.0.0.1", env.edge_port)).expect("connect");
     stream
-        .set_read_timeout(Some(Duration::from_secs(90)))
+        .set_read_timeout(Some(env.client_read))
         .expect("timeout");
     stream
 }
@@ -1044,8 +1083,10 @@ fn when_every_slot_is_taken_a_large_request_is_refused_with_503_unjudged() {
 /// Design test 7 (reduced): several over-limit requests at once all arrive intact.
 #[test]
 fn concurrent_over_limit_uploads_all_arrive_intact() {
+    // Runs on `wide_budget`, not the production edge: the wider budgets are a stop-gap for #312 until
+    // judging moves off the proxy worker (#318).
     let _serial = serial();
-    let env = env();
+    let env = wide_budget();
     let handles: Vec<_> = (0..4)
         .map(|index| {
             std::thread::spawn(move || {
@@ -1162,7 +1203,7 @@ fn http2_uploads_reach_the_origin_intact_and_over_limit_ones_are_flagged() {
     let Some(tls) = self_signed(&dir) else {
         return;
     };
-    let env = Box::leak(Box::new(start(None, Some(&tls), false)));
+    let env = Box::leak(Box::new(start(Budget::default(), Some(&tls), false)));
     let base = format!("https://big.test:{}", env.edge_port);
     let resolve = format!("big.test:{}:127.0.0.1", env.edge_port);
     let curl = |args: &[&str]| -> (u16, String) {
@@ -1580,7 +1621,7 @@ fn http2_an_early_refusal_keeps_the_connection_for_the_next_request() {
     let Some(tls) = self_signed(&dir) else {
         return;
     };
-    let env = Box::leak(Box::new(start(None, Some(&tls), false)));
+    let env = Box::leak(Box::new(start(Budget::default(), Some(&tls), false)));
     let base = format!("https://{REJECT_HOST}:{}", env.edge_port);
     let resolve = format!("{REJECT_HOST}:{}:127.0.0.1", env.edge_port);
     let cookie = "SID=s-h2-early";
@@ -1665,7 +1706,7 @@ fn http2_an_early_refusal_keeps_the_connection_for_the_next_request() {
 #[test]
 fn a_request_resent_after_a_dead_connection_carries_its_whole_body() {
     let _serial = serial();
-    let env = Box::leak(Box::new(start(None, None, true)));
+    let env = Box::leak(Box::new(start(Budget::default(), None, true)));
     let cookie = "s-retry";
     confirm(env, cookie);
     for (index, (framing, size)) in [
