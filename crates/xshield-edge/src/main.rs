@@ -103,7 +103,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         .map(|port| format!("0.0.0.0:{port}"))
         .collect();
     let server = build_server(
-        EdgeProxy::new(Arc::clone(&table), judge, sink, edge),
+        EdgeProxy::new(Arc::clone(&table), judge, sink, edge)?,
         &addresses,
         settings.tls.as_ref(),
         None,

@@ -95,6 +95,10 @@ impl JevPort for ScriptedJev {
             // Holds the pre-read slot of the request that is being judged.
             tokio::time::sleep(Duration::from_secs(6)).await;
         }
+        if text.contains("mk-slow") {
+            // Keeps its thread busy the way a CPU-bound judgement does (#318).
+            std::thread::sleep(Duration::from_secs(5));
+        }
         let attack = if text.contains("union select") {
             "ATTACK"
         } else {
@@ -119,7 +123,6 @@ struct Seen {
 
 struct Env {
     edge_port: u16,
-    client_read: Duration,
     origin_hits: Arc<Mutex<Vec<Seen>>>,
     records: Arc<Mutex<Vec<DecisionRecord>>>,
     jev_calls: JevCalls,
@@ -263,14 +266,10 @@ fn site(host: &str, origin_port: u16) -> Arc<EdgeSite> {
     Arc::new(EdgeSite::new(SiteSpec::from_json(&json).expect("spec"), 1, 1_700).expect("site"))
 }
 
-/// The budgets an edge runs with; `None` keeps the production number. `client_read` is how long the test
-/// client waits for an answer, 90 seconds by default.
+/// The budgets an edge runs with; `None` keeps the production number.
 #[derive(Clone, Copy, Default)]
 struct Budget {
     preread: Option<(usize, Duration)>,
-    /// The origin connect and read budgets.
-    origin: Option<(Duration, Duration)>,
-    client_read: Option<Duration>,
 }
 
 /// An edge of its own over the shared kind of origin, started with `budget`.
@@ -298,12 +297,10 @@ fn start(budget: Budget, tls: Option<&(String, String)>, stale_origin: bool) -> 
             calls: Arc::clone(&jev_calls),
         },
     ));
-    let mut proxy = EdgeProxy::new(table, judge, sink, "edge-test".to_owned());
+    let mut proxy =
+        EdgeProxy::new(table, judge, sink, "edge-test".to_owned()).expect("judge threads");
     if let Some((slots, window)) = budget.preread {
         proxy = proxy.with_preread(slots, window);
-    }
-    if let Some((connect, read)) = budget.origin {
-        proxy = proxy.with_origin_timeouts(connect, read);
     }
     let edge_port = free_port();
     let server = build_server(
@@ -324,7 +321,6 @@ fn start(budget: Budget, tls: Option<&(String, String)>, stale_origin: bool) -> 
     }
     Env {
         edge_port,
-        client_read: budget.client_read.unwrap_or(Duration::from_secs(90)),
         origin_hits,
         records,
         jev_calls,
@@ -345,27 +341,6 @@ fn tight() -> &'static Env {
         start(
             Budget {
                 preread: Some((2, Duration::from_millis(1_500))),
-                ..Budget::default()
-            },
-            None,
-            false,
-        )
-    })
-}
-
-/// An edge with the production limits but wider test-only budgets, for the concurrent over-limit upload
-/// test only. Stop-gap for #312: under load the one proxy worker judges the other uploads first, so a
-/// request can wait past the pre-read window, the origin connect or read, or the client's read. Judging
-/// off that worker (#318) is the fix; remove these budgets when it lands. 64 is the production slot count.
-fn wide_budget() -> &'static Env {
-    static ENV: OnceLock<Env> = OnceLock::new();
-    ENV.get_or_init(|| {
-        let wait = Duration::from_secs(120);
-        start(
-            Budget {
-                preread: Some((64, wait)),
-                origin: Some((wait, wait)),
-                client_read: Some(Duration::from_secs(300)),
             },
             None,
             false,
@@ -488,11 +463,12 @@ fn answer(env: &Env, bytes: &[u8]) -> (Vec<u8>, Duration) {
     (raw, started.elapsed())
 }
 
+/// How long a test client waits for the edge's answer.
+const CLIENT_READ: Duration = Duration::from_secs(90);
+
 fn connect(env: &Env) -> TcpStream {
     let stream = TcpStream::connect(("127.0.0.1", env.edge_port)).expect("connect");
-    stream
-        .set_read_timeout(Some(env.client_read))
-        .expect("timeout");
+    stream.set_read_timeout(Some(CLIENT_READ)).expect("timeout");
     stream
 }
 
@@ -1083,10 +1059,8 @@ fn when_every_slot_is_taken_a_large_request_is_refused_with_503_unjudged() {
 /// Design test 7 (reduced): several over-limit requests at once all arrive intact.
 #[test]
 fn concurrent_over_limit_uploads_all_arrive_intact() {
-    // Runs on `wide_budget`, not the production edge: the wider budgets are a stop-gap for #312 until
-    // judging moves off the proxy worker (#318).
     let _serial = serial();
-    let env = wide_budget();
+    let env = env();
     let handles: Vec<_> = (0..4)
         .map(|index| {
             std::thread::spawn(move || {
@@ -1117,6 +1091,50 @@ fn concurrent_over_limit_uploads_all_arrive_intact() {
     for handle in handles {
         handle.join().expect("an upload failed");
     }
+}
+
+/// #318: a judgement that keeps its thread busy for five seconds does not hold up the other requests the
+/// edge serves. A bypassed request sent while it runs is answered at once, not after the judgement.
+#[test]
+fn a_slow_judgement_does_not_hold_up_another_request() {
+    let _serial = serial();
+    let env = env();
+    confirm(env, "s-slow");
+    let slow = std::thread::spawn(move || {
+        post(
+            env,
+            "POST",
+            "/api/mk-slow",
+            "s-slow",
+            Framing::Length,
+            &filler(1_000),
+        )
+    });
+    let started = Instant::now();
+    while jev_calls_for(env, "mk-slow") == 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the slow judgement never started"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let head = request_head(
+        HOST,
+        "GET",
+        "/static/app.js",
+        "none",
+        &[],
+        Framing::Length,
+        0,
+    );
+    let (raw, took) = answer(env, head.as_bytes());
+    let reply = parse_reply(&raw);
+    assert_eq!(reply.status, 200, "{}", reply.head);
+    assert!(
+        took < Duration::from_secs(3),
+        "the bypassed request waited {took:?} behind the slow judgement"
+    );
+    assert_eq!(slow.join().expect("the slow upload").status, 200);
 }
 
 /// A body shorter than its Content-Length is a client error, not a hang: the edge does not forward

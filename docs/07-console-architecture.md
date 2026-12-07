@@ -496,7 +496,8 @@ advanced:
 
 - `request_filter` 开始时记下时间；未知站点（404）写一条简记录（站点设 `on_body_over_limit: reject` 时请求体超限的 413 写简记录，见 [03 §3.4](03-admin-config-audit.md)；读取请求体时的 400、408、503、500 发生在判定之前，不写记录），`site_version` 取匹配到的站点。
 - `upstream_request_filter` 记下上游开始时间，`response_filter` 计算 `origin_ms`。
-- `response_body_filter` 结束时调用 `observe`，把摘要合入 `ctx.record.trace.response`；未转发的请求写 `skip: "not_forwarded"`。
+- 判定不在代理线程上执行（#318）：`request_filter` 把判定交给 `Judging`（`crates/xshield-edge/src/judging.rs`），在 4 个判定线程上运行，代理线程只等结果；判定开始前先等它之前提交的学习全部完成（[01 §1.4](01-request-flow.md#14-判定步骤) 第 8 步）。判定任务异常时返回 500，不转发。客户端中途断开时判定仍跑完，结果丢弃。
+- `response_body_filter` 结束时把 `observe` 连同请求与响应的副本提交给学习队列（一个线程，按提交顺序执行）；`logging` 等待摘要后合入 `ctx.record.trace.response`。未转发的请求写 `skip: "not_forwarded"`。
 - `logging` 写 `status`、`total_ms`；`error` 参数非空时按 Pingora 错误类型写 `upstream_error`（`connect_refused`、`connect_timeout`、`read_timeout`、`tls`、`other`）。
 - `EdgeSite` 保存配置版本和加载时间（进程把这个版本装进路由表的时刻，Unix 毫秒），`SiteLoader` 记录每个站点的加载结果（成功版本及其加载时间、校验失败的错误码、因 Host 冲突落选），供心跳上报。同一版本再次读到时沿用原来的加载时间，只有版本变化才重新计时；校验失败时仍在服务的旧版本保留它的加载时间。
 

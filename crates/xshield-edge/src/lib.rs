@@ -8,11 +8,14 @@
 //! - [`sink`] ships decision log rows,
 //! - [`status`] writes the heartbeat and registers the Jev prompt,
 //! - [`jev_settings`] keeps the Jev client in step with the console and the environment,
+//! - `judging` runs the judge off the proxy's threads and applies what responses teach,
+//!   in order,
 //! - [`proxy`] is the `ProxyHttp` implementation,
 //! - [`server`] puts listeners around it,
 //! - [`settings`] reads the environment.
 
 pub mod jev_settings;
+mod judging;
 pub mod proxy;
 pub mod server;
 pub mod settings;
