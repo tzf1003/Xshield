@@ -1434,8 +1434,8 @@ web/console/src/
 
 ### 7.10.5 共享词汇与解释
 
-- `ui/vocab.ts` 是判定路径、结论、值类型、失败码、建议类型、判定参数的唯一定义处：中文名、简称、颜色令牌、图标、一句话说明。所有组件从这里取，不在组件里写死文案。
-- `request-detail/explain.ts` 根据记录生成一句话结论（[06.4.4](06-console-ui.md#644-请求详情)），纯函数、有单元测试；不调用模型。
+- `web/console/src/lib/vocab.ts` 是判定路径、结论、值类型、失败码、建议类型、判定参数的唯一定义处：中文名、简称、颜色令牌、图标、一句话说明。所有组件从这里取，不在组件里写死文案。
+- `web/console/src/lib/explain.ts` 根据记录生成一句话结论（[06.4.4](06-console-ui.md#644-请求详情)），纯函数、有单元测试；不调用模型。
 
 ### 7.10.6 安全渲染
 
@@ -1455,7 +1455,7 @@ web/console/src/
 
 ### 7.10.8 测试
 
-- 单元（`node --test`）：`filter-dsl.ts` 解析与序列化往返；`explain.ts` 覆盖每种判定路径和失败码；`patterns.ts` 与 Rust `PathPattern` 共用一组用例（从 `crates/xshield-core/src/context/config.rs` 的测试复制，含 `;` 路径参数）；`site-validate.ts` 的 `advanced` 范围与词规则，Host（不带端口）、源站地址、凭证名和路径规则与 Rust 的 `valid_host`、`valid_origin`、`valid_token`、`PathPattern::parse` 共用一组边界用例（Host 带端口或含 `..`、源站地址带路径或端口越界、路径含 `\\`、超过 256 字节；路径长度按 UTF-8 字节算（`TextEncoder`），不是 `String.length`，中文、emoji 跨过 256 字节的用例要有；Rust 只拒绝空格和 ASCII 控制字符，不拒绝全角空格等其他空白）；`yaml.ts` 在 YAML/JSON 转成配置对象后先检查字段类型（Host、入口、绕过是文本列表，名称、源站、模式是文本，`session`、`advanced` 是键值），缺少必填字段、写了键却留空（`hosts:`、`bypass:`、`mode:` 读出来是 null，不能当成空列表或默认值）、数字 Host、`hosts: a.example.com`（单个文本）、列表里夹数字或嵌套列表都要变成指出字段的报错（能定位时带行号），只有 `advanced` 和它下面的参数可以留空，`validateSpec` 对任何类型的输入都不抛异常，也不会把类型不对的值当成合法，这一组用例要有；`scope.ts` 的 `keepScope` 把当前范围带到不含 `site` 的地址、已含 `site` 的地址不改，缺省的 `site` 读成全部站点；`align.ts` 处理裁剪（`seen_as` 比 `sources` 短仍对得上）、次序互换（对不上）、数组值和对不上时的 `aligned: false`（7.5.2）；实时模式的合并去重（按 `request_id`，回看窗口内重复行不重复插入）；YAML↔JSON 往返；CSV 防公式注入。
+- 单元（`node --test`）：`filter-dsl.ts` 解析与序列化往返；`explain.ts` 覆盖每种判定路径和失败码；`patterns.ts` 与 Rust `PathPattern` 共用一组用例（从 `crates/xshield-core/src/context/config.rs` 的测试复制，含 `;` 路径参数）；`site-validate.ts` 的 `advanced` 范围与词规则，Host（不带端口）、源站地址、凭证名和路径规则与 Rust 的 `valid_host`、`valid_origin`、`valid_token`、`PathPattern::parse` 共用一组边界用例（Host 带端口或含 `..`、源站地址带路径或端口越界、路径含 `\\`、超过 256 字节；路径长度按 UTF-8 字节算（`TextEncoder`），不是 `String.length`，中文、emoji 跨过 256 字节的用例要有；Rust 只拒绝空格和 ASCII 控制字符，不拒绝全角空格等其他空白）；`yaml.ts` 在 YAML/JSON 转成配置对象后先检查字段类型（Host、入口、绕过是文本列表，名称、源站、模式是文本，`session`、`advanced` 是键值），缺少必填字段、写了键却留空（`hosts:`、`bypass:`、`mode:` 读出来是 null，不能当成空列表或默认值）、数字 Host、`hosts: a.example.com`（单个文本）、列表里夹数字或嵌套列表都要变成指出字段的报错（能定位时带行号），只有 `advanced` 和它下面的参数可以留空，`validateSpec` 对任何类型的输入都不抛异常，也不会把类型不对的值当成合法，这一组用例要有；`web/console/src/app/scope.ts` 的 `keepScope` 把当前范围带到不含 `site` 的地址、已含 `site` 的地址不改，缺省的 `site` 读成全部站点；`align.ts` 处理裁剪（`seen_as` 比 `sources` 短仍对得上）、次序互换（对不上）、数组值和对不上时的 `aligned: false`（7.5.2）；实时模式的合并去重（按 `request_id`，回看窗口内重复行不重复插入）；YAML↔JSON 往返；CSV 防公式注入。
 - 端到端（Playwright，`page.route` 返回固定数据，不需要后端）：登录；⌘K 输入请求 ID 打开详情；筛选本应拦截并用 j/k、Enter 浏览；Jev 视图三种模式切换和来源跳转；从无会话记录“登记为入口”、看影响预估、保存、等到“已生效”；改 Jev 超时并看影响预估；版本差异与回滚；观察切拦截；粘贴 TSV 批量对照。每个页面跑一次 axe，明暗两种主题。
 - 契约：Rust 侧对 `DecisionRecord`、API 响应做 serde 往返测试，样例 JSON 与前端端到端测试使用同一批文件（放在 `web/console/tests/fixtures/`）。
 
@@ -1476,7 +1476,7 @@ web/console/src/
 |---|---|---|
 | A 网关追溯与判定参数 | 7.4–7.7：`xshield-core` 记录类型和 `advanced`、`xshield-judge` 上下文、追溯与站点参数、`xshield-edge` 简记录、计时、批量写、心跳、指令登记、测试；同步 [03.2](03-admin-config-audit.md#32-站点配置) 的示例 | 无 |
 | B 控制面 | 7.8–7.9：以 PR #73 的分支为起点（合并最新 `main`），替换基线迁移，版本化站点历史，全部 API、分区维护、建议与预估、导入导出、同源提供静态文件 | 表结构以 7.8.1 为准，可先用手写的样例行开发；`SiteSpec` 的 `advanced` 校验来自 A，B 可先合入 A 的这部分提交 |
-| C 控制台 | 06 全部页面和 7.10，先用 `page.route` 和 `tests/fixtures` 的样例数据开发，B 完成后联调 | API 以 7.9 为准 |
+| C 控制台 | 06 全部页面和 7.10，先用 `page.route` 和 `web/console/tests/fixtures` 的样例数据开发，B 完成后联调 | API 以 7.9 为准 |
 
 每个线程的完成标准：`cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、相关 `cargo test`（PostgreSQL 用例在 CI 的 `validate` 任务里执行）；控制台 `npm run lint`、`npm test`、`npm run build`、`npx playwright test` 全部通过；`scripts/validate_library.py`、`scripts/check_env_docs.py` 通过。
 
