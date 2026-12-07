@@ -47,6 +47,8 @@ pub struct EdgeProxy<J: JevPort + 'static> {
     sink: DecisionSink,
     edge: String,
     preread: Preread,
+    origin_connect_timeout: Duration,
+    origin_read_timeout: Duration,
 }
 
 /// How many large request bodies are read at once, and for how long.
@@ -74,6 +76,8 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
                 slots: Arc::new(Semaphore::new(PREREAD_SLOTS)),
                 window: PREREAD_WINDOW,
             },
+            origin_connect_timeout: ORIGIN_CONNECT_TIMEOUT,
+            origin_read_timeout: ORIGIN_READ_TIMEOUT,
         }
     }
 
@@ -85,6 +89,16 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             slots: Arc::new(Semaphore::new(slots)),
             window,
         };
+        self
+    }
+
+    /// Replaces the origin connect and read budgets, which are five and sixty seconds by default. Judging
+    /// runs on the proxy's one worker thread, so a busy machine can let a queued connect or response outlast
+    /// the defaults (#312). A test that needs wider budgets sets them here; production keeps the defaults.
+    #[must_use]
+    pub fn with_origin_timeouts(mut self, connect: Duration, read: Duration) -> Self {
+        self.origin_connect_timeout = connect;
+        self.origin_read_timeout = read;
         self
     }
 }
@@ -769,8 +783,8 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             .next()
             .ok_or_else(|| Error::explain(ErrorType::ConnectNoRoute, "origin has no address"))?;
         let mut peer = Box::new(HttpPeer::new(address, site.tls(), host.to_owned()));
-        peer.options.connection_timeout = Some(ORIGIN_CONNECT_TIMEOUT);
-        peer.options.read_timeout = Some(ORIGIN_READ_TIMEOUT);
+        peer.options.connection_timeout = Some(self.origin_connect_timeout);
+        peer.options.read_timeout = Some(self.origin_read_timeout);
         Ok(peer)
     }
 
