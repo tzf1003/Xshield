@@ -1,7 +1,7 @@
 # 功能级越权防护：设计稿
 
 - 日期：2026-11-13
-- 状态：**待确认**。确认前不改代码。
+- 状态：**部分已实施**。已合入 main 的 PR：#204、#205、#215、#217、#219、#226、#231；方法字段的 PR #230 已关闭、未合入。本文写于 2026-11-13，已经落地的内容以对应 PR 为准。
 - 基线：`main` `ad1a8e6`（已含 PR 193“源站应答后才建会话”）
 - 依据：[waf-strategy-review.md](../answers/waf-strategy-review.md) 的 P0-3、P1-8，以及你在 11-13 的决定“功能级越权纳入防护”
 - 核对方式：读了 `xshield-judge`（`engine.rs`、`context.rs`、`tiers.rs`）、`xshield-core`（`context/objects.rs`、`context/learning.rs`、`path_template.rs`）、迁移 0003 到 0010 和 docs/00–02、07；写了一个临时测试（假 Jev）在 `ad1a8e6` 上实际跑过，跑完已还原

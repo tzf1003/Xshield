@@ -2,7 +2,7 @@
 
 - **关联 Issue**：[#259](https://github.com/tzf1003/Xshield/issues/259)
 - **日期**：2026-11-29 起草，2026-11-30 按实现分支 `claude/issue-259-impl`（提交 `608b00fa`）核对后定稿（对照的 `main` 提交为 `09cd9cc9`）
-- **状态**：设计稿，待评审与用户确认。本 PR 只含设计文档，不改动任何判定、学习生产代码或测试行为；实现在另一个分支，由其 PR 单独评审，不替代本稿
+- **状态**：已实现（PR #299，提交 `77ced408`，关联 issue #259）。本稿是设计记录；§0.2 的核对对照的是 `09cd9cc9`，现行行为以 [docs/07](../../07-console-architecture.md) §7.9.16 和 [CHANGELOG](../../../CHANGELOG.md) 为准
 - **前置背景**：[docs/07 §7.9.16](../../07-console-architecture.md#7916-对象表的档位与可靠性w3)、[ownership-tiers/handoff.md](ownership-tiers/handoff.md)、[self-tier-verification.md](self-tier-verification.md)、[learning-quality.md](learning-quality.md)
 
 ---

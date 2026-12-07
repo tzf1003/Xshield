@@ -1,6 +1,6 @@
 # 实现规划 T4b：功能键的 `{id}` 不再盖住路由词，管理员会话不判未知功能
 
-- 状态：**用户两项都已选定（2026-11-13 15:33Z、15:34Z）：A 部分“`{id}` 只认带数字的段”和 B 部分“管理员会话不判未知功能”一起做，一个 PR。** PR 219（T6）合入 main 后开工。
+- 状态：**已实施**（PR #231，提交 `3d679c79`，A、B 两部分一起做）。用户两项都已选定（2026-11-13 15:33Z、15:34Z）：A 部分“`{id}` 只认带数字的段”和 B 部分“管理员会话不判未知功能”一起做，一个 PR。PR 219（T6）已先合入 main。
 - 范围：`crates/xshield-core/src/path_template.rs`、`crates/xshield-core/src/context/objects.rs`、`crates/xshield-core/src/context/learning.rs`、`crates/xshield-judge/src/engine.rs`（只 B）、`crates/xshield-judge/tests/live_jev.rs`、`crates/xshield-control/src/object_functions.rs` 的测试、`schemas/site-config.schema.json` 的说明文字、靶场一到两个场景、`tests/security-lab/effectiveness/regressions.py` 一条用例、docs、CHANGELOG。
 - **不改**：判定指令和提示词（提示词版本号必须不变，有测试钉住）、`fake_jev.py` 的判断规则、`migrations/`、`.github/`、`deny.toml`，不加依赖，不加配置项。
 - 验收人：功能级越权线程。规格里写了 **STOP** 的地方，停下来在 PR 或线程里问验收人。
