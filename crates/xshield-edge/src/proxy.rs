@@ -10,16 +10,17 @@ use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::prelude::{HttpPeer, ProxyHttp, Session};
 use pingora::proxy::FailToProxy;
 use pingora::{Error, ErrorSource, ErrorType, Result};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use xshield_core::context::{
     Body, DecisionPath, DecisionRecord, ObservationSummary, OnBodyOverLimit, Outcome, RequestView,
     Resolved, SessionCredential, SiteSpec, Skip, header_names,
 };
 use xshield_judge::context::Digest16;
-use xshield_judge::engine::{Judge, Observation, RequestFacts, refused_row};
+use xshield_judge::engine::{Judge, RequestFacts, refused_row};
 use xshield_judge::jev::JevPort;
 use xshield_judge::values::{RESPONSE_PARSE_MAX, is_json_media, media_kind};
 
+use crate::judging::{Judging, OwnedFacts, OwnedObservation};
 use crate::sink::DecisionSink;
 use crate::sites::{EdgeSite, SiteTable};
 
@@ -43,12 +44,10 @@ const HOST_CHARS_MAX: usize = 253;
 /// The proxy: one per process, shared by all listeners.
 pub struct EdgeProxy<J: JevPort + 'static> {
     sites: Arc<SiteTable>,
-    judge: Arc<Judge<J>>,
+    judging: Judging<J>,
     sink: DecisionSink,
     edge: String,
     preread: Preread,
-    origin_connect_timeout: Duration,
-    origin_read_timeout: Duration,
 }
 
 /// How many large request bodies are read at once, and for how long.
@@ -59,26 +58,27 @@ struct Preread {
 
 impl<J: JevPort + 'static> EdgeProxy<J> {
     /// Wires the proxy to its site table, judge and decision log. `edge` names
-    /// this gateway instance in every row it writes.
-    #[must_use]
+    /// this gateway instance in every row it writes. Judging runs on threads of
+    /// its own, so the proxy's workers never wait for it (#318).
+    ///
+    /// # Errors
+    /// When those threads cannot be started.
     pub fn new(
         sites: Arc<SiteTable>,
         judge: Arc<Judge<J>>,
         sink: DecisionSink,
         edge: String,
-    ) -> Self {
-        Self {
+    ) -> std::io::Result<Self> {
+        Ok(Self {
             sites,
-            judge,
+            judging: Judging::new(judge)?,
             sink,
             edge,
             preread: Preread {
                 slots: Arc::new(Semaphore::new(PREREAD_SLOTS)),
                 window: PREREAD_WINDOW,
             },
-            origin_connect_timeout: ORIGIN_CONNECT_TIMEOUT,
-            origin_read_timeout: ORIGIN_READ_TIMEOUT,
-        }
+        })
     }
 
     /// Replaces the pre-read limits (64 slots, 30 seconds): a test that must reach them cannot wait
@@ -89,16 +89,6 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             slots: Arc::new(Semaphore::new(slots)),
             window,
         };
-        self
-    }
-
-    /// Replaces the origin connect and read budgets, which are five and sixty seconds by default. Judging
-    /// runs on the proxy's one worker thread, so a busy machine can let a queued connect or response outlast
-    /// the defaults (#312). A test that needs wider budgets sets them here; production keeps the defaults.
-    #[must_use]
-    pub fn with_origin_timeouts(mut self, connect: Duration, read: Duration) -> Self {
-        self.origin_connect_timeout = connect;
-        self.origin_read_timeout = read;
         self
     }
 }
@@ -156,6 +146,8 @@ pub struct RequestContext {
     continued: bool,
     /// Body bytes that passed the edge, counted only for a body that was over the read limit.
     forwarded: Option<u64>,
+    /// What the response taught the judge, once learned; it lands in the row at `logging`.
+    learned: Option<oneshot::Receiver<ObservationSummary>>,
 }
 
 /// A request body as the edge read it.
@@ -589,19 +581,21 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         record
     }
 
-    /// Hands the finished response to the judge (docs/01 section 1.4 step 8),
-    /// once per request. The summary goes into the row.
-    fn observe(&self, session: &Session, ctx: &mut RequestContext) -> Option<ObservationSummary> {
+    /// Hands the finished response to the judge's learner (docs/01 section 1.4
+    /// step 8), once per request. The summary reaches the row in `logging`.
+    fn observe(&self, session: &Session, ctx: &mut RequestContext) {
         if ctx.observed {
-            return None;
+            return;
         }
         ctx.observed = true;
-        let site = ctx.site.clone()?;
+        let Some(site) = ctx.site.clone() else {
+            return;
+        };
         let capture = ctx.capture.take();
         let overflow = capture.as_ref().is_some_and(|capture| capture.overflow);
-        let body: &[u8] = match &capture {
-            Some(capture) if !capture.overflow => &capture.bytes,
-            _ => &[],
+        let body = match capture {
+            Some(capture) if !capture.overflow => capture.bytes,
+            _ => Vec::new(),
         };
         let unread = ctx.unread.or(overflow.then_some(Skip::TooLarge));
         let would_block = ctx
@@ -609,29 +603,29 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             .as_ref()
             .is_some_and(|record| record.outcome == Outcome::WouldBlock);
         let request = session.req_header();
-        Some(self.judge.observe(
-            site.spec(),
-            &Observation {
-                request_id: &ctx.request_id,
-                credential: ctx.credential.as_deref(),
-                client: &ctx.client,
-                issued_credential: ctx.issued.as_deref(),
-                method: request.method.as_str(),
-                path: request.uri.path(),
+        ctx.learned = Some(self.judging.observe(
+            site,
+            OwnedObservation {
+                request_id: ctx.request_id.clone(),
+                credential: ctx.credential.clone(),
+                client: ctx.client.clone(),
+                issued_credential: ctx.issued.clone(),
+                method: request.method.as_str().to_owned(),
+                path: request.uri.path().to_owned(),
                 status: ctx.status,
-                route: ctx.resolved.as_ref(),
-                content_type: ctx.content_type.as_deref(),
+                route: ctx.resolved.clone(),
+                content_type: ctx.content_type.clone(),
                 body,
                 unread,
                 would_block,
                 now_ms: now_ms(),
-                sent: &ctx.sent,
-                typed: &ctx.typed,
-                echo: &ctx.echo,
+                sent: ctx.sent.clone(),
+                typed: ctx.typed.clone(),
+                echo: ctx.echo.clone(),
                 skip_learning: ctx.learning.skip,
                 password: ctx.learning.password,
             },
-        ))
+        ));
     }
 }
 
@@ -664,6 +658,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             bypass: false,
             continued: false,
             forwarded: None,
+            learned: None,
         }
     }
 
@@ -709,38 +704,31 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
                 .await?;
             return Ok(true);
         }
-        let names = request_header_names(session.req_header());
-
         let header = session.req_header();
         let credential = request_credential::<J>(site.spec(), header);
-        let method = header.method.as_str().to_owned();
-        let path = header.uri.path().to_owned();
-        let query = header.uri.query().map(str::to_owned);
-        let content_type = header_text(&header.headers, "content-type").map(str::to_owned);
-        let overrides = method_overrides(&header.headers);
-        let headers = request_headers(&header.headers);
         let judgement = self
-            .judge
+            .judging
             .judge(
-                site.spec(),
-                &RequestFacts {
-                    request_id: &ctx.request_id,
-                    method: &method,
-                    path: &path,
-                    query: query.as_deref(),
-                    content_type: content_type.as_deref(),
-                    body,
-                    credential: credential.as_deref(),
-                    client: &ctx.client,
+                Arc::clone(&site),
+                OwnedFacts {
+                    request_id: ctx.request_id.clone(),
+                    method: header.method.as_str().to_owned(),
+                    path: header.uri.path().to_owned(),
+                    query: header.uri.query().map(str::to_owned),
+                    content_type: header_text(&header.headers, "content-type").map(str::to_owned),
+                    body: body.clone(),
+                    credential: credential.clone(),
+                    client: ctx.client.clone(),
                     now_ms: now_ms(),
-                    route: Some(&resolved),
-                    request_headers: &names,
-                    headers: &headers,
-                    method_overrides: &overrides,
+                    route: resolved.clone(),
+                    request_headers: request_header_names(header),
+                    headers: request_headers(&header.headers),
+                    method_overrides: method_overrides(&header.headers),
                     body_over_limit: over_limit,
                 },
             )
-            .await;
+            .await
+            .ok_or_else(|| Error::explain(ErrorType::InternalError, "judging stopped"))?;
         ctx.forwarded = over_limit.then_some(0);
         ctx.credential = credential;
         ctx.sent = judgement.sent;
@@ -783,8 +771,8 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             .next()
             .ok_or_else(|| Error::explain(ErrorType::ConnectNoRoute, "origin has no address"))?;
         let mut peer = Box::new(HttpPeer::new(address, site.tls(), host.to_owned()));
-        peer.options.connection_timeout = Some(self.origin_connect_timeout);
-        peer.options.read_timeout = Some(self.origin_read_timeout);
+        peer.options.connection_timeout = Some(ORIGIN_CONNECT_TIMEOUT);
+        peer.options.read_timeout = Some(ORIGIN_READ_TIMEOUT);
         Ok(peer)
     }
 
@@ -875,11 +863,8 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             || sized == Some(0);
         ctx.unread = unread;
         ctx.content_type = content_type;
-        if bodiless
-            && let Some(summary) = self.observe(session, ctx)
-            && let Some(record) = ctx.record.as_mut()
-        {
-            record.trace.response = Some(summary);
+        if bodiless {
+            self.observe(session, ctx);
         }
         Ok(())
     }
@@ -901,11 +886,8 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
                 capture.bytes.extend_from_slice(chunk);
             }
         }
-        if end_of_stream
-            && let Some(summary) = self.observe(session, ctx)
-            && let Some(record) = ctx.record.as_mut()
-        {
-            record.trace.response = Some(summary);
+        if end_of_stream {
+            self.observe(session, ctx);
         }
         Ok(None)
     }
@@ -914,6 +896,11 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         let Some(mut record) = ctx.record.take() else {
             return;
         };
+        if let Some(learned) = ctx.learned.take()
+            && let Ok(summary) = learned.await
+        {
+            record.trace.response = Some(summary);
+        }
         record.status = session
             .response_written()
             .map(|response| response.status.as_u16());

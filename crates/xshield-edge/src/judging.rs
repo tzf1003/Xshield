@@ -1,0 +1,321 @@
+//! Judging off the proxy's worker threads (#318).
+//!
+//! Pingora runs the request filters on its worker threads, and judging a request is synchronous CPU
+//! work that can keep a worker busy for a while. A busy judgement holds up every connection that worker
+//! serves, including the origin connects waiting on it, so a request could outlast the origin connect
+//! budget (#312). The judgements, and the learning from each response, therefore run on threads of their
+//! own, and the proxy only awaits their results.
+//!
+//! Learning keeps its order. [`Ordered`] applies the responses one at a time in the order they were
+//! submitted. A judgement starts only after every response submitted before it has been learned, so the
+//! client's next request sees what the response before it taught (docs/01 section 1.4 step 8).
+
+use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+
+use bytes::Bytes;
+use tokio::runtime::{Builder, Runtime};
+use tokio::sync::{oneshot, watch};
+use xshield_core::context::{ObservationSummary, Resolved, Skip};
+use xshield_judge::context::Digest16;
+use xshield_judge::engine::{Judge, Judgement, Observation, RequestFacts};
+use xshield_judge::jev::JevPort;
+
+use crate::sites::EdgeSite;
+
+/// Threads that run judgements. Fixed rather than configured: judging needs no more cores than this at
+/// once, and the count is not a setting.
+const JUDGE_THREADS: usize = 4;
+
+/// A job that changes the context it is given, run on the thread of an [`Ordered`].
+type Job<C> = Box<dyn FnOnce(&C) + Send>;
+
+/// Applies jobs to one shared context, one at a time and in the order they were submitted, on a thread
+/// of its own.
+pub struct Ordered<C: Send + Sync + 'static> {
+    /// Held while a job is submitted, so the count and the order of the jobs agree.
+    queue: Mutex<Queue<C>>,
+    /// How many jobs the thread has applied, in order.
+    applied: watch::Receiver<u64>,
+}
+
+struct Queue<C: Send + Sync + 'static> {
+    submitted: u64,
+    jobs: mpsc::Sender<Job<C>>,
+}
+
+/// The jobs submitted before the fence was taken. [`Fence::wait`] returns once they have all been applied.
+pub struct Fence {
+    owed: u64,
+    applied: watch::Receiver<u64>,
+}
+
+impl<C: Send + Sync + 'static> Ordered<C> {
+    /// Starts the thread that applies the jobs to `context`.
+    ///
+    /// # Errors
+    /// When the thread cannot be started.
+    pub fn new(context: Arc<C>) -> io::Result<Self> {
+        let (jobs, received) = mpsc::channel::<Job<C>>();
+        let (applied_tx, applied) = watch::channel(0_u64);
+        std::thread::Builder::new()
+            .name("xshield-learn".to_owned())
+            .spawn(move || {
+                let mut count = 0_u64;
+                // Ends when every sender is gone, which is when the proxy goes away. A job that
+                // panics loses only its own effect: the jobs after it still run.
+                while let Ok(job) = received.recv() {
+                    let _ = catch_unwind(AssertUnwindSafe(|| job(&context)));
+                    count += 1;
+                    applied_tx.send_replace(count);
+                }
+            })?;
+        Ok(Self {
+            queue: Mutex::new(Queue { submitted: 0, jobs }),
+            applied,
+        })
+    }
+
+    /// Queues `job` behind the jobs submitted before it.
+    pub fn submit(&self, job: impl FnOnce(&C) + Send + 'static) {
+        let mut queue = lock(&self.queue);
+        queue.submitted += 1;
+        // The thread outlives every submitter, so the send does not fail while the proxy runs.
+        let _ = queue.jobs.send(Box::new(job));
+    }
+
+    /// A fence over the jobs submitted so far.
+    #[must_use]
+    pub fn fence(&self) -> Fence {
+        Fence {
+            owed: lock(&self.queue).submitted,
+            applied: self.applied.clone(),
+        }
+    }
+}
+
+impl Fence {
+    /// Resolves to `Some(())` once every job the fence covers has been applied, and to `None` if the
+    /// thread has stopped before that.
+    pub async fn wait(mut self) -> Option<()> {
+        let owed = self.owed;
+        self.applied
+            .wait_for(|done| *done >= owed)
+            .await
+            .ok()
+            .map(|_| ())
+    }
+}
+
+/// A request as the judge sees it, owned so that it can move to a judge thread. [`OwnedFacts::view`]
+/// gives the [`RequestFacts`] the judge takes.
+pub struct OwnedFacts {
+    pub request_id: String,
+    pub method: String,
+    pub path: String,
+    pub query: Option<String>,
+    pub content_type: Option<String>,
+    pub body: Bytes,
+    pub credential: Option<String>,
+    pub client: String,
+    pub now_ms: u64,
+    pub route: Resolved,
+    pub request_headers: Vec<String>,
+    pub headers: Vec<(String, String)>,
+    pub method_overrides: Vec<String>,
+    pub body_over_limit: bool,
+}
+
+impl OwnedFacts {
+    #[must_use]
+    pub fn view(&self) -> RequestFacts<'_> {
+        RequestFacts {
+            request_id: &self.request_id,
+            method: &self.method,
+            path: &self.path,
+            query: self.query.as_deref(),
+            content_type: self.content_type.as_deref(),
+            body: &self.body,
+            credential: self.credential.as_deref(),
+            client: &self.client,
+            now_ms: self.now_ms,
+            route: Some(&self.route),
+            request_headers: &self.request_headers,
+            headers: &self.headers,
+            method_overrides: &self.method_overrides,
+            body_over_limit: self.body_over_limit,
+        }
+    }
+}
+
+/// A response as the judge learns from it, owned for the same reason as [`OwnedFacts`].
+/// [`OwnedObservation::view`] gives the [`Observation`] the judge takes.
+pub struct OwnedObservation {
+    pub request_id: String,
+    pub credential: Option<String>,
+    pub client: String,
+    pub issued_credential: Option<String>,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub route: Option<Resolved>,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+    pub unread: Option<Skip>,
+    pub would_block: bool,
+    pub now_ms: u64,
+    pub sent: Vec<Digest16>,
+    pub typed: Vec<Digest16>,
+    pub echo: Vec<Digest16>,
+    pub skip_learning: bool,
+    pub password: bool,
+}
+
+impl OwnedObservation {
+    #[must_use]
+    pub fn view(&self) -> Observation<'_> {
+        Observation {
+            request_id: &self.request_id,
+            credential: self.credential.as_deref(),
+            client: &self.client,
+            issued_credential: self.issued_credential.as_deref(),
+            method: &self.method,
+            path: &self.path,
+            status: self.status,
+            route: self.route.as_ref(),
+            content_type: self.content_type.as_deref(),
+            body: &self.body,
+            unread: self.unread,
+            would_block: self.would_block,
+            now_ms: self.now_ms,
+            sent: &self.sent,
+            typed: &self.typed,
+            echo: &self.echo,
+            skip_learning: self.skip_learning,
+            password: self.password,
+        }
+    }
+}
+
+/// The judge, the threads that judge requests, and the learner that applies responses in order.
+pub struct Judging<J: JevPort + 'static> {
+    judge: Arc<Judge<J>>,
+    learner: Ordered<Judge<J>>,
+    /// Shut down on drop without waiting: a runtime cannot be dropped inside another runtime's context,
+    /// and a judgement still running when the proxy stops is abandoned with it.
+    runtime: Option<Runtime>,
+}
+
+impl<J: JevPort + 'static> Judging<J> {
+    /// Starts the judge threads and the learner for `judge`.
+    ///
+    /// # Errors
+    /// When those threads cannot be started.
+    pub fn new(judge: Arc<Judge<J>>) -> io::Result<Self> {
+        let learner = Ordered::new(Arc::clone(&judge))?;
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(JUDGE_THREADS)
+            .thread_name("xshield-judge")
+            .enable_all()
+            .build()?;
+        Ok(Self {
+            judge,
+            learner,
+            runtime: Some(runtime),
+        })
+    }
+
+    /// Judges `facts` for `site` on a judge thread, once every response handed to the learner before this
+    /// call has been learned. `None` when judging has stopped: a judgement panicked, or the learner did not
+    /// run. A client that goes away does not cancel the judgement.
+    pub async fn judge(&self, site: Arc<EdgeSite>, facts: OwnedFacts) -> Option<Judgement> {
+        let fence = self.learner.fence();
+        let judge = Arc::clone(&self.judge);
+        let task = self.runtime.as_ref()?.spawn(async move {
+            fence.wait().await?;
+            Some(judge.judge(site.spec(), &facts.view()).await)
+        });
+        task.await.ok().flatten()
+    }
+
+    /// Hands a response to the learner, which applies it after the responses handed over before it. The
+    /// summary comes back on the returned receiver, which closes if the response is never learned.
+    pub fn observe(
+        &self,
+        site: Arc<EdgeSite>,
+        observation: OwnedObservation,
+    ) -> oneshot::Receiver<ObservationSummary> {
+        let (summary, learned) = oneshot::channel();
+        self.learner.submit(move |judge| {
+            let _ = summary.send(judge.observe(site.spec(), &observation.view()));
+        });
+        learned
+    }
+}
+
+impl<J: JevPort + 'static> Drop for Judging<J> {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use super::Ordered;
+
+    #[tokio::test]
+    async fn jobs_are_applied_in_the_order_they_were_submitted() {
+        let values = Arc::new(Mutex::new(Vec::new()));
+        let ordered = Ordered::new(Arc::clone(&values)).expect("a thread");
+        for value in 0..500_u32 {
+            ordered.submit(move |values: &Mutex<Vec<u32>>| {
+                values.lock().expect("a lock").push(value);
+            });
+        }
+        assert_eq!(ordered.fence().wait().await, Some(()));
+        assert_eq!(
+            *values.lock().expect("a lock"),
+            (0..500).collect::<Vec<u32>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fence_waits_for_a_slow_job() {
+        let done = Arc::new(AtomicBool::new(false));
+        let ordered = Ordered::new(Arc::new(())).expect("a thread");
+        let flag = Arc::clone(&done);
+        ordered.submit(move |(): &()| {
+            std::thread::sleep(Duration::from_millis(50));
+            flag.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(ordered.fence().wait().await, Some(()));
+        assert!(done.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_fence_over_nothing_resolves_at_once() {
+        let ordered = Ordered::new(Arc::new(())).expect("a thread");
+        assert_eq!(ordered.fence().wait().await, Some(()));
+    }
+
+    #[tokio::test]
+    async fn a_job_that_panics_does_not_stop_the_jobs_after_it() {
+        let values = Arc::new(Mutex::new(Vec::new()));
+        let ordered = Ordered::new(Arc::clone(&values)).expect("a thread");
+        ordered.submit(|_: &Mutex<Vec<u32>>| panic!("a job that panics"));
+        ordered.submit(|values: &Mutex<Vec<u32>>| values.lock().expect("a lock").push(7));
+        assert_eq!(ordered.fence().wait().await, Some(()));
+        assert_eq!(*values.lock().expect("a lock"), vec![7]);
+    }
+}

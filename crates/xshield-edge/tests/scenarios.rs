@@ -285,7 +285,7 @@ fn harness() -> &'static Harness {
         let judge = Arc::new(Judge::new(ContextKey::new(vec![9; 32]), ScriptedJev));
         let edge_port = free_port();
         let server = build_server(
-            EdgeProxy::new(table, judge, sink, "edge-test".to_owned()),
+            EdgeProxy::new(table, judge, sink, "edge-test".to_owned()).expect("judge threads"),
             &[format!("127.0.0.1:{edge_port}")],
             None,
             Some(Opt::default()),
