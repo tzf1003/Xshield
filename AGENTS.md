@@ -80,7 +80,7 @@
    - 没有只为覆盖率写的机械测试；
    - 复用了已有组件和工具。
 
-   评审无阻塞、CI 全绿，且没有未解决的评审线程（含 Codex 的 P1/P2）才合并。合并前还要等 Codex（`chatgpt-codex-connector`）对同一 head SHA 出结论：其汇总评论的 `codex-review-state` 标记里 `code_review.commit_sha` 为该 SHA、`status` 为 `completed`。Codex 最多等 15 分钟，从独立评审与 CI 都通过时起算，换 head 则重新计时；超时仍无结论，按独立评审合并。Codex 结论出来后，无论合并前后，合并会话都要核对其 P1/P2 是否成立，成立的开修复项：未合并的直接在 PR 内修，已合并的另开 issue 并引用原 PR。合并后 issue 随 `Closes` 关闭。合并 PR 的会话把关联 issue 和 PR 的状态改为 `状态/完成`。
+   评审无阻塞、CI 全绿，且没有未解决的评审线程（含 Codex 的 P1/P2）才合并。合并前还要等 Codex（`chatgpt-codex-connector`）对同一 head SHA 出结论：其汇总评论的 `codex-review-state` 标记里 `code_review.commit_sha` 为该 SHA、`status` 为 `completed`。Codex 只在 PR 打开、转 Ready 或有人评论 `@codex review` 时评审，推送新 head 不会自动触发。因此推送新 head 后，评论 `@codex review` 触发对新 head 的评审，再开始计时：Codex 最多等 15 分钟，从独立评审与 CI 都通过时起算，换 head 则重新触发并重新计时；超时仍无结论，按独立评审合并。Codex 对当前 head 回复无法运行（如缺环境、额度用尽）的，视同 Codex 通过，不必等满 15 分钟。Codex 结论出来后，无论合并前后，合并会话都要核对其 P1/P2 是否成立，成立的开修复项：未合并的直接在 PR 内修，已合并的另开 issue 并引用原 PR。合并后 issue 随 `Closes` 关闭。合并 PR 的会话把关联 issue 和 PR 的状态改为 `状态/完成`。
 6. 等 CI 或评审时，在本回合内用 sleep 循环轮询，或交给 Orca 自动化唤醒；不要结束回合后指望被唤醒。
 7. 需要人决定或操作时，状态改为 `状态/等用户`，在 issue 里写清要定的事；被别的工作卡住时，状态改为 `状态/阻塞`，写清卡在哪。
 8. 改 `main` 只走 PR，不直接推送。不提交密钥、口令或个人信息。
