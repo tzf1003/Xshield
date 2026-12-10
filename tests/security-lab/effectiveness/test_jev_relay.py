@@ -10,7 +10,9 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -44,13 +46,13 @@ def reply(choice: str = "ALLOW") -> bytes:
     return json.dumps({"answers": answers}).encode("utf-8")
 
 
-def post(url: str, body: bytes, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
+def post(url: str, body: bytes, headers: dict[str, str] | None = None, timeout: float = 10) -> tuple[int, bytes]:
     """A request to a relay on loopback, without any proxy from the environment."""
     request = urllib.request.Request(url, data=body, method="POST",
                                      headers={"Content-Type": "application/json", **(headers or {})})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(request, timeout=10) as answer:
+        with opener.open(request, timeout=timeout) as answer:
             return answer.status, answer.read()
     except urllib.error.HTTPError as error:
         return error.code, error.read()
@@ -106,6 +108,8 @@ class RecordingFileTests(unittest.TestCase):
             "short digest": json.dumps({"digest": "abc", "status": 200, "body": ""}),
             "status out of range": json.dumps({"digest": digest, "status": 700, "body": ""}),
             "body not text": json.dumps({"digest": digest, "status": 200, "body": {}}),
+            "timed_out not true": json.dumps({"digest": digest, "status": 200, "body": "", "timed_out": False}),
+            "timed_out not a bool": json.dumps({"digest": digest, "status": 200, "body": "", "timed_out": "true"}),
         }
         for name, line in bad.items():
             with self.subTest(name), self.assertRaisesRegex(jev_relay.RelayError, r"quick\.jsonl:1|recording\.jsonl:1"):
@@ -117,12 +121,21 @@ class RecordingFileTests(unittest.TestCase):
         queue = jev_relay.load_recording(self.write(text))[digest]
         self.assertEqual([entry.body for entry in queue], ["r1", "r2"])
 
+    def test_a_timed_out_mark_is_read_and_a_reply_without_one_is_in_time(self):
+        digest = "f" * 64
+        text = (json.dumps({"digest": digest, "status": 200, "body": "late", "timed_out": True}) + "\n"
+                + json.dumps({"digest": digest, "status": 200, "body": "in time"}) + "\n")
+        late, in_time = jev_relay.load_recording(self.write(text))[digest]
+        self.assertEqual((late.timed_out, in_time.timed_out), (True, False))
+
 
 class RecordTests(unittest.TestCase):
-    def relay(self, sender, *, recording: Path | None = None) -> jev_relay.JevRelay:
+    def relay(self, sender, *, recording: Path | None = None,
+              judge_timeout: float = jev_relay.JUDGE_TIMEOUT_SECONDS) -> jev_relay.JevRelay:
         folder = tempfile.mkdtemp()
         relay = jev_relay.JevRelay(jev_relay.RECORD, recording=recording or Path(folder) / "rec.jsonl",
-                                   endpoint="https://real.example/judge", key=RECORD_KEY, sender=sender)
+                                   endpoint="https://real.example/judge", key=RECORD_KEY, sender=sender,
+                                   judge_timeout=judge_timeout)
         self.addCleanup(relay.stop)
         return relay
 
@@ -149,6 +162,20 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(set(line), {"digest", "status", "body"})
         self.assertEqual(line["digest"], jev_relay.request_digest(judgement()))
         self.assertEqual((relay.calls, relay.recorded, relay.failures), (1, 1, 0))
+
+    def test_a_reply_that_comes_after_the_judge_timeout_is_marked(self):
+        def slow(url: str, body: bytes, headers: Any) -> tuple[int, bytes]:
+            time.sleep(0.4)  # the real Jev answers after the judge has given up (the timeout here is 0.1 s)
+            return 200, reply("ALLOW")
+
+        relay = self.relay(slow, judge_timeout=0.1)
+        relay.start()
+        status, answer = relay.answer(judgement(), {})
+        relay.stop()
+        self.assertEqual((status, answer), (200, reply("ALLOW")))
+        [line] = recording_lines(Path(relay.recording))
+        self.assertIs(line.get("timed_out"), True)
+        self.assertEqual((relay.recorded, relay.timed_out), (1, 1))
 
     def test_a_connection_that_fails_is_an_http_error_and_writes_nothing(self):
         def sender(url: str, body: bytes, headers: Any) -> tuple[int, bytes]:
@@ -254,10 +281,38 @@ class ReplayTests(unittest.TestCase):
         status, answer = post(relay.url, judgement(), {"Authorization": "Bearer anything"})
         self.assertEqual((status, answer), (200, reply("DENY")))
 
+    def test_a_timed_out_reply_is_held_for_the_judge_timeout_and_an_in_time_one_is_not(self):
+        digest = jev_relay.request_digest(judgement())
+        recording = self.write_recording([
+            {"digest": digest, "status": 200, "body": reply("ALLOW").decode(), "timed_out": True},
+            {"digest": digest, "status": 200, "body": reply("DENY").decode()},
+        ])
+        relay = jev_relay.JevRelay(jev_relay.REPLAY, recording=recording, judge_timeout=2.0,
+                                   sender=lambda *args: _refuse())
+        self.addCleanup(relay.stop)
+        with mock.patch.object(jev_relay.time, "sleep") as sleep:
+            late = relay.answer(judgement(), {})
+            in_time = relay.answer(judgement(), {})
+        self.assertEqual((late, in_time), ((200, reply("ALLOW")), (200, reply("DENY"))))
+        sleep.assert_called_once_with(2.0 + jev_relay.TIMEOUT_HOLD_MARGIN_SECONDS)
+        self.assertEqual((relay.timed_out, relay.misses), (1, 0))
+
+    def test_the_judge_gives_up_on_a_timed_out_reply_before_it_arrives(self):
+        digest = jev_relay.request_digest(judgement())
+        recording = self.write_recording([{"digest": digest, "status": 200, "body": reply("ALLOW").decode(),
+                                           "timed_out": True}])
+        relay = jev_relay.JevRelay(jev_relay.REPLAY, recording=recording, judge_timeout=0.2,
+                                   sender=lambda *args: _refuse())
+        self.addCleanup(relay.stop)
+        relay.start()
+        with self.assertRaises(OSError):  # the reply is held for 0.2 s plus the margin, so the read times out first
+            post(relay.url, judgement(), timeout=0.2)
+
     def test_the_summary_has_counts_and_no_path_or_key(self):
         relay = self.replay(self.write_recording([{"digest": "d" * 64, "status": 200, "body": "{}"}]))
         summary = relay.summary()
-        self.assertEqual(summary, {"mode": "replay", "calls": 0, "misses": 0, "recorded": 0, "failures": 0})
+        self.assertEqual(summary, {"mode": "replay", "calls": 0, "misses": 0, "recorded": 0, "failures": 0,
+                                   "timed_out": 0})
 
 
 def _refuse() -> Any:
@@ -394,6 +449,15 @@ class CommittedRecordingTests(unittest.TestCase):
         self.assertTrue(jev_relay.load_recording(jev_relay.DEFAULT_RECORDING))
         for word in ("Authorization", "Bearer", "api_key", "API_KEY"):
             self.assertNotIn(word, text)
+
+
+class JudgeTimeoutTests(unittest.TestCase):
+    def test_the_lab_uses_the_edge_default_judge_timeout(self):
+        # The record marks replies by the edge's timeout: a change there must change JUDGE_TIMEOUT_SECONDS too.
+        source = (labkit.ROOT / "crates" / "xshield-edge" / "src" / "jev_settings.rs").read_text(encoding="utf-8")
+        match = re.search(r"JevRoute::Gateway, None, None, (\d+)\)", source)
+        self.assertIsNotNone(match)
+        self.assertEqual(int(match.group(1)) / 1000, jev_relay.JUDGE_TIMEOUT_SECONDS)
 
 
 if __name__ == "__main__":
