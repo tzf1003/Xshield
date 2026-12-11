@@ -36,10 +36,12 @@ never falls back to the scripted model. The training stays on the ideal model, b
 input. The key is never written to a file, and it is redacted from the edge logs.
 
 `--jev record` does the same against the real Jev and keeps every reply in jev-recording.jsonl in the output folder
-(jev_relay.py). `--jev replay` reads the committed recording (recordings/quick.jsonl) and needs neither an endpoint nor
-a key: it sends nothing, and a request without a recorded reply gets UNKNOWN and is counted in the report. A replay
-exits 2 when any request had no recorded reply; its gate verdict is reported but does not set the exit code, because
-the verdict of a replay is the verdict its recording was made with.
+(jev_relay.py). It stops at the first call without a usable reply (no answer, a non-2xx status, or a reply later than
+the judge's timeout): the reason goes to jev-failures.jsonl, and the run exits 2. `--jev replay` reads the committed
+recording (recordings/quick.jsonl) and needs neither an endpoint nor a key: it sends nothing, and a request without a
+recorded reply gets UNKNOWN and is counted in the report. A replay exits 2 when any request had no recorded reply; its
+gate verdict is reported but does not set the exit code, because the verdict of a replay is the verdict its recording
+was made with.
 """
 
 from __future__ import annotations
@@ -53,7 +55,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -215,6 +217,8 @@ def execute(options: Options, *, live: Live | None = None) -> int:
         out.mkdir(parents=True, exist_ok=True)
         labkit.build_edge()
         result, extra = _measure(options, live, relay, out, secrets)
+        if relay is not None:
+            relay.raise_if_halted()  # a halt that came with the last request of the run still stops it here
         if options.full:
             second, second_extra = _measure(options, None, None, out / "second-pass", ())
             differing = full.differences(full.comparable(result), full.comparable(second))
@@ -244,6 +248,10 @@ def execute(options: Options, *, live: Live | None = None) -> int:
         return 0 if result["passed"] else 1
     except ContractError as error:
         print(f"error: {error}", file=sys.stderr)
+        return 2
+    except jev_relay.RecordingHalt as halt:  # before the RuntimeError clause below: a halt is one
+        print(f"error: 录制停止：{halt}", file=sys.stderr)
+        _recording_incomplete(relay, out)
         return 2
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"error: {error}", file=sys.stderr)
@@ -443,6 +451,7 @@ def _protection(options: Options, ideal: FakeJev, live: Live | None, relay: jev_
     real = options.jev != "ideal"
     repeats = LIVE_REPEATS if real else 1
     jev_url, jev_key = _jev_target(ideal, live, relay)
+    guard = relay.raise_if_halted if relay is not None else None  # every edge calls it before each request
     if relay is not None:
         relay.start()  # execute stops it, once the edges of every repeat have stopped
     pool = probes.Pool()
@@ -453,7 +462,7 @@ def _protection(options: Options, ideal: FakeJev, live: Live | None, relay: jev_
     for run_no in range(1, repeats + 1):
         tag = "" if repeats == 1 else f"-r{run_no}"
         run_rows, run_records, run_unsent, run_timings = _protection_run(
-            options, ideal, real, jev_url, jev_key, out, tag, secrets, learning, pool, run_no, polluted)
+            options, ideal, real, jev_url, jev_key, out, tag, secrets, learning, pool, run_no, polluted, guard=guard)
         rows.extend(run_rows)
         records.extend(run_records)
         if run_no == 1:
@@ -464,10 +473,12 @@ def _protection(options: Options, ideal: FakeJev, live: Live | None, relay: jev_
 
 def _protection_run(options: Options, ideal: FakeJev, real: bool, jev_url: str, jev_key: str, out: Path, tag: str,
                     secrets: tuple[str, ...], learning: Mapping[str, Any], pool: probes.Pool,
-                    run_no: int, polluted: Mapping[str, Any] | None = None) -> tuple[
+                    run_no: int, polluted: Mapping[str, Any] | None = None, *,
+                    guard: Callable[[], None] | None = None) -> tuple[
                         list[dict[str, Any]], list[dict[str, Any]], dict[str, int], dict[str, Any]]:
     """One pass over the protection sites, on origins and edges that start empty. `polluted` holds the two configurations of
-    the anti-pollution consequence (batch 10); None outside the full mode."""
+    the anti-pollution consequence (batch 10); None outside the full mode. `guard` is called before each request to
+    these edges (see labkit.Edge), so a record that has to stop stops at once."""
     learned_spec = learning["final_spec"]  # None when the learning stage did not run
     names = [SITE_NONE, SITE_TRUTH, SITE_LIMIT, SITE_OBSERVE]
     if learned_spec:
@@ -495,11 +506,11 @@ def _protection_run(options: Options, ideal: FakeJev, real: bool, jev_url: str, 
             protect_sites.append(_learned_spec(polluted["spec"], origins[SITE_POLLUTED], SITE_POLLUTED))
             protect_sites.append(_learned_spec(polluted["set_spec"], origins[SITE_POLLUTED_SET], SITE_POLLUTED_SET))
         edge_p = labkit.start_edge(_write_sites(out / f"sites-protect{tag}.json", protect_sites), jev_url,
-                                   out / f"decisions-protect{tag}.jsonl", jev_key=jev_key)
+                                   out / f"decisions-protect{tag}.jsonl", jev_key=jev_key, guard=guard)
         edges.append((edge_p, f"protect{tag}"))
         observe_spec = _spec(origins[SITE_OBSERVE], SITE_OBSERVE, "truth", "observe")
         edge_o = labkit.start_edge(_write_sites(out / f"sites-observe{tag}.json", [observe_spec]), jev_url,
-                                   out / f"decisions-observe{tag}.jsonl", jev_key=jev_key)
+                                   out / f"decisions-observe{tag}.jsonl", jev_key=jev_key, guard=guard)
         edges.append((edge_o, f"observe{tag}"))
         p6_plan: dict[str, tuple[labkit.Edge, str]] = {}
         if options.full:
@@ -508,7 +519,7 @@ def _protection_run(options: Options, ideal: FakeJev, real: bool, jev_url: str, 
             for name, mode in ((SITE_P6_ENFORCE, "enforce"), (SITE_P6_OBSERVE, "observe")):
                 spec = _spec(origins[name], name, "truth", mode)
                 edge = labkit.start_edge(_write_sites(out / f"sites-{name}{tag}.json", [spec]), jev_url,
-                                         out / f"decisions-{name}{tag}.jsonl", jev_key=jev_key)
+                                         out / f"decisions-{name}{tag}.jsonl", jev_key=jev_key, guard=guard)
                 edges.append((edge, f"{name}{tag}"))
                 p6_plan[name] = (edge, mode)
         plan: dict[str, tuple[labkit.Edge, str, str]] = {
@@ -522,7 +533,7 @@ def _protection_run(options: Options, ideal: FakeJev, real: bool, jev_url: str, 
         if options.full:
             evict_spec = _spec(origins[SITE_EVICT], SITE_EVICT, "truth", "enforce")
             edge_e = labkit.start_edge(_write_sites(out / f"sites-evict{tag}.json", [evict_spec]), jev_url,
-                                       out / f"decisions-evict{tag}.jsonl", jev_key=jev_key)
+                                       out / f"decisions-evict{tag}.jsonl", jev_key=jev_key, guard=guard)
             edges.append((edge_e, f"evict{tag}"))
             plan[SITE_EVICT] = (edge_e, "truth", "enforce")
         probers = {name: _prober(edge, origins, name, config, mode, pool, ideal, real, run_no, options)

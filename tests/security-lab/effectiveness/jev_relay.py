@@ -14,11 +14,13 @@ answer belongs in a recording. A call that gets no usable reply is not written e
 log instead: its HTTP status (none when the real Jev gave no answer), its reason, and a short description with the key,
 the endpoint and every address taken out (see `Failure`).
 
-The judge gives up on a call when its timeout passes, but the relay keeps waiting for the real Jev, and a reply that
-comes later is still written. A reply that takes longer than the judge's timeout (JUDGE_TIMEOUT_SECONDS, the edge's
-2000 ms) is therefore written with "timed_out": true, because the judge has given up on it by then. Replay holds such a
-reply for the timeout plus TIMEOUT_HOLD_MARGIN_SECONDS before it answers, so the judge gives up on it as it did when
-recording. The lab does not change the timeout.
+The judge gives up on a call when its timeout passes, and a reply that comes after that is of no use to it. So a record
+run stops at the first call that gets no usable answer: no answer, a status that is not 2xx, or a reply later than the
+judge's timeout (JUDGE_TIMEOUT_SECONDS, the edge's 2000 ms). Such a reply is not written. The relay gives up on the real
+call at that same timeout, and nothing more is sent to the real Jev after the first failure. The failure goes into the
+failure log with its status and reason, and the recording it leaves is incomplete and not used. Replay still holds a
+reply marked "timed_out" for the timeout plus TIMEOUT_HOLD_MARGIN_SECONDS before it answers, so a recording that has
+such a reply replays as it was made. The lab does not change the timeout.
 """
 
 from __future__ import annotations
@@ -42,8 +44,8 @@ from typing import IO, Any
 RECORD = "record"
 REPLAY = "replay"
 DEFAULT_RECORDING = Path(__file__).resolve().parent / "recordings" / "quick.jsonl"
-UPSTREAM_TIMEOUT_SECONDS = 60
-# The edge's timeout for one judgement call (crates/xshield-edge/src/jev_settings.rs:191, 2000 ms).
+# The edge's timeout for one judgement call (crates/xshield-edge/src/jev_settings.rs:191, 2000 ms). The relay waits
+# no longer than that for the real call either (post_upstream): the judge has stopped waiting by then.
 JUDGE_TIMEOUT_SECONDS = 2.0
 # Added to that timeout when replay holds a marked reply, so the reply arrives after the judge has given up.
 TIMEOUT_HOLD_MARGIN_SECONDS = 0.5
@@ -69,13 +71,19 @@ REDACTED = "<已移除>"
 REDACTED_ADDRESS = "<网址>"
 ADDRESS = re.compile(r"https?://\S+")
 # The reasons a call gets no usable reply, in the order a report lists them.
-REASONS = ("http_status", "timeout", "network_error", "invalid_utf8", "invalid_json", "secret_detected")
+REASONS = ("http_status", "timeout", "judge_timeout", "network_error", "invalid_utf8", "invalid_json",
+           "secret_detected")
 
 Sender = Callable[[str, bytes, Mapping[str, str]], tuple[int, bytes]]
 
 
 class RelayError(RuntimeError):
     """A recording that cannot be read, or a settings problem. The message never carries a key or a reply."""
+
+
+class RecordingHalt(RuntimeError):
+    """A record run that must stop before it goes on: a call got no usable reply. The message names the reason and the
+    status, never a key, a reply or an address."""
 
 
 @dataclass(frozen=True)
@@ -183,10 +191,10 @@ def _parse_reply(line: str, where: str) -> tuple[str, Entry]:
 
 def post_upstream(url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
     """POSTs one judgement request to the real endpoint, with the headers the edge sent. An HTTP status of any kind is
-    an answer; a connection that fails raises OSError."""
+    an answer; a connection that fails, or no answer within the judge's timeout, raises OSError."""
     request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
     try:
-        with _opener(url).open(request, timeout=UPSTREAM_TIMEOUT_SECONDS) as reply:
+        with _opener(url).open(request, timeout=JUDGE_TIMEOUT_SECONDS) as reply:
             return reply.status, reply.read()
     except urllib.error.HTTPError as error:
         return error.code, error.read()
@@ -204,11 +212,11 @@ class JevRelay:
     after the edges have stopped. `record` needs the real endpoint and its key; `replay` needs the recording only and
     never opens a connection to anything.
 
-    Counts: `calls` is every judgement request the relay saw. In replay, `misses` counts the requests that had no
-    recorded reply. In record, `recorded` counts the replies written, and `failures` counts the requests that got no
-    usable reply from the real endpoint (see `Failure` for the reasons); those are not written, so the recording is
-    incomplete and the run must say so. `timed_out` counts the replies that came after the judge's timeout: marked when
-    recording, held when replaying.
+    Counts: `calls` is every judgement request the relay saw in replay, and every call sent to the real endpoint in
+    record (a call refused after the run halted is not counted). In replay, `misses` counts the requests that had no
+    recorded reply, and `timed_out` the held replies. In record, `recorded` counts the replies written, and `failures`
+    counts the calls that got no usable reply (see `Failure` for the reasons). The first failure halts the run:
+    `raise_if_halted` then raises RecordingHalt, and no call goes to the real endpoint after it.
     """
 
     def __init__(self, mode: str, *, recording: Path, endpoint: str = "", key: str = "",
@@ -236,6 +244,7 @@ class JevRelay:
         self.failures = 0
         self.timed_out = 0
         self._failure_log: list[Failure] = []
+        self._halt: str | None = None  # the reason in words, once the run must stop
 
     @property
     def url(self) -> str:
@@ -280,6 +289,11 @@ class JevRelay:
         return entry.status, entry.body.encode("utf-8")
 
     def _forward(self, digest: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        with self._lock:  # a halted run sends nothing more to the real endpoint
+            if self._halt is not None:
+                return 502, b'{"error":"upstream"}'
+            self.calls += 1
+            seq = self.calls
         forwarded = {name: value for name, value in headers.items() if name.lower() not in HOP_BY_HOP}
         started = time.monotonic()
         try:
@@ -290,47 +304,47 @@ class JevRelay:
             if isinstance(error, urllib.error.URLError) and isinstance(error.reason, BaseException):
                 cause = error.reason
             reason = "timeout" if isinstance(cause, TimeoutError) else "network_error"
-            return self._failed(digest, None, reason, _describe(cause), started)
+            return self._failed(seq, digest, None, reason, _describe(cause), started)
         if not 200 <= status < 300:  # a limit, an authentication failure or a server error is not an answer
-            return self._failed(digest, status, "http_status", _phrase(status), started)
+            return self._failed(seq, digest, status, "http_status", _phrase(status), started)
         try:
             text = reply.decode("utf-8")
         except UnicodeDecodeError as error:
-            return self._failed(digest, status, "invalid_utf8", _describe(error), started)
+            return self._failed(seq, digest, status, "invalid_utf8", _describe(error), started)
         # The judge starts its clock before this relay does and stops it after reading the reply, so a reply that
-        # takes longer than the timeout here came after the judge gave up. A shorter one may still be late: the judge's
-        # clock also covers sending the request and reading the reply, which this one does not. It is not marked, and
-        # replay answers it at once.
-        late = time.monotonic() - started > self.judge_timeout
+        # takes longer than the timeout here came after the judge gave up: it is a failure, and the run halts. A
+        # shorter one may still be late, since the judge's clock also covers sending the request and reading the reply.
+        elapsed = time.monotonic() - started
+        if elapsed > self.judge_timeout:
+            detail = f"应答用了 {round(elapsed * 1000)} ms，超过判定超时 {round(self.judge_timeout * 1000)} ms"
+            return self._failed(seq, digest, status, "judge_timeout", detail, started)
         row: dict[str, Any] = {"digest": digest, "status": status, "body": text}
-        if late:
-            row[TIMED_OUT] = True
         line = json.dumps(row, ensure_ascii=False)
         if self._key in line:  # the key must never reach the file
-            return self._failed(digest, status, "secret_detected", "", started)
+            return self._failed(seq, digest, status, "secret_detected", "", started)
         try:
             document = json.loads(text)
         except (ValueError, RecursionError) as error:
-            return self._failed(digest, status, "invalid_json", _describe(error), started)
+            return self._failed(seq, digest, status, "invalid_json", _describe(error), started)
         if not isinstance(document, dict):
-            return self._failed(digest, status, "invalid_json", "应答的正文不是 JSON 对象", started)
+            return self._failed(seq, digest, status, "invalid_json", "应答的正文不是 JSON 对象", started)
         with self._lock:
-            self.calls += 1
             if self._file is not None:
                 self._file.write(line + "\n")
                 self._file.flush()
             self.recorded += 1
-            if late:
-                self.timed_out += 1
         return status, reply
 
-    def _failed(self, digest: str, status: int | None, reason: str, detail: str, started: float) -> tuple[int, bytes]:
-        """Counts a call that got no usable reply and keeps its failure. Its caller sees an HTTP error."""
+    def _failed(self, seq: int, digest: str, status: int | None, reason: str, detail: str,
+                started: float) -> tuple[int, bytes]:
+        """Keeps the failure of call `seq`, and halts the run at the first one. Its caller sees an HTTP error."""
         elapsed_ms = round((time.monotonic() - started) * 1000)
         with self._lock:
-            self.calls += 1
             self.failures += 1
-            self._failure_log.append(Failure(self.calls, digest, status, reason, self._scrub(detail), elapsed_ms))
+            self._failure_log.append(Failure(seq, digest, status, reason, self._scrub(detail), elapsed_ms))
+            if self._halt is None:  # the first failure halts the run
+                where = f"第 {seq} 次调用没有得到可用的应答：{reason}"
+                self._halt = where if status is None else f"{where}（HTTP {status}）"
         return 502, b'{"error":"upstream"}'
 
     def _secrets(self) -> list[str]:
@@ -361,12 +375,20 @@ class JevRelay:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
 
+    def raise_if_halted(self) -> None:
+        """Raises RecordingHalt once the run has to stop, so that its driver sends nothing more to the edge."""
+        with self._lock:
+            halt = self._halt
+        if halt is not None:
+            raise RecordingHalt(halt)
+
     def summary(self) -> dict[str, Any]:
-        """The counts the report prints, and the failures by reason and status with each one's detail (no path, no key,
-        no reply body)."""
+        """The counts the report prints, the halt if there was one, and the failures by reason and status with each
+        one's detail (no path, no key, no reply body)."""
         with self._lock:
             return {"mode": self.mode, "calls": self.calls, "misses": self.misses, "recorded": self.recorded,
                     "failures": self.failures, "timed_out": self.timed_out,
+                    "halt": self._halt,
                     "failure_groups": failure_groups(self._failure_log),
                     "failure_details": [asdict(failure) for failure in self._failure_log]}
 

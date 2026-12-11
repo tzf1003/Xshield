@@ -177,19 +177,26 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(line["digest"], jev_relay.request_digest(judgement()))
         self.assertEqual((relay.calls, relay.recorded, relay.failures), (1, 1, 0))
 
-    def test_a_reply_that_comes_after_the_judge_timeout_is_marked(self):
+    def test_a_reply_that_comes_after_the_judge_timeout_is_a_failure_and_halts_the_run(self):
+        seen: list[bytes] = []
+
         def slow(url: str, body: bytes, headers: Any) -> tuple[int, bytes]:
+            seen.append(body)
             time.sleep(0.4)  # the real Jev answers after the judge has given up (the timeout here is 0.1 s)
             return 200, reply("ALLOW")
 
         relay = self.relay(slow, judge_timeout=0.1)
         relay.start()
-        status, answer = relay.answer(judgement(), {})
+        statuses = [relay.answer(judgement(), {})[0] for _ in range(2)]
         relay.stop()
-        self.assertEqual((status, answer), (200, reply("ALLOW")))
-        [line] = recording_lines(Path(relay.recording))
-        self.assertIs(line.get("timed_out"), True)
-        self.assertEqual((relay.recorded, relay.timed_out), (1, 1))
+        self.assertEqual(statuses, [502, 502])  # the late reply never reaches the edge, and the second call is not sent
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(recording_lines(Path(relay.recording)), [])
+        self.assertEqual((relay.calls, relay.recorded, relay.failures), (1, 0, 1))
+        self.assertEqual(relay.summary()["failure_groups"], [{"reason": "judge_timeout", "status": 200, "count": 1}])
+        with self.assertRaises(jev_relay.RecordingHalt) as halt:
+            relay.raise_if_halted()
+        self.assertEqual(str(halt.exception), "第 1 次调用没有得到可用的应答：judge_timeout（HTTP 200）")
 
     def test_a_connection_that_fails_is_an_http_error_and_writes_nothing(self):
         def sender(url: str, body: bytes, headers: Any) -> tuple[int, bytes]:
@@ -234,23 +241,20 @@ class RecordTests(unittest.TestCase):
                 self.assertEqual(relay.summary()["failure_groups"],
                                  [{"reason": "http_status", "status": code, "count": 1}])
 
-    def test_each_failed_call_keeps_its_status_and_reason_in_the_order_of_the_calls(self):
-        relay = self.relay(scripted((200, reply("ALLOW")), (429, b'{"error":"limit"}'), TimeoutError("no reply"),
-                                    (429, b'{"error":"limit"}'), (200, reply("DENY"))))
+    def test_the_first_failure_halts_the_run_and_keeps_its_status_and_reason(self):
+        relay = self.relay(scripted((200, reply("ALLOW")), (429, b'{"error":"limit"}'), (200, reply("DENY"))))
         relay.start()
-        for _ in range(5):
-            relay.answer(judgement(), {})
+        statuses = [relay.answer(judgement(), {})[0] for _ in range(3)]
         relay.stop()
-        self.assertEqual((relay.calls, relay.recorded, relay.failures), (5, 2, 3))
-        summary = relay.summary()
-        self.assertEqual([row["seq"] for row in summary["failure_details"]], [2, 3, 4])
-        self.assertEqual([(row["status"], row["reason"]) for row in summary["failure_details"]],
-                         [(429, "http_status"), (None, "timeout"), (429, "http_status")])
-        self.assertEqual({row["digest"] for row in summary["failure_details"]},
-                         {jev_relay.request_digest(judgement())})
-        self.assertEqual(summary["failure_groups"], [{"reason": "http_status", "status": 429, "count": 2},
-                                                     {"reason": "timeout", "status": None, "count": 1}])
-        self.assertEqual(jev_relay.describe_groups(summary["failure_groups"]), "http_status 429 × 2、timeout × 1")
+        self.assertEqual(statuses, [200, 502, 502])  # the third call is never sent: the run stopped at the failure
+        self.assertEqual((relay.calls, relay.recorded, relay.failures), (2, 1, 1))
+        [failure] = relay.summary()["failure_details"]
+        self.assertEqual((failure["seq"], failure["status"], failure["reason"]), (2, 429, "http_status"))
+        self.assertEqual(failure["digest"], jev_relay.request_digest(judgement()))
+        self.assertEqual(relay.summary()["failure_groups"], [{"reason": "http_status", "status": 429, "count": 1}])
+        with self.assertRaises(jev_relay.RecordingHalt) as halt:
+            relay.raise_if_halted()
+        self.assertEqual(str(halt.exception), "第 2 次调用没有得到可用的应答：http_status（HTTP 429）")
 
     def test_a_status_of_each_kind_is_recorded_with_its_standard_phrase(self):
         phrases = {429: "Too Many Requests", 500: "Internal Server Error", 502: "Bad Gateway",
@@ -299,19 +303,22 @@ class RecordTests(unittest.TestCase):
                 self.assertEqual(Path(relay.recording).read_text(encoding="utf-8"), "")
 
     def test_a_failure_description_has_no_key_and_no_address(self):
-        relay = self.relay(scripted(ValueError("unknown url type: https://real.example/judge"),
-                                    OSError(f"{RECORD_KEY} at https://real.example/judge?token={RECORD_KEY}"),
-                                    OSError("cannot reach real.example")))
-        relay.start()
-        for _ in range(3):
+        # The run halts at its first failure, so each error goes through a relay of its own.
+        errors = [ValueError("unknown url type: https://real.example/judge"),
+                  OSError(f"{RECORD_KEY} at https://real.example/judge?token={RECORD_KEY}"),
+                  OSError("cannot reach real.example")]
+        details = []
+        for error in errors:
+            relay = self.relay(scripted(error))
+            relay.start()
             relay.answer(judgement(), {})
-        relay.stop()
-        summary = relay.summary()
-        self.assertEqual([row["detail"] for row in summary["failure_details"]],
-                         ["ValueError: unknown url type: <网址>", "OSError: <已移除> at <网址>",
-                          "OSError: cannot reach <已移除>"])
-        self.assertNotIn(RECORD_KEY, json.dumps(summary))
-        self.assertNotIn("real.example", json.dumps(summary))
+            relay.stop()
+            summary = relay.summary()
+            self.assertNotIn(RECORD_KEY, json.dumps(summary))
+            self.assertNotIn("real.example", json.dumps(summary))
+            details.append(summary["failure_details"][0]["detail"])
+        self.assertEqual(details, ["ValueError: unknown url type: <网址>", "OSError: <已移除> at <网址>",
+                                   "OSError: cannot reach <已移除>"])
 
     def test_a_description_that_still_holds_the_key_once_spaces_are_collapsed_is_dropped(self):
         relay = jev_relay.JevRelay(jev_relay.RECORD, recording=Path(tempfile.mkdtemp()) / "rec.jsonl",
@@ -353,6 +360,18 @@ class RecordTests(unittest.TestCase):
     def test_a_record_needs_the_endpoint_and_the_key(self):
         with self.assertRaisesRegex(jev_relay.RelayError, "地址和密钥"):
             jev_relay.JevRelay(jev_relay.RECORD, recording=Path(tempfile.mkdtemp()) / "x.jsonl", endpoint="", key="")
+
+
+class FailureGroupTests(unittest.TestCase):
+    def test_failures_are_counted_by_reason_and_status_in_the_order_of_the_reasons(self):
+        digest = "d" * 64
+        failures = [jev_relay.Failure(2, digest, 429, "http_status", "", 1),
+                    jev_relay.Failure(3, digest, None, "timeout", "", 1),
+                    jev_relay.Failure(4, digest, 429, "http_status", "", 1)]
+        groups = jev_relay.failure_groups(failures)
+        self.assertEqual(groups, [{"reason": "http_status", "status": 429, "count": 2},
+                                  {"reason": "timeout", "status": None, "count": 1}])
+        self.assertEqual(jev_relay.describe_groups(groups), "http_status 429 × 2、timeout × 1")
 
 
 class ReplayTests(unittest.TestCase):
@@ -445,7 +464,7 @@ class ReplayTests(unittest.TestCase):
         relay = self.replay(self.write_recording([{"digest": "d" * 64, "status": 200, "body": "{}"}]))
         summary = relay.summary()
         self.assertEqual(summary, {"mode": "replay", "calls": 0, "misses": 0, "recorded": 0, "failures": 0,
-                                   "timed_out": 0, "failure_groups": [], "failure_details": []})
+                                   "timed_out": 0, "halt": None, "failure_groups": [], "failure_details": []})
 
 
 def _refuse() -> Any:
@@ -475,13 +494,10 @@ class LoopbackRecordTests(unittest.TestCase):
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 return
 
-        upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
-        Thread(target=upstream.serve_forever, daemon=True).start()
-        self.addCleanup(upstream.server_close)
-        self.addCleanup(upstream.shutdown)
+        endpoint = self.serve(Upstream)
         folder = tempfile.mkdtemp()
-        relay = jev_relay.JevRelay(jev_relay.RECORD, recording=Path(folder) / "rec.jsonl",
-                                   endpoint=f"http://127.0.0.1:{upstream.server_address[1]}/judge", key=RECORD_KEY)
+        relay = jev_relay.JevRelay(jev_relay.RECORD, recording=Path(folder) / "rec.jsonl", endpoint=endpoint,
+                                   key=RECORD_KEY)
         self.addCleanup(relay.stop)
         relay.start()
         status, answer = post(relay.url, judgement(), {"Authorization": f"Bearer {RECORD_KEY}"})
@@ -489,6 +505,45 @@ class LoopbackRecordTests(unittest.TestCase):
         self.assertEqual((status, answer), (200, reply("ALLOW")))
         self.assertEqual(seen, [f"Bearer {RECORD_KEY}"])
         self.assertNotIn(RECORD_KEY, Path(relay.recording).read_text(encoding="utf-8"))
+
+    def test_a_real_reply_later_than_the_judge_timeout_is_a_failure_that_halts_the_run(self):
+        class Slow(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                time.sleep(jev_relay.JUDGE_TIMEOUT_SECONDS + 0.5)  # the real Jev answers after the judge has given up
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(reply("ALLOW"))))
+                    self.end_headers()
+                    self.wfile.write(reply("ALLOW"))
+                except OSError:
+                    return  # the relay has closed the connection already
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        recording = Path(tempfile.mkdtemp()) / "rec.jsonl"
+        relay = jev_relay.JevRelay(jev_relay.RECORD, recording=recording, endpoint=self.serve(Slow), key=RECORD_KEY)
+        self.addCleanup(relay.stop)
+        relay.start()
+        status, _ = post(relay.url, judgement())
+        relay.stop()
+        self.assertEqual(status, 502)
+        self.assertEqual(relay.summary()["failure_groups"], [{"reason": "timeout", "status": None, "count": 1}])
+        self.assertEqual(recording_lines(recording), [])
+        with self.assertRaises(jev_relay.RecordingHalt):
+            relay.raise_if_halted()
+
+    def serve(self, handler: type[BaseHTTPRequestHandler]) -> str:
+        """Start a scripted endpoint on loopback for the length of the test, and return the judge address it serves."""
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}/judge"
 
 
 @unittest.skipUnless(labkit.EDGE.exists(), "xshield-edge is not built (cargo build -p xshield-edge)")
@@ -544,6 +599,36 @@ class RecordThenReplayTests(unittest.TestCase):
         self.assertIn("### 置信度门槛扫描（3.4）", replay_text)
         self.assertIn("- 回放未命中率：0 / ", replay_text)
         self.assertIn("- 录制：", record_text)
+
+
+@unittest.skipUnless(labkit.EDGE.exists(), "xshield-edge is not built (cargo build -p xshield-edge)")
+class RecordHaltTests(unittest.TestCase):
+    """A record stops at its first unusable call, and the run says so (docs/04 4.6)."""
+
+    ONLY = frozenset({"injection_sqli", "no_session"})
+
+    def test_a_record_stops_at_its_first_unusable_call_and_exits_2_with_the_reason(self):
+        with tempfile.TemporaryDirectory() as folder:
+            real = FakeJev()
+            real.start()
+            self.addCleanup(real.stop)
+            out = Path(folder) / "record"
+            relay = jev_relay.JevRelay(jev_relay.RECORD, recording=out / lab.RECORDING_NAME, endpoint=real.url,
+                                       key=RECORD_KEY, sender=lambda url, body, headers: (429, b'{"error":"limit"}'))
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with mock.patch.object(lab, "_learning", return_value=SKIPPED_LEARNING), \
+                    mock.patch.object(lab, "_open_relay", return_value=relay), \
+                    contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = lab.execute(lab.Options(seed=DEFAULT_SEED, users=3, logins=1, only=self.ONLY, out=out,
+                                               jev="record"),
+                                   live=(real.url, RECORD_KEY))
+            failures = (out / lab.FAILURES_NAME).read_text(encoding="utf-8")
+        self.assertEqual(code, 2)
+        self.assertEqual(relay.calls, 1)  # the run stopped at the failure: no second judgement was sent
+        self.assertIn("error: 录制停止：第 1 次调用没有得到可用的应答：http_status（HTTP 429）", stderr.getvalue())
+        self.assertIn("录制不完整：1 次调用没有得到可用的应答（http_status 429 × 1）", stderr.getvalue())
+        self.assertEqual(json.loads(failures)["status"], 429)
+        self.assertNotIn(RECORD_KEY, stdout.getvalue() + stderr.getvalue() + failures)
 
 
 class RecordAbortTests(unittest.TestCase):
