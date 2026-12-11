@@ -12,6 +12,7 @@ Usage:
 Exit status: 0 when every gate passes, 1 when a gate fails, 2 for a usage or environment error.
 A replay (--jev replay) exits 2 when a request had no recorded reply and otherwise 0; its gate verdict is only
 reported (docs/04 4.6).
+A probe (--jev record --probe [N]) exits 0 when no call fails; its recording is partial (docs/04 4.6).
 """
 
 from __future__ import annotations

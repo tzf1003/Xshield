@@ -270,7 +270,8 @@ v3 的 78 项验收用例目录、性能基线、多浏览器回归、OIDC 回�
 - `--only 类别,用例`：只跑这些类别或用例。这种运行不与基线比较，也不检查已知缺口清单是否过期。
 - `--jev live`：用真实 Jev，需要环境变量 `XSHIELD_JEV_ENDPOINT` 和 `XSHIELD_JEV_API_KEY`。缺一即以退出码 2 退出，不退回模拟。密钥只从环境变量读取，不写入报告和日志。
 - `--update-baseline`：把本次指标写入基线文件。只在全部门槛通过、且没有指标变差时写入；不能与 `--only` 同用，也不能与真实 Jev（`--jev live`、`record`、`replay`）同用，基线只记理想模型的数字。
-- `--jev record`：同 `live`，每次应答按请求摘要写入输出目录的 `jev-recording.jsonl`（`jev_relay.py`）。连接失败、超时、不是 2xx 的应答、或应答里带有密钥的那次计为失败，不写入，并逐次记入输出目录的 `jev-failures.jsonl`（序号、摘要、HTTP 状态码、原因、去掉密钥和地址的说明、耗时）；录制不完整时以退出码 2 结束，不要入库。超过判定超时（2000 ms）才到的应答照常写入，并标记 `timed_out`：回放时等到超时后才答复，判定超时不改（`effectiveness/recordings/README.md`「超时的应答」）。
+- `--jev record`：同 `live`，每次应答按请求摘要写入输出目录的 `jev-recording.jsonl`（`jev_relay.py`）。连接失败、超时（2000 ms 内没有应答）、超过判定超时才到的应答（`judge_timeout`）、不是 2xx 的应答、或应答里带有密钥的那次计为失败，不写入，并逐次记入输出目录的 `jev-failures.jsonl`（序号、摘要、HTTP 状态码、原因、去掉密钥和地址的说明、耗时）。第一次失败即停止录制，此后不再向真实 Jev 发送；录制不完整，以退出码 2 结束，不要入库（`effectiveness/recordings/README.md`「超时的应答」）。判定超时保持 2000 ms。
+- `--jev record --probe [N]`：录制时最多发出 N 次真实调用（默认 20），登录和搜索也计入，用来在全量重录前探活（真实 Jev 能否在判定超时内应答）。没有失败时以退出码 0 结束；这是部分录制，不能入库，也不能替换 `quick.jsonl`。遇到失败的处理与录制相同，以退出码 2 结束。
 - `--jev replay`：不联网、不需要密钥，只从 `effectiveness/recordings/quick.jsonl` 答复；摘要不在录制里的调用收到 UNKNOWN，计入“回放未命中率”。有未命中（录制已过期）时以退出码 2 退出；门槛结论只报告、不决定退出码，因为回放的判定就是录制时的判定，而录制时的判定可能本来就是失败。录制文件已入库（来源与重录条件见 `effectiveness/recordings/README.md`）；它缺失时以退出码 2 退出。
 - `--mode full`：完整模式，48 位医生，良性文本取全部语料，攻击和良性探针取全集，并多跑 L4、L5（抗污染，以及它学出的映射的防护后果，门槛见下）、P6（完整模式门槛，必须为 0）、删除穿插在搜索之间的自然顺序变体（门槛：公共搜索结果学到 public、high），以及专用网关上会话表填满的回归用例 `b11-session-eviction`（快速模式不跑）；整套跑两遍，两遍的确定部分必须逐位相同。只用理想模型（`--jev ideal`），需要 PostgreSQL（学习段）；缺了、或与 `--jev live`、`record`、`replay` 同用，都以退出码 2 退出，没有运行任何内容。学习段在一次运行内只编译一次 `xshield-control`（`tests/security-lab/effectiveness/learning.py` 的 `_build_control`）。完整组的基线用 `--update-baseline` 生成。
 
