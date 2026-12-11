@@ -47,7 +47,7 @@ not set the exit code, because the verdict of a replay is the verdict its record
 `--jev record-missing` is the incremental record. Each request is answered from the committed recording (recordings/
 quick.jsonl) when that recording holds a reply under the request's digest, in the order the recording holds them, and
 only the requests it holds no reply for go to the real Jev. The replies the run used go to jev-recording.jsonl in the
-output folder, in the order the run used them; a recorded reply that no request used is left out and counted as stale.
+output folder, in the order of their requests; a recorded reply that no request used is left out and counted as stale.
 The failure rules of `--jev record` apply to the real calls, except that after the first 20 of them (the probe's cap) a
 reply later than the judge's timeout is kept as timed out, as the edge saw it, and the replay holds it the same way. A
 run that failed writes no recording. `--no-early-stop` drops that cap: a late reply is kept as timed out at every call,

@@ -27,7 +27,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from typing import Any
 from unittest import mock
 
@@ -898,6 +898,31 @@ class RecordMissingTests(unittest.TestCase):
         self.assertEqual(relay.sent, 0)
         self.assertEqual(recording_lines(relay.recording), rows)
 
+    def test_a_slow_real_call_keeps_its_place_before_a_later_call_under_the_same_digest(self):
+        first_sent, release = Event(), Event()
+
+        def sender(url: str, body: bytes, headers: Any) -> tuple[int, bytes]:
+            if not first_sent.is_set():  # the first call waits until the later one has been answered
+                first_sent.set()
+                release.wait(5)
+                return 200, reply("ALLOW")
+            return 200, reply("DENY")
+
+        relay = self.relay(sender)
+        first: list[tuple[int, bytes]] = []
+        worker = Thread(target=lambda: first.append(relay.answer(judgement(age=40), {})))
+        worker.start()
+        self.assertTrue(first_sent.wait(5))
+        self.assertEqual(relay.answer(judgement(age=41), {}), (200, reply("DENY")))
+        release.set()
+        worker.join(5)
+        self.assertEqual(first, [(200, reply("ALLOW"))])
+        relay.write_recording()
+        self.assertEqual(recording_lines(relay.recording), [
+            recorded_row(judgement(), reply_text("ALLOW")),
+            recorded_row(judgement(), reply_text("DENY")),
+        ])
+
     def test_a_recorded_reply_that_no_request_uses_is_left_out_and_counted_as_stale(self):
         rows = [recorded_row(judgement(), reply_text("ALLOW")), recorded_row(judgement(path="/gone"), reply_text("DENY"))]
         relay = self.relay(lambda *args: _refuse(), rows)
@@ -1041,7 +1066,7 @@ class RecordMissingTests(unittest.TestCase):
         self.assertEqual(relay.answer(judgement(), {}), (200, reply("DENY")))
         self.assertEqual((relay.connect_retries, relay.sent, relay.failures), (2, 1, 0))
 
-    def test_a_retried_reply_is_judged_late_only_by_the_attempt_that_got_it(self):
+    def test_a_failed_attempt_before_the_reply_counts_toward_the_judge_timeout(self):
         attempts: list[str] = []
 
         def flaky(url: str, body: bytes, headers: Any) -> tuple[int, bytes]:
@@ -1054,8 +1079,9 @@ class RecordMissingTests(unittest.TestCase):
         relay = self.relay(flaky, judge_timeout=0.2, early_stop=False)
         self.assertEqual(relay.answer(judgement(), {}), (200, reply("DENY")))
         relay.write_recording()
-        self.assertEqual(recording_lines(relay.recording), [recorded_row(judgement(), reply_text("DENY"))])
-        self.assertEqual((relay.timed_out, relay.connect_retries), (0, 1))
+        self.assertEqual(recording_lines(relay.recording),
+                         [recorded_row(judgement(), reply_text("DENY"), timed_out=True)])
+        self.assertEqual((relay.timed_out, relay.connect_retries), (1, 1))
 
     def test_without_early_stop_connection_retries_stop_once_the_upstream_cap_has_passed(self):
         def never_opens(url: str, body: bytes, headers: Any) -> tuple[int, bytes]:
@@ -1174,7 +1200,7 @@ class RecordMissingEndToEndTests(unittest.TestCase):
         self.assertEqual(relay["calls"], record["meta"]["jev_relay"]["calls"])
         self.assertEqual((relay["sent"], relay["reused"], relay["stale"], relay["failures"]),
                          (0, relay["calls"], 0, 0))
-        self.assertEqual(incremental_file, recording_bytes)  # the replies used, in the order they were used
+        self.assertEqual(incremental_file, recording_bytes)  # the replies used, in the order of their requests
         self.assertEqual(failures_file, "")
         self.assertIn("- 增量录制：", incremental_text)
 
