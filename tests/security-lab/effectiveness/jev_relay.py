@@ -238,12 +238,6 @@ class _Route(NamedTuple):
     proxy: urllib.parse.SplitResult | None
 
 
-# What a pooled connection raises when the peer closed it while it sat idle, before any reply. A new connection may still
-# answer within the same timeout. The two SSL errors are the TLS form of that close (a write after close_notify).
-_STALE_ERRORS = (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError, ssl.SSLZeroReturnError,
-                 ssl.SSLEOFError)
-
-
 def _route(url: str) -> _Route:
     """The origin of `url`, and its proxy. A loopback address is reached directly. Any other address goes through the
     proxy the environment names for its scheme, unless urllib's proxy_bypass rule skips the host. A proxy setting with
@@ -296,6 +290,38 @@ def _arm(sock: socket.socket | None, deadline: float) -> None:
         sock.settimeout(_remaining(deadline))
 
 
+def _read_body(reply: http.client.HTTPResponse, sock: socket.socket | None, deadline: float) -> bytes:
+    """The whole body of the reply. Each read gets what is left of the budget before it, and takes at most what one
+    socket read returns, so a body that trickles in cannot outlast the deadline. A Content-Length body that ends early
+    raises IncompleteRead, as HTTPResponse.read does."""
+    parts: list[bytes] = []
+    while not reply.isclosed():  # the last read closes the reply, and for a reply that says close, the socket with it
+        _arm(sock, deadline)
+        part = reply.read1(65536)
+        if not part:
+            break
+        parts.append(part)
+    if reply.length:
+        raise http.client.IncompleteRead(b"".join(parts), reply.length)
+    return b"".join(parts)
+
+
+def _peer_open(conn: http.client.HTTPConnection) -> bool:
+    """Whether an idle connection can carry a request. Nothing is pending on an idle connection, so a read that returns
+    data or end of stream means the peer closed it or sent something unasked, and it is not used. The read does not wait."""
+    sock = conn.sock
+    if sock is None:
+        return False
+    try:
+        sock.settimeout(0.0)
+        sock.recv(1)
+    except (BlockingIOError, ssl.SSLWantReadError):
+        return True  # nothing to read: the connection is open
+    except OSError:
+        return False
+    return False
+
+
 class ConnectFailed(OSError):
     """A connection that failed to open (a TCP or TLS handshake, or a proxy's tunnel). Nothing was sent on it."""
 
@@ -304,10 +330,11 @@ class UpstreamPool:
     """HTTP/1.1 keep-alive connections to the real endpoint, reused from one call to the next (standard library only).
 
     A connection goes back to the pool once its reply has been read in full and the peer did not say it closes. Any
-    other outcome closes it. A pooled connection that the peer closed while it was idle fails on its first request with
-    one of _STALE_ERRORS, before any reply, and that call is retried once on a new connection within the same timeout.
-    `warm` connects ahead of the first call. `close` closes the idle connections, and one returned after that is closed
-    at once. The relay's request threads share one pool.
+    other outcome closes it. A pooled connection that the peer closed while it was idle is dropped before a request is
+    sent on it (`_peer_open`), and the call opens a new one. A request is sent once: a failure after it went out is
+    raised, never sent again, since the peer may already have judged it. `warm` connects ahead of the first call. `close`
+    closes the idle connections, and one returned after that is closed at once. The relay's request threads share one
+    pool.
 
     A new connection that fails to open (a handshake, or a proxy's tunnel) raises ConnectFailed, with nothing sent on
     it. Whether to ask again is the caller's choice; a failure after the request is sent is never ConnectFailed.
@@ -321,15 +348,15 @@ class UpstreamPool:
 
     def post(self, url: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
         """POSTs one judgement request with the headers the edge sent. An HTTP status of any kind is an answer. A
-        connection that fails raises OSError; no answer within the timeout raises TimeoutError."""
+        connection that fails raises OSError; no answer within the timeout raises TimeoutError. Only the body is held to
+        the whole budget: the status line and headers are read by http.client, where each socket read gets the time left."""
         route = _route(url)
         auth = _proxy_auth(route) if _plain_proxy(route) else {}
         request_headers = {**headers, **auth, "Connection": "keep-alive"}
         deadline = time.monotonic() + self.timeout
         conn, reply, sock = self._send(route, _target(url, route), body, request_headers, deadline)
         try:
-            _arm(sock, deadline)
-            data = reply.read()
+            data = _read_body(reply, sock, deadline)
         except BaseException:
             conn.close()
             raise
@@ -365,24 +392,18 @@ class UpstreamPool:
 
     def _send(self, route: _Route, target: str, body: bytes, headers: Mapping[str, str],
               deadline: float) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse, socket.socket | None]:
-        """Sends the request on a pooled connection when there is one, and returns the connection with its reply. A
-        pooled connection that the peer had closed is retried once, on a new connection. A new connection is opened first
-        (`_connect`), so a failure to open it has sent nothing."""
-        conn, pooled = self._checkout(route)
-        try:
-            if not pooled:
+        """Sends the request once: on an idle connection the peer has not closed, else on a new one. A new connection is
+        opened and connected first (`_connect`), so a failure to open it has sent nothing. A failure after the request went
+        out is raised as it is, and the request is not sent again."""
+        conn = self._checkout(route)
+        if conn is None:
+            conn = self._open(route)
+            try:
                 self._connect(conn, deadline)
-            return (conn, *self._request(conn, target, body, headers, deadline))
-        except _STALE_ERRORS:
-            conn.close()
-            if not pooled:
+            except BaseException:
+                conn.close()
                 raise
-        except BaseException:
-            conn.close()
-            raise
-        conn = self._open(route)  # the peer had closed the pooled connection: once more, on a new one
         try:
-            self._connect(conn, deadline)
             return (conn, *self._request(conn, target, body, headers, deadline))
         except BaseException:
             conn.close()
@@ -402,7 +423,7 @@ class UpstreamPool:
     def _request(self, conn: http.client.HTTPConnection, target: str, body: bytes, headers: Mapping[str, str],
                  deadline: float) -> tuple[http.client.HTTPResponse, socket.socket | None]:
         """Sends the request and returns the reply with the socket it is read from. Each operation gets what is left of
-        the budget, so a retry gets only the time that remains."""
+        the budget."""
         conn.timeout = _remaining(deadline)
         _arm(conn.sock, deadline)
         conn.request("POST", target, body, headers)
@@ -410,13 +431,17 @@ class UpstreamPool:
         _arm(sock, deadline)
         return conn.getresponse(), sock
 
-    def _checkout(self, route: _Route) -> tuple[http.client.HTTPConnection, bool]:
-        """An idle connection to the route and True if there is one, else a new one and False."""
+    def _checkout(self, route: _Route) -> http.client.HTTPConnection | None:
+        """An idle connection to the route that the peer has not closed, or None. A closed one is dropped here, before
+        anything is sent on it."""
         with self._lock:
             idle = self._idle.get(route)
-            if idle:
-                return idle.pop(), True
-        return self._open(route), False
+            while idle:
+                conn = idle.pop()
+                if _peer_open(conn):
+                    return conn
+                conn.close()
+        return None
 
     def _release(self, route: _Route, conn: http.client.HTTPConnection) -> None:
         with self._lock:

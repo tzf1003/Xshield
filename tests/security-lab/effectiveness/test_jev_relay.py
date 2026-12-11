@@ -123,9 +123,11 @@ class KeepAlive:
 
 
 def keep_alive(case: unittest.TestCase, *, status: int = 200, close_header: bool = False,
-               close_after: bool = False, slow_first: float = 0.0) -> KeepAlive:
+               close_after: bool = False, slow_first: float = 0.0, drop_second: bool = False) -> KeepAlive:
     """`close_header` answers with "Connection: close". `close_after` drops the connection after each reply without
-    saying so, as a peer does when it closes an idle connection. `slow_first` holds the first reply that long."""
+    saying so, as a peer does when it closes an idle connection. `slow_first` holds the first reply that long.
+    `drop_second` takes the second request and drops the connection without a reply, as a peer does when it fails
+    after it has taken a request."""
     endpoint = KeepAlive()
 
     class Upstream(BaseHTTPRequestHandler):
@@ -143,6 +145,10 @@ def keep_alive(case: unittest.TestCase, *, status: int = 200, close_header: bool
             length = int(self.headers.get("Content-Length") or 0)
             self.rfile.read(length)
             endpoint.requests.append(self.client_address[1])
+            if drop_second and len(endpoint.requests) == 2:
+                self.close_connection = True
+                self.connection.shutdown(socket.SHUT_RDWR)  # the request was taken, and no reply is sent
+                return
             time.sleep(slow_first if len(endpoint.requests) == 1 else 0.0)
             data = reply("ALLOW")
             try:
@@ -744,12 +750,51 @@ class UpstreamPoolTests(unittest.TestCase):
         self.assertEqual(outcome, [(200, reply("ALLOW"))])
         self.assertTrue(eventually(lambda: endpoint.finished == 1))
 
-    def test_a_peer_that_closes_an_idle_connection_is_replaced_within_the_call(self):
+    def test_a_pooled_connection_the_peer_closed_while_idle_is_not_used(self):
         endpoint = keep_alive(self, close_after=True)
         pool = self.pool()
         self.assertEqual(pool.post(endpoint.url, judgement(), JSON_HEADERS), (200, reply("ALLOW")))
+        self.assertTrue(eventually(lambda: endpoint.finished == 1))  # the peer has closed its end of the idle connection
         self.assertEqual(pool.post(endpoint.url, judgement(), JSON_HEADERS), (200, reply("ALLOW")))
         self.assertEqual(len(endpoint.connections), 2)
+
+    def test_a_request_the_peer_took_is_not_sent_again_when_its_reply_is_lost(self):
+        endpoint = keep_alive(self, drop_second=True)
+        pool = self.pool()
+        self.assertEqual(pool.post(endpoint.url, judgement(), JSON_HEADERS), (200, reply("ALLOW")))
+        with self.assertRaises(OSError):
+            pool.post(endpoint.url, judgement(), JSON_HEADERS)
+        self.assertEqual(len(endpoint.requests), 2)
+
+    def test_a_body_that_trickles_in_is_cut_at_the_timeout(self):
+        class Trickle(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                try:
+                    for _ in range(100):  # 100 bytes, one every 30 ms: about 3 s in all
+                        self.wfile.write(b" ")
+                        self.wfile.flush()
+                        time.sleep(0.03)
+                except OSError:
+                    pass  # the client gave up at its timeout and closed the connection
+                self.close_connection = True
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        url = loopback_endpoint(self, Trickle)
+        pool = jev_relay.UpstreamPool(timeout=0.2)
+        self.addCleanup(pool.close)  # runs before the endpoint's cleanups, so the endpoint can stop
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            pool.post(url, judgement(), JSON_HEADERS)
+        self.assertLess(time.monotonic() - started, 1.0)
 
     def test_a_reply_that_says_close_is_not_reused(self):
         endpoint = keep_alive(self, close_header=True)
