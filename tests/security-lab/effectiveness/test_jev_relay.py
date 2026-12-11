@@ -8,6 +8,7 @@ tripwire on every outbound call; it is skipped when xshield-edge is not built (c
 from __future__ import annotations
 
 import contextlib
+import http.client
 import io
 import json
 import re
@@ -30,6 +31,19 @@ from fake_jev import FakeJev
 RECORD_KEY = "lab-record-key-9c2e"  # a synthetic key: it must never reach a recording
 REFUSED = AssertionError("replay must not send anything")
 SKIPPED_LEARNING = {"status": "skip", "why": "测试里不跑学习段", "learned_path": None, "final_spec": None}
+
+
+def scripted(*outcomes: Any) -> Any:
+    """A sender that gives each outcome in turn: a (status, body) pair, or an exception to raise instead."""
+    queue = list(outcomes)
+
+    def sender(url: str, body: bytes, headers: Any) -> tuple[int, bytes]:
+        outcome = queue.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    return sender
 
 
 def judgement(*, age: int = 3, passed: int = 0, path: str = "/x", model: str = "m",
@@ -191,7 +205,7 @@ class RecordTests(unittest.TestCase):
 
     def test_a_reply_that_carries_the_key_is_not_written_and_is_a_failure(self):
         def sender(url: str, body: bytes, headers: Any) -> tuple[int, bytes]:
-            return 401, json.dumps({"error": f"bad key {RECORD_KEY}"}).encode()
+            return 200, json.dumps({"error": f"bad key {RECORD_KEY}"}).encode()  # a 2xx, so only the key stops it
 
         relay = self.relay(sender)
         relay.start()
@@ -200,6 +214,7 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(status, 502)
         self.assertNotIn(RECORD_KEY, Path(relay.recording).read_text(encoding="utf-8"))
         self.assertEqual(relay.failures, 1)
+        self.assertEqual(relay.summary()["failure_groups"], [{"reason": "secret_detected", "status": 200, "count": 1}])
 
     def test_a_reply_that_is_not_2xx_is_a_failure_and_is_not_written(self):
         # A limit, an authentication failure or a server error is not an answer, and its body carries no key here, so
@@ -216,6 +231,124 @@ class RecordTests(unittest.TestCase):
                 self.assertEqual(status, 502)
                 self.assertEqual(Path(relay.recording).read_text(encoding="utf-8"), "")  # nothing written for it
                 self.assertEqual((relay.calls, relay.recorded, relay.failures), (1, 0, 1))
+                self.assertEqual(relay.summary()["failure_groups"],
+                                 [{"reason": "http_status", "status": code, "count": 1}])
+
+    def test_each_failed_call_keeps_its_status_and_reason_in_the_order_of_the_calls(self):
+        relay = self.relay(scripted((200, reply("ALLOW")), (429, b'{"error":"limit"}'), TimeoutError("no reply"),
+                                    (429, b'{"error":"limit"}'), (200, reply("DENY"))))
+        relay.start()
+        for _ in range(5):
+            relay.answer(judgement(), {})
+        relay.stop()
+        self.assertEqual((relay.calls, relay.recorded, relay.failures), (5, 2, 3))
+        summary = relay.summary()
+        self.assertEqual([row["seq"] for row in summary["failure_details"]], [2, 3, 4])
+        self.assertEqual([(row["status"], row["reason"]) for row in summary["failure_details"]],
+                         [(429, "http_status"), (None, "timeout"), (429, "http_status")])
+        self.assertEqual({row["digest"] for row in summary["failure_details"]},
+                         {jev_relay.request_digest(judgement())})
+        self.assertEqual(summary["failure_groups"], [{"reason": "http_status", "status": 429, "count": 2},
+                                                     {"reason": "timeout", "status": None, "count": 1}])
+        self.assertEqual(jev_relay.describe_groups(summary["failure_groups"]), "http_status 429 × 2、timeout × 1")
+
+    def test_a_status_of_each_kind_is_recorded_with_its_standard_phrase(self):
+        phrases = {429: "Too Many Requests", 500: "Internal Server Error", 502: "Bad Gateway",
+                   503: "Service Unavailable", 504: "Gateway Timeout"}
+        for code, phrase in phrases.items():
+            with self.subTest(status=code):
+                relay = self.relay(scripted((code, b"{}")))
+                relay.start()
+                relay.answer(judgement(), {})
+                relay.stop()
+                [row] = relay.summary()["failure_details"]
+                self.assertEqual((row["status"], row["reason"], row["detail"]), (code, "http_status", phrase))
+
+    def test_a_timeout_or_a_refused_connection_is_a_failure_with_no_status(self):
+        cases = {
+            "timeout": (TimeoutError("read timed out"), "timeout", "TimeoutError: read timed out"),
+            "wrapped timeout": (urllib.error.URLError(TimeoutError("timed out")), "timeout",
+                                "TimeoutError: timed out"),
+            "refused": (ConnectionRefusedError(111, "Connection refused"), "network_error",
+                        "ConnectionRefusedError: [Errno 111] Connection refused"),
+            "closed": (http.client.RemoteDisconnected("Remote end closed connection without response"),
+                       "network_error", "RemoteDisconnected: Remote end closed connection without response"),
+        }
+        for name, (error, reason, detail) in cases.items():
+            with self.subTest(failure=name):
+                relay = self.relay(scripted(error))
+                relay.start()
+                status, _ = relay.answer(judgement(), {})
+                relay.stop()
+                self.assertEqual(status, 502)
+                [row] = relay.summary()["failure_details"]
+                self.assertEqual((row["status"], row["reason"], row["detail"]), (None, reason, detail))
+
+    def test_a_reply_that_is_not_utf8_or_not_a_json_object_keeps_its_status_and_its_body_out_of_the_log(self):
+        cases = [(200, b"\xff\xfe", "invalid_utf8"), (503, b"\xff", "http_status"), (200, b"not json", "invalid_json"),
+                 (200, b"[1, 2]", "invalid_json")]
+        for code, body, reason in cases:
+            with self.subTest(status=code, body=body):
+                relay = self.relay(scripted((code, body)))
+                relay.start()
+                relay.answer(judgement(), {})
+                relay.stop()
+                [row] = relay.summary()["failure_details"]
+                self.assertEqual((row["status"], row["reason"]), (code, reason))
+                self.assertNotIn("not json", row["detail"])
+                self.assertEqual(Path(relay.recording).read_text(encoding="utf-8"), "")
+
+    def test_a_failure_description_has_no_key_and_no_address(self):
+        relay = self.relay(scripted(ValueError("unknown url type: https://real.example/judge"),
+                                    OSError(f"{RECORD_KEY} at https://real.example/judge?token={RECORD_KEY}"),
+                                    OSError("cannot reach real.example")))
+        relay.start()
+        for _ in range(3):
+            relay.answer(judgement(), {})
+        relay.stop()
+        summary = relay.summary()
+        self.assertEqual([row["detail"] for row in summary["failure_details"]],
+                         ["ValueError: unknown url type: <网址>", "OSError: <已移除> at <网址>",
+                          "OSError: cannot reach <已移除>"])
+        self.assertNotIn(RECORD_KEY, json.dumps(summary))
+        self.assertNotIn("real.example", json.dumps(summary))
+
+    def test_a_description_that_still_holds_the_key_once_spaces_are_collapsed_is_dropped(self):
+        relay = jev_relay.JevRelay(jev_relay.RECORD, recording=Path(tempfile.mkdtemp()) / "rec.jsonl",
+                                   endpoint="https://real.example/judge", key="lab key 9c2e",
+                                   sender=scripted(ValueError("bad  lab  key  9c2e")))  # spaced out: the key itself does not match
+        relay.start()
+        relay.answer(judgement(), {})
+        relay.stop()
+        [row] = relay.summary()["failure_details"]
+        self.assertEqual(row["detail"], "说明里有密钥或地址，已省略")
+
+    def test_a_long_description_is_cut_to_its_limit_and_keeps_no_key(self):
+        relay = self.relay(scripted(ValueError("x" * 200 + " " + RECORD_KEY)))
+        relay.start()
+        relay.answer(judgement(), {})
+        relay.stop()
+        [row] = relay.summary()["failure_details"]
+        self.assertEqual(len(row["detail"]), jev_relay.FAILURE_DETAIL_CHARS)
+        self.assertNotIn(RECORD_KEY, row["detail"])
+
+    def test_write_failures_writes_one_line_per_failure_and_an_empty_file_when_there_is_none(self):
+        relay = self.relay(scripted(TimeoutError("no reply")))
+        relay.start()
+        relay.answer(judgement(), {})
+        relay.stop()
+        target = Path(tempfile.mkdtemp()) / "nested" / "jev-failures.jsonl"
+        relay.write_failures(target)
+        [line] = target.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(set(json.loads(line)), {"seq", "digest", "status", "reason", "detail", "elapsed_ms"})
+        self.assertNotIn(RECORD_KEY, target.read_text(encoding="utf-8"))
+
+        clean = self.relay(scripted((200, reply("ALLOW"))))
+        clean.start()
+        clean.answer(judgement(), {})
+        clean.stop()
+        clean.write_failures(target)
+        self.assertEqual(target.read_text(encoding="utf-8"), "")
 
     def test_a_record_needs_the_endpoint_and_the_key(self):
         with self.assertRaisesRegex(jev_relay.RelayError, "地址和密钥"):
@@ -312,7 +445,7 @@ class ReplayTests(unittest.TestCase):
         relay = self.replay(self.write_recording([{"digest": "d" * 64, "status": 200, "body": "{}"}]))
         summary = relay.summary()
         self.assertEqual(summary, {"mode": "replay", "calls": 0, "misses": 0, "recorded": 0, "failures": 0,
-                                   "timed_out": 0})
+                                   "timed_out": 0, "failure_groups": [], "failure_details": []})
 
 
 def _refuse() -> Any:
@@ -431,10 +564,14 @@ class RecordAbortTests(unittest.TestCase):
                     mock.patch.object(lab, "_training", side_effect=RuntimeError("the public search for 外科 failed")), \
                     contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
                 code = lab.execute(options, live=("https://real.example/judge", RECORD_KEY))
+            failures = (root / "record" / lab.FAILURES_NAME).read_text(encoding="utf-8")
         self.assertEqual(code, 2)
         self.assertIn("error: the public search for 外科 failed", stderr.getvalue())
         self.assertIn("录制不完整：1 次调用没有得到可用的应答", stderr.getvalue())
+        self.assertIn("http_status 429 × 1", stderr.getvalue())  # the reason, in the message
         self.assertNotIn(RECORD_KEY, stderr.getvalue())
+        self.assertEqual(json.loads(failures)["status"], 429)  # and one line in the file for the one failure
+        self.assertNotIn(RECORD_KEY, failures)
 
 
 def _without_ids(items: list[dict[str, Any]]) -> list[dict[str, Any]]:

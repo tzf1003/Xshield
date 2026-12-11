@@ -90,6 +90,7 @@ LIVE_ENDPOINT_VARIABLE = "XSHIELD_JEV_ENDPOINT"
 LIVE_KEY_VARIABLE = "XSHIELD_JEV_API_KEY"
 LIVE_REPEATS = 3
 RECORDING_NAME = "jev-recording.jsonl"  # the record mode writes it into the output folder
+FAILURES_NAME = "jev-failures.jsonl"  # the record mode writes each failed call into the output folder, with its reason
 SOURCE_TEXT = {"ideal": "理想模型", "live": "真实 Jev", "record": "真实 Jev（录制）", "replay": "录制回放"}
 JOURNEY_USERS, JOURNEY_LOGINS = 2, 1  # the benign journeys inside the protection segment: a small sample
 FULL_ONLY_SKIP = "完整模式专用（--mode full），快速模式没有计算"
@@ -177,13 +178,14 @@ def _live_settings(mode: str) -> Live | None:
     return endpoint, key
 
 
-def _recording_incomplete(relay: jev_relay.JevRelay | None) -> bool:
+def _recording_incomplete(relay: jev_relay.JevRelay | None, out: Path) -> bool:
     """True, with a message on stderr, when a record got a reply it could not keep (see jev_relay), whether the run
-    finished or an error cut it short."""
+    finished or an error cut it short. The message says why each call failed and where the failures are listed."""
     if relay is None or not relay.failures:
         return False
-    print(f"error: 录制不完整：{relay.failures} 次调用没有得到可用的应答（或应答里带有密钥），"
-          "录制文件不能用于回放，不要入库", file=sys.stderr)
+    groups = jev_relay.describe_groups(relay.summary()["failure_groups"])
+    print(f"error: 录制不完整：{relay.failures} 次调用没有得到可用的应答（{groups}），"
+          f"每次失败的状态码与原因见 {out / FAILURES_NAME}；录制文件不能用于回放，不要入库", file=sys.stderr)
     return True
 
 
@@ -233,7 +235,7 @@ def execute(options: Options, *, live: Live | None = None) -> int:
         (out / "report.md").write_text(render_markdown(result, meta), encoding="utf-8")
         print(render_terminal(result, meta))
         print(f"报告：{out / 'report.md'}")
-        if _recording_incomplete(relay) or _replay_misses(relay):
+        if _recording_incomplete(relay, out) or _replay_misses(relay):
             return 2
         if options.update_baseline:
             return _update_baseline(options, result, meta)
@@ -245,11 +247,13 @@ def execute(options: Options, *, live: Live | None = None) -> int:
         return 2
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"error: {error}", file=sys.stderr)
-        _recording_incomplete(relay)  # a run cut short by an error still says that its recording is incomplete
+        _recording_incomplete(relay, out)  # a run cut short by an error still says that its recording is incomplete
         return 2
     finally:
         if relay is not None:
             relay.stop()
+            if relay.mode == jev_relay.RECORD:  # written even after an error, so the reasons survive the run
+                relay.write_failures(out / FAILURES_NAME)
 
 
 def _measure(options: Options, live: Live | None, relay: jev_relay.JevRelay | None, out: Path,

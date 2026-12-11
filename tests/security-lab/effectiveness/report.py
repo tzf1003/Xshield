@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from .full import CONSISTENCY_GATE, LAYER_TITLES
+from .jev_relay import describe_groups
 from .score import CONFIG_ORDER, LEARNING_GATE_NAMES, POLLUTED_SET_SITE, POLLUTED_SITE
 
 FAILURES_IN_TERMINAL = 10
@@ -390,8 +391,22 @@ def _relay_line(relay: dict[str, Any]) -> str:
     if relay["mode"] == "replay":
         return (f"- 回放未命中率：{relay['misses']} / {relay['calls']} 次调用（{_share(relay['misses'], relay['calls'])}），"
                 "未命中的调用收到 UNKNOWN，计为无法判定")
+    groups = relay.get("failure_groups") or []
+    reasons = f"，按原因：{describe_groups(groups)}" if groups else ""
     return (f"- 录制：{relay['recorded']} 条应答写入录制文件（转发 {relay['calls']} 次，"
-            f"没有得到可用应答 {relay['failures']} 次）")
+            f"没有得到可用应答 {relay['failures']} 次{reasons}）")
+
+
+def _relay_failures(relay: dict[str, Any] | None) -> list[str]:
+    """The record failures, one row per call: which call, its HTTP status, its reason and its description. The
+    description has no key and no address (see jev_relay); the digest is cut to its first 12 characters."""
+    details = (relay or {}).get("failure_details") or []
+    if not details:
+        return []
+    rows = [[str(row["seq"]), row["digest"][:12], "无应答" if row["status"] is None else str(row["status"]),
+             row["reason"], row["detail"] or "—", str(row["elapsed_ms"])] for row in details]
+    return ["", "录制失败明细（每次调用一行，原始记录见 jev-failures.jsonl）：", "",
+            *_md_table(["序号", "请求摘要", "HTTP 状态", "原因", "说明", "耗时（ms）"], rows)]
 
 
 def _convergence_lines(convergence: dict[str, Any] | None) -> list[str]:
@@ -606,6 +621,7 @@ def render_markdown(result: dict[str, Any], meta: dict[str, Any]) -> str:
               f"- Jev 失败码：{failures}",
               *([_relay_line(meta["jev_relay"])] if meta.get("jev_relay") else []),
               *_eviction_line(meta.get("timings")),
+              *_relay_failures(meta.get("jev_relay")),
               "", f"## 8 {SECTION_TITLES[7]}", ""]
     lines += [f"- {item['section']}：{item['why']}" for item in result["skipped"]] or ["没有。"]
     return "\n".join(lines) + "\n"

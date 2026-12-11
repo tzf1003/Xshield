@@ -9,8 +9,10 @@ The digest is SHA-256 of the request body as canonical JSON. The body holds the 
 instruction text, so a changed instruction changes the digest (the instruction version); it also holds the state
 and the model. Two parts are left out. `state.session.age_seconds` is the wall clock, which differs between any two
 runs, and the instructions never read it. The file holds digests, statuses and replies, and nothing else: no request
-headers and no key. A record run refuses to write a line that contains its key, and a reply that is not 2xx: only an answer belongs in a
-recording.
+headers and no key. A record run refuses to write a line that contains its key, and a reply that is not 2xx: only an
+answer belongs in a recording. A call that gets no usable reply is not written either. The run keeps it in a failure
+log instead: its HTTP status (none when the real Jev gave no answer), its reason, and a short description with the key,
+the endpoint and every address taken out (see `Failure`).
 
 The judge gives up on a call when its timeout passes, but the relay keeps waiting for the real Jev, and a reply that
 comes later is still written. A reply that takes longer than the judge's timeout (JUDGE_TIMEOUT_SECONDS, the edge's
@@ -29,9 +31,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import defaultdict, deque
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections import Counter, defaultdict, deque
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock, Thread
@@ -61,6 +63,13 @@ UNKNOWN_REPLY = json.dumps({
 }, separators=(",", ":"))
 REPLY_HEADERS = frozenset({"digest", "status", "body"})
 TIMED_OUT = "timed_out"  # present, and true, only on a reply that came after the judge's timeout
+# A failure description is cut to this many characters; what it may hold is in `_scrub`.
+FAILURE_DETAIL_CHARS = 160
+REDACTED = "<已移除>"
+REDACTED_ADDRESS = "<网址>"
+ADDRESS = re.compile(r"https?://\S+")
+# The reasons a call gets no usable reply, in the order a report lists them.
+REASONS = ("http_status", "timeout", "network_error", "invalid_utf8", "invalid_json", "secret_detected")
 
 Sender = Callable[[str, bytes, Mapping[str, str]], tuple[int, bytes]]
 
@@ -77,6 +86,48 @@ class Entry:
     status: int
     body: str
     timed_out: bool = False
+
+
+@dataclass(frozen=True)
+class Failure:
+    """One call that got no usable reply from the real Jev. `status` is the HTTP status the real Jev answered with, None
+    when it gave no answer. `detail` is the exception's name and message with the key and the endpoint taken out, or
+    empty; it never holds a reply body. `seq` is the call's number, counted from 1."""
+
+    seq: int
+    digest: str
+    status: int | None
+    reason: str
+    detail: str
+    elapsed_ms: int
+
+
+def failure_groups(failures: Iterable[Failure]) -> list[dict[str, Any]]:
+    """The failures counted by reason and status, in the order of REASONS."""
+    counts = Counter((failure.reason, failure.status) for failure in failures)
+    keys = sorted(counts, key=lambda key: (REASONS.index(key[0]), key[1] or 0))
+    return [{"reason": reason, "status": status, "count": counts[(reason, status)]} for reason, status in keys]
+
+
+def describe_groups(groups: list[dict[str, Any]]) -> str:
+    """The groups on one line, for a message or a report: `http_status 429 × 2、timeout × 1`."""
+    parts = [f"{group['reason']} × {group['count']}" if group["status"] is None
+             else f"{group['reason']} {group['status']} × {group['count']}" for group in groups]
+    return "、".join(parts)
+
+
+def _describe(error: BaseException) -> str:
+    message = str(error)
+    return f"{type(error).__name__}: {message}" if message else type(error).__name__
+
+
+def _phrase(status: int) -> str:
+    """The standard reason phrase of an HTTP status ("Too Many Requests"), or empty for a code the standard does not
+    name. It holds nothing the real Jev sent."""
+    try:
+        return http.HTTPStatus(status).phrase
+    except ValueError:
+        return ""
 
 
 def request_digest(body: bytes) -> str:
@@ -155,7 +206,7 @@ class JevRelay:
 
     Counts: `calls` is every judgement request the relay saw. In replay, `misses` counts the requests that had no
     recorded reply. In record, `recorded` counts the replies written, and `failures` counts the requests that got no
-    usable reply from the real endpoint (not 2xx, or carrying the key); those are not written, so the recording is
+    usable reply from the real endpoint (see `Failure` for the reasons); those are not written, so the recording is
     incomplete and the run must say so. `timed_out` counts the replies that came after the judge's timeout: marked when
     recording, held when replaying.
     """
@@ -184,6 +235,7 @@ class JevRelay:
         self.recorded = 0
         self.failures = 0
         self.timed_out = 0
+        self._failure_log: list[Failure] = []
 
     @property
     def url(self) -> str:
@@ -232,13 +284,19 @@ class JevRelay:
         started = time.monotonic()
         try:
             status, reply = self._sender(self.endpoint, body, forwarded)
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            # No answer, so no status. urllib wraps a failed connection in URLError: its reason is the cause.
+            cause: BaseException = error
+            if isinstance(error, urllib.error.URLError) and isinstance(error.reason, BaseException):
+                cause = error.reason
+            reason = "timeout" if isinstance(cause, TimeoutError) else "network_error"
+            return self._failed(digest, None, reason, _describe(cause), started)
+        if not 200 <= status < 300:  # a limit, an authentication failure or a server error is not an answer
+            return self._failed(digest, status, "http_status", _phrase(status), started)
+        try:
             text = reply.decode("utf-8")
-        except (OSError, http.client.HTTPException, ValueError):
-            # A failed connection, or a reply that is not text, is not recorded. Its caller sees an HTTP error.
-            with self._lock:
-                self.calls += 1
-                self.failures += 1
-            return 502, b'{"error":"upstream"}'
+        except UnicodeDecodeError as error:
+            return self._failed(digest, status, "invalid_utf8", _describe(error), started)
         # The judge starts its clock before this relay does and stops it after reading the reply, so a reply that
         # takes longer than the timeout here came after the judge gave up. A shorter one may still be late: the judge's
         # clock also covers sending the request and reading the reply, which this one does not. It is not marked, and
@@ -248,14 +306,16 @@ class JevRelay:
         if late:
             row[TIMED_OUT] = True
         line = json.dumps(row, ensure_ascii=False)
+        if self._key in line:  # the key must never reach the file
+            return self._failed(digest, status, "secret_detected", "", started)
+        try:
+            document = json.loads(text)
+        except (ValueError, RecursionError) as error:
+            return self._failed(digest, status, "invalid_json", _describe(error), started)
+        if not isinstance(document, dict):
+            return self._failed(digest, status, "invalid_json", "应答的正文不是 JSON 对象", started)
         with self._lock:
             self.calls += 1
-            if not 200 <= status < 300:  # a limit, an authentication failure or a server error is not an answer
-                self.failures += 1
-                return 502, b'{"error":"upstream"}'
-            if self._key in line:  # the key must never reach the file; the recording is then incomplete
-                self.failures += 1
-                return 502, b'{"error":"upstream"}'
             if self._file is not None:
                 self._file.write(line + "\n")
                 self._file.flush()
@@ -264,11 +324,51 @@ class JevRelay:
                 self.timed_out += 1
         return status, reply
 
+    def _failed(self, digest: str, status: int | None, reason: str, detail: str, started: float) -> tuple[int, bytes]:
+        """Counts a call that got no usable reply and keeps its failure. Its caller sees an HTTP error."""
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        with self._lock:
+            self.calls += 1
+            self.failures += 1
+            self._failure_log.append(Failure(self.calls, digest, status, reason, self._scrub(detail), elapsed_ms))
+        return 502, b'{"error":"upstream"}'
+
+    def _secrets(self) -> list[str]:
+        """What a failure description must not show: the key, and the endpoint with the parts of its address, longest
+        first."""
+        address = urllib.parse.urlsplit(self.endpoint)
+        parts = {self._key, self.endpoint, address.netloc, address.hostname or "", address.query}
+        if len(address.path) > 1:  # a lone "/" would match every slash
+            parts.add(address.path)
+        return sorted((part for part in parts if part), key=len, reverse=True)
+
+    def _scrub(self, text: str) -> str:
+        """A failure description with every address and the key taken out, in one line of at most
+        FAILURE_DETAIL_CHARS. An exception can repeat the URL it was given. A description that still holds the key or
+        the endpoint after that is dropped whole."""
+        text = ADDRESS.sub(REDACTED_ADDRESS, text)
+        for secret in self._secrets():
+            text = text.replace(secret, REDACTED)
+        text = " ".join(text.split())
+        if any(secret in text for secret in self._secrets()):  # a key split by spacing is still the key
+            return "说明里有密钥或地址，已省略"
+        return text[:FAILURE_DETAIL_CHARS]  # the cut comes last, after the check on the whole text
+
+    def write_failures(self, path: Path) -> None:
+        """Writes the failure log to `path`: one JSON line per failed call, and an empty file when there is none."""
+        with self._lock:
+            lines = [json.dumps(asdict(failure), ensure_ascii=False) for failure in self._failure_log]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
+
     def summary(self) -> dict[str, Any]:
-        """The counts the report prints (no path, no key, no reply)."""
+        """The counts the report prints, and the failures by reason and status with each one's detail (no path, no key,
+        no reply body)."""
         with self._lock:
             return {"mode": self.mode, "calls": self.calls, "misses": self.misses, "recorded": self.recorded,
-                    "failures": self.failures, "timed_out": self.timed_out}
+                    "failures": self.failures, "timed_out": self.timed_out,
+                    "failure_groups": failure_groups(self._failure_log),
+                    "failure_details": [asdict(failure) for failure in self._failure_log]}
 
 
 class _Handler(BaseHTTPRequestHandler):
