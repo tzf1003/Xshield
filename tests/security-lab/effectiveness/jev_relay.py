@@ -82,8 +82,13 @@ class RelayError(RuntimeError):
 
 
 class RecordingHalt(RuntimeError):
-    """A record run that must stop before it goes on: a call got no usable reply. The message names the reason and the
-    status, never a key, a reply or an address."""
+    """A record run that must stop before it goes on: a call got no usable reply (`ok` False), or a probe reached its
+    call cap with every call clean (`ok` True). The message names the reason and the status, never a key, a reply or
+    an address."""
+
+    def __init__(self, message: str, *, ok: bool) -> None:
+        super().__init__(message)
+        self.ok = ok
 
 
 @dataclass(frozen=True)
@@ -212,20 +217,25 @@ class JevRelay:
     after the edges have stopped. `record` needs the real endpoint and its key; `replay` needs the recording only and
     never opens a connection to anything.
 
-    Counts: `calls` is every judgement request the relay saw in replay, and every call sent to the real endpoint in
+    Counts: `calls` is every judgement request the relay saw in replay, and every call admitted to the real endpoint in
     record (a call refused after the run halted is not counted). In replay, `misses` counts the requests that had no
     recorded reply, and `timed_out` the held replies. In record, `recorded` counts the replies written, and `failures`
-    counts the calls that got no usable reply (see `Failure` for the reasons). The first failure halts the run:
-    `raise_if_halted` then raises RecordingHalt, and no call goes to the real endpoint after it.
+    counts the calls that got no usable reply (see `Failure` for the reasons). The first failure halts the run, and so
+    does reaching `max_calls` (a probe): `raise_if_halted` then raises RecordingHalt, and no call goes to the real
+    endpoint after the halt.
     """
 
     def __init__(self, mode: str, *, recording: Path, endpoint: str = "", key: str = "",
-                 sender: Sender = post_upstream, judge_timeout: float = JUDGE_TIMEOUT_SECONDS) -> None:
+                 sender: Sender = post_upstream, judge_timeout: float = JUDGE_TIMEOUT_SECONDS,
+                 max_calls: int | None = None) -> None:
         if mode not in (RECORD, REPLAY):
             raise ValueError(f"unknown relay mode {mode!r}")
         if mode == RECORD and not (endpoint and key):
             raise RelayError("录制需要真实 Jev 的地址和密钥")
+        if max_calls is not None and (mode != RECORD or max_calls < 1):
+            raise RelayError("只有录制可以限定调用次数，且次数至少为 1")
         self.mode = mode
+        self.max_calls = max_calls
         self.recording = recording
         self.endpoint = endpoint
         self._key = key
@@ -244,7 +254,7 @@ class JevRelay:
         self.failures = 0
         self.timed_out = 0
         self._failure_log: list[Failure] = []
-        self._halt: str | None = None  # the reason in words, once the run must stop
+        self._halt: tuple[bool, str] | None = None  # (ok, the reason in words), once the run must stop
 
     @property
     def url(self) -> str:
@@ -289,8 +299,8 @@ class JevRelay:
         return entry.status, entry.body.encode("utf-8")
 
     def _forward(self, digest: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
-        with self._lock:  # a halted run sends nothing more to the real endpoint
-            if self._halt is not None:
+        with self._lock:  # a halted run, or a probe at its cap, sends nothing more to the real endpoint
+            if self._halt is not None or (self.max_calls is not None and self.calls >= self.max_calls):
                 return 502, b'{"error":"upstream"}'
             self.calls += 1
             seq = self.calls
@@ -333,6 +343,8 @@ class JevRelay:
                 self._file.write(line + "\n")
                 self._file.flush()
             self.recorded += 1
+            if self.max_calls == seq and self._halt is None:  # the probe has its calls, and none has failed
+                self._halt = (True, f"探活干净：{seq} 次真实调用，没有超时，也没有非 2xx")
         return status, reply
 
     def _failed(self, seq: int, digest: str, status: int | None, reason: str, detail: str,
@@ -342,9 +354,9 @@ class JevRelay:
         with self._lock:
             self.failures += 1
             self._failure_log.append(Failure(seq, digest, status, reason, self._scrub(detail), elapsed_ms))
-            if self._halt is None:  # the first failure halts the run
+            if self._halt is None or self._halt[0]:  # a failure also replaces a clean probe's halt, if one came first
                 where = f"第 {seq} 次调用没有得到可用的应答：{reason}"
-                self._halt = where if status is None else f"{where}（HTTP {status}）"
+                self._halt = (False, where if status is None else f"{where}（HTTP {status}）")
         return 502, b'{"error":"upstream"}'
 
     def _secrets(self) -> list[str]:
@@ -380,7 +392,7 @@ class JevRelay:
         with self._lock:
             halt = self._halt
         if halt is not None:
-            raise RecordingHalt(halt)
+            raise RecordingHalt(halt[1], ok=halt[0])
 
     def summary(self) -> dict[str, Any]:
         """The counts the report prints, the halt if there was one, and the failures by reason and status with each
@@ -388,7 +400,7 @@ class JevRelay:
         with self._lock:
             return {"mode": self.mode, "calls": self.calls, "misses": self.misses, "recorded": self.recorded,
                     "failures": self.failures, "timed_out": self.timed_out,
-                    "halt": self._halt,
+                    "halt": self._halt[1] if self._halt is not None else None,
                     "failure_groups": failure_groups(self._failure_log),
                     "failure_details": [asdict(failure) for failure in self._failure_log]}
 

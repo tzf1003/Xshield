@@ -37,11 +37,12 @@ input. The key is never written to a file, and it is redacted from the edge logs
 
 `--jev record` does the same against the real Jev and keeps every reply in jev-recording.jsonl in the output folder
 (jev_relay.py). It stops at the first call without a usable reply (no answer, a non-2xx status, or a reply later than
-the judge's timeout): the reason goes to jev-failures.jsonl, and the run exits 2. `--jev replay` reads the committed
-recording (recordings/quick.jsonl) and needs neither an endpoint nor a key: it sends nothing, and a request without a
-recorded reply gets UNKNOWN and is counted in the report. A replay exits 2 when any request had no recorded reply; its
-gate verdict is reported but does not set the exit code, because the verdict of a replay is the verdict its recording
-was made with.
+the judge's timeout): the reason goes to jev-failures.jsonl, and the run exits 2. `--probe [N]` (default 20) caps the
+real calls at N, counting every judged request (login and search too); a probe that meets no failure exits 0, and its
+partial recording must not be committed. `--jev replay` reads the committed recording (recordings/quick.jsonl) and
+needs neither an endpoint nor a key: it sends nothing, and a request without a recorded reply gets UNKNOWN and is
+counted in the report. A replay exits 2 when any request had no recorded reply; its gate verdict is reported but does
+not set the exit code, because the verdict of a replay is the verdict its recording was made with.
 """
 
 from __future__ import annotations
@@ -123,6 +124,7 @@ class Options:
     out: Path = DEFAULT_OUT
     jev: str = "ideal"  # ideal, live, record or replay
     update_baseline: bool = False
+    probe: int | None = None  # the record's call cap (--probe); None for the whole run
     baseline: Path = BASELINE_PATH
     known_gaps: Path = KNOWN_GAPS_PATH
 
@@ -146,13 +148,16 @@ def run(args: argparse.Namespace) -> int:
         problem = _database_problem()
         if problem is not None:
             return _not_built(f"完整模式需要 PostgreSQL（学习段）：{problem}")
+    if args.probe is not None and args.jev != "record":
+        return _not_built("--probe 只用于真实 Jev 的录制（--jev record）")
     live: Live | None = None
     if args.jev in ("live", "record"):
         live = _live_settings(args.jev)
         if live is None:
             return 2
-    options = Options(seed=args.seed, mode=args.mode, users=full.FULL_DOCTORS if args.mode == "full" else QUICK_DOCTORS,
-                      only=only, out=args.out, jev=args.jev, update_baseline=args.update_baseline)
+    options = Options(seed=args.seed, mode=args.mode,
+                      users=full.FULL_DOCTORS if args.mode == "full" else QUICK_DOCTORS, only=only, out=args.out,
+                      jev=args.jev, update_baseline=args.update_baseline, probe=args.probe)
     return execute(options, live=live)
 
 
@@ -219,6 +224,10 @@ def execute(options: Options, *, live: Live | None = None) -> int:
         result, extra = _measure(options, live, relay, out, secrets)
         if relay is not None:
             relay.raise_if_halted()  # a halt that came with the last request of the run still stops it here
+            if options.probe is not None:  # the run ended before the cap, and no call failed
+                print(f"探活干净：{relay.calls} 次真实调用，未达到上限 {options.probe}，没有超时，也没有非 2xx；"
+                      f"输出在 {out}。这是部分录制：不能入库，也不能替换 recordings/quick.jsonl")
+                return 0
         if options.full:
             second, second_extra = _measure(options, None, None, out / "second-pass", ())
             differing = full.differences(full.comparable(result), full.comparable(second))
@@ -250,6 +259,9 @@ def execute(options: Options, *, live: Live | None = None) -> int:
         print(f"error: {error}", file=sys.stderr)
         return 2
     except jev_relay.RecordingHalt as halt:  # before the RuntimeError clause below: a halt is one
+        if halt.ok:  # a probe that met no failure: its answer is the exit status, and its recording is partial
+            print(f"{halt}；输出在 {out}。这是部分录制：不能入库，也不能替换 recordings/quick.jsonl")
+            return 0
         print(f"error: 录制停止：{halt}", file=sys.stderr)
         _recording_incomplete(relay, out)
         return 2
@@ -336,7 +348,8 @@ def _open_relay(options: Options, live: Live | None, out: Path) -> jev_relay.Jev
     if options.jev == jev_relay.RECORD:
         if live is None:
             raise RuntimeError("--jev record 需要真实 Jev 的地址和密钥")
-        return jev_relay.JevRelay(jev_relay.RECORD, recording=out / RECORDING_NAME, endpoint=live[0], key=live[1])
+        return jev_relay.JevRelay(jev_relay.RECORD, recording=out / RECORDING_NAME, endpoint=live[0], key=live[1],
+                                  max_calls=options.probe)
     if options.jev == jev_relay.REPLAY:
         return jev_relay.JevRelay(jev_relay.REPLAY, recording=jev_relay.DEFAULT_RECORDING)
     return None

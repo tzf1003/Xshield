@@ -1,6 +1,6 @@
 """Command line of the effectiveness measurement. scripts/measure_effectiveness.py calls main().
 
-    measure_effectiveness.py [lab] [--mode quick|full] [--jev ideal|live|record|replay]
+    measure_effectiveness.py [lab] [--mode quick|full] [--jev ideal|live|record|replay] [--probe [N]]
                              [--seed N] [--only X,Y] [--out DIR] [--keep] [--update-baseline]
     measure_effectiveness.py site (--decisions FILE | --control URL --site NAME)
                              --suite-results DIR_OR_ZIP [--truth FILE] [--objects FILE] [--out DIR]
@@ -16,7 +16,8 @@ protection segments; `--mode full` adds the full mode of batch 7 (full.py), whic
 Exit status: 0 when every gate passes (a gate with no data does not fail), 1 when a gate
 fails, 2 for a usage or environment error. A replay (`--jev replay`) exits 2 when a request had no recorded
 reply and otherwise 0, whatever its gate verdict: that verdict is the recorded one and is only reported.
-A record (`--jev record`) exits 2 at its first call without a usable reply.
+A record (`--jev record`) exits 2 at its first call without a usable reply; a probe (`--probe [N]`, at most N real
+calls) exits 0 when it meets none.
 """
 
 from __future__ import annotations
@@ -63,6 +64,8 @@ def build_parser() -> argparse.ArgumentParser:
     lab.add_argument("--out", type=Path, default=DEFAULT_OUT)
     lab.add_argument("--keep", action="store_true", help="跑完不关进程，打印控制台地址")
     lab.add_argument("--update-baseline", action="store_true", help="把本次指标写回基线文件")
+    lab.add_argument("--probe", type=int, nargs="?", const=20, default=None, metavar="N",
+                     help="--jev record 的探活：真实 Jev 调用最多 N 次（默认 20，登录与搜索也计入）；没有失败就退出 0")
 
     site = commands.add_parser("site", help="真实站点：读套件输出与判定记录，不发流量")
     site.add_argument("--decisions", type=Path, help="判定记录文件（控制台导出或网关文件模式输出）")

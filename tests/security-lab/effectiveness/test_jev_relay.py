@@ -144,12 +144,12 @@ class RecordingFileTests(unittest.TestCase):
 
 
 class RecordTests(unittest.TestCase):
-    def relay(self, sender, *, recording: Path | None = None,
-              judge_timeout: float = jev_relay.JUDGE_TIMEOUT_SECONDS) -> jev_relay.JevRelay:
+    def relay(self, sender, *, recording: Path | None = None, judge_timeout: float = jev_relay.JUDGE_TIMEOUT_SECONDS,
+              max_calls: int | None = None) -> jev_relay.JevRelay:
         folder = tempfile.mkdtemp()
         relay = jev_relay.JevRelay(jev_relay.RECORD, recording=recording or Path(folder) / "rec.jsonl",
                                    endpoint="https://real.example/judge", key=RECORD_KEY, sender=sender,
-                                   judge_timeout=judge_timeout)
+                                   judge_timeout=judge_timeout, max_calls=max_calls)
         self.addCleanup(relay.stop)
         return relay
 
@@ -196,6 +196,7 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(relay.summary()["failure_groups"], [{"reason": "judge_timeout", "status": 200, "count": 1}])
         with self.assertRaises(jev_relay.RecordingHalt) as halt:
             relay.raise_if_halted()
+        self.assertFalse(halt.exception.ok)
         self.assertEqual(str(halt.exception), "第 1 次调用没有得到可用的应答：judge_timeout（HTTP 200）")
 
     def test_a_connection_that_fails_is_an_http_error_and_writes_nothing(self):
@@ -254,7 +255,29 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(relay.summary()["failure_groups"], [{"reason": "http_status", "status": 429, "count": 1}])
         with self.assertRaises(jev_relay.RecordingHalt) as halt:
             relay.raise_if_halted()
+        self.assertFalse(halt.exception.ok)
         self.assertEqual(str(halt.exception), "第 2 次调用没有得到可用的应答：http_status（HTTP 429）")
+
+    def test_a_probe_that_reaches_its_cap_with_every_call_clean_halts_as_ok(self):
+        relay = self.relay(scripted((200, reply("ALLOW")), (200, reply("DENY"))), max_calls=2)
+        relay.start()
+        statuses = [relay.answer(judgement(), {})[0] for _ in range(3)]
+        relay.stop()
+        self.assertEqual(statuses, [200, 200, 502])  # the third call is never sent
+        self.assertEqual((relay.calls, relay.recorded, relay.failures), (2, 2, 0))
+        self.assertEqual(len(recording_lines(Path(relay.recording))), 2)
+        with self.assertRaises(jev_relay.RecordingHalt) as halt:
+            relay.raise_if_halted()
+        self.assertTrue(halt.exception.ok)
+        self.assertEqual(str(halt.exception), "探活干净：2 次真实调用，没有超时，也没有非 2xx")
+
+    def test_a_call_cap_is_for_a_record_only_and_at_least_one(self):
+        folder = Path(tempfile.mkdtemp())
+        with self.assertRaisesRegex(jev_relay.RelayError, "只有录制可以限定调用次数"):
+            jev_relay.JevRelay(jev_relay.REPLAY, recording=folder / "rec.jsonl", max_calls=2)
+        with self.assertRaisesRegex(jev_relay.RelayError, "只有录制可以限定调用次数"):
+            jev_relay.JevRelay(jev_relay.RECORD, recording=folder / "rec.jsonl", endpoint="https://real.example/judge",
+                               key=RECORD_KEY, max_calls=0)
 
     def test_a_status_of_each_kind_is_recorded_with_its_standard_phrase(self):
         phrases = {429: "Too Many Requests", 500: "Internal Server Error", 502: "Bad Gateway",
@@ -602,10 +625,33 @@ class RecordThenReplayTests(unittest.TestCase):
 
 
 @unittest.skipUnless(labkit.EDGE.exists(), "xshield-edge is not built (cargo build -p xshield-edge)")
-class RecordHaltTests(unittest.TestCase):
-    """A record stops at its first unusable call, and the run says so (docs/04 4.6)."""
+class ProbeAndHaltTests(unittest.TestCase):
+    """A probe stops at its cap when every call was clean; a record stops at its first unusable call (docs/04 4.6)."""
 
     ONLY = frozenset({"injection_sqli", "no_session"})
+
+    def test_a_probe_that_reaches_its_cap_cleanly_exits_0_and_leaves_a_partial_recording(self):
+        with tempfile.TemporaryDirectory() as folder:
+            real = FakeJev()  # stands in for the real Jev, as in RecordThenReplayTests
+            real.start()
+            self.addCleanup(real.stop)
+            out = Path(folder) / "probe"
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with mock.patch.object(lab, "_learning", return_value=SKIPPED_LEARNING), \
+                    contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = lab.execute(lab.Options(seed=DEFAULT_SEED, users=3, logins=1, only=self.ONLY, out=out,
+                                               jev="record", probe=2),
+                                   live=(real.url, RECORD_KEY))
+            recorded = recording_lines(out / lab.RECORDING_NAME)
+            failures = (out / lab.FAILURES_NAME).read_text(encoding="utf-8")
+            for written in out.rglob("*"):  # the key reaches no output file
+                if written.is_file():
+                    self.assertNotIn(RECORD_KEY, written.read_text(encoding="utf-8", errors="replace"), written.name)
+        self.assertEqual(code, 0)
+        self.assertIn("探活干净：2 次真实调用，没有超时，也没有非 2xx", stdout.getvalue())
+        self.assertEqual(len(recorded), 2)
+        self.assertEqual(failures, "")
+        self.assertNotIn(RECORD_KEY, stdout.getvalue() + stderr.getvalue())
 
     def test_a_record_stops_at_its_first_unusable_call_and_exits_2_with_the_reason(self):
         with tempfile.TemporaryDirectory() as folder:
