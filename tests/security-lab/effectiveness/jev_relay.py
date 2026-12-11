@@ -202,7 +202,8 @@ def post_upstream(url: str, body: bytes, headers: Mapping[str, str]) -> tuple[in
         with _opener(url).open(request, timeout=JUDGE_TIMEOUT_SECONDS) as reply:
             return reply.status, reply.read()
     except urllib.error.HTTPError as error:
-        return error.code, error.read()
+        with error:  # the error is also the response: closed here, or Python cleans it up implicitly (ResourceWarning)
+            return error.code, error.read()
 
 
 def _opener(url: str) -> urllib.request.OpenerDirector:

@@ -69,7 +69,8 @@ def post(url: str, body: bytes, headers: dict[str, str] | None = None, timeout: 
         with opener.open(request, timeout=timeout) as answer:
             return answer.status, answer.read()
     except urllib.error.HTTPError as error:
-        return error.code, error.read()
+        with error:  # closed here, or Python cleans it up implicitly (ResourceWarning)
+            return error.code, error.read()
 
 
 def recording_lines(path: Path) -> list[dict[str, Any]]:
