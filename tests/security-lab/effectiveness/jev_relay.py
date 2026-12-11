@@ -26,9 +26,17 @@ such a reply replays as it was made. The lab does not change the timeout.
 it, and only a request with no recorded reply goes to the real endpoint. Here a reply that comes after the judge's
 timeout is kept and marked "timed_out" (replay holds it, so the judge's timeout is reproduced), and the run goes on,
 except in its first PROBE_CALLS real calls, where a late reply halts it as it does in `record`. A non-2xx reply or any
-other failure always halts it. The file holds the replies the run used, in the order it used them, so a recorded reply
-that no request used is left out. It is written only when the run ends without a failure, after the real calls still in
-flight have settled (`JevRelay.write_recording`).
+other failure always halts it, unless `early_stop` is off (below). The file holds the replies the run used, in the
+order it used them, so a recorded reply that no request used is left out. It is written only when the run ends without
+a failure, after the real calls still in flight have settled (`JevRelay.write_recording`).
+
+With `early_stop` off (`--no-early-stop`) there is no probe: record-missing keeps every late reply and every non-2xx
+reply at any call, with its status, and replay returns that status. Such a reply still halts the run when its body is
+not UTF-8, when a 2xx body is not a JSON object, or when it holds the key. A call with no answer at all halts it too,
+since there is nothing to keep. Without early stop, a connection that fails to open (a TCP or TLS handshake that fails
+before the request is sent) sent nothing, so the call is tried again on a new connection, and no new attempt starts once
+UPSTREAM_CAP_SECONDS have passed since the call began. Each such retry is counted in `connect_retries`; the judge is
+still asked once, and the late check measures only the attempt that got the reply.
 """
 
 from __future__ import annotations
@@ -286,6 +294,10 @@ def _arm(sock: socket.socket | None, deadline: float) -> None:
         sock.settimeout(_remaining(deadline))
 
 
+class ConnectFailed(OSError):
+    """A connection that failed to open (a TCP or TLS handshake, or a proxy's tunnel). Nothing was sent on it."""
+
+
 class UpstreamPool:
     """HTTP/1.1 keep-alive connections to the real endpoint, reused from one call to the next (standard library only).
 
@@ -294,6 +306,9 @@ class UpstreamPool:
     one of _STALE_ERRORS, before any reply, and that call is retried once on a new connection within the same timeout.
     `warm` connects ahead of the first call. `close` closes the idle connections, and one returned after that is closed
     at once. The relay's request threads share one pool.
+
+    A new connection that fails to open (a handshake, or a proxy's tunnel) raises ConnectFailed, with nothing sent on
+    it. Whether to ask again is the caller's choice; a failure after the request is sent is never ConnectFailed.
     """
 
     def __init__(self, timeout: float = JUDGE_TIMEOUT_SECONDS) -> None:
@@ -349,9 +364,12 @@ class UpstreamPool:
     def _send(self, route: _Route, target: str, body: bytes, headers: Mapping[str, str],
               deadline: float) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse, socket.socket | None]:
         """Sends the request on a pooled connection when there is one, and returns the connection with its reply. A
-        pooled connection that the peer had closed is retried once, on a new connection."""
+        pooled connection that the peer had closed is retried once, on a new connection. A new connection is opened first
+        (`_connect`), so a failure to open it has sent nothing."""
         conn, pooled = self._checkout(route)
         try:
+            if not pooled:
+                self._connect(conn, deadline)
             return (conn, *self._request(conn, target, body, headers, deadline))
         except _STALE_ERRORS:
             conn.close()
@@ -362,10 +380,22 @@ class UpstreamPool:
             raise
         conn = self._open(route)  # the peer had closed the pooled connection: once more, on a new one
         try:
+            self._connect(conn, deadline)
             return (conn, *self._request(conn, target, body, headers, deadline))
         except BaseException:
             conn.close()
             raise
+
+    def _connect(self, conn: http.client.HTTPConnection, deadline: float) -> None:
+        """Opens a new connection (its TCP and TLS handshakes, or a proxy's tunnel) before anything is sent on it. A failure
+        here has sent no request, so it raises ConnectFailed; a timeout is raised as it is."""
+        try:
+            conn.timeout = _remaining(deadline)
+            conn.connect()
+        except TimeoutError:  # the budget ran out: that is the call's timeout, not a failed connection
+            raise
+        except (OSError, http.client.HTTPException) as error:
+            raise ConnectFailed(_describe(error)) from error
 
     def _request(self, conn: http.client.HTTPConnection, target: str, body: bytes, headers: Mapping[str, str],
                  deadline: float) -> tuple[http.client.HTTPResponse, socket.socket | None]:
@@ -422,16 +452,20 @@ class JevRelay:
 
     def __init__(self, mode: str, *, recording: Path, endpoint: str = "", key: str = "",
                  sender: Sender | None = None, judge_timeout: float = JUDGE_TIMEOUT_SECONDS,
-                 max_calls: int | None = None, source: Path = DEFAULT_RECORDING) -> None:
+                 max_calls: int | None = None, source: Path = DEFAULT_RECORDING, early_stop: bool = True) -> None:
         """`recording` is the file a run writes (replay reads it instead); `source` is the recording that record-missing
-        answers from first. `sender` replaces the real call (tests); by default the calls go through the UpstreamPool."""
+        answers from first. `early_stop` False (record-missing only) keeps the late and the non-2xx replies, see the module
+        docstring. `sender` replaces the real call (tests); by default the calls go through the UpstreamPool."""
         if mode not in (RECORD, REPLAY, RECORD_MISSING):
             raise ValueError(f"unknown relay mode {mode!r}")
         if mode != REPLAY and not (endpoint and key):
             raise RelayError("录制需要真实 Jev 的地址和密钥")
         if max_calls is not None and (mode != RECORD or max_calls < 1):
             raise RelayError("只有录制可以限定调用次数，且次数至少为 1")
+        if not early_stop and mode != RECORD_MISSING:
+            raise RelayError("只有增量录制可以不早停")
         self.mode = mode
+        self.early_stop = early_stop
         self.max_calls = max_calls
         self.recording = recording
         self.endpoint = endpoint
@@ -463,6 +497,7 @@ class JevRelay:
         self.failures = 0
         self.timed_out = 0
         self.stale = 0
+        self.connect_retries = 0  # connections that failed to open and were tried again (without early stop only)
         self._failure_log: list[Failure] = []
         self._halt: tuple[bool, str] | None = None  # (ok, the reason in words), once the run must stop
 
@@ -548,16 +583,35 @@ class JevRelay:
                 self._pending -= 1
                 self._settled.notify_all()
 
+    def _ask(self, body: bytes, forwarded: Mapping[str, str]) -> tuple[int, bytes, float]:
+        """The judge's reply and the start of the attempt that got it. Without early stop, a ConnectFailed sent nothing, so
+        the request goes out again on a new connection, and each such retry is counted in `connect_retries`. No new
+        attempt starts once UPSTREAM_CAP_SECONDS have passed since the call began."""
+        first = time.monotonic()
+        while True:
+            started = time.monotonic()
+            try:
+                status, reply = self._sender(self.endpoint, body, forwarded)
+                return status, reply, started
+            except ConnectFailed:
+                if self.early_stop or time.monotonic() - first >= UPSTREAM_CAP_SECONDS:
+                    raise
+            with self._lock:
+                self.connect_retries += 1
+
     def _judge(self, seq: int, digest: str, body: bytes, headers: Mapping[str, str]) -> tuple[int, bytes]:
         """Sends real call `seq` and keeps its reply when the reply is usable; otherwise fails the call."""
         forwarded = {name: value for name, value in headers.items() if name.lower() not in HOP_BY_HOP}
         started = time.monotonic()
         try:
-            status, reply = self._sender(self.endpoint, body, forwarded)
+            status, reply, started = self._ask(body, forwarded)
         except (OSError, http.client.HTTPException, ValueError) as error:  # no answer, so no status
             reason = "timeout" if isinstance(error, TimeoutError) else "network_error"
-            return self._failed(seq, digest, None, reason, _describe(error), started)
-        if not 200 <= status < 300:  # a limit, an authentication failure or a server error is not an answer
+            detail = str(error) if isinstance(error, ConnectFailed) else _describe(error)  # already described
+            return self._failed(seq, digest, None, reason, detail, started)
+        # Without the probe, record-missing keeps a reply that is not 2xx too: its status is what the edge gets.
+        keeps_non_2xx = self.mode == RECORD_MISSING and not self.early_stop
+        if not 200 <= status < 300 and not keeps_non_2xx:  # a limit, an authentication failure or a server error
             return self._failed(seq, digest, status, "http_status", _phrase(status), started)
         try:
             text = reply.decode("utf-8")
@@ -568,21 +622,22 @@ class JevRelay:
         # judge's clock also covers sending the request and reading the reply.
         elapsed = time.monotonic() - started
         late = elapsed > self.judge_timeout
-        # Record halts on a late reply. Record-missing does too within its first PROBE_CALLS calls; after those, it keeps
-        # the reply as timed out, as the edge saw it.
-        if late and (self.mode == RECORD or seq <= PROBE_CALLS):
+        # Record halts on a late reply. Record-missing does too within its first PROBE_CALLS calls, unless early_stop is
+        # off; after those, it keeps the reply as timed out, as the edge saw it.
+        if late and (self.mode == RECORD or (self.early_stop and seq <= PROBE_CALLS)):
             detail = f"应答用了 {round(elapsed * 1000)} ms，超过判定超时 {round(self.judge_timeout * 1000)} ms"
             return self._failed(seq, digest, status, "judge_timeout", detail, started)
         entry = Entry(status, text, timed_out=late)
         line = _line(digest, entry)
         if self._key in line:  # the key must never reach the file
             return self._failed(seq, digest, status, "secret_detected", "", started)
-        try:
-            document = json.loads(text)
-        except (ValueError, RecursionError) as error:
-            return self._failed(seq, digest, status, "invalid_json", _describe(error), started)
-        if not isinstance(document, dict):
-            return self._failed(seq, digest, status, "invalid_json", "应答的正文不是 JSON 对象", started)
+        if 200 <= status < 300:  # a kept non-2xx reply is not read as a judgement, so it is not checked as one
+            try:
+                document = json.loads(text)
+            except (ValueError, RecursionError) as error:
+                return self._failed(seq, digest, status, "invalid_json", _describe(error), started)
+            if not isinstance(document, dict):
+                return self._failed(seq, digest, status, "invalid_json", "应答的正文不是 JSON 对象", started)
         with self._lock:
             if self.mode == RECORD_MISSING:  # written by write_recording, once the run has ended cleanly
                 self._kept.append((digest, entry))
@@ -662,9 +717,11 @@ class JevRelay:
         """The counts the report prints, the halt if there was one, and the failures by reason and status with each
         one's detail (no path, no key, no reply body)."""
         with self._lock:
+            kept_non_2xx = Counter(entry.status for _, entry in self._kept if not 200 <= entry.status < 300)
             return {"mode": self.mode, "calls": self.calls, "misses": self.misses, "recorded": self.recorded,
                     "failures": self.failures, "timed_out": self.timed_out, "sent": self.sent,
-                    "reused": self.reused, "stale": self.stale,
+                    "reused": self.reused, "stale": self.stale, "connect_retries": self.connect_retries,
+                    "non_2xx": [{"status": status, "count": kept_non_2xx[status]} for status in sorted(kept_non_2xx)],
                     "halt": self._halt[1] if self._halt is not None else None,
                     "failure_groups": failure_groups(self._failure_log),
                     "failure_details": [asdict(failure) for failure in self._failure_log]}

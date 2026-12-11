@@ -50,7 +50,8 @@ only the requests it holds no reply for go to the real Jev. The replies the run 
 output folder, in the order the run used them; a recorded reply that no request used is left out and counted as stale.
 The failure rules of `--jev record` apply to the real calls, except that after the first 20 of them (the probe's cap) a
 reply later than the judge's timeout is kept as timed out, as the edge saw it, and the replay holds it the same way. A
-run that failed writes no recording.
+run that failed writes no recording. `--no-early-stop` drops that cap: a late reply is kept as timed out at every call,
+and a non-2xx reply is kept with its status, which the replay returns; a call with no reply at all still ends the run.
 """
 
 from __future__ import annotations
@@ -134,6 +135,7 @@ class Options:
     jev: str = "ideal"  # ideal, live, record, record-missing or replay
     update_baseline: bool = False
     probe: int | None = None  # the record's call cap (--probe); None for the whole run
+    early_stop: bool = True  # record-missing: False (--no-early-stop) keeps late and non-2xx replies at every call
     baseline: Path = BASELINE_PATH
     known_gaps: Path = KNOWN_GAPS_PATH
 
@@ -159,6 +161,8 @@ def run(args: argparse.Namespace) -> int:
             return _not_built(f"完整模式需要 PostgreSQL（学习段）：{problem}")
     if args.probe is not None and args.jev != "record":
         return _not_built("--probe 只用于真实 Jev 的录制（--jev record）")
+    if args.no_early_stop and args.jev != "record-missing":
+        return _not_built("--no-early-stop 只用于增量录制（--jev record-missing）")
     live: Live | None = None
     if args.jev in ("live", "record", "record-missing"):
         live = _live_settings(args.jev)
@@ -166,7 +170,8 @@ def run(args: argparse.Namespace) -> int:
             return 2
     options = Options(seed=args.seed, mode=args.mode,
                       users=full.FULL_DOCTORS if args.mode == "full" else QUICK_DOCTORS, only=only, out=args.out,
-                      jev=args.jev, update_baseline=args.update_baseline, probe=args.probe)
+                      jev=args.jev, update_baseline=args.update_baseline, probe=args.probe,
+                      early_stop=not args.no_early_stop)
     return execute(options, live=live)
 
 
@@ -367,7 +372,7 @@ def _open_relay(options: Options, live: Live | None, out: Path) -> jev_relay.Jev
             raise RuntimeError("--jev record-missing 需要真实 Jev 的地址和密钥")
         # The path is read at call time, so a test can point the committed recording elsewhere.
         return jev_relay.JevRelay(jev_relay.RECORD_MISSING, recording=out / RECORDING_NAME, endpoint=live[0],
-                                  key=live[1], source=jev_relay.DEFAULT_RECORDING)
+                                  key=live[1], source=jev_relay.DEFAULT_RECORDING, early_stop=options.early_stop)
     if options.jev == jev_relay.REPLAY:
         return jev_relay.JevRelay(jev_relay.REPLAY, recording=jev_relay.DEFAULT_RECORDING)
     return None

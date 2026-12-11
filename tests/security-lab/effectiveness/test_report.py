@@ -109,6 +109,14 @@ class ReportTests(unittest.TestCase):
         self.assertIn("| 1 | abababababab | 429 | http_status | Too Many Requests | 12 |", text)
         self.assertIn("| 2 | cdcdcdcdcdcd | 无应答 | timeout | TimeoutError: timed out | 60000 |", text)
 
+    def test_a_record_missing_reports_the_timed_out_and_non_2xx_replies_it_kept(self):
+        relay = {"mode": "record-missing", "calls": 10, "misses": 0, "recorded": 10, "failures": 0, "sent": 2,
+                 "reused": 8, "stale": 9, "timed_out": 2, "failure_groups": [], "failure_details": [],
+                 "non_2xx": [{"status": 429, "count": 1}, {"status": 503, "count": 2}]}
+        text = render_markdown(fixture_result("all-correct"), {**META, "jev_relay": relay})
+        self.assertIn("- 增量录制：10 条应答写入录制文件（真实调用 2 次，复用已录应答 8 次，过期未用 9 条，超时照录 2 条，"
+                      "非 2xx 照录 3 条（HTTP 429 × 1、HTTP 503 × 2），没有得到可用应答 0 次）", text)
+
     def test_report_json_carries_the_section_nine_keys(self):
         document = report_document(fixture_result("all-correct"), META)
         for key in ("meta", "metrics", "gates", "baseline", "failures", "known_gaps", "learning", "passed"):

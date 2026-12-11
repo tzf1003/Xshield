@@ -598,8 +598,8 @@ class ReplayTests(unittest.TestCase):
         relay = self.replay(self.write_recording([{"digest": "d" * 64, "status": 200, "body": "{}"}]))
         summary = relay.summary()
         self.assertEqual(summary, {"mode": "replay", "calls": 0, "misses": 0, "recorded": 0, "failures": 0,
-                                   "timed_out": 0, "sent": 0, "reused": 0, "stale": 0, "halt": None,
-                                   "failure_groups": [], "failure_details": []})
+                                   "timed_out": 0, "sent": 0, "reused": 0, "stale": 0, "connect_retries": 0,
+                                   "non_2xx": [], "halt": None, "failure_groups": [], "failure_details": []})
 
 
 def _refuse() -> Any:
@@ -799,6 +799,12 @@ class UpstreamPoolTests(unittest.TestCase):
         with self.assertRaises(OSError):
             pool.post(url, judgement(), JSON_HEADERS)
 
+    def test_a_refused_connection_is_a_connect_failure_because_nothing_was_sent(self):
+        url = f"http://127.0.0.1:{labkit.free_port()}/judge"
+        with self.assertRaises(jev_relay.ConnectFailed) as failed:
+            self.pool().post(url, judgement(), JSON_HEADERS)
+        self.assertIsInstance(failed.exception.__cause__, ConnectionRefusedError)
+
     def test_a_loopback_address_is_reached_directly_even_with_a_proxy_set(self):
         endpoint = keep_alive(self)
         with proxy_environment(http_proxy="http://127.0.0.1:9", https_proxy="http://127.0.0.1:9"):
@@ -862,12 +868,12 @@ class RecordMissingTests(unittest.TestCase):
     order."""
 
     def relay(self, sender: Any, source_rows: list[dict[str, Any]] | None = None, *,
-              judge_timeout: float = jev_relay.JUDGE_TIMEOUT_SECONDS) -> jev_relay.JevRelay:
+              judge_timeout: float = jev_relay.JUDGE_TIMEOUT_SECONDS, early_stop: bool = True) -> jev_relay.JevRelay:
         rows = source_rows if source_rows is not None else [recorded_row(judgement(path="/unrelated"), reply_text())]
         folder = Path(tempfile.mkdtemp())
         relay = jev_relay.JevRelay(jev_relay.RECORD_MISSING, recording=folder / "incremental" / "jev-recording.jsonl",
                                    endpoint="https://real.example/judge", key=RECORD_KEY, sender=sender,
-                                   judge_timeout=judge_timeout, source=recording_file(rows))
+                                   judge_timeout=judge_timeout, source=recording_file(rows), early_stop=early_stop)
         self.addCleanup(relay.stop)
         return relay
 
@@ -970,6 +976,97 @@ class RecordMissingTests(unittest.TestCase):
             jev_relay.JevRelay(jev_relay.RECORD_MISSING, recording=folder / "out.jsonl", endpoint="https://real.example/judge",
                                key=RECORD_KEY, source=recording_file([recorded_row(judgement(), reply_text())]),
                                max_calls=2)
+
+    def test_a_late_real_reply_inside_the_probe_is_kept_as_timed_out_without_early_stop(self):
+        def slow(url: str, body: bytes, headers: Any) -> tuple[int, bytes]:
+            time.sleep(0.3)
+            return 200, reply("DENY")
+
+        relay = self.relay(slow, judge_timeout=0.1, early_stop=False)
+        self.assertEqual(relay.answer(judgement(), {}), (200, reply("DENY")))  # call 1: late, kept, no probe halt
+        relay.write_recording()
+        self.assertEqual(recording_lines(relay.recording),
+                         [recorded_row(judgement(), reply_text("DENY"), timed_out=True)])
+        self.assertEqual((relay.timed_out, relay.failures, relay.summary()["non_2xx"]), (1, 0, []))
+
+    def test_a_non_2xx_reply_without_early_stop_is_kept_with_its_status_and_replayed_as_it_was(self):
+        sender = mock.Mock(side_effect=[(429, b"Too Many Requests"), (200, reply("DENY"))])
+        relay = self.relay(sender, early_stop=False)
+        self.assertEqual(relay.answer(judgement(), {}), (429, b"Too Many Requests"))
+        self.assertEqual(relay.answer(judgement(path="/other"), {}), (200, reply("DENY")))
+        relay.write_recording()
+        self.assertEqual(recording_lines(relay.recording),
+                         [recorded_row(judgement(), "Too Many Requests", status=429),
+                          recorded_row(judgement(path="/other"), reply_text("DENY"))])
+        self.assertEqual(relay.summary()["non_2xx"], [{"status": 429, "count": 1}])
+        replay = jev_relay.JevRelay(jev_relay.REPLAY, recording=relay.recording, sender=lambda *args: _refuse())
+        self.addCleanup(replay.stop)
+        self.assertEqual(replay.answer(judgement(), {}), (429, b"Too Many Requests"))
+
+    def test_without_early_stop_a_call_with_no_answer_still_halts_and_writes_nothing(self):
+        relay = self.relay(mock.Mock(side_effect=TimeoutError("timed out")), early_stop=False)
+        self.assertEqual(relay.answer(judgement(), {})[0], 502)
+        with self.assertRaises(jev_relay.RecordingHalt) as halt:
+            relay.raise_if_halted()
+        self.assertEqual(str(halt.exception), "第 1 次调用没有得到可用的应答：timeout")
+        self.assertFalse(relay.recording.exists())
+
+    def test_without_early_stop_a_reply_that_holds_the_key_still_halts(self):
+        relay = self.relay(mock.Mock(return_value=(429, RECORD_KEY.encode("utf-8"))), early_stop=False)
+        self.assertEqual(relay.answer(judgement(), {})[0], 502)
+        self.assertEqual(relay.summary()["failure_groups"], [{"reason": "secret_detected", "status": 429, "count": 1}])
+
+    def test_without_early_stop_a_2xx_body_that_is_not_a_json_object_still_halts(self):
+        relay = self.relay(mock.Mock(return_value=(200, b"not json")), early_stop=False)
+        self.assertEqual(relay.answer(judgement(), {})[0], 502)
+        self.assertEqual(relay.summary()["failure_groups"], [{"reason": "invalid_json", "status": 200, "count": 1}])
+
+    def test_only_record_missing_can_run_without_the_early_stop(self):
+        with self.assertRaisesRegex(jev_relay.RelayError, "只有增量录制可以不早停"):
+            jev_relay.JevRelay(jev_relay.RECORD, recording=Path(tempfile.mkdtemp()) / "out.jsonl",
+                               endpoint="https://real.example/judge", key=RECORD_KEY, early_stop=False)
+
+    def test_with_early_stop_a_connection_that_fails_to_open_still_halts_at_once(self):
+        relay = self.relay(scripted(jev_relay.ConnectFailed("SSLEOFError: handshake")))
+        self.assertEqual(relay.answer(judgement(), {})[0], 502)
+        with self.assertRaises(jev_relay.RecordingHalt) as halt:
+            relay.raise_if_halted()
+        self.assertEqual(str(halt.exception), "第 1 次调用没有得到可用的应答：network_error")
+        self.assertEqual(relay.connect_retries, 0)
+
+    def test_without_early_stop_a_connection_that_fails_to_open_is_tried_again_and_the_judge_is_asked_once(self):
+        sender = scripted(jev_relay.ConnectFailed("SSLEOFError: handshake"), jev_relay.ConnectFailed("again"),
+                          (200, reply("DENY")))
+        relay = self.relay(sender, early_stop=False)
+        self.assertEqual(relay.answer(judgement(), {}), (200, reply("DENY")))
+        self.assertEqual((relay.connect_retries, relay.sent, relay.failures), (2, 1, 0))
+
+    def test_a_retried_reply_is_judged_late_only_by_the_attempt_that_got_it(self):
+        attempts: list[str] = []
+
+        def flaky(url: str, body: bytes, headers: Any) -> tuple[int, bytes]:
+            attempts.append(url)
+            if len(attempts) == 1:
+                time.sleep(0.5)  # longer than the judge's timeout, but nothing was sent on this connection
+                raise jev_relay.ConnectFailed("SSLEOFError: handshake")
+            return 200, reply("DENY")
+
+        relay = self.relay(flaky, judge_timeout=0.2, early_stop=False)
+        self.assertEqual(relay.answer(judgement(), {}), (200, reply("DENY")))
+        relay.write_recording()
+        self.assertEqual(recording_lines(relay.recording), [recorded_row(judgement(), reply_text("DENY"))])
+        self.assertEqual((relay.timed_out, relay.connect_retries), (0, 1))
+
+    def test_without_early_stop_connection_retries_stop_once_the_upstream_cap_has_passed(self):
+        def never_opens(url: str, body: bytes, headers: Any) -> tuple[int, bytes]:
+            time.sleep(0.2)
+            raise jev_relay.ConnectFailed("SSLEOFError: handshake")
+
+        with mock.patch.object(jev_relay, "UPSTREAM_CAP_SECONDS", 0.3):
+            relay = self.relay(never_opens, early_stop=False)
+            self.assertEqual(relay.answer(judgement(), {})[0], 502)
+        self.assertEqual((relay.connect_retries, relay.failures, relay.sent), (1, 1, 1))
+        self.assertEqual(relay.summary()["failure_groups"], [{"reason": "network_error", "status": None, "count": 1}])
 
 
 @unittest.skipUnless(labkit.EDGE.exists(), "xshield-edge is not built (cargo build -p xshield-edge)")

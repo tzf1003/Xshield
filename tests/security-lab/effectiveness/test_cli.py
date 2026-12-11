@@ -136,6 +136,23 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(out, "")
         self.assertFalse((self.out / "replay").exists())  # refused before the output folder is made
 
+    def test_no_early_stop_is_refused_outside_the_incremental_record(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("XSHIELD_JEV_ENDPOINT", None)
+            os.environ.pop("XSHIELD_JEV_API_KEY", None)
+            status, out, err = run_cli("lab", "--jev", "record", "--no-early-stop", "--out", str(self.out / "early"))
+        self.assertEqual(status, 2)
+        self.assertIn("--no-early-stop 只用于增量录制", err)
+        self.assertEqual(out, "")
+        self.assertFalse((self.out / "early").exists())
+
+    def test_no_early_stop_reaches_the_incremental_record_and_is_off_by_default(self):
+        with mock.patch("effectiveness.lab.execute", return_value=0) as execute, \
+                mock.patch("effectiveness.lab._live_settings", return_value=("https://real.example/judge", "placeholder")):
+            self.assertEqual(run_cli("lab", "--jev", "record-missing", "--no-early-stop", "--out", str(self.out / "a"))[0], 0)
+            self.assertEqual(run_cli("lab", "--jev", "record-missing", "--out", str(self.out / "b"))[0], 0)
+        self.assertEqual([call.args[0].early_stop for call in execute.call_args_list], [False, True])
+
     def test_site_needs_decisions_or_a_console(self):
         status, _, err = run_cli("site", "--suite-results", "dir")
         self.assertEqual(status, 2)

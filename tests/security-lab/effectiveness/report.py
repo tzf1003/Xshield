@@ -395,9 +395,18 @@ def _relay_line(relay: dict[str, Any]) -> str:
     reasons = f"，按原因：{describe_groups(groups)}" if groups else ""
     if relay["mode"] == "record-missing":
         return (f"- 增量录制：{relay['recorded']} 条应答写入录制文件（真实调用 {relay['sent']} 次，复用已录应答 "
-                f"{relay['reused']} 次，过期未用 {relay['stale']} 条，没有得到可用应答 {relay['failures']} 次{reasons}）")
+                f"{relay['reused']} 次，过期未用 {relay['stale']} 条，超时照录 {relay.get('timed_out', 0)} 条，"
+                f"{_non_2xx_text(relay.get('non_2xx') or [])}，没有得到可用应答 {relay['failures']} 次{reasons}）")
     return (f"- 录制：{relay['recorded']} 条应答写入录制文件（转发 {relay['calls']} 次，"
             f"没有得到可用应答 {relay['failures']} 次{reasons}）")
+
+
+def _non_2xx_text(kept: list[dict[str, Any]]) -> str:
+    """The non-2xx replies that record-missing kept without the early stop, by status."""
+    if not kept:
+        return "非 2xx 照录 0 条"
+    detail = "、".join(f"HTTP {row['status']} × {row['count']}" for row in kept)
+    return f"非 2xx 照录 {sum(row['count'] for row in kept)} 条（{detail}）"
 
 
 def _relay_failures(relay: dict[str, Any] | None) -> list[str]:
