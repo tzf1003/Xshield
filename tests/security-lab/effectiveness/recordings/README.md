@@ -78,6 +78,8 @@ python3 scripts/measure_effectiveness.py lab --jev record --out /mnt/project-fil
 
 一次完整的录制大约是 3500 次真实模型调用。每次重录都要用户知情，因为它花真实调用。重录前先用 `--probe` 探活（默认 20 次真实调用），输出目录用另一个：`python3 scripts/measure_effectiveness.py lab --jev record --probe --out <另一个输出目录>`。探活干净后再整轮重录。整轮录制完成（退出码 0 或 1）时新录制不含 `timed_out` 标记：`grep -c '"timed_out"' /mnt/project-files/acceptance/batch9/jev-recording.jsonl` 应为 0，记进 PR 描述。
 
+增量补录用 `--jev record-missing`（见 `docs/04-deployment-testing.md` 4.6）：先用 `quick.jsonl` 回放每次调用，只把没有录制应答的请求发给真实 Jev，用到的应答按调用顺序写入 `jev-recording.jsonl`，没有用到的旧条目不写入。前 20 次真实调用内超过判定超时即早停；之后超过判定超时的应答照录并标记 `timed_out`。早停的处理同 `--jev record`，不带 `--probe`。判定逻辑变更的 PR 用它补录，不做全量重录。
+
 验收线程做回放和核对：
 
 ```sh

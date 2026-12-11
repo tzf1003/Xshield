@@ -1,7 +1,7 @@
 """The protection-effectiveness lab (plan 5.1): the training segment, the protection segment and the report.
 
     python3 scripts/measure_effectiveness.py [lab] [--mode quick|full] [--seed N] [--only X,Y] [--out DIR]
-                                             [--jev ideal|live|record|replay]
+                                             [--jev ideal|live|record|record-missing|replay]
 
 Training: the clinic origin and the benign journeys of plan 4.2, through one edge in observation mode, with the ideal
 model of fake_jev.py. Protection: the attack probes, the benign text and the regression cases (plan 4.3 to 4.5) through
@@ -43,6 +43,14 @@ partial recording must not be committed. `--jev replay` reads the committed reco
 needs neither an endpoint nor a key: it sends nothing, and a request without a recorded reply gets UNKNOWN and is
 counted in the report. A replay exits 2 when any request had no recorded reply; its gate verdict is reported but does
 not set the exit code, because the verdict of a replay is the verdict its recording was made with.
+
+`--jev record-missing` is the incremental record. Each request is answered from the committed recording (recordings/
+quick.jsonl) when that recording holds a reply under the request's digest, in the order the recording holds them, and
+only the requests it holds no reply for go to the real Jev. The replies the run used go to jev-recording.jsonl in the
+output folder, in the order the run used them; a recorded reply that no request used is left out and counted as stale.
+The failure rules of `--jev record` apply to the real calls, except that after the first 20 of them (the probe's cap) a
+reply later than the judge's timeout is kept as timed out, as the edge saw it, and the replay holds it the same way. A
+run that failed writes no recording.
 """
 
 from __future__ import annotations
@@ -94,7 +102,8 @@ LIVE_KEY_VARIABLE = "XSHIELD_JEV_API_KEY"
 LIVE_REPEATS = 3
 RECORDING_NAME = "jev-recording.jsonl"  # the record mode writes it into the output folder
 FAILURES_NAME = "jev-failures.jsonl"  # the record mode writes each failed call into the output folder, with its reason
-SOURCE_TEXT = {"ideal": "理想模型", "live": "真实 Jev", "record": "真实 Jev（录制）", "replay": "录制回放"}
+SOURCE_TEXT = {"ideal": "理想模型", "live": "真实 Jev", "record": "真实 Jev（录制）",
+               "record-missing": "真实 Jev（增量录制）", "replay": "录制回放"}
 JOURNEY_USERS, JOURNEY_LOGINS = 2, 1  # the benign journeys inside the protection segment: a small sample
 FULL_ONLY_SKIP = "完整模式专用（--mode full），快速模式没有计算"
 EVICTION_SKIP = "完整模式专用：会话表填满需要两万多次登录，快速模式不跑（b11-session-eviction）"
@@ -122,7 +131,7 @@ class Options:
     logins: int = 4
     only: frozenset[str] = frozenset()
     out: Path = DEFAULT_OUT
-    jev: str = "ideal"  # ideal, live, record or replay
+    jev: str = "ideal"  # ideal, live, record, record-missing or replay
     update_baseline: bool = False
     probe: int | None = None  # the record's call cap (--probe); None for the whole run
     baseline: Path = BASELINE_PATH
@@ -151,7 +160,7 @@ def run(args: argparse.Namespace) -> int:
     if args.probe is not None and args.jev != "record":
         return _not_built("--probe 只用于真实 Jev 的录制（--jev record）")
     live: Live | None = None
-    if args.jev in ("live", "record"):
+    if args.jev in ("live", "record", "record-missing"):
         live = _live_settings(args.jev)
         if live is None:
             return 2
@@ -228,6 +237,8 @@ def execute(options: Options, *, live: Live | None = None) -> int:
                 print(f"探活干净：{relay.calls} 次真实调用，未达到上限 {options.probe}，没有超时，也没有非 2xx；"
                       f"输出在 {out}。这是部分录制：不能入库，也不能替换 recordings/quick.jsonl")
                 return 0
+            if relay.mode == jev_relay.RECORD_MISSING:  # every call got a usable reply: the replies used, in order
+                relay.write_recording()
         if options.full:
             second, second_extra = _measure(options, None, None, out / "second-pass", ())
             differing = full.differences(full.comparable(result), full.comparable(second))
@@ -272,8 +283,8 @@ def execute(options: Options, *, live: Live | None = None) -> int:
     finally:
         if relay is not None:
             relay.stop()
-            if relay.mode == jev_relay.RECORD:  # written even after an error, so the reasons survive the run
-                relay.write_failures(out / FAILURES_NAME)
+            if relay.mode in (jev_relay.RECORD, jev_relay.RECORD_MISSING):
+                relay.write_failures(out / FAILURES_NAME)  # written even after an error, so the reasons survive the run
 
 
 def _measure(options: Options, live: Live | None, relay: jev_relay.JevRelay | None, out: Path,
@@ -343,13 +354,20 @@ def _say(message: str) -> None:
 
 
 def _open_relay(options: Options, live: Live | None, out: Path) -> jev_relay.JevRelay | None:
-    """The relay of the record and replay modes, None for the others. A record uses the real endpoint and key that
-    run() read; a replay reads its recording here, so a missing or empty one stops the run before anything starts."""
+    """The relay of the record, record-missing and replay modes, None for the others. A record uses the real endpoint and
+    key that run() read; a record-missing also reads the committed recording, here, before any call. A replay reads its
+    recording here too, so a missing or empty one stops the run before anything starts."""
     if options.jev == jev_relay.RECORD:
         if live is None:
             raise RuntimeError("--jev record 需要真实 Jev 的地址和密钥")
         return jev_relay.JevRelay(jev_relay.RECORD, recording=out / RECORDING_NAME, endpoint=live[0], key=live[1],
                                   max_calls=options.probe)
+    if options.jev == jev_relay.RECORD_MISSING:
+        if live is None:
+            raise RuntimeError("--jev record-missing 需要真实 Jev 的地址和密钥")
+        # The path is read at call time, so a test can point the committed recording elsewhere.
+        return jev_relay.JevRelay(jev_relay.RECORD_MISSING, recording=out / RECORDING_NAME, endpoint=live[0],
+                                  key=live[1], source=jev_relay.DEFAULT_RECORDING)
     if options.jev == jev_relay.REPLAY:
         return jev_relay.JevRelay(jev_relay.REPLAY, recording=jev_relay.DEFAULT_RECORDING)
     return None

@@ -7,16 +7,24 @@ tripwire on every outbound call; it is skipped when xshield-edge is not built (c
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import gc
 import http.client
 import io
 import json
+import os
 import re
+import socket
 import tempfile
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
+import warnings
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -75,6 +83,110 @@ def post(url: str, body: bytes, headers: dict[str, str] | None = None, timeout: 
 
 def recording_lines(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def reply_text(choice: str = "ALLOW") -> str:
+    return reply(choice).decode("utf-8")
+
+
+def recorded_row(body: bytes, text: str, *, status: int = 200, timed_out: bool = False) -> dict[str, Any]:
+    row: dict[str, Any] = {"digest": jev_relay.request_digest(body), "status": status, "body": text}
+    if timed_out:
+        row["timed_out"] = True
+    return row
+
+
+def recording_file(rows: list[dict[str, Any]]) -> Path:
+    path = Path(tempfile.mkdtemp()) / "quick.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return path
+
+
+def loopback_endpoint(case: unittest.TestCase, handler: type[BaseHTTPRequestHandler]) -> str:
+    """Start a scripted endpoint on loopback for the length of the test, and return the judge address it serves."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    Thread(target=server.serve_forever, daemon=True).start()
+    case.addCleanup(server.server_close)
+    case.addCleanup(server.shutdown)
+    return f"http://127.0.0.1:{server.server_address[1]}/judge"
+
+
+@dataclass
+class KeepAlive:
+    """A loopback HTTP/1.1 endpoint: the client port of each of its connections and of each of its requests, and how many
+    of its connections have ended."""
+
+    url: str = ""
+    connections: list[int] = field(default_factory=list)
+    requests: list[int] = field(default_factory=list)
+    finished: int = 0
+
+
+def keep_alive(case: unittest.TestCase, *, status: int = 200, close_header: bool = False,
+               close_after: bool = False, slow_first: float = 0.0) -> KeepAlive:
+    """`close_header` answers with "Connection: close". `close_after` drops the connection after each reply without
+    saying so, as a peer does when it closes an idle connection. `slow_first` holds the first reply that long."""
+    endpoint = KeepAlive()
+
+    class Upstream(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def setup(self) -> None:
+            super().setup()
+            endpoint.connections.append(self.client_address[1])
+
+        def finish(self) -> None:
+            super().finish()
+            endpoint.finished += 1
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            endpoint.requests.append(self.client_address[1])
+            time.sleep(slow_first if len(endpoint.requests) == 1 else 0.0)
+            data = reply("ALLOW")
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                if close_header:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+                self.wfile.write(data)
+            except OSError:
+                return  # the client gave up at its timeout and closed the connection
+            if close_after:
+                self.close_connection = True
+                self.connection.shutdown(socket.SHUT_RDWR)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    endpoint.url = loopback_endpoint(case, Upstream)
+    return endpoint
+
+
+@contextlib.contextmanager
+def proxy_environment(**variables: str) -> Any:
+    """The process environment with every proxy setting removed, and `variables` set in their place."""
+    kept = {name: value for name, value in os.environ.items() if "proxy" not in name.lower()}
+    with mock.patch.dict(os.environ, kept, clear=True):
+        os.environ.update(variables)
+        yield
+
+
+JSON_HEADERS = {"Content-Type": "application/json"}
+
+
+def eventually(check: Callable[[], bool], timeout: float = 5.0) -> bool:
+    """Whether `check` holds within `timeout` seconds: an endpoint's threads end a moment after the client closes."""
+    deadline = time.monotonic() + timeout
+    while not check():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.01)
+    return True
 
 
 class RequestDigestTests(unittest.TestCase):
@@ -295,8 +407,6 @@ class RecordTests(unittest.TestCase):
     def test_a_timeout_or_a_refused_connection_is_a_failure_with_no_status(self):
         cases = {
             "timeout": (TimeoutError("read timed out"), "timeout", "TimeoutError: read timed out"),
-            "wrapped timeout": (urllib.error.URLError(TimeoutError("timed out")), "timeout",
-                                "TimeoutError: timed out"),
             "refused": (ConnectionRefusedError(111, "Connection refused"), "network_error",
                         "ConnectionRefusedError: [Errno 111] Connection refused"),
             "closed": (http.client.RemoteDisconnected("Remote end closed connection without response"),
@@ -488,7 +598,8 @@ class ReplayTests(unittest.TestCase):
         relay = self.replay(self.write_recording([{"digest": "d" * 64, "status": 200, "body": "{}"}]))
         summary = relay.summary()
         self.assertEqual(summary, {"mode": "replay", "calls": 0, "misses": 0, "recorded": 0, "failures": 0,
-                                   "timed_out": 0, "halt": None, "failure_groups": [], "failure_details": []})
+                                   "timed_out": 0, "sent": 0, "reused": 0, "stale": 0, "halt": None,
+                                   "failure_groups": [], "failure_details": []})
 
 
 def _refuse() -> Any:
@@ -518,7 +629,7 @@ class LoopbackRecordTests(unittest.TestCase):
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 return
 
-        endpoint = self.serve(Upstream)
+        endpoint = loopback_endpoint(self, Upstream)
         folder = tempfile.mkdtemp()
         relay = jev_relay.JevRelay(jev_relay.RECORD, recording=Path(folder) / "rec.jsonl", endpoint=endpoint,
                                    key=RECORD_KEY)
@@ -550,7 +661,8 @@ class LoopbackRecordTests(unittest.TestCase):
                 return
 
         recording = Path(tempfile.mkdtemp()) / "rec.jsonl"
-        relay = jev_relay.JevRelay(jev_relay.RECORD, recording=recording, endpoint=self.serve(Slow), key=RECORD_KEY)
+        relay = jev_relay.JevRelay(jev_relay.RECORD, recording=recording, endpoint=loopback_endpoint(self, Slow),
+                                   key=RECORD_KEY)
         self.addCleanup(relay.stop)
         relay.start()
         status, _ = post(relay.url, judgement())
@@ -561,13 +673,303 @@ class LoopbackRecordTests(unittest.TestCase):
         with self.assertRaises(jev_relay.RecordingHalt):
             relay.raise_if_halted()
 
-    def serve(self, handler: type[BaseHTTPRequestHandler]) -> str:
-        """Start a scripted endpoint on loopback for the length of the test, and return the judge address it serves."""
-        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        return f"http://127.0.0.1:{server.server_address[1]}/judge"
+    def test_a_record_reuses_one_connection_for_all_its_calls(self):
+        endpoint = keep_alive(self)
+        recording = Path(tempfile.mkdtemp()) / "rec.jsonl"
+        relay = jev_relay.JevRelay(jev_relay.RECORD, recording=recording, endpoint=endpoint.url, key=RECORD_KEY)
+        self.addCleanup(relay.stop)
+        relay.start()
+        answers = [post(relay.url, judgement(age=age)) for age in (1, 2)]
+        relay.stop()
+        self.assertEqual(answers, [(200, reply("ALLOW"))] * 2)
+        self.assertEqual(len(endpoint.connections), 1)
+        self.assertEqual(relay.recorded, 2)
+
+    def test_stop_closes_the_connection_opened_ahead_of_the_first_call(self):
+        endpoint = keep_alive(self)
+        recording = Path(tempfile.mkdtemp()) / "rec.jsonl"
+        relay = jev_relay.JevRelay(jev_relay.RECORD, recording=recording, endpoint=endpoint.url, key=RECORD_KEY)
+        self.addCleanup(relay.stop)
+        relay.start()
+        self.assertTrue(eventually(lambda: len(endpoint.connections) == 1))
+        relay.stop()
+        self.assertTrue(eventually(lambda: endpoint.finished == 1))
+
+
+class UpstreamPoolTests(unittest.TestCase):
+    """The pool of real calls, against loopback endpoints that keep their connections, drop them, or are slow."""
+
+    def pool(self) -> jev_relay.UpstreamPool:
+        pool = jev_relay.UpstreamPool()
+        self.addCleanup(pool.close)  # added after the endpoint's cleanups, so it runs first: the endpoint can then stop
+        return pool
+
+    def test_the_timeout_is_the_edge_timeout(self):
+        self.assertEqual(jev_relay.JUDGE_TIMEOUT_SECONDS, 2.0)
+        self.assertEqual(jev_relay.UpstreamPool().timeout, 2.0)
+
+    def test_three_posts_reuse_one_connection(self):
+        endpoint = keep_alive(self)
+        pool = self.pool()
+        for _ in range(3):
+            self.assertEqual(pool.post(endpoint.url, judgement(), JSON_HEADERS), (200, reply("ALLOW")))
+        self.assertEqual(len(endpoint.connections), 1)
+        self.assertEqual(endpoint.requests, endpoint.connections * 3)
+
+    def test_a_warmed_connection_serves_the_first_post(self):
+        endpoint = keep_alive(self)
+        pool = self.pool()
+        pool.warm(endpoint.url)
+        self.assertTrue(eventually(lambda: len(endpoint.connections) == 1))
+        self.assertEqual(pool.post(endpoint.url, judgement(), JSON_HEADERS), (200, reply("ALLOW")))
+        self.assertEqual(len(endpoint.connections), 1)
+
+    def test_close_ends_an_idle_connection_at_the_peer(self):
+        endpoint = keep_alive(self)
+        pool = self.pool()
+        pool.warm(endpoint.url)
+        self.assertTrue(eventually(lambda: len(endpoint.connections) == 1))
+        pool.close()
+        self.assertTrue(eventually(lambda: endpoint.finished == 1))
+
+    def test_a_call_in_flight_at_close_is_closed_when_it_returns(self):
+        endpoint = keep_alive(self, slow_first=0.5)
+        pool = self.pool()
+        outcome: list[tuple[int, bytes]] = []
+        caller = Thread(target=lambda: outcome.append(pool.post(endpoint.url, judgement(), JSON_HEADERS)), daemon=True)
+        caller.start()
+        self.assertTrue(eventually(lambda: len(endpoint.requests) == 1))
+        pool.close()
+        caller.join(5)
+        self.assertEqual(outcome, [(200, reply("ALLOW"))])
+        self.assertTrue(eventually(lambda: endpoint.finished == 1))
+
+    def test_a_peer_that_closes_an_idle_connection_is_replaced_within_the_call(self):
+        endpoint = keep_alive(self, close_after=True)
+        pool = self.pool()
+        self.assertEqual(pool.post(endpoint.url, judgement(), JSON_HEADERS), (200, reply("ALLOW")))
+        self.assertEqual(pool.post(endpoint.url, judgement(), JSON_HEADERS), (200, reply("ALLOW")))
+        self.assertEqual(len(endpoint.connections), 2)
+
+    def test_a_reply_that_says_close_is_not_reused(self):
+        endpoint = keep_alive(self, close_header=True)
+        pool = self.pool()
+        self.assertEqual(pool.post(endpoint.url, judgement(), JSON_HEADERS), (200, reply("ALLOW")))
+        self.assertEqual(pool.post(endpoint.url, judgement(), JSON_HEADERS), (200, reply("ALLOW")))
+        self.assertEqual(len(endpoint.connections), 2)
+
+    def test_an_error_status_keeps_its_connection(self):
+        endpoint = keep_alive(self, status=503)
+        pool = self.pool()
+        self.assertEqual(pool.post(endpoint.url, judgement(), JSON_HEADERS), (503, reply("ALLOW")))
+        self.assertEqual(pool.post(endpoint.url, judgement(), JSON_HEADERS), (503, reply("ALLOW")))
+        self.assertEqual(len(endpoint.connections), 1)
+
+    def test_a_reply_later_than_the_timeout_raises_timeouterror_and_the_next_call_is_new(self):
+        endpoint = keep_alive(self, slow_first=jev_relay.JUDGE_TIMEOUT_SECONDS + 0.5)
+        pool = self.pool()
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            pool.post(endpoint.url, judgement(), JSON_HEADERS)
+        elapsed = time.monotonic() - started
+        self.assertTrue(1.9 <= elapsed < 2.4, elapsed)
+        self.assertEqual(pool.post(endpoint.url, judgement(), JSON_HEADERS), (200, reply("ALLOW")))
+        self.assertEqual(len(endpoint.connections), 2)
+
+    def test_no_socket_is_left_open_after_a_success_a_timeout_a_refusal_or_a_close(self):
+        endpoint = keep_alive(self, slow_first=jev_relay.JUDGE_TIMEOUT_SECONDS + 0.5)
+        refused = f"http://127.0.0.1:{labkit.free_port()}/judge"
+        pool = self.pool()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with self.assertRaises(TimeoutError):
+                pool.post(endpoint.url, judgement(), JSON_HEADERS)
+            self.assertEqual(pool.post(endpoint.url, judgement(), JSON_HEADERS), (200, reply("ALLOW")))
+            self.assertEqual(pool.post(endpoint.url, judgement(), JSON_HEADERS), (200, reply("ALLOW")))
+            with self.assertRaises(OSError):
+                pool.post(refused, judgement(), JSON_HEADERS)
+            pool.close()
+            gc.collect()
+        self.assertEqual([w for w in caught if issubclass(w.category, ResourceWarning)], [])
+
+    def test_warm_on_a_refused_port_is_quiet_and_the_first_post_raises_oserror(self):
+        url = f"http://127.0.0.1:{labkit.free_port()}/judge"
+        pool = self.pool()
+        pool.warm(url)
+        with self.assertRaises(OSError):
+            pool.post(url, judgement(), JSON_HEADERS)
+
+    def test_a_loopback_address_is_reached_directly_even_with_a_proxy_set(self):
+        endpoint = keep_alive(self)
+        with proxy_environment(http_proxy="http://127.0.0.1:9", https_proxy="http://127.0.0.1:9"):
+            for url in ("http://127.0.0.1:1/judge", "http://localhost:1/judge", "http://[::1]:1/judge"):
+                self.assertIsNone(jev_relay._route(url).proxy, url)
+            pool = self.pool()
+            self.assertEqual(pool.post(endpoint.url, judgement(), JSON_HEADERS), (200, reply("ALLOW")))
+
+    def test_plain_http_goes_through_the_proxy_with_its_credentials(self):
+        seen: dict[str, str] = {}
+
+        class Proxy(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                seen.update(target=self.path, host=self.headers.get("Host", ""),
+                            auth=self.headers.get("Proxy-Authorization", ""))
+                data = reply("ALLOW")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        proxy = urllib.parse.urlsplit(loopback_endpoint(self, Proxy))
+        with proxy_environment(http_proxy=f"http://user:pa%20ss@127.0.0.1:{proxy.port}"):
+            pool = self.pool()
+            answer = pool.post("http://origin.example/judge", judgement(), JSON_HEADERS)
+        self.assertEqual(answer, (200, reply("ALLOW")))
+        self.assertEqual(seen, {"target": "http://origin.example/judge", "host": "origin.example",
+                                "auth": "Basic dXNlcjpwYSBzcw=="})  # base64 of "user:pa ss"
+
+    def test_https_goes_through_a_connect_tunnel_and_a_refused_tunnel_is_an_oserror(self):
+        requested: list[str] = []
+
+        class Proxy(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_CONNECT(self) -> None:
+                requested.append(self.path)
+                self.send_error(403)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        proxy = urllib.parse.urlsplit(loopback_endpoint(self, Proxy))
+        with proxy_environment(https_proxy=f"http://127.0.0.1:{proxy.port}"):
+            pool = self.pool()
+            with self.assertRaisesRegex(OSError, "Tunnel connection failed: 403"):
+                pool.post("https://origin.example/judge", judgement(), JSON_HEADERS)
+        self.assertEqual(requested, ["origin.example:443"])
+
+
+class RecordMissingTests(unittest.TestCase):
+    """The incremental record: a request the recording answers is not sent again, and each real call is kept in call
+    order."""
+
+    def relay(self, sender: Any, source_rows: list[dict[str, Any]] | None = None, *,
+              judge_timeout: float = jev_relay.JUDGE_TIMEOUT_SECONDS) -> jev_relay.JevRelay:
+        rows = source_rows if source_rows is not None else [recorded_row(judgement(path="/unrelated"), reply_text())]
+        folder = Path(tempfile.mkdtemp())
+        relay = jev_relay.JevRelay(jev_relay.RECORD_MISSING, recording=folder / "incremental" / "jev-recording.jsonl",
+                                   endpoint="https://real.example/judge", key=RECORD_KEY, sender=sender,
+                                   judge_timeout=judge_timeout, source=recording_file(rows))
+        self.addCleanup(relay.stop)
+        return relay
+
+    def test_a_recorded_request_is_answered_without_a_real_call_and_a_miss_is_sent(self):
+        sender = mock.Mock(return_value=(200, reply("DENY")))
+        rows = [recorded_row(judgement(), reply_text("ALLOW"))]
+        relay = self.relay(sender, rows)
+        self.assertEqual(relay.answer(judgement(age=40), {}), (200, reply("ALLOW")))
+        self.assertEqual(relay.answer(judgement(path="/other"), {}), (200, reply("DENY")))
+        relay.write_recording()
+        self.assertEqual(sender.call_count, 1)
+        self.assertEqual(recording_lines(relay.recording),
+                         [rows[0], recorded_row(judgement(path="/other"), reply_text("DENY"))])
+        self.assertEqual((relay.calls, relay.reused, relay.sent, relay.stale, relay.failures), (2, 1, 1, 0, 0))
+
+    def test_replies_under_one_digest_come_back_in_recorded_order_without_a_real_call(self):
+        rows = [recorded_row(judgement(), reply_text("ALLOW")), recorded_row(judgement(), reply_text("DENY"))]
+        relay = self.relay(lambda *args: _refuse(), rows)
+        self.assertEqual(relay.answer(judgement(age=40), {}), (200, reply("ALLOW")))
+        self.assertEqual(relay.answer(judgement(age=41), {}), (200, reply("DENY")))
+        relay.write_recording()
+        self.assertEqual(relay.sent, 0)
+        self.assertEqual(recording_lines(relay.recording), rows)
+
+    def test_a_recorded_reply_that_no_request_uses_is_left_out_and_counted_as_stale(self):
+        rows = [recorded_row(judgement(), reply_text("ALLOW")), recorded_row(judgement(path="/gone"), reply_text("DENY"))]
+        relay = self.relay(lambda *args: _refuse(), rows)
+        relay.answer(judgement(), {})
+        relay.write_recording()
+        self.assertEqual(recording_lines(relay.recording), rows[:1])
+        self.assertEqual((relay.stale, relay.recorded), (1, 1))
+
+    def test_a_recorded_late_reply_is_held_for_the_judge_timeout_and_kept_marked(self):
+        rows = [recorded_row(judgement(), reply_text("ALLOW"), timed_out=True)]
+        relay = self.relay(lambda *args: _refuse(), rows)
+        with mock.patch.object(jev_relay.time, "sleep") as sleep:
+            answer = relay.answer(judgement(), {})
+        self.assertEqual(answer, (200, reply("ALLOW")))
+        sleep.assert_called_once_with(jev_relay.JUDGE_TIMEOUT_SECONDS + jev_relay.TIMEOUT_HOLD_MARGIN_SECONDS)
+        relay.write_recording()
+        self.assertEqual(recording_lines(relay.recording), rows)
+        self.assertEqual(relay.timed_out, 1)
+
+    def test_a_late_real_reply_after_the_probe_is_kept_as_timed_out_and_replays_as_it_was(self):
+        delays = iter([0.0, 0.3])
+
+        def sender(url: str, body: bytes, headers: Any) -> tuple[int, bytes]:
+            time.sleep(next(delays))
+            return 200, reply("DENY")
+
+        with mock.patch.object(jev_relay, "PROBE_CALLS", 1):
+            relay = self.relay(sender, judge_timeout=0.1)
+            self.assertEqual(relay.answer(judgement(), {}), (200, reply("DENY")))  # call 1: in time
+            self.assertEqual(relay.answer(judgement(path="/late"), {}), (200, reply("DENY")))  # call 2: late, kept
+        relay.write_recording()
+        self.assertEqual(recording_lines(relay.recording),
+                         [recorded_row(judgement(), reply_text("DENY")),
+                          recorded_row(judgement(path="/late"), reply_text("DENY"), timed_out=True)])
+        replay = jev_relay.JevRelay(jev_relay.REPLAY, recording=relay.recording, judge_timeout=0.1,
+                                    sender=lambda *args: _refuse())
+        self.addCleanup(replay.stop)
+        with mock.patch.object(jev_relay.time, "sleep") as sleep:
+            self.assertEqual(replay.answer(judgement(path="/late"), {}), (200, reply("DENY")))
+        sleep.assert_called_once_with(0.1 + jev_relay.TIMEOUT_HOLD_MARGIN_SECONDS)
+
+    def test_a_late_real_reply_within_the_probe_halts_the_run_and_writes_nothing(self):
+        def slow(url: str, body: bytes, headers: Any) -> tuple[int, bytes]:
+            time.sleep(0.3)
+            return 200, reply("DENY")
+
+        relay = self.relay(slow, judge_timeout=0.1)
+        self.assertEqual(relay.answer(judgement(), {})[0], 502)
+        self.assertEqual(relay.summary()["failure_groups"], [{"reason": "judge_timeout", "status": 200, "count": 1}])
+        with self.assertRaises(jev_relay.RecordingHalt) as halt:
+            relay.raise_if_halted()
+        self.assertFalse(halt.exception.ok)
+        with self.assertRaises(jev_relay.RelayError):
+            relay.write_recording()
+        self.assertFalse(relay.recording.exists())
+
+    def test_a_non_2xx_reply_halts_the_run_at_once_and_writes_no_file(self):
+        sender = mock.Mock(return_value=(429, b'{"error":"limit"}'))
+        relay = self.relay(sender)
+        self.assertEqual(relay.answer(judgement(), {})[0], 502)
+        self.assertEqual(relay.answer(judgement(path="/other"), {})[0], 502)
+        self.assertEqual(sender.call_count, 1)
+        with self.assertRaises(jev_relay.RecordingHalt) as halt:
+            relay.raise_if_halted()
+        self.assertEqual(str(halt.exception), "第 1 次调用没有得到可用的应答：http_status（HTTP 429）")
+        with self.assertRaises(jev_relay.RelayError):
+            relay.write_recording()
+        self.assertFalse(relay.recording.exists())
+
+    def test_the_constructor_needs_its_source_and_refuses_a_call_limit_outside_record(self):
+        folder = Path(tempfile.mkdtemp())
+        with self.assertRaisesRegex(jev_relay.RelayError, "没有录制文件"):
+            jev_relay.JevRelay(jev_relay.RECORD_MISSING, recording=folder / "out.jsonl", endpoint="https://real.example/judge",
+                               key=RECORD_KEY, source=folder / "missing.jsonl")
+        with self.assertRaisesRegex(jev_relay.RelayError, "只有录制可以限定调用次数"):
+            jev_relay.JevRelay(jev_relay.RECORD_MISSING, recording=folder / "out.jsonl", endpoint="https://real.example/judge",
+                               key=RECORD_KEY, source=recording_file([recorded_row(judgement(), reply_text())]),
+                               max_calls=2)
 
 
 @unittest.skipUnless(labkit.EDGE.exists(), "xshield-edge is not built (cargo build -p xshield-edge)")
@@ -595,12 +997,12 @@ class RecordThenReplayTests(unittest.TestCase):
                     text = written.read_text(encoding="utf-8", errors="replace")
                     self.assertNotIn(RECORD_KEY, text, written.name)
 
-            # The refusing address: a port that was just free, so nothing listens on it. The replay must not reach it,
-            # and the tripwire on the lab's own opener fails the run if anything tries to.
+            # The refusing address: a port that was just free, so nothing listens on it. The replay must not reach it, and
+            # the tripwire on the relay's connections fails the run if anything tries to open one.
             refusing = f"http://127.0.0.1:{labkit.free_port()}/judge"
             with mock.patch.object(lab, "_learning", return_value=SKIPPED_LEARNING), \
                     mock.patch.object(jev_relay, "DEFAULT_RECORDING", recording), \
-                    mock.patch.object(jev_relay, "_opener", side_effect=REFUSED):
+                    mock.patch.object(jev_relay.UpstreamPool, "_open", side_effect=REFUSED):
                 replay_code = lab.execute(
                     lab.Options(seed=DEFAULT_SEED, users=3, logins=1, only=only, out=root / "replay", jev="replay"),
                     live=(refusing, RECORD_KEY))
@@ -623,6 +1025,61 @@ class RecordThenReplayTests(unittest.TestCase):
         self.assertIn("### 置信度门槛扫描（3.4）", replay_text)
         self.assertIn("- 回放未命中率：0 / ", replay_text)
         self.assertIn("- 录制：", record_text)
+
+
+@unittest.skipUnless(labkit.EDGE.exists(), "xshield-edge is not built (cargo build -p xshield-edge)")
+class RecordMissingEndToEndTests(unittest.TestCase):
+    """The incremental record over a complete recording: every request has its reply, so it sends nothing, writes the
+    recording it was given byte for byte, and its report says so."""
+
+    def test_a_complete_recording_is_reused_whole_and_the_incremental_file_equals_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            real = FakeJev()  # stands in for the real Jev: a scripted endpoint on loopback, no key, no network
+            real.start()
+            self.addCleanup(real.stop)
+            only = frozenset({"injection_sqli", "no_session"})
+            record_out = root / "record"
+            with mock.patch.object(lab, "_learning", return_value=SKIPPED_LEARNING):
+                record_code = lab.execute(
+                    lab.Options(seed=DEFAULT_SEED, users=3, logins=1, only=only, out=record_out, jev="record"),
+                    live=(real.url, RECORD_KEY))
+            recording = record_out / lab.RECORDING_NAME
+            record = json.loads((record_out / "report.json").read_text(encoding="utf-8"))
+
+            # The refusing address: nothing listens on it, so a real call would fail the run with exit 2.
+            refusing = f"http://127.0.0.1:{labkit.free_port()}/judge"
+            incremental_out = root / "incremental"
+            with mock.patch.object(lab, "_learning", return_value=SKIPPED_LEARNING), \
+                    mock.patch.object(jev_relay, "DEFAULT_RECORDING", recording):
+                incremental_code = lab.execute(
+                    lab.Options(seed=DEFAULT_SEED, users=3, logins=1, only=only, out=incremental_out,
+                                jev="record-missing"),
+                    live=(refusing, RECORD_KEY))
+            incremental = json.loads((incremental_out / "report.json").read_text(encoding="utf-8"))
+            incremental_text = (incremental_out / "report.md").read_text(encoding="utf-8")
+            incremental_file = (incremental_out / lab.RECORDING_NAME).read_bytes()
+            failures_file = (incremental_out / lab.FAILURES_NAME).read_text(encoding="utf-8")
+            recording_bytes = recording.read_bytes()
+            for written in incremental_out.rglob("*"):  # the key reaches no output file, as in the record
+                if written.is_file():
+                    text = written.read_text(encoding="utf-8", errors="replace")
+                    self.assertNotIn(RECORD_KEY, text, written.name)
+
+        self.assertEqual(incremental_code, record_code)
+        self.assertEqual(incremental["metrics"], record["metrics"])
+        self.assertEqual(incremental["gates"], record["gates"])
+        self.assertEqual(incremental["counts"], record["counts"])
+        self.assertEqual(incremental["needs"], record["needs"])
+        self.assertEqual(_without_ids(incremental["failures"]), _without_ids(record["failures"]))
+        relay = incremental["meta"]["jev_relay"]
+        self.assertEqual(relay["mode"], jev_relay.RECORD_MISSING)
+        self.assertEqual(relay["calls"], record["meta"]["jev_relay"]["calls"])
+        self.assertEqual((relay["sent"], relay["reused"], relay["stale"], relay["failures"]),
+                         (0, relay["calls"], 0, 0))
+        self.assertEqual(incremental_file, recording_bytes)  # the replies used, in the order they were used
+        self.assertEqual(failures_file, "")
+        self.assertIn("- 增量录制：", incremental_text)
 
 
 @unittest.skipUnless(labkit.EDGE.exists(), "xshield-edge is not built (cargo build -p xshield-edge)")

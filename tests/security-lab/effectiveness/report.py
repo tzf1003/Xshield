@@ -393,6 +393,9 @@ def _relay_line(relay: dict[str, Any]) -> str:
                 "未命中的调用收到 UNKNOWN，计为无法判定")
     groups = relay.get("failure_groups") or []
     reasons = f"，按原因：{describe_groups(groups)}" if groups else ""
+    if relay["mode"] == "record-missing":
+        return (f"- 增量录制：{relay['recorded']} 条应答写入录制文件（真实调用 {relay['sent']} 次，复用已录应答 "
+                f"{relay['reused']} 次，过期未用 {relay['stale']} 条，没有得到可用应答 {relay['failures']} 次{reasons}）")
     return (f"- 录制：{relay['recorded']} 条应答写入录制文件（转发 {relay['calls']} 次，"
             f"没有得到可用应答 {relay['failures']} 次{reasons}）")
 
