@@ -401,6 +401,50 @@ def _relay_line(relay: dict[str, Any]) -> str:
             f"没有得到可用应答 {relay['failures']} 次{reasons}）")
 
 
+def _relay_lines(relay: dict[str, Any], costs: dict[str, Any]) -> list[str]:
+    """The Jev relay lines of the cost section: the record or replay line, and for a replay its timeouts and the recorded
+    replies no request used (`costs` gives the decisions' JEV_TIMEOUT count)."""
+    lines = [_relay_line(relay)]
+    if relay["mode"] == "replay":
+        lines += _timeout_lines(relay, costs["jev_failures"].get("JEV_TIMEOUT", 0))
+        lines += _unused_lines(relay)
+    return lines
+
+
+def _timeout_lines(relay: dict[str, Any], decided: int) -> list[str]:
+    """A replay's timeouts, counted two ways: per call, one for each late recorded reply (the replay releases each once),
+    and per decision, one for each JEV_TIMEOUT decision. A request's batches go out in parallel, but its decision keeps
+    only the decisive batch, so the per-decision count is usually the smaller one."""
+    late = relay["timed_out"] + relay["stale_timed_out"]
+    lines = [f"- 超时（按调用）：录制里标记超时的应答 {late} 条，回放放出 {relay['timed_out']} 条；"
+             f"超时（按决定）：JEV_TIMEOUT {decided} 次。",
+             "  - 按调用：每条标记超时的应答计一次，即一次 Jev 调用超过了判定时限。按决定：判定记录里每次 JEV_TIMEOUT 计一次。"
+             "同一请求的多个批次并发发给 Jev，判定只记决定性的那一批（拒绝优先，其次失败，再次无法判定，最后放行；"
+             "同种取批次号最小的，放行取把握最低的），其余批次的晚到应答不进判定记录，所以按决定通常少于按调用。"]
+    if decided < late:
+        lines.append(f"  - 相差 {late - decided} 次：同一次判定里还有别的批次超时，或超时的批次被同一判定里的拒绝或其他失败批次压过。"
+                     "录制不记请求编号，只能按时间窗口推断，无法逐条核对。")
+    elif decided > late:
+        lines.append(f"  - 按决定比按调用多 {decided - late} 次：这些超时判定没有对应的晚到应答，须核查"
+                     "（回放与录制的判定可能不一致）。")
+    else:
+        lines.append("  - 两种计数相同。")
+    return lines
+
+
+def _unused_lines(relay: dict[str, Any]) -> list[str]:
+    """The recorded replies no request used: reported, not failed, with their count and the first few by line."""
+    stale = relay["stale"]
+    if not stale:
+        return ["- 未用的录制行：0 条。"]
+    examples = "；".join(f"第 {row['line']} 行（摘要 {row['digest'][:12]}，HTTP {row['status']}"
+                        + ("，超时" if row["timed_out"] else "") + "）" for row in relay["stale_examples"])
+    return [f"- 未用的录制行：{stale} 条（其中超时 {relay['stale_timed_out']} 条），只报告，不判失败。"
+            f"示例（按行号）：{examples}。",
+            "  同一摘要的应答按录制顺序逐条取用：缺席的调用若不在该摘要的末尾，之后的同摘要调用会依次错位，判定可能与录制时不同"
+            "（口径见 recordings/README.md）。"]
+
+
 def _non_2xx_text(kept: list[dict[str, Any]]) -> str:
     """The non-2xx replies that record-missing kept without the early stop, by status."""
     if not kept:
@@ -631,7 +675,7 @@ def render_markdown(result: dict[str, Any], meta: dict[str, Any]) -> str:
               f"{_ratio(costs['calls_per_judged_request'])}",
               f"- 判定耗时：中位数 {_count(costs['judge_ms_median'])} ms，p95 {_count(costs['judge_ms_p95'])} ms",
               f"- Jev 失败码：{failures}",
-              *([_relay_line(meta["jev_relay"])] if meta.get("jev_relay") else []),
+              *(_relay_lines(meta["jev_relay"], costs) if meta.get("jev_relay") else []),
               *_eviction_line(meta.get("timings")),
               *_relay_failures(meta.get("jev_relay")),
               "", f"## 8 {SECTION_TITLES[7]}", ""]

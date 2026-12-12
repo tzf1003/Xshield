@@ -604,8 +604,42 @@ class ReplayTests(unittest.TestCase):
         relay = self.replay(self.write_recording([{"digest": "d" * 64, "status": 200, "body": "{}"}]))
         summary = relay.summary()
         self.assertEqual(summary, {"mode": "replay", "calls": 0, "misses": 0, "recorded": 0, "failures": 0,
-                                   "timed_out": 0, "sent": 0, "reused": 0, "stale": 0, "connect_retries": 0,
-                                   "non_2xx": [], "halt": None, "failure_groups": [], "failure_details": []})
+                                   "timed_out": 0, "sent": 0, "reused": 0, "connect_retries": 0, "non_2xx": [],
+                                   "halt": None, "failure_groups": [], "failure_details": [],
+                                   "stale": 1, "stale_timed_out": 0,
+                                   "stale_examples": [{"line": 1, "digest": "d" * 64, "status": 200,
+                                                       "timed_out": False}]})
+
+    def test_a_recorded_reply_no_request_used_is_counted_with_its_late_ones_and_listed_by_line(self):
+        digest = jev_relay.request_digest(judgement())
+        other = "e" * 64
+        relay = self.replay(self.write_recording([
+            {"digest": digest, "status": 200, "body": reply("ALLOW").decode()},
+            {"digest": other, "status": 200, "body": "{}", "timed_out": True},
+            {"digest": digest, "status": 200, "body": reply("DENY").decode()},
+        ]))
+        relay.answer(judgement(), {})  # uses line 1 only: the late reply on line 2 and line 3 are not used
+        summary = relay.summary()
+        self.assertEqual((summary["timed_out"], summary["stale"], summary["stale_timed_out"]), (0, 2, 1))
+        self.assertEqual(summary["stale_examples"], [
+            {"line": 2, "digest": other, "status": 200, "timed_out": True},
+            {"line": 3, "digest": digest, "status": 200, "timed_out": False},
+        ])
+        self.assertEqual(relay.stale, 2)
+
+    def test_the_stale_examples_are_capped_and_empty_once_every_reply_is_used(self):
+        digest = jev_relay.request_digest(judgement())
+        rows = [{"digest": digest, "status": 200, "body": reply("ALLOW").decode()}
+                for _ in range(jev_relay.STALE_EXAMPLES + 2)]
+        relay = self.replay(self.write_recording(rows))
+        relay.answer(judgement(), {})
+        summary = relay.summary()
+        self.assertEqual(summary["stale"], jev_relay.STALE_EXAMPLES + 1)
+        self.assertEqual([example["line"] for example in summary["stale_examples"]],
+                         list(range(2, 2 + jev_relay.STALE_EXAMPLES)))
+        for _ in rows[1:]:
+            relay.answer(judgement(), {})
+        self.assertEqual((relay.stale, relay.summary()["stale_examples"]), (0, []))
 
 
 def _refuse() -> Any:
