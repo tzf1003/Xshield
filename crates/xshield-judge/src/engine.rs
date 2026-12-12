@@ -62,6 +62,9 @@ const FIELDS_IN_SUMMARY: usize = 12;
 /// Calls to Jev in flight at once for one request whose state is cut into batches (docs/02
 /// section 2.5).
 pub const JEV_PARALLEL_MAX: usize = 8;
+/// Attempts at one Jev call while it times out: a timed out call is sent again once, and a second
+/// timeout fails it (docs/02 section 2.5).
+const JEV_TIMEOUT_ATTEMPTS: usize = 2;
 /// Most distinct tokens tracked for a truncated request's echo check. Beyond this, the response
 /// to that request learns nothing rather than letting untracked tokens be echoed back.
 const TOKENS_MAX: usize = 5_000;
@@ -1489,12 +1492,17 @@ impl<J: JevPort> Judge<J> {
             request_bytes: u32::try_from(body.len()).ok(),
             ..template.clone()
         };
-        sent.fetch_add(
-            u64::try_from(body.len()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+        let body_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
         let started = Instant::now();
-        let reply = self.jev.ask(body, timeout).await;
+        let mut attempts = 0;
+        let reply = loop {
+            attempts += 1;
+            sent.fetch_add(body_bytes, Ordering::Relaxed);
+            match self.jev.ask(body.clone(), timeout).await {
+                Err(JevFailure::Timeout) if attempts < JEV_TIMEOUT_ATTEMPTS => {}
+                reply => break reply,
+            }
+        };
         row.millis = elapsed_millis(started);
         let reply = match reply {
             Ok(reply) => reply,
@@ -2884,6 +2892,8 @@ mod tests {
         marked: Arc<Mutex<Vec<(&'static str, Reply)>>>,
         /// Rules that answer the calls whose body they pick, looked up before `marked` and `reply`.
         rules: Arc<Mutex<Vec<Rule>>>,
+        /// Failures of the first call whose body contains a marker; that call spends its entry.
+        once: Arc<Mutex<Vec<(&'static str, JevFailure)>>>,
         in_flight: Arc<AtomicUsize>,
         peak: Arc<AtomicUsize>,
     }
@@ -2897,6 +2907,7 @@ mod tests {
                 reply: Arc::new(Mutex::new(Ok(("ALLOW", "BENIGN")))),
                 marked: Arc::default(),
                 rules: Arc::default(),
+                once: Arc::default(),
                 in_flight: Arc::default(),
                 peak: Arc::default(),
             }
@@ -2924,6 +2935,14 @@ mod tests {
         /// The calls whose body contains `marker` fail with `failure`.
         fn fail_marked(&self, marker: &'static str, failure: JevFailure) {
             self.marked.lock().unwrap().push((marker, Err(failure)));
+        }
+        /// The first call whose body contains `marker` fails with `failure`; later calls answer as usual.
+        fn fail_once_marked(&self, marker: &'static str, failure: JevFailure) {
+            self.once.lock().unwrap().push((marker, failure));
+        }
+        /// The next call fails with `failure`, whatever its body; later calls answer as usual.
+        fn fail_next(&self, failure: JevFailure) {
+            self.fail_once_marked("", failure);
         }
         fn calls(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
@@ -2976,6 +2995,16 @@ mod tests {
             // The call waits here, so that calls made together are in flight together.
             tokio::task::yield_now().await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            let once = {
+                let mut pending = self.once.lock().unwrap();
+                pending
+                    .iter()
+                    .position(|(marker, _)| text.contains(marker))
+                    .map(|index| pending.remove(index).1)
+            };
+            if let Some(failure) = once {
+                return Err(failure);
+            }
             let ruled: Option<Reply> = self
                 .rules
                 .lock()
@@ -5195,6 +5224,96 @@ mod tests {
                 .unwrap_or_default()
                 .contains("DENY_HERE")
         );
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_call_is_sent_again_and_its_answer_decides() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let strict = site(r#","mode":"enforce""#);
+        confirm(&judge, &strict, "alice");
+        fake.fail_next(JevFailure::Timeout);
+        let verdict = judge
+            .judge(&strict, &get("/api/patients/D4411", None, Some("alice"), 0))
+            .await;
+        assert!(verdict.forward);
+        assert_eq!(verdict.record.decision_path, DecisionPath::JevAllow);
+        assert_eq!(fake.calls(), JEV_TIMEOUT_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_times_out_twice_is_unavailable_and_not_sent_a_third_time() {
+        let fake = FakeJev::new();
+        fake.fail(JevFailure::Timeout);
+        let judge = judge(&fake);
+        let strict = site(r#","mode":"enforce""#);
+        confirm(&judge, &strict, "alice");
+        let verdict = judge
+            .judge(&strict, &get("/api/patients/D4411", None, Some("alice"), 0))
+            .await;
+        assert!(!verdict.forward);
+        assert_eq!(verdict.record.decision_path, DecisionPath::JevUnavailable);
+        assert_eq!(
+            verdict.record.jev.as_ref().unwrap().failure.as_deref(),
+            Some("JEV_TIMEOUT")
+        );
+        assert_eq!(fake.calls(), JEV_TIMEOUT_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn a_failure_other_than_a_timeout_is_not_sent_again() {
+        let fake = FakeJev::new();
+        fake.fail(JevFailure::Transport);
+        let judge = judge(&fake);
+        let strict = site(r#","mode":"enforce""#);
+        confirm(&judge, &strict, "alice");
+        let verdict = judge
+            .judge(&strict, &get("/api/patients/D4411", None, Some("alice"), 0))
+            .await;
+        assert!(!verdict.forward);
+        assert_eq!(
+            verdict.record.jev.as_ref().unwrap().failure.as_deref(),
+            Some("JEV_TRANSPORT")
+        );
+        assert_eq!(fake.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_split_request_with_one_batch_timed_out_once_is_allowed_and_counts_every_send() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let strict = site(r#","mode":"enforce""#);
+        confirm(&judge, &strict, "alice");
+        // Twenty-five values of 2000 characters split into more than eight batches. The marker
+        // sits in one value, so one batch times out on its first attempt only.
+        let fields: Vec<String> = (0..25)
+            .map(|n| {
+                let filler = "x ".repeat(1_000);
+                let value = if n == 12 {
+                    format!("ONCE_HERE {filler}")
+                } else {
+                    filler
+                };
+                format!("\"f{n}\":\"{value}\"")
+            })
+            .collect();
+        let body = format!("{{{}}}", fields.join(","));
+        fake.fail_once_marked("ONCE_HERE", JevFailure::Timeout);
+        let verdict = judge
+            .judge(&strict, &survey_request(body.as_bytes(), 1_000))
+            .await;
+        assert!(verdict.forward);
+        assert_eq!(verdict.record.decision_path, DecisionPath::JevAllow);
+        let jev = verdict.record.jev.as_ref().unwrap();
+        let batches = usize::from(jev.batches.unwrap());
+        assert!(batches > JEV_PARALLEL_MAX, "{batches} batches");
+        assert_eq!(fake.calls(), batches + 1, "one batch was sent twice");
+        let sent: u32 = fake
+            .sent()
+            .iter()
+            .map(|sent| u32::try_from(sent.len()).unwrap())
+            .sum();
+        assert_eq!(jev.request_bytes, Some(sent));
     }
 
     #[tokio::test]
