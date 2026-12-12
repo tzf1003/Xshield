@@ -157,7 +157,8 @@ class StartEdgeTests(unittest.TestCase):
         started = object()
         ports: list[int] = []
 
-        def edge(sites_file: Any, jev_url: str, port: int, records_file: Any = None, *, jev_key: str) -> object:
+        def edge(sites_file: Any, jev_url: str, port: int, records_file: Any = None, *, jev_key: str,
+                 guard: Any = None) -> object:
             ports.append(port)
             if len(ports) == 1:
                 raise RuntimeError("xshield-edge did not start:\nbind: address already in use")

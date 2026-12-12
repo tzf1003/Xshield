@@ -1,7 +1,7 @@
 """Command line of the effectiveness measurement. scripts/measure_effectiveness.py calls main().
 
-    measure_effectiveness.py [lab] [--mode quick|full] [--jev ideal|live|record|replay]
-                             [--seed N] [--only X,Y] [--out DIR] [--keep] [--update-baseline]
+    measure_effectiveness.py [lab] [--mode quick|full] [--jev ideal|live|record|record-missing|replay] [--probe [N]]
+                             [--no-early-stop] [--seed N] [--only X,Y] [--out DIR] [--keep] [--update-baseline]
     measure_effectiveness.py site (--decisions FILE | --control URL --site NAME)
                              --suite-results DIR_OR_ZIP [--truth FILE] [--objects FILE] [--out DIR]
     measure_effectiveness.py score --observations FILE --decisions FILE
@@ -10,11 +10,16 @@
 
 Without a subcommand the command is `lab`. `lab` (effectiveness.lab) runs the training, learning and
 protection segments; `--mode full` adds the full mode of batch 7 (full.py), which needs PostgreSQL and the ideal model.
-`--jev record` and `--jev replay` (batch 9) use the relay of jev_relay.py. `--keep` is not built yet and exits 2.
+`--jev record`, `--jev record-missing` and `--jev replay` use the relay of jev_relay.py. `--keep` is not built yet and
+exits 2.
 `site` (effectiveness.site) reads the suite output and the decision records and sends no traffic.
 
 Exit status: 0 when every gate passes (a gate with no data does not fail), 1 when a gate
-fails, 2 for a usage or environment error.
+fails, 2 for a usage or environment error. A replay (`--jev replay`) exits 2 when a request had no recorded
+reply and otherwise 0, whatever its gate verdict: that verdict is the recorded one and is only reported.
+A record (`--jev record`, or `--jev record-missing` for its real calls) exits 2 at its first call without a usable reply;
+a probe (`--probe [N]`, at most N real calls) exits 0 when it meets none. `--no-early-stop` (record-missing only) keeps a
+late or non-2xx reply as a usable one at every call; a call with no reply at all still exits 2.
 """
 
 from __future__ import annotations
@@ -55,12 +60,19 @@ def build_parser() -> argparse.ArgumentParser:
     lab = commands.add_parser("lab", help="靶场：训练段、学习段和防护段；--mode full 为完整模式（需要 PostgreSQL）")
     lab.add_argument("--mode", choices=("quick", "full"), default="quick",
                      help="quick：快速模式（默认）；full：完整模式，48 个医生、全部语料，并多跑 L4、L5、P6，整套跑两遍")
-    lab.add_argument("--jev", choices=("ideal", "live", "record", "replay"), default="ideal")
+    lab.add_argument("--jev", choices=("ideal", "live", "record", "record-missing", "replay"), default="ideal",
+                     help="ideal 理想模型；live 真实 Jev；record 真实 Jev 全量录制；record-missing 只向真实 Jev 补录"
+                          "录制里没有的请求；replay 回放已入库的录制（不发请求）")
     lab.add_argument("--seed", type=int, default=20261113)
     lab.add_argument("--only", default="", help="只跑这些类别或用例，逗号分隔（不与基线比较）")
     lab.add_argument("--out", type=Path, default=DEFAULT_OUT)
     lab.add_argument("--keep", action="store_true", help="跑完不关进程，打印控制台地址")
     lab.add_argument("--update-baseline", action="store_true", help="把本次指标写回基线文件")
+    lab.add_argument("--probe", type=int, nargs="?", const=20, default=None, metavar="N",
+                     help="--jev record 的探活：真实 Jev 调用最多 N 次（默认 20，登录与搜索也计入）；没有失败就退出 0")
+    lab.add_argument("--no-early-stop", action="store_true",
+                     help="--jev record-missing 不早停：超时的应答（含前 20 次真实调用）和非 2xx 应答都照录，回放时复现；"
+                          "没有得到任何应答仍然停")
 
     site = commands.add_parser("site", help="真实站点：读套件输出与判定记录，不发流量")
     site.add_argument("--decisions", type=Path, help="判定记录文件（控制台导出或网关文件模式输出）")

@@ -95,6 +95,28 @@ class ReportTests(unittest.TestCase):
         self.assertIn("标签可疑（目标对象在本会话里展示过）：1 条，probe", text)
         self.assertIn("未应用：探针全部留在分母里（靶场模式）。", text)
 
+    def test_a_record_that_lost_replies_lists_each_failure_by_reason_and_status(self):
+        relay = {"mode": "record", "calls": 4, "misses": 0, "recorded": 1, "failures": 3, "timed_out": 0,
+                 "failure_groups": [{"reason": "http_status", "status": 429, "count": 2},
+                                    {"reason": "timeout", "status": None, "count": 1}],
+                 "failure_details": [
+                     {"seq": 1, "digest": "ab" * 32, "status": 429, "reason": "http_status",
+                      "detail": "Too Many Requests", "elapsed_ms": 12},
+                     {"seq": 2, "digest": "cd" * 32, "status": None, "reason": "timeout",
+                      "detail": "TimeoutError: timed out", "elapsed_ms": 60000}]}
+        text = render_markdown(fixture_result("all-correct"), {**META, "jev_relay": relay})
+        self.assertIn("没有得到可用应答 3 次，按原因：http_status 429 × 2、timeout × 1", text)
+        self.assertIn("| 1 | abababababab | 429 | http_status | Too Many Requests | 12 |", text)
+        self.assertIn("| 2 | cdcdcdcdcdcd | 无应答 | timeout | TimeoutError: timed out | 60000 |", text)
+
+    def test_a_record_missing_reports_the_timed_out_and_non_2xx_replies_it_kept(self):
+        relay = {"mode": "record-missing", "calls": 10, "misses": 0, "recorded": 10, "failures": 0, "sent": 2,
+                 "reused": 8, "stale": 9, "timed_out": 2, "failure_groups": [], "failure_details": [],
+                 "non_2xx": [{"status": 429, "count": 1}, {"status": 503, "count": 2}]}
+        text = render_markdown(fixture_result("all-correct"), {**META, "jev_relay": relay})
+        self.assertIn("- 增量录制：10 条应答写入录制文件（真实调用 2 次，复用已录应答 8 次，过期未用 9 条，超时照录 2 条，"
+                      "非 2xx 照录 3 条（HTTP 429 × 1、HTTP 503 × 2），没有得到可用应答 0 次）", text)
+
     def test_report_json_carries_the_section_nine_keys(self):
         document = report_document(fixture_result("all-correct"), META)
         for key in ("meta", "metrics", "gates", "baseline", "failures", "known_gaps", "learning", "passed"):

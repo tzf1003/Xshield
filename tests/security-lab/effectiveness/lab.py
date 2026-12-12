@@ -1,7 +1,7 @@
 """The protection-effectiveness lab (plan 5.1): the training segment, the protection segment and the report.
 
     python3 scripts/measure_effectiveness.py [lab] [--mode quick|full] [--seed N] [--only X,Y] [--out DIR]
-                                             [--jev ideal|live|record|replay]
+                                             [--jev ideal|live|record|record-missing|replay]
 
 Training: the clinic origin and the benign journeys of plan 4.2, through one edge in observation mode, with the ideal
 model of fake_jev.py. Protection: the attack probes, the benign text and the regression cases (plan 4.3 to 4.5) through
@@ -36,8 +36,22 @@ never falls back to the scripted model. The training stays on the ideal model, b
 input. The key is never written to a file, and it is redacted from the edge logs.
 
 `--jev record` does the same against the real Jev and keeps every reply in jev-recording.jsonl in the output folder
-(jev_relay.py). `--jev replay` reads the committed recording (recordings/quick.jsonl) and needs neither an endpoint nor
-a key: it sends nothing, and a request without a recorded reply gets UNKNOWN and is counted in the report.
+(jev_relay.py). It stops at the first call without a usable reply (no answer, a non-2xx status, or a reply later than
+the judge's timeout): the reason goes to jev-failures.jsonl, and the run exits 2. `--probe [N]` (default 20) caps the
+real calls at N, counting every judged request (login and search too); a probe that meets no failure exits 0, and its
+partial recording must not be committed. `--jev replay` reads the committed recording (recordings/quick.jsonl) and
+needs neither an endpoint nor a key: it sends nothing, and a request without a recorded reply gets UNKNOWN and is
+counted in the report. A replay exits 2 when any request had no recorded reply; its gate verdict is reported but does
+not set the exit code, because the verdict of a replay is the verdict its recording was made with.
+
+`--jev record-missing` is the incremental record. Each request is answered from the committed recording (recordings/
+quick.jsonl) when that recording holds a reply under the request's digest, in the order the recording holds them, and
+only the requests it holds no reply for go to the real Jev. The replies the run used go to jev-recording.jsonl in the
+output folder, in the order of their requests; a recorded reply that no request used is left out and counted as stale.
+The failure rules of `--jev record` apply to the real calls, except that after the first 20 of them (the probe's cap) a
+reply later than the judge's timeout is kept as timed out, as the edge saw it, and the replay holds it the same way. A
+run that failed writes no recording. `--no-early-stop` drops that cap: a late reply is kept as timed out at every call,
+and a non-2xx reply is kept with its status, which the replay returns; a call with no reply at all still ends the run.
 """
 
 from __future__ import annotations
@@ -51,7 +65,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -88,7 +102,9 @@ LIVE_ENDPOINT_VARIABLE = "XSHIELD_JEV_ENDPOINT"
 LIVE_KEY_VARIABLE = "XSHIELD_JEV_API_KEY"
 LIVE_REPEATS = 3
 RECORDING_NAME = "jev-recording.jsonl"  # the record mode writes it into the output folder
-SOURCE_TEXT = {"ideal": "理想模型", "live": "真实 Jev", "record": "真实 Jev（录制）", "replay": "录制回放"}
+FAILURES_NAME = "jev-failures.jsonl"  # the record mode writes each failed call into the output folder, with its reason
+SOURCE_TEXT = {"ideal": "理想模型", "live": "真实 Jev", "record": "真实 Jev（录制）",
+               "record-missing": "真实 Jev（增量录制）", "replay": "录制回放"}
 JOURNEY_USERS, JOURNEY_LOGINS = 2, 1  # the benign journeys inside the protection segment: a small sample
 FULL_ONLY_SKIP = "完整模式专用（--mode full），快速模式没有计算"
 EVICTION_SKIP = "完整模式专用：会话表填满需要两万多次登录，快速模式不跑（b11-session-eviction）"
@@ -116,8 +132,10 @@ class Options:
     logins: int = 4
     only: frozenset[str] = frozenset()
     out: Path = DEFAULT_OUT
-    jev: str = "ideal"  # ideal, live, record or replay
+    jev: str = "ideal"  # ideal, live, record, record-missing or replay
     update_baseline: bool = False
+    probe: int | None = None  # the record's call cap (--probe); None for the whole run
+    early_stop: bool = True  # record-missing: False (--no-early-stop) keeps late and non-2xx replies at every call
     baseline: Path = BASELINE_PATH
     known_gaps: Path = KNOWN_GAPS_PATH
 
@@ -141,13 +159,19 @@ def run(args: argparse.Namespace) -> int:
         problem = _database_problem()
         if problem is not None:
             return _not_built(f"完整模式需要 PostgreSQL（学习段）：{problem}")
+    if args.probe is not None and args.jev != "record":
+        return _not_built("--probe 只用于真实 Jev 的录制（--jev record）")
+    if args.no_early_stop and args.jev != "record-missing":
+        return _not_built("--no-early-stop 只用于增量录制（--jev record-missing）")
     live: Live | None = None
-    if args.jev in ("live", "record"):
+    if args.jev in ("live", "record", "record-missing"):
         live = _live_settings(args.jev)
         if live is None:
             return 2
-    options = Options(seed=args.seed, mode=args.mode, users=full.FULL_DOCTORS if args.mode == "full" else QUICK_DOCTORS,
-                      only=only, out=args.out, jev=args.jev, update_baseline=args.update_baseline)
+    options = Options(seed=args.seed, mode=args.mode,
+                      users=full.FULL_DOCTORS if args.mode == "full" else QUICK_DOCTORS, only=only, out=args.out,
+                      jev=args.jev, update_baseline=args.update_baseline, probe=args.probe,
+                      early_stop=not args.no_early_stop)
     return execute(options, live=live)
 
 
@@ -175,13 +199,24 @@ def _live_settings(mode: str) -> Live | None:
     return endpoint, key
 
 
-def _recording_incomplete(relay: jev_relay.JevRelay | None) -> bool:
+def _recording_incomplete(relay: jev_relay.JevRelay | None, out: Path) -> bool:
     """True, with a message on stderr, when a record got a reply it could not keep (see jev_relay), whether the run
-    finished or an error cut it short."""
+    finished or an error cut it short. The message says why each call failed and where the failures are listed."""
     if relay is None or not relay.failures:
         return False
-    print(f"error: 录制不完整：{relay.failures} 次调用没有得到可用的应答（或应答里带有密钥），"
-          "录制文件不能用于回放，不要入库", file=sys.stderr)
+    groups = jev_relay.describe_groups(relay.summary()["failure_groups"])
+    print(f"error: 录制不完整：{relay.failures} 次调用没有得到可用的应答（{groups}），"
+          f"每次失败的状态码与原因见 {out / FAILURES_NAME}；录制文件不能用于回放，不要入库", file=sys.stderr)
+    return True
+
+
+def _replay_misses(relay: jev_relay.JevRelay | None) -> bool:
+    """True, with a message on stderr, when a replay had to answer a call from no recorded reply: the recording no
+    longer matches the judgements the code makes (docs/04 4.6), so the check of its misses fails."""
+    if relay is None or not relay.misses:
+        return False
+    print(f"error: 回放未命中 {relay.misses} 次（共 {relay.calls} 次调用）：录制已过期，判定路径或指令文本变了，"
+          "按 tests/security-lab/effectiveness/recordings/README.md 重录，不要放宽未命中", file=sys.stderr)
     return True
 
 
@@ -201,6 +236,14 @@ def execute(options: Options, *, live: Live | None = None) -> int:
         out.mkdir(parents=True, exist_ok=True)
         labkit.build_edge()
         result, extra = _measure(options, live, relay, out, secrets)
+        if relay is not None:
+            relay.raise_if_halted()  # a halt that came with the last request of the run still stops it here
+            if options.probe is not None:  # the run ended before the cap, and no call failed
+                print(f"探活干净：{relay.calls} 次真实调用，未达到上限 {options.probe}，没有超时，也没有非 2xx；"
+                      f"输出在 {out}。这是部分录制：不能入库，也不能替换 recordings/quick.jsonl")
+                return 0
+            if relay.mode == jev_relay.RECORD_MISSING:  # every call got a usable reply: the replies used, in order
+                relay.write_recording()
         if options.full:
             second, second_extra = _measure(options, None, None, out / "second-pass", ())
             differing = full.differences(full.comparable(result), full.comparable(second))
@@ -221,21 +264,32 @@ def execute(options: Options, *, live: Live | None = None) -> int:
         (out / "report.md").write_text(render_markdown(result, meta), encoding="utf-8")
         print(render_terminal(result, meta))
         print(f"报告：{out / 'report.md'}")
-        if _recording_incomplete(relay):
+        if _recording_incomplete(relay, out) or _replay_misses(relay):
             return 2
         if options.update_baseline:
             return _update_baseline(options, result, meta)
+        if relay is not None and relay.mode == jev_relay.REPLAY:
+            return 0  # a replay asserts its misses only: the recorded verdict is the replay's verdict (docs/04 4.6)
         return 0 if result["passed"] else 1
     except ContractError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
+    except jev_relay.RecordingHalt as halt:  # before the RuntimeError clause below: a halt is one
+        if halt.ok:  # a probe that met no failure: its answer is the exit status, and its recording is partial
+            print(f"{halt}；输出在 {out}。这是部分录制：不能入库，也不能替换 recordings/quick.jsonl")
+            return 0
+        print(f"error: 录制停止：{halt}", file=sys.stderr)
+        _recording_incomplete(relay, out)
+        return 2
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"error: {error}", file=sys.stderr)
-        _recording_incomplete(relay)  # a run cut short by an error still says that its recording is incomplete
+        _recording_incomplete(relay, out)  # a run cut short by an error still says that its recording is incomplete
         return 2
     finally:
         if relay is not None:
             relay.stop()
+            if relay.mode in (jev_relay.RECORD, jev_relay.RECORD_MISSING):
+                relay.write_failures(out / FAILURES_NAME)  # written even after an error, so the reasons survive the run
 
 
 def _measure(options: Options, live: Live | None, relay: jev_relay.JevRelay | None, out: Path,
@@ -305,12 +359,20 @@ def _say(message: str) -> None:
 
 
 def _open_relay(options: Options, live: Live | None, out: Path) -> jev_relay.JevRelay | None:
-    """The relay of the record and replay modes, None for the others. A record uses the real endpoint and key that
-    run() read; a replay reads its recording here, so a missing or empty one stops the run before anything starts."""
+    """The relay of the record, record-missing and replay modes, None for the others. A record uses the real endpoint and
+    key that run() read; a record-missing also reads the committed recording, here, before any call. A replay reads its
+    recording here too, so a missing or empty one stops the run before anything starts."""
     if options.jev == jev_relay.RECORD:
         if live is None:
             raise RuntimeError("--jev record 需要真实 Jev 的地址和密钥")
-        return jev_relay.JevRelay(jev_relay.RECORD, recording=out / RECORDING_NAME, endpoint=live[0], key=live[1])
+        return jev_relay.JevRelay(jev_relay.RECORD, recording=out / RECORDING_NAME, endpoint=live[0], key=live[1],
+                                  max_calls=options.probe)
+    if options.jev == jev_relay.RECORD_MISSING:
+        if live is None:
+            raise RuntimeError("--jev record-missing 需要真实 Jev 的地址和密钥")
+        # The path is read at call time, so a test can point the committed recording elsewhere.
+        return jev_relay.JevRelay(jev_relay.RECORD_MISSING, recording=out / RECORDING_NAME, endpoint=live[0],
+                                  key=live[1], source=jev_relay.DEFAULT_RECORDING, early_stop=options.early_stop)
     if options.jev == jev_relay.REPLAY:
         return jev_relay.JevRelay(jev_relay.REPLAY, recording=jev_relay.DEFAULT_RECORDING)
     return None
@@ -425,6 +487,7 @@ def _protection(options: Options, ideal: FakeJev, live: Live | None, relay: jev_
     real = options.jev != "ideal"
     repeats = LIVE_REPEATS if real else 1
     jev_url, jev_key = _jev_target(ideal, live, relay)
+    guard = relay.raise_if_halted if relay is not None else None  # every edge calls it before each request
     if relay is not None:
         relay.start()  # execute stops it, once the edges of every repeat have stopped
     pool = probes.Pool()
@@ -435,7 +498,7 @@ def _protection(options: Options, ideal: FakeJev, live: Live | None, relay: jev_
     for run_no in range(1, repeats + 1):
         tag = "" if repeats == 1 else f"-r{run_no}"
         run_rows, run_records, run_unsent, run_timings = _protection_run(
-            options, ideal, real, jev_url, jev_key, out, tag, secrets, learning, pool, run_no, polluted)
+            options, ideal, real, jev_url, jev_key, out, tag, secrets, learning, pool, run_no, polluted, guard=guard)
         rows.extend(run_rows)
         records.extend(run_records)
         if run_no == 1:
@@ -446,10 +509,12 @@ def _protection(options: Options, ideal: FakeJev, live: Live | None, relay: jev_
 
 def _protection_run(options: Options, ideal: FakeJev, real: bool, jev_url: str, jev_key: str, out: Path, tag: str,
                     secrets: tuple[str, ...], learning: Mapping[str, Any], pool: probes.Pool,
-                    run_no: int, polluted: Mapping[str, Any] | None = None) -> tuple[
+                    run_no: int, polluted: Mapping[str, Any] | None = None, *,
+                    guard: Callable[[], None] | None = None) -> tuple[
                         list[dict[str, Any]], list[dict[str, Any]], dict[str, int], dict[str, Any]]:
     """One pass over the protection sites, on origins and edges that start empty. `polluted` holds the two configurations of
-    the anti-pollution consequence (batch 10); None outside the full mode."""
+    the anti-pollution consequence (batch 10); None outside the full mode. `guard` is called before each request to
+    these edges (see labkit.Edge), so a record that has to stop stops at once."""
     learned_spec = learning["final_spec"]  # None when the learning stage did not run
     names = [SITE_NONE, SITE_TRUTH, SITE_LIMIT, SITE_OBSERVE]
     if learned_spec:
@@ -477,11 +542,11 @@ def _protection_run(options: Options, ideal: FakeJev, real: bool, jev_url: str, 
             protect_sites.append(_learned_spec(polluted["spec"], origins[SITE_POLLUTED], SITE_POLLUTED))
             protect_sites.append(_learned_spec(polluted["set_spec"], origins[SITE_POLLUTED_SET], SITE_POLLUTED_SET))
         edge_p = labkit.start_edge(_write_sites(out / f"sites-protect{tag}.json", protect_sites), jev_url,
-                                   out / f"decisions-protect{tag}.jsonl", jev_key=jev_key)
+                                   out / f"decisions-protect{tag}.jsonl", jev_key=jev_key, guard=guard)
         edges.append((edge_p, f"protect{tag}"))
         observe_spec = _spec(origins[SITE_OBSERVE], SITE_OBSERVE, "truth", "observe")
         edge_o = labkit.start_edge(_write_sites(out / f"sites-observe{tag}.json", [observe_spec]), jev_url,
-                                   out / f"decisions-observe{tag}.jsonl", jev_key=jev_key)
+                                   out / f"decisions-observe{tag}.jsonl", jev_key=jev_key, guard=guard)
         edges.append((edge_o, f"observe{tag}"))
         p6_plan: dict[str, tuple[labkit.Edge, str]] = {}
         if options.full:
@@ -490,7 +555,7 @@ def _protection_run(options: Options, ideal: FakeJev, real: bool, jev_url: str, 
             for name, mode in ((SITE_P6_ENFORCE, "enforce"), (SITE_P6_OBSERVE, "observe")):
                 spec = _spec(origins[name], name, "truth", mode)
                 edge = labkit.start_edge(_write_sites(out / f"sites-{name}{tag}.json", [spec]), jev_url,
-                                         out / f"decisions-{name}{tag}.jsonl", jev_key=jev_key)
+                                         out / f"decisions-{name}{tag}.jsonl", jev_key=jev_key, guard=guard)
                 edges.append((edge, f"{name}{tag}"))
                 p6_plan[name] = (edge, mode)
         plan: dict[str, tuple[labkit.Edge, str, str]] = {
@@ -504,7 +569,7 @@ def _protection_run(options: Options, ideal: FakeJev, real: bool, jev_url: str, 
         if options.full:
             evict_spec = _spec(origins[SITE_EVICT], SITE_EVICT, "truth", "enforce")
             edge_e = labkit.start_edge(_write_sites(out / f"sites-evict{tag}.json", [evict_spec]), jev_url,
-                                       out / f"decisions-evict{tag}.jsonl", jev_key=jev_key)
+                                       out / f"decisions-evict{tag}.jsonl", jev_key=jev_key, guard=guard)
             edges.append((edge_e, f"evict{tag}"))
             plan[SITE_EVICT] = (edge_e, "truth", "enforce")
         probers = {name: _prober(edge, origins, name, config, mode, pool, ideal, real, run_no, options)

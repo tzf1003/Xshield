@@ -119,6 +119,8 @@ def request(port: int, host: str, method: str, target: str, *, cookie: str | Non
 def exchange(edge: Edge, was_served: Callable[[str], bool], host: str, method: str, target: str, *,
              source: str | None = None, **options: Any) -> Sent:
     """A request through the edge, with its decision record and whether the origin served it."""
+    if edge.guard is not None:
+        edge.guard()  # a run that must stop raises here, before the edge judges one more request
     reply = request(edge.port, host, method, target, source=source, **options)
     record = edge.record_for(reply.request_id) if reply.request_id else None
     served = reply.request_id is not None and was_served(reply.request_id)
@@ -133,7 +135,7 @@ class Edge:
     """
 
     def __init__(self, sites_file: Path, jev_url: str, port: int, records_file: Path | None = None, *,
-                 jev_key: str = LAB_JEV_KEY) -> None:
+                 jev_key: str = LAB_JEV_KEY, guard: Callable[[], None] | None = None) -> None:
         env = {key: value for key, value in os.environ.items() if not key.startswith("XSHIELD_")}
         env.update({
             "XSHIELD_EDGE_LISTEN_PORTS": str(port),
@@ -144,6 +146,7 @@ class Edge:
             "XSHIELD_JEV_ENDPOINT": jev_url,
         })
         self.port = port
+        self.guard = guard  # called before each exchange; it may raise to stop the run
         self.lock = Lock()
         self.records: list[dict] = []
         self._by_id: dict[str, dict] = {}  # the first record of each request id, for record_for
@@ -245,7 +248,7 @@ class Edge:
 
 
 def start_edge(sites_file: Path, jev_url: str, records_file: Path | None = None, *,
-               jev_key: str = LAB_JEV_KEY) -> Edge:
+               jev_key: str = LAB_JEV_KEY, guard: Callable[[], None] | None = None) -> Edge:
     """Starts the edge on a free port. A start that fails is retried once on another port.
 
     A port taken between the probe and the bind is the usual cause, so the retry picks a new one. When
@@ -254,7 +257,7 @@ def start_edge(sites_file: Path, jev_url: str, records_file: Path | None = None,
     failures: list[str] = []
     for attempt in (1, 2):
         try:
-            return Edge(sites_file, jev_url, free_port(), records_file, jev_key=jev_key)
+            return Edge(sites_file, jev_url, free_port(), records_file, jev_key=jev_key, guard=guard)
         except RuntimeError as error:
             failures.append(f"attempt {attempt}: {error}")
             if attempt == 1:
