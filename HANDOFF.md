@@ -8,7 +8,7 @@
 
 | PR | 内容 | 状态 | 关联 issue |
 |---|---|---|---|
-| 草稿 PR（`claude/issue-329-replay-counts`） | 回放计数口径修正：报告按调用与按决定两种口径列出超时（PR #308 的录制：8 条晚到应答，4 次 JEV_TIMEOUT 判定）；未用的录制行只报告，不判失败；stale 改为真实值。P4、P7 门槛与回放退出码不变；P4、P7 未通过的原因（大请求拆批后单批超时）由 #330 跟踪。合并后删除本行 | 草稿 | #329 |
+| #332 | Jev 单次调用超时后重发一次（`JEV_TIMEOUT_ATTEMPTS = 2`，`crates/xshield-judge/src/engine.rs`）。回放（`tests/security-lab/effectiveness/jev_relay.py`）录制用完后的重发计入 `retries`、不计未命中（owner 批准方案 A）。#331 已合并，冲突已在本分支解决。未合并，待 CI 与交叉评审 | 以 PR 标签为准 | #330 |
 
 ## 约定与已知情况
 
