@@ -125,8 +125,9 @@ class ReportTests(unittest.TestCase):
         result = fixture_result("all-correct")
         result["costs"]["jev_failures"] = {"JEV_TIMEOUT": 4}  # four decisions timed out at the judge
         text = render_markdown(result, {**META, "jev_relay": relay})
-        self.assertIn("- 超时（按调用）：录制里标记超时的应答 9 条，回放放出 8 条；超时（按决定）：JEV_TIMEOUT 4 次。", text)
-        self.assertIn("  - 相差 5 次：同一次判定里还有别的批次超时，或超时的批次被同一判定里的拒绝或其他失败批次压过。", text)
+        self.assertIn("- 超时（按调用）：回放放出 8 条晚到应答（录制里共 9 条标记超时，未用的 1 条见下）；超时（按决定）：JEV_TIMEOUT 4 次。",
+                      text)
+        self.assertIn("  - 相差 4 次：同一次判定里还有别的批次超时，或超时的批次被同一判定里的拒绝或其他失败批次压过。", text)
         self.assertIn("- 未用的录制行：2 条（其中超时 1 条），只报告，不判失败。示例（按行号）："
                       "第 41 行（摘要 abababababab，HTTP 200，超时）；第 77 行（摘要 cdcdcdcdcdcd，HTTP 200）。", text)
 
@@ -141,6 +142,22 @@ class ReportTests(unittest.TestCase):
                 text = render_markdown(result, {**META, "jev_relay": relay})
                 self.assertIn(wording, text)
                 self.assertIn("- 未用的录制行：0 条。", text)
+
+    def test_unused_late_replies_stay_out_of_the_per_call_comparison(self):
+        # Codex P2 on #331: the unused late rows were compared against the decisions, giving a false "batch timeouts" gap.
+        for decided, used, unused_late, wording in [(0, 0, 8, "  - 两种计数相同。"),
+                                                    (4, 2, 5, "  - 按决定比按调用多 2 次：")]:
+            with self.subTest(decided=decided, used=used, unused_late=unused_late):
+                relay = {"mode": "replay", "calls": 10, "misses": 0, "recorded": 0, "failures": 0,
+                         "timed_out": used, "stale": unused_late, "stale_timed_out": unused_late,
+                         "stale_examples": [{"line": 9, "digest": "ef" * 32, "status": 200, "timed_out": True}],
+                         "failure_groups": [], "failure_details": []}
+                result = fixture_result("all-correct")
+                result["costs"]["jev_failures"] = {"JEV_TIMEOUT": decided}
+                text = render_markdown(result, {**META, "jev_relay": relay})
+                self.assertIn(wording, text)
+                self.assertNotIn("  - 相差", text)
+                self.assertIn(f"录制里共 {used + unused_late} 条标记超时，未用的 {unused_late} 条见下", text)
 
     def test_report_json_carries_the_section_nine_keys(self):
         document = report_document(fixture_result("all-correct"), META)
