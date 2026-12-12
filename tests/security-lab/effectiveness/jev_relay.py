@@ -469,8 +469,10 @@ class JevRelay:
     after the edges have stopped. `record` needs the real endpoint and its key; `replay` needs the recording only and
     never opens a connection to anything.
 
-    Counts: `calls` is every judgement request the relay admitted. In replay, `misses` counts the requests that had no
-    recorded reply, and `timed_out` the held replies. In record, `sent` is the real calls, `recorded` the replies written,
+    Counts: `calls` is every judgement request the relay admitted. In replay, `misses` counts the requests whose digest
+    is not in the recording at all. `retries` counts the requests that came after the digest's recorded replies were
+    used up: they get the digest's last recorded reply again, as a judge retry after its timeout does. `timed_out`
+    counts the held replies. In record, `sent` is the real calls, `recorded` the replies written,
     and `failures` the calls that got no usable reply (see `Failure` for the reasons). In record-missing, `reused` counts
     the requests answered from the recording, `sent` the real calls, and `stale` the recorded replies no request used
     (`write_recording` leaves them out). The first failure halts the run, and so does reaching `max_calls` (a probe):
@@ -511,6 +513,7 @@ class JevRelay:
         elif mode == RECORD_MISSING:
             self._replies = load_recording(source)
         self._kept: list[tuple[int, str, Entry]] = []  # record-missing: (admission order, digest, reply) per reply used
+        self._last: dict[str, Entry] = {}  # replay: the reply last taken for each digest, given again once they run out
         self._file: IO[str] | None = None
         self._started = False
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
@@ -520,6 +523,7 @@ class JevRelay:
         self.sent = 0
         self.reused = 0
         self.misses = 0
+        self.retries = 0
         self.recorded = 0
         self.failures = 0
         self.timed_out = 0
@@ -568,10 +572,15 @@ class JevRelay:
         with self._lock:
             self.calls += 1
             queue = self._replies.get(digest)
-            if not queue:
+            if queue:
+                entry = queue.popleft()
+                self._last[digest] = entry
+            elif digest in self._last:  # the recorded replies are used up: the judge's retry gets the last one again
+                entry = self._last[digest]
+                self.retries += 1
+            else:
                 self.misses += 1
                 return 200, UNKNOWN_REPLY.encode("utf-8")
-            entry = queue.popleft()
             if entry.timed_out:
                 self.timed_out += 1
         if entry.timed_out:  # the judge gave up on this call at its timeout, so the reply comes only after it
@@ -746,7 +755,8 @@ class JevRelay:
         with self._lock:
             kept_non_2xx = Counter(entry.status for _, _, entry in self._kept if not 200 <= entry.status < 300)
             return {"mode": self.mode, "calls": self.calls, "misses": self.misses, "recorded": self.recorded,
-                    "failures": self.failures, "timed_out": self.timed_out, "sent": self.sent,
+                    "retries": self.retries, "failures": self.failures, "timed_out": self.timed_out,
+                    "sent": self.sent,
                     "reused": self.reused, "stale": self.stale, "connect_retries": self.connect_retries,
                     "non_2xx": [{"status": status, "count": kept_non_2xx[status]} for status in sorted(kept_non_2xx)],
                     "halt": self._halt[1] if self._halt is not None else None,

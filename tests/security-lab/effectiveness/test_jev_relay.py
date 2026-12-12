@@ -526,7 +526,7 @@ class ReplayTests(unittest.TestCase):
         self.addCleanup(relay.stop)
         return relay
 
-    def test_a_recorded_request_gets_its_reply_in_recorded_order_and_a_new_one_gets_unknown(self):
+    def test_recorded_replies_come_in_order_then_the_last_one_again_and_an_unseen_digest_gets_unknown(self):
         digest = jev_relay.request_digest(judgement())
         recording = self.write_recording([
             {"digest": digest, "status": 200, "body": reply("ALLOW").decode()},
@@ -535,13 +535,13 @@ class ReplayTests(unittest.TestCase):
         relay = self.replay(recording)
         first = relay.answer(judgement(age=40), {})
         second = relay.answer(judgement(age=41), {})
-        third = relay.answer(judgement(), {})  # a third call with the same digest has no recorded reply left
+        third = relay.answer(judgement(), {})  # the recorded replies are used up: the last one is given again, as a retry
         unseen = relay.answer(judgement(path="/other"), {})
         self.assertEqual(first, (200, reply("ALLOW")))
         self.assertEqual(second, (200, reply("DENY")))
-        self.assertEqual(json.loads(third[1])["answers"]["access"]["choice"], "UNKNOWN")
+        self.assertEqual(third, (200, reply("DENY")))
         self.assertEqual(json.loads(unseen[1])["answers"]["attack"]["choice"], "UNKNOWN")
-        self.assertEqual((relay.calls, relay.misses), (4, 2))
+        self.assertEqual((relay.calls, relay.misses, relay.retries), (4, 1, 1))
 
     def test_a_replayed_status_other_than_200_is_replayed_as_it_was(self):
         digest = jev_relay.request_digest(judgement())
@@ -600,12 +600,34 @@ class ReplayTests(unittest.TestCase):
         with self.assertRaises(OSError):  # the reply is held for 0.2 s plus the margin, so the read times out first
             post(relay.url, judgement(), timeout=0.2)
 
+    def test_a_digest_used_up_is_given_its_last_reply_again_as_a_retry_and_held_again_when_late(self):
+        digest = jev_relay.request_digest(judgement())
+        recording = self.write_recording([{"digest": digest, "status": 200, "body": reply("ALLOW").decode(),
+                                           "timed_out": True}])
+        relay = jev_relay.JevRelay(jev_relay.REPLAY, recording=recording, judge_timeout=2.0,
+                                   sender=lambda *args: _refuse())
+        self.addCleanup(relay.stop)
+        with mock.patch.object(jev_relay.time, "sleep") as sleep:
+            first = relay.answer(judgement(), {})
+            retry = relay.answer(judgement(), {})  # the judge's retry after its timeout: same request, same digest
+        self.assertEqual((first, retry), ((200, reply("ALLOW")), (200, reply("ALLOW"))))
+        self.assertEqual(sleep.call_args_list, [mock.call(2.0 + jev_relay.TIMEOUT_HOLD_MARGIN_SECONDS)] * 2)
+        self.assertEqual((relay.calls, relay.misses, relay.retries, relay.timed_out), (2, 0, 1, 2))
+
+    def test_a_digest_never_recorded_is_a_miss_even_when_another_digest_is_used_up(self):
+        digest = jev_relay.request_digest(judgement())
+        relay = self.replay(self.write_recording([{"digest": digest, "status": 200, "body": reply("ALLOW").decode()}]))
+        relay.answer(judgement(), {})
+        relay.answer(judgement(path="/other"), {})
+        self.assertEqual((relay.calls, relay.misses, relay.retries), (2, 1, 0))
+
     def test_the_summary_has_counts_and_no_path_or_key(self):
         relay = self.replay(self.write_recording([{"digest": "d" * 64, "status": 200, "body": "{}"}]))
         summary = relay.summary()
-        self.assertEqual(summary, {"mode": "replay", "calls": 0, "misses": 0, "recorded": 0, "failures": 0,
-                                   "timed_out": 0, "sent": 0, "reused": 0, "stale": 0, "connect_retries": 0,
-                                   "non_2xx": [], "halt": None, "failure_groups": [], "failure_details": []})
+        self.assertEqual(summary, {"mode": "replay", "calls": 0, "misses": 0, "retries": 0, "recorded": 0,
+                                   "failures": 0, "timed_out": 0, "sent": 0, "reused": 0, "stale": 0,
+                                   "connect_retries": 0, "non_2xx": [], "halt": None, "failure_groups": [],
+                                   "failure_details": []})
 
 
 def _refuse() -> Any:

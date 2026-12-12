@@ -390,7 +390,8 @@ def _relay_line(relay: dict[str, Any]) -> str:
     """The record or replay line of the cost section (plan 6 and batch 9)."""
     if relay["mode"] == "replay":
         return (f"- 回放未命中率：{relay['misses']} / {relay['calls']} 次调用（{_share(relay['misses'], relay['calls'])}），"
-                "未命中的调用收到 UNKNOWN，计为无法判定")
+                "未命中的调用收到 UNKNOWN，计为无法判定；"
+                f"录制用尽后的重发 {relay.get('retries', 0)} 次，重放同一摘要的最后一条应答，计入重发、不计未命中")
     groups = relay.get("failure_groups") or []
     reasons = f"，按原因：{describe_groups(groups)}" if groups else ""
     if relay["mode"] == "record-missing":

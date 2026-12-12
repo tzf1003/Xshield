@@ -9,7 +9,7 @@
 | PR | 内容 | 状态 | 关联 issue |
 |---|---|---|---|
 | #308 | 靶场 Jev 回放零未命中的 CI 断言；录制器记录失败的 HTTP 状态码与原因；`--jev record-missing --no-early-stop` 增量补录（超时与非 2xx 照录，连接失败重试）；quick.jsonl 已用修复后的代码补录 123 次（2026-12-12），回放未命中 0，待评审合入。P4、P7 门槛未通过，超时条数差异与回放门槛退出码由 #329 跟踪，本 PR 不放宽门槛（`claude/issue-297-jev-replay-ci`） | 草稿 | #297 |
-| 草稿（`claude/issue-330-jev-timeout-retry`） | Jev 单次调用超时后重发一次（`JEV_TIMEOUT_ATTEMPTS = 2`，`crates/xshield-judge/src/engine.rs`）。快速回放 `--jev replay` 因重发未命中 8 次（3395 次调用，与 `quick.jsonl` 的 8 条 `timed_out` 录制吻合），CI 回放步骤失败；回放门禁如何计重发待 owner 决定（方案 A/B/C，见 https://github.com/tzf1003/Xshield/issues/330#issuecomment-7649019784），决定前不合并 | 草稿，等用户 | #330 |
+| #332 | Jev 单次调用超时后重发一次（`JEV_TIMEOUT_ATTEMPTS = 2`，`crates/xshield-judge/src/engine.rs`）。回放（`tests/security-lab/effectiveness/jev_relay.py`）录制用完后的重发计入 `retries`、不计未命中（owner 批准方案 A）。与 #331 同改 `jev_relay.py`，后合并的一方解冲突。未合并，待 CI 与交叉评审 | 以 PR 标签为准 | #330 |
 
 ## 约定与已知情况
 
