@@ -1,6 +1,6 @@
 # 在飞工作快照
 
-更新于 2026-12-12（#297 用修复后的代码重新补录，连接失败重试按业主决定保留）。
+更新于 2026-12-12（#308 已合并；#329 修正回放的超时计数口径）。
 
 状态以 GitHub 上的 issue 和标签为准，这里是快照。更新规则见 [AGENTS.md](AGENTS.md) 的"协作"一节。这里只写还没结束的事，结束后从这里删掉。待办和未核实的发现见 [plans/README.md](plans/README.md)。
 
@@ -8,8 +8,7 @@
 
 | PR | 内容 | 状态 | 关联 issue |
 |---|---|---|---|
-| #308 | 靶场 Jev 回放零未命中的 CI 断言；录制器记录失败的 HTTP 状态码与原因；`--jev record-missing --no-early-stop` 增量补录（超时与非 2xx 照录，连接失败重试）；quick.jsonl 已用修复后的代码补录 123 次（2026-12-12），回放未命中 0，待评审合入。P4、P7 门槛未通过，超时条数差异与回放门槛退出码由 #329 跟踪，本 PR 不放宽门槛（`claude/issue-297-jev-replay-ci`） | 草稿 | #297 |
-| #332 | Jev 单次调用超时后重发一次（`JEV_TIMEOUT_ATTEMPTS = 2`，`crates/xshield-judge/src/engine.rs`）。回放（`tests/security-lab/effectiveness/jev_relay.py`）录制用完后的重发计入 `retries`、不计未命中（owner 批准方案 A）。与 #331 同改 `jev_relay.py`，后合并的一方解冲突。未合并，待 CI 与交叉评审 | 以 PR 标签为准 | #330 |
+| #332 | Jev 单次调用超时后重发一次（`JEV_TIMEOUT_ATTEMPTS = 2`，`crates/xshield-judge/src/engine.rs`）。回放（`tests/security-lab/effectiveness/jev_relay.py`）录制用完后的重发计入 `retries`、不计未命中（owner 批准方案 A）。#331 已合并，冲突已在本分支解决。未合并，待 CI 与交叉评审 | 以 PR 标签为准 | #330 |
 
 ## 约定与已知情况
 

@@ -55,7 +55,7 @@ import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Condition, Lock, Thread
@@ -100,6 +100,8 @@ ADDRESS = re.compile(r"https?://\S+")
 # The reasons a call gets no usable reply, in the order a report lists them.
 REASONS = ("http_status", "timeout", "judge_timeout", "network_error", "invalid_utf8", "invalid_json",
            "secret_detected")
+# How many recorded replies that no request used the summary lists by example, by line (the report prints them).
+STALE_EXAMPLES = 5
 
 Sender = Callable[[str, bytes, Mapping[str, str]], tuple[int, bytes]]
 
@@ -121,11 +123,12 @@ class RecordingHalt(RuntimeError):
 @dataclass(frozen=True)
 class Entry:
     """One recorded reply: the HTTP status the real Jev gave, its body as text, and whether it came after the judge's
-    timeout."""
+    timeout. `line` is its line in the recording it was read from (0 for a reply that was not read from one)."""
 
     status: int
     body: str
     timed_out: bool = False
+    line: int = field(default=0, compare=False)
 
 
 @dataclass(frozen=True)
@@ -196,7 +199,7 @@ def load_recording(path: Path) -> dict[str, deque[Entry]]:
         if not line.strip():
             continue
         digest, entry = _parse_reply(line, f"{path.name}:{number}")
-        entries[digest].append(entry)
+        entries[digest].append(replace(entry, line=number))
     if not entries:
         raise RelayError(f"录制文件 {path} 里没有任何应答")
     return entries
@@ -472,10 +475,12 @@ class JevRelay:
     Counts: `calls` is every judgement request the relay admitted. In replay, `misses` counts the requests whose digest
     is not in the recording at all. `retries` counts the requests that came after the digest's recorded replies were
     used up: they get the digest's last recorded reply again, as a judge retry after its timeout does. `timed_out`
-    counts the held replies. In record, `sent` is the real calls, `recorded` the replies written,
-    and `failures` the calls that got no usable reply (see `Failure` for the reasons). In record-missing, `reused` counts
-    the requests answered from the recording, `sent` the real calls, and `stale` the recorded replies no request used
-    (`write_recording` leaves them out). The first failure halts the run, and so does reaching `max_calls` (a probe):
+    the late replies it used (one per call). `stale` is the recorded replies no request used, `stale_timed_out` how
+    many of them were late, and `stale_examples` the first few by line; these are reported, not failed. In record,
+    `sent` is the real calls, `recorded` the replies written, and `failures` the calls that got no usable reply (see
+    `Failure` for the reasons). In record-missing, `reused` counts the requests answered from the recording, `sent`
+    the real calls, and `stale` the recorded replies no request used (`write_recording` leaves them out). The first
+    failure halts the run, and so does reaching `max_calls` (a probe):
     `raise_if_halted` then raises RecordingHalt, and no call goes to the real endpoint after the halt.
     """
 
@@ -527,7 +532,6 @@ class JevRelay:
         self.recorded = 0
         self.failures = 0
         self.timed_out = 0
-        self.stale = 0
         self.connect_retries = 0  # connections that failed to open and were tried again (without early stop only)
         self._failure_log: list[Failure] = []
         self._halt: tuple[bool, str] | None = None  # (ok, the reason in words), once the run must stop
@@ -698,7 +702,6 @@ class JevRelay:
                 raise RelayError("只有没有失败的增量录制才写录制文件")
             lines = [_line(digest, entry) for _, digest, entry in sorted(self._kept, key=lambda item: item[0])]
             self.recorded = len(lines)
-            self.stale = sum(len(queue) for queue in self._replies.values())
         self.recording.parent.mkdir(parents=True, exist_ok=True)
         self.recording.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
 
@@ -749,15 +752,30 @@ class JevRelay:
         if halt is not None:
             raise RecordingHalt(halt[1], ok=halt[0])
 
+    def _unused(self) -> list[tuple[str, Entry]]:
+        """The recorded replies no request used, by their line in the recording (the caller holds the lock)."""
+        return sorted(((digest, entry) for digest, queue in self._replies.items() for entry in queue),
+                      key=lambda item: item[1].line)
+
+    @property
+    def stale(self) -> int:
+        """The recorded replies no request used, counted when asked (replay and record-missing; 0 when recording)."""
+        with self._lock:
+            return len(self._unused())
+
     def summary(self) -> dict[str, Any]:
         """The counts the report prints, the halt if there was one, and the failures by reason and status with each
         one's detail (no path, no key, no reply body)."""
         with self._lock:
             kept_non_2xx = Counter(entry.status for _, _, entry in self._kept if not 200 <= entry.status < 300)
+            unused = self._unused()
             return {"mode": self.mode, "calls": self.calls, "misses": self.misses, "recorded": self.recorded,
                     "retries": self.retries, "failures": self.failures, "timed_out": self.timed_out,
-                    "sent": self.sent,
-                    "reused": self.reused, "stale": self.stale, "connect_retries": self.connect_retries,
+                    "sent": self.sent, "reused": self.reused, "stale": len(unused),
+                    "stale_timed_out": sum(entry.timed_out for _, entry in unused),
+                    "stale_examples": [{"line": entry.line, "digest": digest, "status": entry.status,
+                                        "timed_out": entry.timed_out} for digest, entry in unused[:STALE_EXAMPLES]],
+                    "connect_retries": self.connect_retries,
                     "non_2xx": [{"status": status, "count": kept_non_2xx[status]} for status in sorted(kept_non_2xx)],
                     "halt": self._halt[1] if self._halt is not None else None,
                     "failure_groups": failure_groups(self._failure_log),

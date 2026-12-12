@@ -42,7 +42,8 @@ real calls at N, counting every judged request (login and search too); a probe t
 partial recording must not be committed. `--jev replay` reads the committed recording (recordings/quick.jsonl) and
 needs neither an endpoint nor a key: it sends nothing, and a request without a recorded reply gets UNKNOWN and is
 counted in the report. A replay exits 2 when any request had no recorded reply; its gate verdict is reported but does
-not set the exit code, because the verdict of a replay is the verdict its recording was made with.
+not set the exit code, because the verdict of a replay is the verdict its recording was made with. A recorded reply that
+no request used is counted and listed in the report; it does not fail the run.
 
 `--jev record-missing` is the incremental record. Each request is answered from the committed recording (recordings/
 quick.jsonl) when that recording holds a reply under the request's digest, in the order the recording holds them, and

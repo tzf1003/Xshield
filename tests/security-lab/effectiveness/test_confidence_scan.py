@@ -166,7 +166,8 @@ class ScanReportTests(unittest.TestCase):
 
     def test_the_replay_miss_rate_is_one_line_in_the_cost_section(self):
         meta = {**META, "jev": "replay",
-                "jev_relay": {"mode": "replay", "calls": 10, "misses": 2, "recorded": 0, "failures": 0}}
+                "jev_relay": {"mode": "replay", "calls": 10, "misses": 2, "recorded": 0, "failures": 0,
+                              "timed_out": 0, "stale": 0, "stale_timed_out": 0, "stale_examples": []}}
         text = render_markdown(score([], []), meta)
         self.assertIn("- 回放未命中率：2 / 10 次调用（20.0%）", text)
 
