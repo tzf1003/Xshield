@@ -1,7 +1,7 @@
 # 功能级越权防护：设计稿
 
 - 日期：2026-11-13
-- 状态：**部分已实施**。已合入 main 的 PR：#204、#205、#215、#217、#219、#226、#231；方法字段的 PR #230 已关闭、未合入。本文写于 2026-11-13，已经落地的内容以对应 PR 为准。
+- 状态：**部分已实施**。已合入 main 的 PR：#204、#205、#215、#217、#219、#226、#231、#232；方法字段的 PR #230 已关闭、未合入。本文写于 2026-11-13，已经落地的内容以对应 PR 为准。
 - 基线：`main` `ad1a8e6`（已含 PR 193“源站应答后才建会话”）
 - 依据：[waf-strategy-review.md](../answers/waf-strategy-review.md) 的 P0-3、P1-8，以及你在 11-13 的决定“功能级越权纳入防护”
 - 核对方式：读了 `xshield-judge`（`engine.rs`、`context.rs`、`tiers.rs`）、`xshield-core`（`context/objects.rs`、`context/learning.rs`、`path_template.rs`）、迁移 0003 到 0010 和 docs/00–02、07；写了一个临时测试（假 Jev）在 `ad1a8e6` 上实际跑过，跑完已还原
@@ -146,7 +146,7 @@
 
 网关需要知道“本站正常流量里有哪些功能”。这份清单就是 5.2 的功能表：不带 `tier` 的条目是已知功能，带管理档的条目当然也是已知的。另外，对象表里声明过位置的接口，它的功能自动算已知，不用重复登记。
 
-基线从学习来：功能在窗口内被放行且源站答 2xx 或 3xx，就记一次“走过”，按单位计数。控制台的功能表页列出学到的全部功能和各自的单位数，达到阈值（默认 5 个单位）并且名字不敏感的默认勾选，其余不勾选，由你一次确认写入配置。名字敏感指路径里带 `admin`、`metrics`、`actuator`、`debug`、`export` 这类词：它们即使很多人走过也不默认勾，因为一旦进了基线，第 3 层就不再管它（写控制台规划时定的，见 function-level-authz-plan-functions-console.md 2.3）。只有管理员走过的功能在这里会同时显示管理档提议。
+基线从学习来：功能在窗口内被放行且源站答 2xx 或 3xx，就记一次“走过”，按单位计数。控制台的功能表页列出学到的全部功能和各自的单位数，达到阈值（默认 5 个单位）并且名字不敏感的默认勾选，其余不勾选，由你一次确认写入配置。名字敏感指路径里带 `admin`、`metrics`、`actuator`、`debug`、`export` 这类词：它们即使很多人走过也不默认勾，因为一旦进了基线，第 3 层就不再管它（写控制台规划时定的，见 `044506db:docs/design-records/designs/function-level-authz-plan-functions-console.md` 的 2.3）。只有管理员走过的功能在这里会同时显示管理档提议。
 
 入口不自动算已知。入口上实际被走过的方法会出现在基线里（没带凭证的入口请求按客户端地址计单位），没人走过的方法不会，所以第 2 节里对入口路径发 `DELETE` 的问题由这一层处理。
 
@@ -312,18 +312,18 @@ AGENTS.md 要求新增配置项、表之前先确认现有机制不够用。
 
 | 线程 | 内容 | 主要位置 |
 |---|---|---|
-| T1 | 第 1 层：未认可即无会话、S3 认可、身份站点不用 S4、S2 不限入口。规划：[function-level-authz-plan-layer1.md](function-level-authz-plan-layer1.md) | `xshield-judge` 的 `engine.rs`、`context.rs`；docs/01、02；靶场 F1–F4 |
-| T2 | 功能证据和学习规则（纯函数加学习任务）、迁移 0011、路径段合并。规划：[function-level-authz-plan-learning.md](function-level-authz-plan-learning.md) | `xshield-core` 的 `path_template.rs`、`context/learning.rs`；`xshield-control` 的 `object_learning.rs`；`xshield-postgres` |
-| T3 | `objects.functions` 的格式、校验、查找函数；控制台保存、导入导出、合并时不丢这个字段。规划：[function-level-authz-plan-table.md](function-level-authz-plan-table.md) | `xshield-core` 的 `context/objects.rs`；契约和样例；`web/console` 的配置读写 |
-| T4 | 判定使用功能表：尝试越权、未知功能、第 3 层的开关、`state`、指令、`trace`、假 Jev、靶场 F5–F13。规划：[function-level-authz-plan-judge.md](function-level-authz-plan-judge.md) | `xshield-judge` 的 `engine.rs`、`state.rs`；`tests/security-lab` |
-| T5 | 分两步。T5a：控制面的候选列表、确认、驳回接口，规划：[function-level-authz-plan-functions-api.md](function-level-authz-plan-functions-api.md)。T5b：控制台的功能表页、基线确认、提议、开关界面、就绪检查，规划待写 | `xshield-control` 的 `object_map.rs`、`insights.rs`、`preview.rs`；`web/console` |
-| T6 | 真实 Jev 的回归用例 | `crates/xshield-judge/tests/live_jev.rs`，需要你提供密钥 |
+| T1 | 第 1 层：未认可即无会话、S3 认可、身份站点不用 S4、S2 不限入口。已实施（#232，`d0889971`）；规划已删：`044506db:docs/design-records/designs/function-level-authz-plan-layer1.md` | `xshield-judge` 的 `engine.rs`、`context.rs`；docs/01、02；靶场 F1–F4 |
+| T2 | 功能证据和学习规则（纯函数加学习任务）、迁移 0011、路径段合并。已实施（#204）；规划已删：`044506db:docs/design-records/designs/function-level-authz-plan-learning.md` | `xshield-core` 的 `path_template.rs`、`context/learning.rs`；`xshield-control` 的 `object_learning.rs`；`xshield-postgres` |
+| T3 | `objects.functions` 的格式、校验、查找函数；控制台保存、导入导出、合并时不丢这个字段。已实施（#205）；规划已删：`044506db:docs/design-records/designs/function-level-authz-plan-table.md` | `xshield-core` 的 `context/objects.rs`；契约和样例；`web/console` 的配置读写 |
+| T4 | 判定使用功能表：尝试越权、未知功能、第 3 层的开关、`state`、指令、`trace`、假 Jev、靶场 F5–F13。已实施（#215）；规划已删：`044506db:docs/design-records/designs/function-level-authz-plan-judge.md` | `xshield-judge` 的 `engine.rs`、`state.rs`；`tests/security-lab` |
+| T5 | 分两步。T5a：控制面的候选列表、确认、驳回接口（#217），规划已删：`044506db:docs/design-records/designs/function-level-authz-plan-functions-api.md`。T5b：控制台的功能表页、基线确认、提议、开关界面、就绪检查（#226），规划已删：`044506db:docs/design-records/designs/function-level-authz-plan-functions-console.md` | `xshield-control` 的 `object_map.rs`、`insights.rs`、`preview.rs`；`web/console` |
+| T6 | 真实 Jev 的回归用例。已实施（#219） | `crates/xshield-judge/tests/live_jev.rs`，需要你提供密钥 |
 
-T1、T2、T3 可以并行；T4 等 T3（已合入，可以开工，与 T1、T2 和 WAF 修复各批次并行，冲突由后合并的一方 rebase）；T5a 等 T2、T3，可与 T4 并行；T5b 等 T5a 和 T4。按你定的分工，实现由 Haiku 线程做，规划和每个 PR 的验收由本线程做。
+上表 T1 至 T6 对应的 PR 已合入。未完成的 T4d 见 HANDOFF.md；T4c 的规划仍在 [function-level-authz-plan-method-field.md](function-level-authz-plan-method-field.md)。
 
 ## 15. 需要你拍板的问题
 
-1. ~~第 1 层的严格程度。~~ **已答（2026-11-13）：同意。** 声明了用户身份位置的站点只认下发、登录绑定和身份声明；没有身份位置的站点保留“入口 2xx 即认可”，由第 3 层兜底并在控制台提示。第 1 层的实现规划见 [function-level-authz-plan-layer1.md](function-level-authz-plan-layer1.md)。
+1. ~~第 1 层的严格程度。~~ **已答（2026-11-13）：同意。** 声明了用户身份位置的站点只认下发、登录绑定和身份声明；没有身份位置的站点保留“入口 2xx 即认可”，由第 3 层兜底并在控制台提示。第 1 层已实施，规划已删：`044506db:docs/design-records/designs/function-level-authz-plan-layer1.md`。
 2. ~~第 2 层只分管理员和其他，还是按角色标签泛化？~~ **已答（2026-11-13）：先只分管理员。** 功能条目的 `tier` 只接受 `admin`；学习的证据里同时记角色标签，以后泛化不用重新攒数据。
 3. ~~第 3 层要用真实 Jev 验证。~~ **已答（2026-11-13）：提供了 TypeSafe 直连密钥。** 密钥只在环境变量里使用，没有写进任何文件。预检结果见第 16 节；步骤 C 合入后用同一批用例做正式的 `live_jev` 回归。
 4. ~~功能表的变更是否全部由你确认。~~ **已答（2026-11-13）：全部确认。** 基线一次确认，之后的新功能和管理档都以提议出现，不自动加入。

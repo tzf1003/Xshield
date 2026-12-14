@@ -3,7 +3,7 @@
 - **关联 Issue**：[#259](https://github.com/tzf1003/Xshield/issues/259)
 - **日期**：2026-11-29 起草，2026-11-30 按实现分支 `claude/issue-259-impl`（提交 `608b00fa`）核对后定稿（对照的 `main` 提交为 `09cd9cc9`）
 - **状态**：已实现（PR #299，提交 `77ced408`，关联 issue #259）。本稿是设计记录；§0.2 的核对对照的是 `09cd9cc9`，现行行为以 [docs/07](../../07-console-architecture.md) §7.9.16 和 [CHANGELOG](../../../CHANGELOG.md) 为准
-- **前置背景**：[docs/07 §7.9.16](../../07-console-architecture.md#7916-对象表的档位与可靠性w3)、[ownership-tiers/handoff.md](ownership-tiers/handoff.md)、[self-tier-verification.md](self-tier-verification.md)、[learning-quality.md](learning-quality.md)
+- **前置背景**：[docs/07 §7.9.16](../../07-console-architecture.md#7916-对象表的档位与可靠性w3)、用户 2026-11-03 的决定（`044506db:docs/design-records/designs/ownership-tiers/handoff.md`，文件已删）、[self-tier-verification.md](self-tier-verification.md)、[learning-quality.md](learning-quality.md)
 
 ---
 
@@ -75,7 +75,7 @@ docs/07 §7.9.16 写明：“`org` 与介于两者之间的情况：规则不判
 | **方案 1：对象表 `identity: org` + 响应指纹跨机构分布** | 管理员标出一个返回当前会话机构 ID 的响应位置（如 `GET /api/home doctor.org`），网关记录 `trace.session.identity.org`，学习按 `(unit, org)` 统计指纹跨机构/机构内共享率 | 零 SDK、不存原文、复用 W1/W2 已有底座；有明确物理租户边界；可同时支撑运行期切机构校验 | 需要管理员在对象表勾选一个 `identity: org` 位置（每个站点只需配 1 处） | **推荐为主路径** |
 | **方案 2：无 `identity: org` 时的跨会话共现图谱聚类** | 仅根据用户/会话看到的响应指纹构造二分图/共现图，识别相互隔离的连通子图作为隐含“机构” | 无需管理员配置 `identity: org` | 无法区分“真实租户”与“按科室/部门/查询词分簇”；极易被少数跨群共享桥接破坏；**无法识别单人机构**；运行期不知道新会话属于哪个簇，无法防止跨机构访问或切机构复用 | **不作为自动提议依据**；仅可作为未来诊断提示（发现多簇孤立现象时提示管理员去标 `identity: org`） |
 | **方案 3：学习代理（`object_agent`）语义分析** | 把脱敏后的接口路径、字段结构、流向及共享统计发给代理模型，请其判断是否 `org` | 能理解 `/api/tenant/...`、`/api/org/...` 等业务语义，辅助识别灰区接口 | 有模型调用成本与幻觉风险；若站点未配 `identity: org`，LLM 只能看名字猜；[docs/07 §7.9.16](../../07-console-architecture.md#7916-对象表的档位与可靠性w3) 虽预留给代理，但现行 `object_agent` 仅做请求位置类别分类 | **推荐为二期可选辅助**（在规则无法定档的灰区或提示补全 `identity: org` 时介入，不替代规则硬证据） |
-| **方案 4：从请求头/Cookie/JWT 原文推导机构** | 网关解析请求里的 `X-Tenant-Id` 或 JWT `org_id` | 看似自动 | 攻击者可直接伪造未签名请求头；JWT 结构因站点而异且可能携带凭证；违背 [handoff.md](ownership-tiers/handoff.md)“不从请求取身份”原则 | **否定** |
+| **方案 4：从请求头/Cookie/JWT 原文推导机构** | 网关解析请求里的 `X-Tenant-Id` 或 JWT `org_id` | 看似自动 | 攻击者可直接伪造未签名请求头；JWT 结构因站点而异且可能携带凭证；违背 `044506db:docs/design-records/designs/ownership-tiers/handoff.md` 所列“不从请求取身份”原则 | **否定** |
 
 ---
 

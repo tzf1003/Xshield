@@ -42,7 +42,7 @@ match tier {
 
 这条规则和别处的说法对不上，共四处：
 
-1. **用户 2026-11-03 确认的决定**（`docs/design-records/designs/ownership-tiers/handoff.md`）只有一条收紧条件：目标值只来自公共档，并且请求位置不接受公共来源，两边可靠性都高。另一条默认约定是“不带这些字段时行为不变”。这三条决定里没有“`self` 不再证明”这一项，它出现在 PR #165 的实现和文档里（提交说明写着“A self sighting never allows on its own”）。当时的讨论稿原文我没有核对。
+1. **用户 2026-11-03 确认的决定**（`044506db:docs/design-records/designs/ownership-tiers/handoff.md`，文件已删）只有一条收紧条件：目标值只来自公共档，并且请求位置不接受公共来源，两边可靠性都高。另一条默认约定是“不带这些字段时行为不变”。这三条决定里没有“`self` 不再证明”这一项，它出现在 PR #165 的实现和文档里（提交说明写着“A self sighting never allows on its own”）。当时的讨论稿原文我没有核对。
 2. **docs/07 §7.9.16** 说 `self`“只用来排除收紧，从不用来放行。误判只让位置维持现状”。实际上标注之后位置没有维持现状，而是失去了证明力。
 3. **docs/07 §7.4.7** 说“判定只读可靠性为 `high` 的判断”，`Reliability::Medium` 的注释说它“不改变任何决定”。实测 `medium` 的 `self` 同样让核验率掉到 7.2%（上表第三行）。
 4. **Jev 的指令**（`state.rs` 的 `ACCESS_INSTRUCTIONS`）告诉模型“Tier self 是会话自己的记录”。网关不肯核验、转交给模型，模型拿到的说明却是“这是本人的”，它会放行。这一趟模型调用没有带来新的判断。

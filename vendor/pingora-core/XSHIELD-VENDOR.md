@@ -11,9 +11,9 @@ This directory is `pingora-core` 0.9.0 with two constants changed. The root `Car
   upstream `examples/keys/` holds private keys that `scripts/check_secrets.py` would report. Cargo accepts the
   missing `[[example]]`/`[[bench]]` targets of a path dependency.
 - Why: the retry (replay) buffer that hands a request body the edge has already read on to the origin is fixed
-  at 64 KiB and has no setting. The edge reads up to 1 MiB of a body to judge it (docs/01 section 1.4,
-  `docs/design-records/plans/waf-batch9-design.md` section 1), so the buffer must hold 1 MiB plus one 64 KiB
-  read.
+  at 64 KiB and has no setting. The edge reads up to 1 MiB of a body to judge it (docs/01 section 1.4;
+  the batch 9 design is at `044506db:docs/design-records/plans/waf-batch9-design.md` section 1), so the
+  buffer must hold 1 MiB plus one 64 KiB read.
 
 ## The change
 

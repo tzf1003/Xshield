@@ -61,7 +61,7 @@
 | `/sites` | 站点列表 | — |
 | `/sites/new` | 接入向导 | `step=1..4`、`from=yaml`（直接粘贴配置创建） |
 | `/sites/$name` | 站点详情 | `tab=overview｜config｜objects｜insights｜history`、`edit=form｜yaml`、`group=basic｜session｜routes｜entries｜bypass｜mode｜advanced`、`diff=a..b`（变更历史里比较的两个版本）；`tab=objects` 时另有 `state`（计数标签）、`q`（搜索）、`view=class｜slot`（按类别、按位置）、`class`（选中的类别）、`slot`（打开的位置抽屉），见 6.4.10 |
-| `/system` | 系统 | `tab=edges｜storage｜params｜import` |
+| `/system` | 系统 | `tab=edges｜storage｜params｜models｜import` |
 
 不存在的请求 ID、会话标签、站点名都显示该页面的“找不到”状态（6.7.2），不跳回首页。
 

@@ -581,7 +581,7 @@ scripts/measure_effectiveness.py score --observations 文件 --decisions 文件 
 - 按配置分列（2026-11-13 扩入，原因见 12a）：S1、S3、S4 在三种对象表配置下各报一列，总体数字保留。`score.py` 的会话指标加 `by_config`，`report.py` 加对应的行，基线名加 `S1/配置`、`S3/配置`，并补“正确时得分、弄错时掉分”的测试。“真值”一列的 S1 在 `self` 规则修复前很低是预期的，如实报告。
 - 网关启动重试（2026-11-13 扩入）：`labkit.Edge` 启动失败时换一个端口重试一次，失败信息带出完整的 stderr。一次流水线要起多个网关，验收时遇到过一次启动后立刻退出。
 - 网关启动失败的根因和修法（2026-11-13 验收 PR #216 时查明，复现脚本 `/mnt/project-files/acceptance/batch4/edge_under_load.py`）：`labkit.free_port()` 在 `127.0.0.1` 上探测空闲端口，网关却绑定 `0.0.0.0`。模拟用户的客户端连接绑定在 `127.0.1.x` 上，用的是同一段临时端口，关闭后还占着端口（TIME_WAIT）；探测看不到它们，网关绑定时冲突，Pingora 不报错地反复重试绑定，进程活着但不监听，直到 15 秒超时。所以它只在刚跑过或正在跑大量模拟用户请求时出现，重试换端口也可能再撞上。实测：旁边同时跑一条流水线时，原来的探测 6 次启动失败 3 次；改成在通配地址上探测，400 次启动 0 次失败。修法：`free_port()` 绑定 `("0.0.0.0", 0)` 取端口，与网关的绑定地址一致。重试保留。
-- 功能表（2026-11-13 扩入，功能级越权设计线程的前提，细节在 `docs/design-records/designs/function-level-authz-plan-judge.md` 第 10 节）：
+- 功能表（2026-11-13 扩入，功能级越权设计线程的前提，细节在 `044506db:docs/design-records/designs/function-level-authz-plan-judge.md`（文件已删）第 10 节）：
   - 功能级判定对没有功能表的站点不改任何行为，所以 `p0-3-function-level` 只在带功能表的配置上能通过。能力名加 `functions`（`contracts.py` 的 `CAPABILITIES`），评分器把现在的“需要档位”判断推广成按能力名判断：`none` 没有；`truth` 在 `truth.json` 的 `functions` 非空时有；`learned` 在最终站点配置的 `objects.functions` 非空时有。报告在“需要档位”旁边加一行“需要功能表（不计分）”，按配置列数量，并列出其中回归用例的名字，缺口不能因为不计分就从报告里消失。这部分不管合并先后都由本批次做，功能级判定的 PR 只改数据不改评分口径。
   - `p0-3-function-level` 两个请求都带 `requires: ["functions"]`，预期拦，原因 `access`。
   - 普通医生旅程里的 `GET /api/admin/search`（`clinic_traffic.py` 的 `admin-search-refused` 一步）同样处理：观察行固定写成预期拦、`requires: ["functions"]`、类别 `function_level`，不放在良性分组里。结果是它在任何配置下都不进 S2 和良性误拦的分子分母；带功能表的配置上按“该拦”计分，没拦算漏；不带功能表的配置上归“需要功能表”。
@@ -717,7 +717,7 @@ PR 描述里“L5 为零是因为 docs/07 7.4.6”的解释不对，要改：遍
 
 #### 批次 9（用户 2026-11-13 同意做，录制文件入库）：真实 Jev 的录制与回放
 
-文件：`tests/security-lab/jev_relay.py`、`test_jev_relay.py`，以及 `lab.py` 里 `--jev record|replay` 的接线
+文件：`tests/security-lab/effectiveness/jev_relay.py`、`tests/security-lab/effectiveness/test_jev_relay.py`，以及 `tests/security-lab/effectiveness/lab.py` 里 `--jev record|replay` 的接线
 
 规格（一）置信度门槛扫描（2026-11-13 加，定义见 3.4）：`score.py` 加一个纯函数，输入观察行和判定记录，输出各门槛下的三个数；`report.py` 加“置信度门槛扫描”一节。判定记录里有真实模型的放行时才出这一节（`lab --jev live|record|replay` 和 `site` 模式），理想模型的概率是固定值，不出。单测覆盖：门槛正好等于置信度时的归属、`cached_allow` 跟随它复用的放行、`fast_allow` 不动、没有真实模型记录时不出这一节。验收时用 test-env 上 Juice 的判定记录和批量报告跑 `site` 模式，把扫描结果交给 WAF 修复验收线程定门槛。
 
