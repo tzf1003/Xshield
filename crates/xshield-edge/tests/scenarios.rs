@@ -140,6 +140,13 @@ fn page_resource(path: &str, head: &str) -> (u16, String, &'static str, Vec<u8>)
             )
             .to_owned(),
         ),
+        "/share/home" | "/share/other" | "/news/home" => (
+            "text/html",
+            format!(
+                r#"<script src="/scripts.js"></script>{}done"#,
+                " ".repeat(32 * 1024)
+            ),
+        ),
         "/static/main.js" => (
             "application/javascript",
             "import {x} from '/static-chunk.js'; import(`/lazy.js`)".to_owned(),
@@ -159,6 +166,18 @@ fn page_resource(path: &str, head: &str) -> (u16, String, &'static str, Vec<u8>)
         _ => return (404, String::new(), "text/plain", b"nope".to_vec()),
     };
     (200, String::new(), mime, body.into_bytes())
+}
+
+fn write_payload(stream: &mut TcpStream, path: &str, payload: &[u8]) {
+    if path == "/news/home" {
+        // A browser can parse the script as soon as the first segment arrives.
+        let (script, tail) = payload.split_at(payload.len() - 4);
+        stream.write_all(script).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        stream.write_all(tail).unwrap();
+    } else {
+        let _ = stream.write_all(payload);
+    }
 }
 
 /// A tiny origin with no authorization: anyone may read any patient.
@@ -253,7 +272,7 @@ fn origin(hits: Arc<Mutex<Vec<(String, usize)>>>) -> u16 {
                     payload.len()
                 );
                 let _ = stream.write_all(response.as_bytes());
-                let _ = stream.write_all(&payload);
+                write_payload(&mut stream, path, &payload);
             });
         }
     });
@@ -264,7 +283,7 @@ fn site(name: &str, host: &str, origin_port: u16, extra: &str) -> Arc<EdgeSite> 
     let json = format!(
         r#"{{"name":"{name}","hosts":["{host}"],"origin":"http://127.0.0.1:{origin_port}",
            "session":{{"cookie":"SID"}},
-           "entries":["/","/login","/api/home","/api/patients","/share/*"],
+           "entries":["/","/login","/api/home","/api/patients","/share/*","/share/home","/news/home","/news/*"],
            "bypass":["/static/*"]{extra}}}"#
     );
     Arc::new(EdgeSite::new(SiteSpec::from_json(&json).expect("spec"), 1, 1_700).expect("site"))
@@ -1111,4 +1130,49 @@ fn login_retires_the_visitor_and_keeps_the_business_cookie() {
             .head
             .contains("xshield-visitor=")
     );
+}
+
+#[test]
+fn a_browser_can_load_the_first_script_as_soon_as_it_parses_it() {
+    let mut page = TcpStream::connect(("127.0.0.1", harness().edge_port)).unwrap();
+    page.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    page.write_all(b"GET /news/home HTTP/1.1\r\nHost: enforce.test\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let (head, _) = read_head(&mut page).unwrap();
+    let cookie = header_of(&head, "set-cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let script = br#"<script src="/scripts.js"></script>"#;
+    let mut first = vec![0; script.len()];
+    page.read_exact(&mut first).unwrap();
+    assert_eq!(&first, script);
+    assert_eq!(visitor_get("/scripts.js", cookie).status, 200);
+    let mut tail = String::new();
+    page.read_to_string(&mut tail).unwrap();
+    assert_eq!(tail, format!("{}done", " ".repeat(32 * 1024)));
+}
+
+#[test]
+fn a_prefix_before_an_exact_entry_does_not_hide_its_dependencies() {
+    for (path, expected) in [("/share/home", 200), ("/share/other", 401)] {
+        let page = get("enforce.test", path, None);
+        assert_eq!(page.status, 200);
+        assert_eq!(visitor_get("/scripts.js", page.visitor()).status, expected);
+    }
+}
+
+#[test]
+fn jev_receives_only_this_visitors_entry_history() {
+    for path in ["/", "/share/home"] {
+        let page = get("enforce.test", path, None);
+        let next = visitor_get("/api/home?who=visitor-724", page.visitor());
+        let row = record(&next);
+        assert!(row.session.is_empty());
+        let state: Value =
+            serde_json::from_str(row.jev.unwrap().state.as_deref().unwrap()).unwrap();
+        assert_eq!(state["session"]["entries_passed"], json!([path]));
+        assert_eq!(state["recent"][0]["path"], path);
+    }
 }

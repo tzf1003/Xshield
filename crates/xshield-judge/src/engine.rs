@@ -1455,7 +1455,7 @@ impl<J: JevPort> Judge<J> {
             timeout_ms: millis_u32(tuning.jev_timeout),
             ..JevRecord::default()
         };
-        let snapshot = match self.admit(turn.site, request, session_id, limit_keys, tuning) {
+        let snapshot = match self.admit(turn, session_id, limit_keys) {
             Ok(snapshot) => snapshot,
             // The budget is spent: no call is made, and the request is refused with 429 whatever
             // the site allows (docs/02 section 2.5).
@@ -1716,21 +1716,23 @@ impl<J: JevPort> Judge<J> {
     /// state and the trace are built from. The error is the code of the reason
     /// no call may be made.
     ///
-    /// Reads the session snapshot from `site_entry` first and releases the site
+    /// Reads the session snapshot from the site first and releases the site
     /// lock before acquiring `self.limiter`, so site locks and the rate limiter
     /// lock are never nested and HMACs are never computed under any lock.
     fn admit(
         &self,
-        site_entry: &SiteEntry,
-        request: &RequestFacts<'_>,
+        turn: &Turn<'_>,
         session_id: Option<Digest16>,
         limit_keys: &[Digest16],
-        tuning: &Tuning<'_>,
     ) -> Result<Snapshot, &'static str> {
-        let (origin, snapshot) = self.with_site(site_entry, |state| {
+        let request = turn.request;
+        let tuning = turn.tuning;
+        let (origin, snapshot) = self.with_site(turn.site, |state| {
             let live_id = session_id.filter(|id| state.store.contains(id, request.now_ms));
             let origin = live_id.and_then(|id| state.store.origin_of(&id, request.now_ms));
+            // Visitor history belongs in the snapshot, but only a business session changes the budget.
             let snapshot = live_id
+                .or_else(|| turn.visitor.map(|visitor| visitor.id))
                 .and_then(|id| state.store.existing(id, request.now_ms))
                 .map(|session| Snapshot {
                     age: session.age_seconds(request.now_ms),

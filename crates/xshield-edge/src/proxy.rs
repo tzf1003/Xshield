@@ -176,6 +176,33 @@ impl Buffered {
 struct Capture {
     bytes: Vec<u8>,
     overflow: bool,
+    limit: usize,
+    hold: bool,
+}
+
+impl Capture {
+    // The browser may discover dependencies in the first chunk. Hold their source until
+    // observe() can enqueue it before the proxy writes any of those bytes downstream.
+    fn push(&mut self, body: &mut Option<Bytes>, end: bool) {
+        if self.overflow {
+            return;
+        }
+        if let Some(chunk) = body.as_ref() {
+            if self.bytes.len().saturating_add(chunk.len()) > self.limit {
+                self.overflow = true;
+                let mut held = std::mem::take(&mut self.bytes);
+                if self.hold && !held.is_empty() {
+                    held.extend_from_slice(chunk);
+                    *body = Some(Bytes::from(held));
+                }
+                return;
+            }
+            self.bytes.extend_from_slice(chunk);
+        }
+        if self.hold {
+            *body = end.then(|| Bytes::copy_from_slice(&self.bytes));
+        }
+    }
 }
 
 fn now_ms() -> u64 {
@@ -803,7 +830,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             && judgement.record.outcome == Outcome::Allowed
             && !judgement.password
             && (visitor.is_some_and(Visitor::asset)
-                || (!bypass && spec.matching_entry(header.uri.path()) == Some(header.uri.path())));
+                || (!bypass && spec.is_exact_entry(header.uri.path())));
         ctx.credential = credential;
         ctx.sent = judgement.sent;
         ctx.typed = judgement.typed;
@@ -942,10 +969,18 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         if ctx.visit.collect && ctx.visit.visitor.is_some_and(Visitor::asset) {
             response.insert_header("Cache-Control", "private, no-store")?;
         }
+        let limit = if ctx.visit.collect && ctx.visit.visitor.is_some_and(Visitor::asset) {
+            2 * RESPONSE_PARSE_MAX
+        } else {
+            RESPONSE_PARSE_MAX
+        };
+        ctx.visit.collect &= sized.is_none_or(|n| n <= limit);
         if readable || ctx.visit.collect {
             ctx.capture = Some(Capture {
                 bytes: Vec::new(),
                 overflow: false,
+                limit,
+                hold: ctx.visit.collect,
             });
         }
         // A response with no body may never reach the body filter, so it is
@@ -969,20 +1004,8 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> Result<Option<Duration>> {
-        if let (Some(capture), Some(chunk)) = (ctx.capture.as_mut(), body.as_ref())
-            && !capture.overflow
-        {
-            let limit = if ctx.visit.collect && ctx.visit.visitor.is_some_and(Visitor::asset) {
-                2 * RESPONSE_PARSE_MAX
-            } else {
-                RESPONSE_PARSE_MAX
-            };
-            if capture.bytes.len() + chunk.len() > limit {
-                capture.overflow = true;
-                capture.bytes = Vec::new();
-            } else {
-                capture.bytes.extend_from_slice(chunk);
-            }
+        if let Some(capture) = ctx.capture.as_mut() {
+            capture.push(body, end_of_stream);
         }
         if end_of_stream {
             self.observe(session, ctx);
@@ -1059,7 +1082,27 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
 
 #[cfg(test)]
 mod tests {
-    use super::declared_body_framing;
+    use super::{Bytes, Capture, declared_body_framing};
+
+    #[test]
+    fn an_unknown_length_page_releases_held_bytes_once_on_overflow() {
+        let mut capture = Capture {
+            bytes: Vec::new(),
+            overflow: false,
+            limit: 5,
+            hold: true,
+        };
+        let mut output = Vec::new();
+        for part in ["first", "second", "third"] {
+            let mut body = Some(Bytes::from_static(part.as_bytes()));
+            capture.push(&mut body, false);
+            if let Some(bytes) = body {
+                output.extend_from_slice(&bytes);
+            }
+        }
+        assert_eq!(output, b"firstsecondthird");
+        assert!(capture.overflow && capture.bytes.is_empty());
+    }
 
     fn framing(content_lengths: &[&str], chunked: bool) -> (Option<usize>, bool) {
         let mut headers = http::HeaderMap::new();

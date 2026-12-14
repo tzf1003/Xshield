@@ -421,6 +421,14 @@ impl SiteSpec {
         self
     }
 
+    /// Whether the site explicitly names this page, regardless of prefix ordering.
+    #[must_use]
+    pub fn is_exact_entry(&self, path: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|pattern| !pattern.is_prefix() && pattern.matches(path))
+    }
+
     /// The entry pattern that covers `path`, as configured.
     #[must_use]
     pub fn matching_entry(&self, path: &str) -> Option<&str> {
