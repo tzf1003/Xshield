@@ -1074,7 +1074,7 @@
 | `INVALID_FILTER` | 筛选条件有误：{field} |
 | `WINDOW_TOO_LARGE` | 时间范围最长 7 天 |
 | `TOO_MANY_IDS` | 一次最多对照 1000 个请求 ID |
-| `BODY_TOO_LARGE` | 内容过大（配置最大 64 KiB，导入文件最大 100 MiB） |
+| `BODY_TOO_LARGE` | 内容过大（普通接口最大 64 KiB，导入文件最大 100 MiB） |
 | `INTERNAL` | 控制面出错，请稍后重试；问题持续时查看控制面日志 |
 
 服务端错误码不回显配置值，界面用本地校验补足“具体哪一项”（`lib/site-validate.ts` 与 Rust 规则共用测试用例）。
