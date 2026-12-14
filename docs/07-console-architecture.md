@@ -1,6 +1,6 @@
 # 07 控制台与请求追溯：技术方案
 
-版本 4.1｜2026-11-01｜状态：设计稿，待实现。界面见 [06 控制台界面设计](06-console-ui.md)，可点击原型在 [design/console-v4](../design/console-v4/README.md)。本章取代 [03.4](03-admin-config-audit.md#34-判定日志) 中判定日志的字段清单和 [03.5](03-admin-config-audit.md#35-控制台范围) 的控制台范围，并定义 [03.2](03-admin-config-audit.md#32-站点配置) 新增的 `advanced` 段。判定规则本身（[01](01-request-flow.md)、[02](02-jev.md)）不变。
+版本 4.1｜2026-11-01｜状态：主体已实现。2026-12-14 核对：§7.10.2 的目录已按实际文件更新，其余章节未逐条核对。界面见 [06 控制台界面设计](06-console-ui.md)，可点击原型在 [design/console-v4](../design/console-v4/README.md)。本章取代 [03.4](03-admin-config-audit.md#34-判定日志) 中判定日志的字段清单和 [03.5](03-admin-config-audit.md#35-控制台范围) 的控制台范围，并定义 [03.2](03-admin-config-audit.md#32-站点配置) 新增的 `advanced` 段。判定规则本身（[01](01-request-flow.md)、[02](02-jev.md)）不变。
 
 ## 7.1 目标与约束
 
@@ -1388,30 +1388,38 @@ objects:
 
 ### 7.10.2 目录结构
 
+下面只列主要文件，2026-12-14 按 `web/console/src` 的实际文件更新；完整清单以代码为准。
+
 ```text
 web/console/src/
-  main.tsx  router.tsx
-  api/        client.ts（fetch 封装、错误码）  types.ts（7.9 的类型）  queries.ts（查询键与 hooks）
-  app/        Shell.tsx  Sidebar.tsx  Topbar.tsx  CommandPalette.tsx  ShortcutHelp.tsx  theme.ts
+  main.tsx
+  api/        client.ts（fetch 封装、错误码）  types.ts（7.9 的类型）  queries.ts（查询键与 hooks）  query-client.ts
+  app/        router.tsx  Shell.tsx  Sidebar.tsx  Topbar.tsx  CommandPalette.tsx  ShortcutHelp.tsx  keys.ts（键盘处理，见 6.3.4）
+              LoginPage.tsx  LoginDialog.tsx  RangeDialog.tsx  RouteError.tsx  NotFoundPage.tsx  UserMenu.tsx  Lights.tsx
   features/
-    overview/        OverviewPage.tsx  NeedsAttention.tsx
-    requests/        RequestsPage.tsx  RequestTable.tsx  FilterBar.tsx  filter-dsl.ts
-                     PeekPanel.tsx  BatchLookupDialog.tsx  LiveToggle.tsx
-    request-detail/  RequestDetailPage.tsx  Pipeline.tsx  ValuesTable.tsx  SourceChip.tsx
-                     ContextPanel.tsx  RawRecord.tsx  RelatedRail.tsx  explain.ts
-    jev/             JevPage.tsx  JevInspector.tsx  StateStructured.tsx  JsonTree.tsx  RawText.tsx
-                     AnswerBars.tsx  PromptView.tsx  align.ts（7.5.2）  health.ts
-    sessions/        SessionsPage.tsx  SessionTimeline.tsx
-    sites/           SitesPage.tsx  SiteWizard.tsx  SiteDetailPage.tsx  ConfigForm.tsx  YamlEditor.tsx
+    overview/        OverviewPage.tsx  AttentionBell.tsx  AttentionSummary.tsx  SummaryTiles.tsx  TrendChart.tsx
+                     SitesCard.tsx  RecentBlocks.tsx  attention-state.ts
+    requests/        RequestsPage.tsx  RequestTable.tsx  FilterBar.tsx  PeekPanel.tsx  BatchLookupDialog.tsx
+                     ExportDialog.tsx  live.ts  batch.ts  query.ts
+    request-detail/  RequestDetailPage.tsx  DetailHead.tsx  Pipeline.tsx  ValuesTable.tsx  RelatedRail.tsx
+                     JevInspector.tsx  JevViews.tsx  JevCards.tsx  RawPanel.tsx  SessionPanel.tsx  detail-model.ts
+    jev/             JevPage.tsx  JevRequestList.tsx  JevHealthCard.tsx  JevHourly.tsx  JevHistogram.tsx
+                     JevFilters.tsx  jev-model.ts
+    sessions/        SessionsPage.tsx  SessionTimelinePage.tsx  SessionTable.tsx  SessionFilters.tsx
+                     TimelineList.tsx  TimelineSpark.tsx  sessions-model.ts
+    sites/           SitesPage.tsx  SiteDetailPage.tsx  SiteWizardPage.tsx  ConfigForm.tsx  YamlEditor.tsx
                      PatternListEditor.tsx  PatternTester.tsx  AdvancedParams.tsx  DiffView.tsx
                      ImpactPreview.tsx  InsightsTab.tsx  HistoryTab.tsx  ModeSwitchDialog.tsx
-                     QuickRuleDialog.tsx
-    system/          SystemPage.tsx  ImportDialog.tsx
-  ui/         vocab.ts（判定路径、结论、类型、失败码的文案与颜色）  DecisionChip.tsx  OutcomeBadge.tsx
-              KindChip.tsx  Mono.tsx  CopyButton.tsx  TimeCell.tsx  Duration.tsx  Bytes.tsx
-              StackedBars.tsx  Sparkline.tsx  Histogram.tsx  EmptyState.tsx  ErrorBanner.tsx
-  lib/        patterns.ts（PathPattern 的 TS 移植）  site-validate.ts（含 advanced）  time.ts  format.ts
-              shortcuts.ts  storage.ts（localStorage 容错封装）
+                     QuickRuleDialog.tsx  RollbackDialog.tsx  RoutesEditor.tsx  objects/
+    system/          SystemPage.tsx  ImportPanel.tsx  ModelsPanel.tsx  ModelCard.tsx  ModelForm.tsx
+                     StoragePanel.tsx  EdgesTable.tsx  AgentUsageTable.tsx  partitions.ts
+  theme/      ThemeProvider.tsx  tokens.ts
+  styles/     global.css
+  ui/         Charts.tsx（StackedBars、Histogram、Sparkline、AnswerBar 等 SVG 组件）  Badges.tsx  JevAnswers.tsx
+              JsonTree.tsx  RequestRef.tsx（含 CopyButton）  SourceChip.tsx  SafeText.tsx  Page.tsx
+  lib/        vocab.ts（判定路径、结论、类型、失败码的文案与颜色）  patterns.ts（PathPattern 的 TS 移植）
+              site-validate.ts（含 advanced）  format.ts  local-time.ts  time-range.ts  storage.ts（localStorage 容错封装）
+              explain.ts  health.ts  align.ts（7.5.2）  filter-dsl.ts
 ```
 
 ### 7.10.3 路由与 URL 状态

@@ -1,6 +1,6 @@
 # 06 控制台界面设计
 
-版本 4.2｜2026-11-02｜状态：设计稿，待实现。数据结构、接口和前端架构见 [07 技术方案](07-console-architecture.md)；可点击原型在 [design/console-v4](../design/console-v4/README.md)，直接用浏览器打开 `index.html` 即可。本章与原型不一致时以本章为准。
+版本 4.2｜2026-11-02｜状态：页面已实现。2026-12-14 核对：§6.4 的十二个小节（页面和关键流程）都有对应的路由或组件，控件和文案未逐条核对。数据结构、接口和前端架构见 [07 技术方案](07-console-architecture.md)；可点击原型在 [design/console-v4](../design/console-v4/README.md)，直接用浏览器打开 `index.html` 即可。本章与原型不一致时以本章为准。
 
 ## 6.1 设计目标与原则
 
