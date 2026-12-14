@@ -46,7 +46,8 @@ export const DECISION_INFO: Record<DecisionPath, { name: string; icon: string; d
     icon: "∅",
     desc: "Jev 超时、出错或答不上来，按站点设置处理；调用达到上限回 429，上下文过大回 403",
   },
-  no_session: { name: "无会话", icon: "⊘", desc: "没有会话凭证，路径也不是入口" },
+  no_session: { name: "无会话", icon: "⊘", desc: "缺少已认可的业务会话，且未满足匿名访问条件" },
+  visitor_rejected: { name: "访客功能拒绝", icon: "⊘", desc: "网关在调用 Jev 前拒绝了访客操作" },
   body_not_inspectable: {
     name: "请求体不可判定",
     icon: "⊟",
@@ -289,6 +290,8 @@ export const ERROR_TEXT: Record<string, string> = {
   SITE_CONFIG_SESSION_INVALID: "会话凭证需要一个有效的 Cookie 名或请求头名",
   SITE_CONFIG_ENTRIES_INVALID: "入口至少一条、最多 64 条；每条以 / 开头，* 只能在末尾",
   SITE_CONFIG_BYPASS_INVALID: "绕过最多 64 条，规则格式同入口",
+  SITE_CONFIG_VISITOR_ACTIONS_INVALID:
+    "访客功能配置有误，请核对精确入口、版本摘要、聊天结构及功能和对象限制",
   SITE_CONFIG_ADVANCED_INVALID: "高级判定参数有误，请检查各项的取值范围",
   SITE_CONFIG_OBJECTS_INVALID: "对象表的配置有误，请检查对象表的各项",
   FUNCTION_CHANGED: "功能表已经变了，列表已刷新，请再确认一次",

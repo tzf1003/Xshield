@@ -1,0 +1,218 @@
+"""Exercise the gateway with a local public page, streamed chat and a scripted Jev.
+
+Run after building xshield-edge. Pass --browser for the Chrome/Playwright check.
+"""
+from contextlib import contextmanager
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+from fake_jev import FakeJev
+from labkit import Edge, ROOT, free_port, request
+
+HOST = '127.0.0.1'
+CHAT = '/rest/chat'
+HEADER = 'X-Xshield-Action'
+HOOK = '/_xshield/visitor-v1.js'
+PAGE = b'''<!doctype html><html><head><title>Chat</title></head><body>
+<textarea class="chat-textarea"></textarea><button class="send-button">Send</button>
+<script src="/main.js"></script></body></html>'''
+SCRIPT = b'''
+const messages = [];
+const input = document.querySelector('textarea');
+async function send() {
+  messages.push({role:'user',content:input.value});
+  const res = await fetch('/rest/chat', {method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({messages})});
+  if (!res.ok) throw Error('chat failed');
+  const text = await res.text();
+  if (!text.endsWith('data: [DONE]\\n\\n')) throw Error('incomplete stream');
+  messages.push({role:'assistant',content:'hello'});
+  document.title = String(messages.length);
+}
+document.querySelector('button').onclick = send;
+input.onkeydown = e => {if (e.key==='Enter') send()};'''
+MESSAGE = {'messages': [{'role': 'user', 'content': 'hi'}]}
+STREAM = b'data: hello\n\ndata: [DONE]\n\n'
+
+
+class Origin(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == '/':
+            mime, payload = 'text/html', PAGE
+        elif self.path == '/main.js':
+            mime, payload = 'application/javascript', self.server.script
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', mime)
+        self.send_header('Content-Length', str(len(payload)))
+        if self.server.csp:
+            self.send_header('Content-Security-Policy', self.server.csp)
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers['Content-Length']))
+        self.server.posts.append((self.path, HEADER in self.headers, 'Cookie' in self.headers, json.loads(body)))
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.end_headers()
+        self.wfile.write(b'data: hello\n\n')
+        self.wfile.flush()
+        self.wfile.write(b'data: [DONE]\n\n')
+
+
+@contextmanager
+def gateway(mode='active', diagnostics=True, observe=False):
+    origin = ThreadingHTTPServer((HOST, 0), Origin)
+    origin.script, origin.posts, origin.csp = SCRIPT, [], ''
+    threading.Thread(target=origin.serve_forever, daemon=True).start()
+    jev = FakeJev()
+    jev.start()
+    spec = {'name': 'juice', 'hosts': [HOST], 'origin': f'http://{HOST}:{origin.server_port}',
+            'entries': ['/'], 'bypass': ['/main.js'], 'session': {'cookie': 'SID'},
+            'mode': 'observe' if observe else 'enforce'}
+    if mode:
+        spec['visitor_actions'] = {'mode': mode, 'diagnostics': diagnostics, 'rules': [{
+            'key': 'POST /rest/chat',
+            'from': {'entry': '/', 'html_sha256': sha256(PAGE).hexdigest(),
+                     'scripts': [{'path': '/main.js', 'sha256': sha256(SCRIPT).hexdigest()}]},
+            'json': {'messages': [{'role': ['user', 'assistant'], 'content': 'string'}]},
+        }]}
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'sites.json'
+            path.write_text(json.dumps([spec]))
+            edge = Edge(path, jev.url, free_port())
+            try:
+                yield edge, origin, jev
+            finally:
+                edge.stop()
+    finally:
+        jev.stop()
+        origin.shutdown()
+        origin.server_close()
+
+
+def home(edge):
+    page = request(edge.port, HOST, 'GET', '/')
+    cookie = next(v.partition(';')[0] for h, v in page.headers if h.lower() == 'set-cookie')
+    return page, cookie
+
+
+def chat(edge, cookie, report=None, payload=None):
+    result = request(edge.port, HOST, 'POST', CHAT, cookie=cookie, json_body=payload or MESSAGE,
+                     headers={HEADER: report} if report else {})
+    row = edge.record_for(result.request_id)
+    return result, row['trace'].get('action', {})
+
+
+class VisitorActions(unittest.TestCase):
+    def test_baseline_and_preview(self):
+        for mode in (None, 'preview'):
+            with self.subTest(mode=mode), gateway(mode) as (edge, origin, jev):
+                _, cookie = home(edge)
+                request(edge.port, HOST, 'GET', '/main.js', cookie=cookie)
+                reply, action = chat(edge, cookie)
+                self.assertEqual((reply.status, len(jev.states), len(origin.posts)), (401, 0, 0))
+                self.assertEqual(action.get('reason'), 'action_matched' if mode else None)
+
+    def test_diagnostics_only_change_the_trace(self):
+        with gateway() as (edge, origin, jev):
+            page, cookie = home(edge)
+            self.assertIn(HOOK.encode(), page.body)
+            report = f'v1;{page.request_id};1;click;2'
+            self.assertEqual(chat(edge, cookie, report[:-1] + '1')[0].status, 401)
+            script = request(edge.port, HOST, 'GET', '/main.js', cookie=cookie)
+            _, other = home(edge)
+            self.assertEqual(chat(edge, other, report)[0].status, 401)
+            self.assertEqual((len(jev.states), len(origin.posts)), (0, 0))
+            for value, status in [(None, 'missing'), ('invalid', 'invalid'), (report, 'matched'),
+                                  (report, 'duplicate'), (report[:-1] + '4', 'matched'), (report[:-1] + '3', 'late'),
+                                  (report.replace(page.request_id, script.request_id), 'mismatch')]:
+                reply, action = chat(edge, cookie, value)
+                self.assertEqual((reply.status, reply.body), (200, STREAM))
+                self.assertEqual(action['report'], status)
+                self.assertEqual(action['page_source'], page.request_id)
+                self.assertEqual(action['script_sources'], [script.request_id])
+                self.assertEqual(origin.posts[-1], (CHAT, False, False, MESSAGE))
+                # The session clock can tick between requests. All other inputs
+                # to the model must be identical across diagnostic outcomes.
+                state = jev.states[-1]
+                self.assertFalse(state['entry']['matched'])
+                expected = jev.states[0]
+                self.assertEqual(state, {**expected, 'session': {
+                    **expected['session'], 'age_seconds': state['session']['age_seconds']}})
+                self.assertNotIn(HEADER.lower(), json.dumps(edge.record_for(reply.request_id)).lower())
+            self.assertEqual((len(jev.states), len(origin.posts)), (7, 7))
+            origin.script = b'changed'
+            request(edge.port, HOST, 'GET', '/main.js', cookie=cookie)
+            reply, action = chat(edge, cookie)
+            self.assertEqual((reply.status, action['reason']), (401, 'release_changed'))
+            self.assertEqual((len(jev.states), len(origin.posts)), (7, 7))
+
+    def test_policy_skips_injection_and_observation_is_explicit(self):
+        with gateway(observe=True) as (edge, origin, jev):
+            origin.csp = "script-src 'none'"
+            page, cookie = home(edge)
+            self.assertEqual(page.body, PAGE)
+            request(edge.port, HOST, 'GET', '/main.js', cookie=cookie)
+            result, _ = chat(edge, cookie)
+            self.assertEqual(result.body, STREAM)
+            result, _ = chat(edge, cookie, payload={'messages': []})
+            row = edge.record_for(result.request_id)
+            self.assertEqual((row['decision_path'], row['outcome']), ('visitor_rejected', 'would_block'))
+            self.assertEqual((len(jev.states), len(origin.posts)), (1, 2))
+
+    @unittest.skipUnless('--browser' in sys.argv, 'requires local Chrome and console Playwright')
+    def test_browser(self):
+        for diagnostics in (False, True):
+            with gateway(diagnostics=diagnostics) as (edge, origin, jev):
+                result = subprocess.run(['node', '-e', BROWSER, f'http://{HOST}:{edge.port}/#/chatbot'],
+                                        cwd=ROOT, capture_output=True, text=True, timeout=35)
+                if result.returncode:
+                    self.fail(result.stderr)
+                rows = [edge.record_for(i) for i in json.loads(result.stdout)]
+                self.assertEqual((len(rows), len(jev.states), len(origin.posts)), (2, 2, 2))
+                for row in rows:
+                    self.assertEqual(row['decision_path'], 'jev_allow')
+                    self.assertEqual(row['trace']['action'].get('report'), 'matched' if diagnostics else None)
+                self.assertEqual([m['role'] for m in origin.posts[-1][-1]['messages']], ['user', 'assistant', 'user'])
+
+
+BROWSER = r'''
+const {chromium} = require('./web/console/node_modules/playwright');
+(async () => {
+  const browser = await chromium.launch({channel:'chrome'});
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(6000);
+    await page.goto(process.argv[1]);
+    const ids = [];
+    for (const action of ['click','enter']) {
+      await page.fill('textarea','hi');
+      const sent = page.waitForResponse(r => r.url().endsWith('/rest/chat'));
+      if (action === 'click') await page.click('button');
+      else await page.press('textarea', 'Enter');
+      ids.push((await sent).headers()['x-xshield-request-id']);
+      await page.waitForFunction(n => document.title === String(n), ids.length*2);
+    }
+    console.log(JSON.stringify(ids));
+  } finally { await browser.close(); }
+})();'''
+
+if __name__ == '__main__':
+    if '--browser' in sys.argv:
+        sys.argv.remove('--browser')
+    unittest.main(verbosity=2)

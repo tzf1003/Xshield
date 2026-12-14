@@ -27,7 +27,7 @@
     "request_headers": {"type": "array", "maxItems": 64, "items": {"type": "string", "pattern": "^[a-z0-9-]+$"}, "description": "请求头名（小写），不含值。"},
     "query": {"type": ["string", "null"], "maxLength": 2048, "description": "脱敏后的查询串。"},
     "status": {"type": ["integer", "null"], "minimum": 100, "maximum": 599, "description": "返回给客户端的状态码。"},
-    "decision_path": {"type": "string", "enum": ["bypass", "body_not_inspectable", "unknown_site", "fast_allow", "cached_allow", "jev_allow", "jev_deny", "jev_unavailable", "no_session"], "description": "决定结论的步骤。"},
+    "decision_path": {"type": "string", "enum": ["bypass", "body_not_inspectable", "unknown_site", "fast_allow", "cached_allow", "jev_allow", "jev_deny", "jev_unavailable", "no_session", "visitor_rejected"], "description": "决定结论的步骤。"},
     "outcome": {"type": "string", "enum": ["allowed", "blocked", "would_block", "unjudged"], "description": "网关的实际动作：allowed 转发；blocked 拦截；would_block 观察模式下本应拦截，已转发；unjudged 未经判定放行。"},
     "trace": {"$ref": "#/$defs/trace"},
     "jev": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/jev"}], "description": "调用了 Jev，或因限额跳过调用时才有。"}
@@ -57,6 +57,9 @@
       "required": ["v", "timing"],
       "properties": {
         "v": {"type": "integer", "minimum": 0, "maximum": 1, "description": "1 为网关写入的行；0 为旧格式导入的行，没有 trace。"},
+        "visitor": {"type": "string", "description": "访客上下文的脱敏标签。"},
+        "asset_source": {"type": "string", "description": "声明该静态依赖的来源请求 ID。"},
+        "action": {"$ref": "#/$defs/trace_action"},
         "entry": {"type": ["string", "null"], "description": "覆盖该路径的入口模式，原样记录。"},
         "bypass": {"type": ["string", "null"], "description": "覆盖该路径的绕过模式，原样记录。"},
         "refused": {"type": ["string", "null"], "enum": ["unauthenticated", "forbidden", "rate_limited", "body_not_inspectable", "unknown_site", null], "description": "网关自己给出的拒绝原因。rate_limited 表示 Jev 调用限额用完，回 429（不论 on_jev_unavailable）。body_not_inspectable 表示请求体超过 1 MiB 且站点设了 on_body_over_limit: reject，回 413（旧版本的网关对超过 48 KiB 或没有 Content-Length 的请求体也写这个值）。"},
@@ -81,6 +84,19 @@
         "response": {"type": ["object", "null"], "description": "源站响应教给会话的内容（只有字段名和计数，没有值）。"},
         "upstream_error": {"type": ["string", "null"], "description": "源站无法应答时的失败类别。"},
         "trimmed": {"type": "boolean", "description": "为了控制在大小上限内，去掉了部分细节。"}
+      }
+    },
+    "trace_action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "mode", "reason"],
+      "properties": {
+        "key": {"type": "string", "minLength": 1},
+        "mode": {"type": "string", "enum": ["preview", "active"]},
+        "reason": {"type": "string", "enum": ["visitor_missing", "unrecognized_credential", "page_missing", "script_missing", "page_expired", "release_changed", "policy_conflict", "shape_mismatch", "action_matched", "incomplete"]},
+        "page_source": {"type": "string"},
+        "script_sources": {"type": "array", "items": {"type": "string"}},
+        "report": {"type": "string", "enum": ["matched", "missing", "invalid", "duplicate", "late", "mismatch", "ambiguous"]}
       }
     },
     "trace_function": {

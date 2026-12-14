@@ -9,8 +9,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use futures_util::{StreamExt, stream};
+use sha2::{Digest, Sha256};
+use xshield_core::context::ActionMode;
 use xshield_core::context::learning::body_route_key;
-use xshield_core::context::trace::{TRACE_PATH_BYTES_MAX, TraceFunction};
+use xshield_core::context::trace::{TRACE_PATH_BYTES_MAX, TraceAction, TraceFunction};
 use xshield_core::context::{
     Attempt, Conclusion, ContextKind, Continued, DecisionPath, DecisionRecord,
     FINGERPRINT_SLOTS_MAX, FINGERPRINTS_PER_SLOT_MAX, FieldCount, Fresh, IdentityRole, JevRecord,
@@ -77,9 +79,33 @@ pub const VISITOR_SECONDS: u64 = 24 * 60 * 60;
 pub struct Visitor {
     id: Digest16,
     source: Option<u128>,
+    authority: Option<Digest16>,
+    eligible: bool,
+    minted: bool,
 }
 
 impl Visitor {
+    fn new(id: Digest16, source: Option<u128>, minted: bool) -> Self {
+        Self {
+            id,
+            source,
+            authority: None,
+            eligible: false,
+            minted,
+        }
+    }
+
+    /// Bind this request to the authority seen by the edge, including its port.
+    #[must_use]
+    pub fn with_origin(mut self, authority: &str, eligible: bool) -> Self {
+        let hash = Sha256::digest(authority.to_ascii_lowercase().as_bytes());
+        self.authority = (!authority.is_empty())
+            .then(|| hash.split_at(16).0.try_into().ok())
+            .flatten();
+        self.eligible = eligible;
+        self
+    }
+
     /// The only representation of a visitor kept in a trace.
     #[must_use]
     pub fn label(self) -> String {
@@ -407,6 +433,8 @@ struct PreparedValue<'a> {
 /// session it names and the parameters of its site.
 struct Turn<'a> {
     site: &'a SiteEntry,
+    spec: &'a SiteSpec,
+    started: Instant,
     request: &'a RequestFacts<'a>,
     /// The request's logical path and interface name.
     resolved: &'a Resolved,
@@ -436,6 +464,39 @@ struct Turn<'a> {
     secret: Option<&'a str>,
     /// What the site's function table says about the request, when the table guards functions.
     function: Option<FunctionView>,
+}
+
+impl Turn<'_> {
+    // Only the configured visitor path can reach Jev with neither a session nor an entry.
+    fn visitor_operation(&self) -> bool {
+        self.session_id.is_none() && !self.entry
+    }
+
+    fn current_ms(&self) -> u64 {
+        self.request
+            .now_ms
+            .saturating_add(u64::from(elapsed_millis(self.started)))
+    }
+
+    fn check_source(
+        &self,
+        state: &mut SiteState,
+        action: &TraceAction,
+    ) -> Result<(), &'static str> {
+        let now = self.current_ms();
+        let visitor = self.visitor.ok_or("visitor_missing")?;
+        let authority = visitor.authority.ok_or("page_missing")?;
+        let source = action.page_source.as_deref().ok_or("page_missing")?;
+        let ctx = state
+            .store
+            .existing(visitor.id, now)
+            .filter(|c| c.age_seconds(now) < VISITOR_SECONDS)
+            .ok_or("visitor_missing")?;
+        match ctx.pages.recheck(authority, now, source) {
+            "action_matched" => Ok(()),
+            other => Err(other),
+        }
+    }
 }
 
 /// What the site's function table says about one request (docs/07 section 7.9.18). Worked out once in
@@ -829,7 +890,7 @@ impl<J: JevPort> Judge<J> {
         let mac = self.key.mac("visitor-cookie", request_id.as_bytes());
         let cookie = format!("xsv1_{:032x}", u128::from_be_bytes(mac));
         let id = self.visitor_key(site, version, &cookie);
-        (Visitor { id, source: None }, cookie)
+        (Visitor::new(id, None, true), cookie)
     }
 
     /// Resolve a cookie only against live state. Never create a context under
@@ -859,7 +920,7 @@ impl<J: JevPort> Judge<J> {
                 && request.method_overrides.is_empty()
                 && request.route.is_none_or(|route| route.api().is_none())
         });
-        Some(Visitor { id, source })
+        Some(Visitor::new(id, source, false))
     }
 
     /// Drop anonymous evidence at a login boundary.
@@ -1034,6 +1095,8 @@ impl<J: JevPort> Judge<J> {
         record.trace.unrecognized_credential = unrecognized;
         let turn = Turn {
             site: &site_entry,
+            spec: site,
+            started,
             request,
             resolved,
             entry: entry.is_some(),
@@ -1071,12 +1134,25 @@ impl<J: JevPort> Judge<J> {
                         &mut record.trace,
                     )
                     .await;
-                jev = Some(row);
-                verdict
+                if !matches!(
+                    verdict,
+                    Verdict::Unsafe(DecisionPath::NoSession | DecisionPath::VisitorRejected)
+                ) {
+                    jev = Some(row);
+                }
+                if let Some(action) = record.trace.action.as_mut()
+                    && matches!(verdict, Verdict::Safe(_) | Verdict::Unjudged(_))
+                    && let Err(reason) = turn.check_source(&mut turn.site.lock(), action)
+                {
+                    reason.clone_into(&mut action.reason);
+                    Verdict::Unsafe(DecisionPath::NoSession)
+                } else {
+                    verdict
+                }
             }
         };
         let (decision_path, outcome, forward, refuse_status) = apply_policy(site, verdict);
-        let mut skip_learning = false;
+        let mut skip_learning = record.trace.action.is_some();
         if forward && extracted.truncated {
             // Values the extraction did not reach are echoed like any other, so
             // every token of the request is noted instead. When they do not fit,
@@ -1153,18 +1229,16 @@ impl<J: JevPort> Judge<J> {
         {
             return Plan::Done(Verdict::Safe(DecisionPath::FastAllow));
         }
-        // All remaining anonymous requests need an entry (a login or sign-up step).
-        // What the origin showed this visitor or address
-        // earlier (a new user's id, the security questions) is the only evidence that the next sign-up
-        // request names its own data. Off an entry, enforce mode refuses and observe mode records
-        // `would_block`, whose response teaches nothing, so nothing needs to be staged.
-        if turn.session_id.is_none() && !turn.entry {
-            return Plan::Done(Verdict::Unsafe(DecisionPath::NoSession));
+        if turn.visitor_operation() {
+            return self.plan_visitor(turn, &mut record.trace, sent, typed, echo);
         }
         let session_limit_key = turn.session_id.map(|_| self.budget_key(request, true));
         let address_limit_key = self.budget_key(request, false);
         let mut guard = turn.site.lock();
         if turn.session_id.is_none() && !guard.store.contains(&turn.address, request.now_ms) {
+            if turn.visitor.is_some() {
+                return Plan::Done(Verdict::Unsafe(DecisionPath::NoSession));
+            }
             guard = self.ensure_room_for(turn.site, guard, 1, request.now_ms);
         }
         let mut before = guard.store.len();
@@ -1228,6 +1302,87 @@ impl<J: JevPort> Judge<J> {
         }
     }
 
+    fn plan_visitor(
+        &self,
+        turn: &Turn<'_>,
+        trace: &mut Trace,
+        sent: &mut Vec<Digest16>,
+        typed: &mut Vec<Digest16>,
+        echo: &mut Vec<Digest16>,
+    ) -> Plan {
+        let refused = Plan::Done(Verdict::Unsafe(DecisionPath::NoSession));
+        let Some(config) = turn.spec.visitor_actions() else {
+            return refused;
+        };
+        let request = turn.request;
+        let Some(rule) = config
+            .rules
+            .iter()
+            .find(|r| r.key.split_once(' ') == Some((request.method, request.path)))
+        else {
+            return refused;
+        };
+        let action = trace.action.insert(TraceAction {
+            key: rule.key.clone(),
+            mode: config.mode,
+            page_source: None,
+            script_sources: Vec::new(),
+            reason: if request.credential.is_some() {
+                "unrecognized_credential"
+            } else {
+                "visitor_missing"
+            }
+            .to_owned(),
+            report: None,
+        });
+        let Some(visitor) = turn.visitor else {
+            return refused;
+        };
+        let Some(authority) = visitor.authority else {
+            return refused;
+        };
+        let conflict = turn.spec.action_conflict(rule)
+            || turn.function.as_ref().is_some_and(|f| f.attempt)
+            || turn
+                .prepared_values
+                .iter()
+                .any(|v| v.request_object.is_some() || v.access.is_some());
+        let valid = visitor.eligible && crate::actions::accepts(rule, request);
+        let address_limit = self.budget_key(request, false);
+        let mut guard = turn.site.lock();
+        let now = turn.current_ms();
+        let Some(session) = guard
+            .store
+            .existing(visitor.id, now)
+            .filter(|s| s.age_seconds(now) < VISITOR_SECONDS)
+        else {
+            return refused;
+        };
+        let evidence = session.pages.inspect(authority, now, action);
+        let reason = match evidence {
+            "action_matched" if conflict => "policy_conflict",
+            "action_matched" if !valid => "shape_mismatch",
+            "action_matched" if turn.extracted.truncated => "incomplete",
+            other => other,
+        };
+        reason.clone_into(&mut action.reason);
+        if config.mode == ActionMode::Preview || evidence != "action_matched" {
+            return refused;
+        }
+        if reason != "action_matched" {
+            trace.function = turn.function.as_ref().and_then(FunctionView::trace);
+            return Plan::Done(Verdict::Unsafe(DecisionPath::VisitorRejected));
+        }
+        match Self::finish_plan(turn, session, trace, sent, typed, echo) {
+            Ok(values) => Plan::Ask {
+                session_id: None,
+                limit_keys: vec![address_limit],
+                values,
+            },
+            Err(verdict) => Plan::Done(verdict),
+        }
+    }
+
     fn finish_plan(
         turn: &Turn<'_>,
         session: &SessionContext,
@@ -1267,6 +1422,9 @@ impl<J: JevPort> Judge<J> {
         // An unknown interface always goes to Jev: neither its values nor a cached
         // allow of another request can settle it. A path the map cannot place does too.
         let unknown = turn.resolved.is_unknown();
+        if turn.visitor_operation() {
+            return Ok(values);
+        }
         if all_known
             && !attempted
             && !unplaceable
@@ -1455,8 +1613,14 @@ impl<J: JevPort> Judge<J> {
             timeout_ms: millis_u32(tuning.jev_timeout),
             ..JevRecord::default()
         };
-        let snapshot = match self.admit(turn.site, request, session_id, limit_keys, tuning) {
+        let snapshot = match self.admit(turn, session_id, limit_keys, trace.action.as_ref()) {
             Ok(snapshot) => snapshot,
+            Err(reason) if reason != "JEV_CALL_LIMIT" => {
+                if let Some(action) = trace.action.as_mut() {
+                    reason.clone_into(&mut action.reason);
+                }
+                return (Verdict::Unsafe(DecisionPath::NoSession), row);
+            }
             // The budget is spent: no call is made, and the request is refused with 429 whatever
             // the site allows (docs/02 section 2.5).
             Err(code) => {
@@ -1488,7 +1652,12 @@ impl<J: JevPort> Judge<J> {
             function: turn.function.as_ref().and_then(FunctionView::state),
         };
         let batched = match build_states(&input) {
+            Ok(batched) if turn.visitor_operation() && batched.left_out > 0 => {
+                row.left_out = Some(batched.left_out);
+                return incomplete(trace, row);
+            }
             Ok(batched) => batched,
+            Err(_) if turn.visitor_operation() => return incomplete(trace, row),
             // A state that does not fit even in batches is refused with 403 whatever the site
             // allows. No call is made, and `on_jev_unavailable` does not apply (docs/02 section 2.4).
             Err(error @ JudgeError::StateTooLarge) => {
@@ -1574,7 +1743,7 @@ impl<J: JevPort> Judge<J> {
         match kind {
             Kind::Allow => {
                 // A verdict that judged only part of the request is not kept for the cache window.
-                if left_out == 0 {
+                if left_out == 0 && !turn.visitor_operation() {
                     self.remember_allow(turn, session_id);
                 }
                 (Verdict::Safe(DecisionPath::JevAllow), row)
@@ -1691,6 +1860,9 @@ impl<J: JevPort> Judge<J> {
             .collect();
         let mut guard = turn.site.lock();
         if session_id.is_none() && !guard.store.contains(&turn.address, request.now_ms) {
+            if turn.visitor.is_some() {
+                return;
+            }
             guard = self.ensure_room_for(turn.site, guard, 1, request.now_ms);
         }
         let before = guard.store.len();
@@ -1721,16 +1893,21 @@ impl<J: JevPort> Judge<J> {
     /// lock are never nested and HMACs are never computed under any lock.
     fn admit(
         &self,
-        site_entry: &SiteEntry,
-        request: &RequestFacts<'_>,
+        turn: &Turn<'_>,
         session_id: Option<Digest16>,
         limit_keys: &[Digest16],
-        tuning: &Tuning<'_>,
+        action: Option<&TraceAction>,
     ) -> Result<Snapshot, &'static str> {
-        let (origin, snapshot) = self.with_site(site_entry, |state| {
+        let request = turn.request;
+        let tuning = turn.tuning;
+        let (origin, snapshot) = self.with_site(turn.site, |state| {
+            if let Some(action) = action {
+                turn.check_source(state, action)?;
+            }
             let live_id = session_id.filter(|id| state.store.contains(id, request.now_ms));
             let origin = live_id.and_then(|id| state.store.origin_of(&id, request.now_ms));
             let snapshot = live_id
+                .or_else(|| action.map(|_| turn.address))
                 .and_then(|id| state.store.existing(id, request.now_ms))
                 .map(|session| Snapshot {
                     age: session.age_seconds(request.now_ms),
@@ -1742,8 +1919,8 @@ impl<J: JevPort> Judge<J> {
                         .collect(),
                 })
                 .unwrap_or_default();
-            (origin, snapshot)
-        });
+            Ok::<_, &'static str>((origin, snapshot))
+        })?;
         let origin_budget_key = origin.map(|origin| self.key.mac("address-sessions", &origin));
         let allowed = {
             let mut limiter = self.limiter.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1887,7 +2064,13 @@ impl<J: JevPort> Judge<J> {
     ) -> ObservationSummary {
         let visitor = visitor.filter(|_| observation.credential.is_none());
         let bundle = visitor.is_some_and(Visitor::asset);
-        let summary = if bundle {
+        let chat = observation.credential.is_none()
+            && site.visitor_actions().is_some_and(|a| {
+                a.rules
+                    .iter()
+                    .any(|r| r.key.split_once(' ') == Some((observation.method, observation.path)))
+            });
+        let summary = if bundle || chat {
             let mut summary = ObservationSummary::new(
                 observation.content_type.map(str::to_owned),
                 observation.body.len() as u64,
@@ -1897,31 +2080,48 @@ impl<J: JevPort> Judge<J> {
             summary.after_would_block = observation.would_block;
             summary
         } else {
-            self.observe_context(site, observation, visitor.map(|v| v.id))
+            self.observe_context(site, observation, visitor)
         };
-        if collect
-            && !observation.would_block
+        if !observation.would_block
             && observation.status == 200
             && let Some(v) = visitor
         {
-            let paths = crate::assets::references(
-                &self.key,
-                observation.path,
-                observation.content_type.unwrap_or_default(),
-                observation.body,
-                bundle,
-            );
+            let paths = if collect {
+                crate::assets::references(
+                    &self.key,
+                    observation.path,
+                    observation.content_type.unwrap_or_default(),
+                    observation.body,
+                    bundle,
+                )
+            } else {
+                HashSet::new()
+            };
             let source = request_number(observation.request_id);
-            if !paths.is_empty()
+            let evidence = crate::actions::Evidence::prepare(
+                site,
+                &self.key,
+                v.authority,
+                v.source,
+                observation,
+                collect && v.eligible,
+                &paths,
+            );
+            if (!paths.is_empty() || evidence.is_some())
                 && let Some(context) = self
                     .site(site.name())
                     .lock()
                     .store
                     .existing(v.id, observation.now_ms)
             {
+                if let Some(evidence) = evidence {
+                    context.pages.record(&evidence);
+                }
                 for path in paths {
-                    if context.assets.len() == crate::assets::MAX {
-                        break;
+                    if context.assets.len() == crate::assets::MAX
+                        && !context.assets.contains_key(&path)
+                    {
+                        continue;
                     }
                     context.assets.insert(path, source);
                 }
@@ -1937,7 +2137,7 @@ impl<J: JevPort> Judge<J> {
         &self,
         site: &SiteSpec,
         observation: &Observation<'_>,
-        visitor: Option<Digest16>,
+        visitor: Option<Visitor>,
     ) -> ObservationSummary {
         let routed = routed_observation(observation);
         let resolved: &Resolved = &routed;
@@ -2054,8 +2254,12 @@ impl<J: JevPort> Judge<J> {
         );
         let budget_key =
             request_credential.map(|credential| self.key.mac("session", credential.as_bytes()));
-        let address_id = (success && entry && !observation.client.is_empty())
-            .then(|| visitor.unwrap_or_else(|| self.address_key(site.name(), observation.client)));
+        let address_id = (success && entry && !observation.client.is_empty()).then(|| {
+            visitor.map_or_else(
+                || self.address_key(site.name(), observation.client),
+                |v| v.id,
+            )
+        });
         let shape_keys = shape.map(|shape| {
             let route = self.key.mac(
                 "shape-route",
@@ -2256,6 +2460,9 @@ impl<J: JevPort> Judge<J> {
         let mut new_values = None;
         if seeded_id.is_none()
             && let Some(addr) = address_id
+            // Only a new visitor can establish a context. A delayed page
+            // response cannot restore a visitor retired by login or eviction.
+            && visitor.is_none_or(|v| v.minted || guard.store.contains(&addr, observation.now_ms))
         {
             // A sign-up page shows a new user's id to a client that has no
             // session yet; the next sign-up request is judged against that.
@@ -3006,6 +3213,14 @@ fn millis_u32(duration: Duration) -> u32 {
     u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
 }
 
+fn incomplete(trace: &mut Trace, mut row: JevRecord) -> (Verdict, JevRecord) {
+    if let Some(action) = trace.action.as_mut() {
+        "incomplete".clone_into(&mut action.reason);
+    }
+    row.failure = Some(JudgeError::StateTooLarge.to_string());
+    (Verdict::Unsafe(DecisionPath::VisitorRejected), row)
+}
+
 fn apply_policy(site: &SiteSpec, verdict: Verdict) -> (DecisionPath, Outcome, bool, u16) {
     let observing = site.mode() == Mode::Observe;
     let refuse = |path: DecisionPath, status: u16| {
@@ -3033,6 +3248,7 @@ fn apply_policy(site: &SiteSpec, verdict: Verdict) -> (DecisionPath, Outcome, bo
 
 #[cfg(test)]
 mod tests {
+    mod visitor_actions;
     use super::*;
     use crate::jev::JevFailure;
     use async_trait::async_trait;

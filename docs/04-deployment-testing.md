@@ -46,6 +46,10 @@ docker compose up -d --build
 
 ## 4.2 上线步骤
 
+**访客聊天试点。** 控制面和网关都升级后，在隔离副本运行 `node scripts/record_visitor_chat.cjs http://127.0.0.1:53000`，按[录制说明](design-records/designs/visitor-function-evidence.md)核对版本、资源和公开范围。保存预览后重新访问入口，确认追溯中 `action_matched` 再考虑切到 `active`。每次改版需重新录制。为旧版二进制回滚前先删除 `visitor_actions`，确认配置已下发。
+
+回归使用 `node --test scripts/test_record_visitor_chat.cjs`、`cargo build --locked -p xshield-edge`、`python3 tests/security-lab/test_visitor_actions.py --browser`。浏览器测试需要控制台的 Playwright 依赖与本机 Chrome，省略 `--browser` 可单跑 HTTP 对照。
+
 1. 部署网关、控制台和 PostgreSQL，设置 [03.3](03-admin-config-audit.md#33-部署级环境变量) 列出的环境变量。控制台启动时先执行 `migrations/` 里尚未记录的迁移，迁移编译进二进制，记录在 `_sqlx_migrations` 表中，然后才开始服务。不需要手动执行 SQL，也不要把迁移挂到 PostgreSQL 的 `docker-entrypoint-initdb.d`。迁移失败时控制台打印失败的版本并退出，由 Compose 的重启策略重试。
 2. 在控制台新建站点，填写源站、会话凭证位置、入口和静态资源路径。站点默认处于观察模式。
    源站不能写 `localhost` 或 `127.0.0.1`：网关跑在自己的容器里，那是网关容器自己的地址，连不到源站。源站在宿主机上时，有两种写法：写宿主机的局域网 IP（源站要监听在外部地址上，不能只监听 `127.0.0.1`）；或者在 `xshield-edge` 下加 `extra_hosts: ["host.docker.internal:host-gateway"]`，源站写成 `http://host.docker.internal:端口`。仓库里的 `docker-compose.yml` 没有这一项，需要自己加。

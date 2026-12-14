@@ -22,6 +22,7 @@ import {
   parseObjects,
 } from "../../lib/objects-validate.ts";
 import { isRecord } from "../../lib/storage.ts";
+import { orderedActions, parseVisitorActions } from "../../lib/visitor-actions.ts";
 import { parseSiteText } from "../../lib/yaml.ts";
 import { PARAM_INFO } from "../../lib/vocab.ts";
 
@@ -280,6 +281,8 @@ export function normalizeSpec(raw: unknown): Check<SiteSpec> {
   if (!advanced.ok) return advanced;
   const routes = routesOf(raw.routes);
   if (!routes.ok) return routes;
+  const actions = parseVisitorActions(raw.visitor_actions);
+  if (!actions.ok) return actions;
   const objects = parseObjects(raw.objects);
   if (!objects.ok) return fail(objects.message);
   const spec: SiteSpec = {
@@ -290,6 +293,7 @@ export function normalizeSpec(raw: unknown): Check<SiteSpec> {
     entries: entries.value,
     bypass: bypass.value,
   };
+  if (actions.value) spec.visitor_actions = actions.value;
   if (mode.value !== undefined) spec.mode = mode.value;
   if (unavailable.value !== undefined) spec.on_jev_unavailable = unavailable.value;
   if (overLimit.value !== undefined) spec.on_body_over_limit = overLimit.value;
@@ -331,6 +335,7 @@ export type Choices = Record<string, "mine" | "theirs">;
 const CONFLICT_LABELS: Record<string, string> = {
   origin: "源站地址",
   session: "会话凭证",
+  visitor_actions: "访客功能",
   mode: "模式",
   on_jev_unavailable: "Jev 不可用时",
   on_body_over_limit: "请求体超限时",
@@ -530,6 +535,14 @@ export function rebaseSpec(
     advanced: Object.keys(advanced).length > 0 ? advanced : undefined,
     objects,
   };
+  // Keep the release, mode and diagnostics from the same reviewed version.
+  const actions = pick(
+    "visitor_actions",
+    orderedActions(base.visitor_actions),
+    orderedActions(mine.visitor_actions),
+    orderedActions(latest.visitor_actions),
+  );
+  if (actions) spec.visitor_actions = actions;
   // A rule is identified by its whole text: an edited rule is a removal and an addition.
   const routes = mergeList(base.routes ?? [], mine.routes ?? [], latest.routes ?? [], (rule) =>
     JSON.stringify(rule),
@@ -551,6 +564,16 @@ export function valueText(field: string, value: unknown): string {
   if (field === "objects.learning") {
     const learning = parseLearning(value);
     return learning.ok ? learningText(learning.value) : "无法显示";
+  }
+  if (field === "visitor_actions") {
+    const parsed = parseVisitorActions(value);
+    if (!parsed.ok || !parsed.value) return "配置格式有误";
+    const { mode, diagnostics, rules } = parsed.value;
+    const { from, json } = rules[0];
+    const release = [{ path: from.entry, sha256: from.html_sha256 }, ...from.scripts]
+      .map((item) => `${item.path} ${item.sha256}`)
+      .join("、");
+    return `${mode === "preview" ? "预览" : "生效"} · 诊断${diagnostics ? "开启" : "关闭"} · ${json.messages[0].role.join("、")} · ${release}`;
   }
   if (field === "session" && isRecord(value)) {
     if (typeof value.cookie === "string") return `Cookie ${value.cookie}`;

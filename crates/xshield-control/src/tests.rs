@@ -526,6 +526,70 @@ async fn an_invalid_site_is_refused_with_its_config_code_before_the_database() {
     assert!(error.starts_with("SITE_CONFIG_"), "got {error}");
 }
 
+fn visitor_site(name: &str) -> Value {
+    json!({
+        "name":name, "hosts":[format!("{name}.example.com")], "origin":"http://localhost:3000",
+        "session":{"cookie":"SID"}, "entries":["/"],
+        "visitor_actions":{"mode":"preview", "rules":[{
+            "key":"POST /rest/chat",
+            "from":{"entry":"/", "html_sha256":"a".repeat(64),
+                "scripts":[{"path":"/main.js", "sha256":"b".repeat(64)}]},
+            "json":{"messages":[{"role":["user","assistant"], "content":"string"}]}
+        }]}
+    })
+}
+
+#[tokio::test]
+async fn visitor_action_validation_and_writes_report_the_same_error() {
+    let state = test_state();
+    let app = router(Arc::clone(&state));
+    let cookie = session_cookie(&state);
+    let mut write = json!({"spec":visitor_site("juice"), "expected_version":1});
+    let duplicate = write
+        .to_string()
+        .replace(r#""mode":"preview""#, r#""mode":"active","mode":"preview""#);
+    write["spec"]["entries"] = json!(["/", "/rest/*"]);
+    for (input, reason) in [
+        (duplicate, "invalid_shape"),
+        (write.to_string(), "policy_conflict"),
+    ] {
+        for (method, uri) in [
+            ("POST", "/api/sites/validate"),
+            ("POST", "/api/sites/juice/preview"),
+            ("POST", "/api/sites"),
+            ("PUT", "/api/sites/juice"),
+        ] {
+            let response = send(
+                &app,
+                request(
+                    method,
+                    uri,
+                    Some(&cookie),
+                    Some("application/json"),
+                    Body::from(input.clone()),
+                ),
+            )
+            .await;
+            let validation = uri == "/api/sites/validate";
+            assert_eq!(
+                response.status(),
+                if validation {
+                    StatusCode::OK
+                } else {
+                    StatusCode::BAD_REQUEST
+                }
+            );
+            let body = body_json(response).await;
+            if validation {
+                assert_eq!(body["valid"], false);
+            }
+            assert_eq!(body["error"], "SITE_CONFIG_VISITOR_ACTIONS_INVALID");
+            assert_eq!(body["field"], "visitor_actions");
+            assert_eq!(body["reason"], reason);
+        }
+    }
+}
+
 #[tokio::test]
 async fn renaming_a_site_through_its_path_is_refused_before_the_database() {
     let state = test_state();
@@ -703,6 +767,55 @@ async fn a_site_is_created_reported_with_its_rollout_and_guarded_by_versions() {
     )
     .await;
     assert_eq!(deleted.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+#[ignore = "requires a reachable PostgreSQL database (XSHIELD_DATABASE_URL)"]
+async fn visitor_actions_follow_site_versions_and_rollback() {
+    let state = connect_live_state().await;
+    let app = router(Arc::clone(&state));
+    let cookie = session_cookie(&state);
+    let name = format!("visitor-actions-{}", std::process::id());
+    let uri = format!("/api/sites/{name}");
+    let mut spec = visitor_site(&name);
+    let create = send(
+        &app,
+        json_request("POST", "/api/sites", Some(&cookie), &json!({"spec":spec})),
+    )
+    .await;
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let preview = body_json(create).await["spec"]["visitor_actions"].clone();
+    assert_eq!(preview["mode"], "preview");
+    assert_eq!(preview["diagnostics"], false);
+    spec["visitor_actions"]["mode"] = json!("active");
+    let update = send(
+        &app,
+        json_request(
+            "PUT",
+            &uri,
+            Some(&cookie),
+            &json!({"spec":spec,"expected_version":1}),
+        ),
+    )
+    .await;
+    assert_eq!(update.status(), StatusCode::OK);
+    let version = send(&app, get(&format!("{uri}/versions/2"), Some(&cookie))).await;
+    let version = body_json(version).await;
+    assert_eq!(version["spec"]["visitor_actions"]["mode"], "active");
+    assert_eq!(version["summary"][0]["field"], "visitor_actions.mode");
+    let rollback = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("{uri}/rollback"),
+            Some(&cookie),
+            &json!({"to_version":1,"expected_version":2}),
+        ),
+    )
+    .await;
+    let restored = body_json(rollback).await;
+    assert_eq!(restored["version"], 3);
+    assert_eq!(restored["spec"]["visitor_actions"], preview);
 }
 
 /// Posts the body-learning clear of a site: an empty JSON body, as the console sends it.

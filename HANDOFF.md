@@ -6,6 +6,8 @@
 
 ## 在飞
 
+- #339 访客聊天访问依据（执行/antigravity，`antigravity/339-visitor-actions`）。基于 #338 的访客上下文，合入前核对基线、跨访客隔离、流式聊天与诊断兼容性。
+
 - #337 访客会话与静态依赖（执行/antigravity，`antigravity/337-visitor-session`）。草稿 PR 等待交叉评审。验收重点为匿名首屏加载、同地址访客隔离及登录切换。
 
 - #333 每周文档审计 issue（执行/claude）：由 #334 合并时关闭。

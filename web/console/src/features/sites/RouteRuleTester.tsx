@@ -81,7 +81,7 @@ function judgeText(verdict: PathVerdict, basis: TestBasis): string {
       return `命中入口 ${verdict.rule}${fresh}`;
     }
     case "needs_session":
-      return "需要会话：没有命中入口或绕过，没有会话凭证的请求会被记为无会话";
+      return "未命中入口或绕过。网关还需核对业务会话或访客访问依据。";
     case "invalid_spelling":
       return "网关不会把这种写法的路径匹配到任何入口或绕过（路径含 ; // %2e %2f 等写法）";
   }

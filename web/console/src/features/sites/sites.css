@@ -295,6 +295,10 @@
   gap: 6px;
 }
 
+.conflict .adv-radio {
+  overflow-wrap: anywhere;
+}
+
 .conflict > legend {
   padding: 0 4px;
 }

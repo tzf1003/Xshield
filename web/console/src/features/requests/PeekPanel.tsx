@@ -1,6 +1,7 @@
 // The preview beside the list (docs/06 6.4.3): the verdict and its one-sentence reason, the values
 // that still need checking, the session, the timing, and the Jev answers when Jev was called.
 
+import { reportText, sessionText } from "../../lib/visitor-trace.ts";
 import { Link } from "@tanstack/react-router";
 import { Button } from "antd";
 import { useRequestDetail } from "../../api/queries.ts";
@@ -8,7 +9,7 @@ import { keepScope } from "../../app/scope.ts";
 import { apiValueLocations, isNameValue } from "../../lib/api-name.ts";
 import { explainRecord } from "../../lib/explain.ts";
 import { fmtElapsed, fmtLocalDateTime, fmtMs } from "../../lib/format.ts";
-import { isRequestId, shortSession } from "../../lib/ids.ts";
+import { isSessionLabel } from "../../lib/ids.ts";
 import { DecisionTag, JevCell, OutcomeTag } from "../../ui/Badges.tsx";
 import { JevAnswers } from "../../ui/JevAnswers.tsx";
 import { ErrorBar, Loading } from "../../ui/Page.tsx";
@@ -83,7 +84,7 @@ export function PeekPanel({ requestId, onClose, onOpen }: Props) {
         </dd>
         <dt>会话</dt>
         <dd>
-          {summary.session && isRequestId(requestId) ? (
+          {isSessionLabel(summary.session) ? (
             <>
               <Link
                 to="/sessions/$label"
@@ -91,14 +92,20 @@ export function PeekPanel({ requestId, onClose, onOpen }: Props) {
                 search={keepScope}
                 className="mono"
               >
-                {shortSession(summary.session)}
+                {sessionText(summary, trace)}
               </Link>
               {trace.session ? ` · 已 ${fmtElapsed(trace.session.age_seconds)}` : ""}
             </>
           ) : (
-            "无会话"
+            <SafeText text={sessionText(summary, trace)} />
           )}
         </dd>
+        {trace.action?.report && (
+          <>
+            <dt>诊断</dt>
+            <dd>{reportText(trace.action.report)}</dd>
+          </>
+        )}
         <dt>耗时</dt>
         <dd className="tnum">
           {fmtMs(trace.timing?.total_ms ?? summary.total_ms)}

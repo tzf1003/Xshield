@@ -1083,6 +1083,7 @@ async fn write_objects(
     note: &str,
 ) -> ApiResult<()> {
     let spec = record.spec.clone().with_objects(objects);
+    spec.validate_visitor_actions()?;
     match site_spec_store::write(
         &state.pool,
         name,

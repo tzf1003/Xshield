@@ -2,6 +2,7 @@
 // seen, the entries it passed, and the recent accesses (kept on Jev records only), each with a link to
 // its request. The same summary sits in the Jev tab beside the request's cards.
 
+import { sessionText } from "../../lib/visitor-trace.ts";
 import { Link } from "@tanstack/react-router";
 import type {
   EntryPass,
@@ -39,7 +40,15 @@ export function SessionTab({ detail, requestId }: { detail: RequestDetail; reque
     return (
       <Card title="会话上下文">
         <HeldValues trace={trace} />
-        <Empty title="这条记录没有会话上下文">无会话或绕过的请求没有会话上下文。</Empty>
+        <Empty
+          title={
+            trace.visitor || trace.unrecognized_credential
+              ? "这条记录未保存上下文明细"
+              : "这条记录没有会话上下文"
+          }
+        >
+          <SafeText text={sessionText(summary, trace)} />
+        </Empty>
       </Card>
     );
   }
@@ -47,6 +56,9 @@ export function SessionTab({ detail, requestId }: { detail: RequestDetail; reque
   return (
     <Card title="会话上下文">
       <HeldValues trace={trace} />
+      <div>
+        <SafeText text={sessionText(summary, trace)} />
+      </div>
       <SessionSummary
         trace={trace}
         entries={lists.entries}
@@ -139,7 +151,7 @@ export function SessionSummary({
         <div className="field-label">经过的入口</div>
         {entries === null ? (
           <div className="small dim">
-            经过的入口只在调用 Jev 的记录里保存；完整顺序见会话时间线。
+            经过的入口只在调用 Jev 的记录里保存。{label ? "完整顺序见会话时间线。" : ""}
           </div>
         ) : entries.length === 0 ? (
           <div className="small dim">没有记录经过的入口</div>
@@ -166,7 +178,9 @@ export function SessionSummary({
           {recent === null ? "最近访问" : `最近访问 ${fmtInt(recent.length)} 条（新 → 旧）`}
         </div>
         {recent === null ? (
-          <div className="small dim">最近访问只在调用 Jev 的记录里保存；完整顺序见会话时间线。</div>
+          <div className="small dim">
+            最近访问只在调用 Jev 的记录里保存。{label ? "完整顺序见会话时间线。" : ""}
+          </div>
         ) : recent.length === 0 ? (
           <div className="small dim">没有最近访问</div>
         ) : (
