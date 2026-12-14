@@ -148,7 +148,7 @@ fn a_release_needs_distinct_local_scripts_and_an_exact_entry() {
     value["entries"] = json!(["/app/*"]);
     value["visitor_actions"]["rules"][0]["from"]["entry"] = json!("/app/home");
     assert!(SiteSpec::from_value(&value).is_err());
-    value["entries"] = json!(["/app/home"]);
+    value["entries"] = json!(["/app/*", "/app/home"]);
     let scripts = |n| {
         (0..n)
             .map(|i| json!({"path":format!("/{i}.js"),"sha256":"f".repeat(64)}))

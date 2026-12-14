@@ -154,8 +154,8 @@ export function validateVisitorActions(
     null;
   const match = (path: string) => judgePath(path, spec.entries, spec.bypass ?? []);
   const page = match(entry);
-  if (!exactPath(entry) || page.kind !== "entry" || page.rule !== entry || named(entry)) {
-    error("entry", "页面须先命中已登记的精确入口，且不能命中绕过或接口名规则");
+  if (!exactPath(entry) || page.kind !== "entry" || !spec.entries.includes(entry) || named(entry)) {
+    error("entry", "页面须登记为精确入口，且不能命中绕过或接口名规则");
   }
   const target = CHAT_PATH;
   if (match(target).kind !== "needs_session" || named(target))

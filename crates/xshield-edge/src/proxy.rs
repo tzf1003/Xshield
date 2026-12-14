@@ -181,6 +181,7 @@ struct Capture {
     bytes: Vec<u8>,
     overflow: bool,
     limit: usize,
+    hold: bool,
     expected: Option<usize>,
     rewrite: Option<Rewrite>,
 }
@@ -193,6 +194,7 @@ impl Capture {
             && std::str::from_utf8(&self.bytes).is_ok()
     }
 
+    // Hold dependency sources until observe() can enqueue them before the browser sees the body.
     fn push(&mut self, body: &mut Option<Bytes>) {
         let Some(chunk) = body.as_ref() else { return };
         if self.overflow {
@@ -201,13 +203,13 @@ impl Capture {
         if self.bytes.len().saturating_add(chunk.len()) > self.limit {
             self.overflow = true;
             let mut held = std::mem::take(&mut self.bytes);
-            if self.rewrite.take().is_some() && !held.is_empty() {
+            if self.hold && !held.is_empty() {
                 held.extend_from_slice(chunk);
                 *body = Some(Bytes::from(held));
             }
         } else {
             self.bytes.extend_from_slice(chunk);
-            if self.rewrite.is_some() {
+            if self.hold {
                 *body = None;
             }
         }
@@ -515,7 +517,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             && judgement.record.outcome == Outcome::Allowed
             && !judgement.password
             && (visitor.is_some_and(Visitor::asset)
-                || (!bypass && spec.matching_entry(header.uri.path()) == Some(header.uri.path())));
+                || (!bypass && spec.is_exact_entry(header.uri.path())));
         ctx.credential = credential;
         ctx.sent = judgement.sent;
         ctx.typed = judgement.typed;
@@ -966,9 +968,33 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         upstream: &mut RequestHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
-        // DNS resolution, connection setup and retries can span another reload.
-        if self.stale_action(session.req_header(), ctx) {
-            return Err(Box::new(status_error(401, "visitor site version changed")));
+        // DNS resolution, connection setup and retries can span a reload or a visitor change.
+        if ctx
+            .record
+            .as_ref()
+            .and_then(|r| r.trace.action.as_ref())
+            .is_some_and(|action| action.mode == xshield_core::context::ActionMode::Active)
+        {
+            self.judging
+                .learned_pending_responses()
+                .await
+                .ok_or_else(|| Error::explain(ErrorType::InternalError, "learning stopped"))?;
+            if self.stale_action(session.req_header(), ctx) {
+                return Err(Box::new(status_error(401, "visitor site version changed")));
+            }
+            let site = ctx.site.as_ref().ok_or_else(|| {
+                Error::explain(ErrorType::InternalError, "request without a site")
+            })?;
+            if let Some(record) = ctx.record.as_mut()
+                && !self.judging.judge.recheck_forwarding(
+                    site.spec(),
+                    ctx.visit.visitor,
+                    record,
+                    now_ms(),
+                )
+            {
+                return Err(Box::new(status_error(401, "visitor evidence expired")));
+            }
         }
         ctx.origin_started = Some(Instant::now());
         // A declared script or stylesheet can name further dependencies even
@@ -1090,6 +1116,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
                 bytes: Vec::new(),
                 overflow: false,
                 limit,
+                hold: ctx.visit.collect,
                 expected: sized,
                 rewrite,
             });
@@ -1117,9 +1144,10 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
     ) -> Result<Option<Duration>> {
         if let Some(capture) = ctx.capture.as_mut() {
             capture.push(body);
-            if end_of_stream && let Some(rewrite) = capture.rewrite.take() {
+            if end_of_stream && capture.hold && !capture.overflow {
                 // Keep the original bytes in capture for the ordered learner.
-                *body = if capture.complete()
+                *body = if let Some(rewrite) = capture.rewrite.take()
+                    && capture.complete()
                     && let Some(record) = ctx.record.as_ref()
                     && let Some(html) = rewrite.render(&capture.bytes, &ctx.request_id)
                 {
@@ -1220,7 +1248,29 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
 
 #[cfg(test)]
 mod tests {
-    use super::declared_body_framing;
+    use super::{Bytes, Capture, declared_body_framing};
+
+    #[test]
+    fn an_unknown_length_page_releases_held_bytes_once_on_overflow() {
+        let mut capture = Capture {
+            bytes: Vec::new(),
+            overflow: false,
+            limit: 5,
+            hold: true,
+            expected: None,
+            rewrite: None,
+        };
+        let mut output = Vec::new();
+        for part in ["first", "second", "third"] {
+            let mut body = Some(Bytes::from_static(part.as_bytes()));
+            capture.push(&mut body);
+            if let Some(bytes) = body {
+                output.extend_from_slice(&bytes);
+            }
+        }
+        assert_eq!(output, b"firstsecondthird");
+        assert!(capture.overflow && capture.bytes.is_empty());
+    }
 
     fn framing(content_lengths: &[&str], chunked: bool) -> (Option<usize>, bool) {
         let mut headers = http::HeaderMap::new();

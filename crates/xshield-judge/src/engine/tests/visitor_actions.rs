@@ -260,3 +260,33 @@ fn a_late_page_cannot_restore_a_retired_visitor() {
     judge.observe_with_visitor(&site, &response, Some(visitor), true);
     assert!(judge.visitor(site.name(), 1, &cookie, &post()).is_none());
 }
+
+#[tokio::test]
+async fn forwarding_rechecks_the_selected_page_after_jev_and_origin_connection() {
+    let fake = FakeJev::new();
+    let judge = judge(&fake);
+    let site = spec("active", r#", "mode":"enforce""#);
+    let (visitor, cookie) = load(&judge, &site, RID);
+    let allowed = judge
+        .judge_with_visitor(&site, &post(), Some(visitor))
+        .await;
+    assert!(allowed.forward);
+    let mut record = allowed.record;
+    assert!(judge.recheck_forwarding(&site, Some(visitor), &mut record, 1100));
+    let mut expired = record.clone();
+    assert!(!judge.recheck_forwarding(&site, Some(visitor), &mut expired, 1_800_010));
+    assert_eq!(expired.trace.action.unwrap().reason, "page_expired");
+    script(&judge, &site, &cookie, "/static/app.js", b"updated", APP_ID);
+    let mut changed = record.clone();
+    assert!(!judge.recheck_forwarding(&site, Some(visitor), &mut changed, 1200));
+    assert_eq!(changed.trace.action.unwrap().reason, "release_changed");
+    judge.forget_visitor(site.name(), visitor);
+    let mut observed = record.clone();
+    assert!(!judge.recheck_forwarding(&site, Some(visitor), &mut record, 1300));
+    assert_eq!(record.outcome, Outcome::Blocked);
+    assert_eq!(record.trace.action.unwrap().reason, "visitor_missing");
+    let observe = spec("active", r#", "mode":"observe""#);
+    assert!(judge.recheck_forwarding(&observe, Some(visitor), &mut observed, 1300));
+    assert_eq!(observed.outcome, Outcome::WouldBlock);
+    assert_eq!(fake.calls(), 1);
+}

@@ -258,7 +258,7 @@ impl SiteSpec {
         }
         let entry = rule.from.entry.as_str();
         if rule.key != ACTION_KEY
-            || self.matching_entry(entry) != Some(entry)
+            || !self.is_exact_entry(entry)
             || self.is_bypass(entry)
             || self.names_interface(entry)
             || self.is_entry(ACTION_PATH)

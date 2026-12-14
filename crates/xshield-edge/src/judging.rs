@@ -259,6 +259,11 @@ impl<J: JevPort + 'static> Judging<J> {
         task.await.ok().flatten()
     }
 
+    /// Include page changes queued while DNS and the upstream connection were pending.
+    pub async fn learned_pending_responses(&self) -> Option<()> {
+        self.learner.fence().wait().await
+    }
+
     /// Hands a response to the learner, which applies it after the responses handed over before it. The
     /// summary comes back on the returned receiver, which closes if the response is never learned.
     pub fn observe(

@@ -95,7 +95,10 @@ test("release paths, hashes, policy conflicts and diagnostics are checked before
     ...spec,
     visitor_actions: { ...actions, rules: [{ ...rule, from: { ...rule.from, ...change } }] },
   });
+  const page = { ...invalidFrom({ entry: "/app/home" }), entries: ["/app/*", "/app/home"] };
+  assert.deepEqual(validateSpec(page).errors, []);
   for (const invalid of [
+    { ...page, entries: ["/app/*"] },
     invalidFrom({ entry: "/missing" }),
     invalidFrom({ html_sha256: "A".repeat(64) }),
     invalidFrom({ scripts: [] }),

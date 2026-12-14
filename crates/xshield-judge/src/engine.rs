@@ -483,11 +483,21 @@ impl Turn<'_> {
         state: &mut SiteState,
         action: &TraceAction,
     ) -> Result<(), &'static str> {
-        let now = self.current_ms();
-        let visitor = self.visitor.ok_or("visitor_missing")?;
+        state.check_visitor_source(self.visitor, action, self.current_ms())
+    }
+}
+
+impl SiteState {
+    fn check_visitor_source(
+        &mut self,
+        visitor: Option<Visitor>,
+        action: &TraceAction,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        let visitor = visitor.ok_or("visitor_missing")?;
         let authority = visitor.authority.ok_or("page_missing")?;
         let source = action.page_source.as_deref().ok_or("page_missing")?;
-        let ctx = state
+        let ctx = self
             .store
             .existing(visitor.id, now)
             .filter(|c| c.age_seconds(now) < VISITOR_SECONDS)
@@ -921,6 +931,44 @@ impl<J: JevPort> Judge<J> {
                 && request.route.is_none_or(|route| route.api().is_none())
         });
         Some(Visitor::new(id, source, false))
+    }
+
+    /// Recheck the selected page after connecting to the origin, including on retries.
+    /// Returns whether the request may still be forwarded under the site's current mode.
+    #[must_use]
+    pub fn recheck_forwarding(
+        &self,
+        site: &SiteSpec,
+        visitor: Option<Visitor>,
+        record: &mut DecisionRecord,
+        now: u64,
+    ) -> bool {
+        let Some(action) = record
+            .trace
+            .action
+            .as_mut()
+            .filter(|a| a.mode == ActionMode::Active)
+        else {
+            return true;
+        };
+        if record.outcome == Outcome::WouldBlock {
+            return true;
+        }
+        let check = self
+            .site(site.name())
+            .lock()
+            .check_visitor_source(visitor, action, now);
+        let Err(reason) = check else { return true };
+        reason.clone_into(&mut action.reason);
+        let (path, outcome, forward, _) =
+            apply_policy(site, Verdict::Unsafe(DecisionPath::NoSession));
+        record.decision_path = path;
+        record.outcome = outcome;
+        if !forward {
+            record.trace.refused = Some("unauthenticated".to_owned());
+            record.trace.response = Some(not_forwarded());
+        }
+        forward
     }
 
     /// Drop anonymous evidence at a login boundary.
@@ -1888,7 +1936,7 @@ impl<J: JevPort> Judge<J> {
     /// state and the trace are built from. The error is the code of the reason
     /// no call may be made.
     ///
-    /// Reads the session snapshot from `site_entry` first and releases the site
+    /// Reads the session snapshot from the site first and releases the site
     /// lock before acquiring `self.limiter`, so site locks and the rate limiter
     /// lock are never nested and HMACs are never computed under any lock.
     fn admit(
@@ -1906,8 +1954,9 @@ impl<J: JevPort> Judge<J> {
             }
             let live_id = session_id.filter(|id| state.store.contains(id, request.now_ms));
             let origin = live_id.and_then(|id| state.store.origin_of(&id, request.now_ms));
+            // Visitor history belongs in the snapshot, but only a business session changes the budget.
             let snapshot = live_id
-                .or_else(|| action.map(|_| turn.address))
+                .or_else(|| turn.visitor.map(|visitor| visitor.id))
                 .and_then(|id| state.store.existing(id, request.now_ms))
                 .map(|session| Snapshot {
                     age: session.age_seconds(request.now_ms),
