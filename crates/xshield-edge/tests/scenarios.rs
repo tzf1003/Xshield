@@ -68,10 +68,12 @@ impl JevPort for ScriptedJev {
         if text.contains("reload-339") {
             // Publish a new release while this call is still in Jev.
             let mut sites = harness().sites.clone();
-            let chat = sites
-                .iter_mut()
-                .find(|s| s.spec().name() == "chat")
-                .unwrap();
+            let name = if text.contains("reload-339-observe") {
+                "chat-observe"
+            } else {
+                "chat"
+            };
+            let chat = sites.iter_mut().find(|s| s.spec().name() == name).unwrap();
             *chat = Arc::new(EdgeSite::new(chat.spec().clone(), 2, 1_701).unwrap());
             harness().table.replace(sites);
         }
@@ -146,7 +148,12 @@ const CHAT_PAGE: &str = "<html><body><script src=\"/bundle.js\"></script></body>
 const CHAT_BUNDLE_SIZE: usize = 1_207_722;
 
 fn page_resource(path: &str, head: &str) -> (u16, String, &'static str, Vec<u8>) {
-    if path == "/" && header_of(head, "host") == Some("chat.test") {
+    if path == "/"
+        && matches!(
+            header_of(head, "host"),
+            Some("chat.test" | "chat-observe.test")
+        )
+    {
         let (extra, html) = match header_of(head, "x-page") {
             Some("changed") => ("", CHAT_PAGE.replace("body", "main")),
             Some("original") => ("Cache-Control: public, no-transform\r\n", CHAT_PAGE.into()),
@@ -191,6 +198,14 @@ fn page_resource(path: &str, head: &str) -> (u16, String, &'static str, Vec<u8>)
         _ => return (404, String::new(), "text/plain", b"nope".to_vec()),
     };
     (200, String::new(), mime, body.into_bytes())
+}
+
+fn origin_http_version(head: &str) -> &'static str {
+    if header_of(head, "host") == Some("chat.test") {
+        "1.0"
+    } else {
+        "1.1"
+    }
 }
 
 fn write_payload(stream: &mut TcpStream, path: &str, payload: &[u8]) {
@@ -269,6 +284,9 @@ fn origin(hits: Arc<Mutex<Vec<(String, usize)>>>) -> u16 {
                                 list.to_string().into_bytes(),
                             )
                         }
+                        ("POST", "/rest/chat") => {
+                            (200, String::new(), "text/plain", b"reply".to_vec())
+                        }
                         ("POST", "/share/redeem") => (
                             200,
                             String::new(),
@@ -292,11 +310,7 @@ fn origin(hits: Arc<Mutex<Vec<(String, usize)>>>) -> u16 {
                         ("GET", p) => page_resource(p, &head),
                         _ => (404, String::new(), "text/plain", b"nope".to_vec()),
                     };
-                let version = if header_of(&head, "host") == Some("chat.test") {
-                    "1.0"
-                } else {
-                    "1.1"
-                };
+                let version = origin_http_version(&head);
                 let response = format!(
                     "HTTP/{version} {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
                     payload.len()
@@ -319,7 +333,7 @@ fn site(name: &str, host: &str, origin_port: u16, extra: &str) -> Arc<EdgeSite> 
     Arc::new(EdgeSite::new(SiteSpec::from_json(&json).expect("spec"), 1, 1_700).expect("site"))
 }
 
-fn chat_site(port: u16) -> Arc<EdgeSite> {
+fn chat_site(port: u16, name: &str, mode: &str) -> Arc<EdgeSite> {
     use pingora::tls::hash::{MessageDigest, hash};
     let digest = |body: &[u8]| {
         hash(MessageDigest::sha256(), body)
@@ -331,8 +345,8 @@ fn chat_site(port: u16) -> Arc<EdgeSite> {
             })
     };
     let config = json!({
-        "name":"chat", "hosts":["chat.test"], "origin": format!("http://127.0.0.1:{port}"),
-        "mode":"enforce", "entries":["/"], "session":{"cookie":"sid"},
+        "name":name, "hosts":[format!("{name}.test")], "origin": format!("http://127.0.0.1:{port}"),
+        "mode":mode, "entries":["/"], "session":{"cookie":"sid"},
         "visitor_actions":{"diagnostics":true,"mode":"active","rules":[{
             "key":"POST /rest/chat",
             "from":{"entry":"/", "html_sha256":digest(CHAT_PAGE.as_bytes()),
@@ -352,7 +366,8 @@ fn harness() -> &'static Harness {
         // A port with nothing listening: the origin refuses the connection.
         let closed_port = free_port();
         let sites = vec![
-            chat_site(origin_port),
+            chat_site(origin_port, "chat", "enforce"),
+            chat_site(origin_port, "chat-observe", "observe"),
             site(
                 "enforce",
                 "enforce.test",
@@ -1253,41 +1268,44 @@ fn diagnostics_preserve_changed_protected_and_large_documents() {
 }
 
 #[test]
-fn reloading_the_site_during_jev_blocks_forwarding_under_the_previous_release() {
-    let page = get("chat.test", "/", None);
-    assert_eq!(
-        record(&page).trace.response.unwrap().bytes,
-        CHAT_PAGE.len() as u64
-    );
-    let cookie = page.visitor();
-    let script = call_with(
-        "chat.test",
-        "GET",
-        "/bundle.js",
-        None,
-        &[("Cookie", cookie)],
-        b"",
-    );
-    assert_eq!(script.body.len(), CHAT_BUNDLE_SIZE);
-    let report = format!("v1;{};1;click;1", page.request_id);
-    let reply = call_with(
-        "chat.test",
-        "POST",
-        "/rest/chat",
-        None,
-        &[("Cookie", cookie), ("X-Xshield-Action", &report)],
-        br#"{"messages":[{"role":"user","content":"reload-339"}]}"#,
-    );
-    let row = record(&reply);
-    assert_eq!(reply.status, 401);
-    assert_eq!(row.outcome, Outcome::Blocked);
-    assert_eq!(row.decision_path, DecisionPath::NoSession);
-    assert!(row.jev.is_some());
-    let action = row.trace.action.unwrap();
-    assert_eq!(action.page_source, Some(page.request_id));
-    assert_eq!(action.report.as_deref(), Some("matched"));
-    assert_eq!(action.reason, "release_changed");
-    assert_eq!(origin_saw("/rest/chat"), 0);
+fn reloading_during_jev_respects_the_site_mode_when_the_origin_is_unchanged() {
+    for (host, status, outcome, hits) in [
+        ("chat.test", 401, Outcome::Blocked, 0),
+        ("chat-observe.test", 200, Outcome::WouldBlock, 1),
+    ] {
+        let page = get(host, "/", None);
+        assert_eq!(
+            record(&page).trace.response.unwrap().bytes,
+            CHAT_PAGE.len() as u64
+        );
+        let cookie = page.visitor();
+        let script = call_with(host, "GET", "/bundle.js", None, &[("Cookie", cookie)], b"");
+        assert_eq!(script.body.len(), CHAT_BUNDLE_SIZE);
+        let report = format!("v1;{};1;click;1", page.request_id);
+        let reply = call_with(
+            host,
+            "POST",
+            "/rest/chat",
+            None,
+            &[("Cookie", cookie), ("X-Xshield-Action", &report)],
+            if host == "chat.test" {
+                br#"{"messages":[{"role":"user","content":"reload-339"}]}"#
+            } else {
+                br#"{"messages":[{"role":"user","content":"reload-339-observe"}]}"#
+            },
+        );
+        let row = record(&reply);
+        assert_eq!(reply.status, status);
+        assert_eq!(row.outcome, outcome);
+        assert_eq!(row.trace.refused.is_some(), outcome == Outcome::Blocked);
+        assert_eq!(row.decision_path, DecisionPath::NoSession);
+        assert!(row.jev.is_some());
+        let action = row.trace.action.unwrap();
+        assert_eq!(action.page_source, Some(page.request_id));
+        assert_eq!(action.report.as_deref(), Some("matched"));
+        assert_eq!(action.reason, "release_changed");
+        assert_eq!(origin_saw("/rest/chat"), hits);
+    }
 }
 
 #[test]

@@ -12,8 +12,8 @@ use pingora::proxy::FailToProxy;
 use pingora::{Error, ErrorSource, ErrorType, Result};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use xshield_core::context::{
-    Body, DecisionPath, DecisionRecord, ObservationSummary, OnBodyOverLimit, Outcome, RequestView,
-    Resolved, SessionCredential, SiteSpec, Skip, header_names,
+    Body, DecisionPath, DecisionRecord, Mode, ObservationSummary, OnBodyOverLimit, Outcome,
+    RequestView, Resolved, SessionCredential, SiteSpec, Skip, header_names,
 };
 use xshield_judge::context::Digest16;
 use xshield_judge::engine::{Judge, RequestFacts, Visitor, refused_row};
@@ -563,18 +563,28 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         else {
             return false;
         };
-        if request_host(header)
+        let current = request_host(header)
             .and_then(|host| self.sites.find(&host))
-            .is_some_and(|site| {
-                Some(site.version()) == record.site_version
-                    && Some(site.spec().name()) == record.site.as_deref()
-            })
+            .filter(|site| Some(site.spec().name()) == record.site.as_deref());
+        if current
+            .as_ref()
+            .is_some_and(|site| Some(site.version()) == record.site_version)
         {
             return false;
         }
-        record.outcome = Outcome::Blocked;
         "release_changed".clone_into(&mut action.reason);
         record.decision_path = DecisionPath::NoSession;
+        // A reload within the same observing site must not interrupt delivery. A changed
+        // destination or an enforcing policy cannot use the previous release's decision.
+        if let (Some(previous), Some(current)) = (&ctx.site, current)
+            && previous.spec().mode() == Mode::Observe
+            && current.spec().mode() == Mode::Observe
+            && current.spec().origin() == previous.spec().origin()
+        {
+            record.outcome = Outcome::WouldBlock;
+            return false;
+        }
+        record.outcome = Outcome::Blocked;
         record.trace.refused = Some("unauthenticated".to_owned());
         true
     }
