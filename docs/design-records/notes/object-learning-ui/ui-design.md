@@ -2,7 +2,7 @@
 
 2026-11-03 · 设计稿，尚未实现 · 依据仓库 HEAD `4c13997` · 接 [console-design-objects-routes.md](../console-design-objects-routes.md)
 
-范围：[object-learning-status.md](../../answers/object-learning-status.md) 第 3 节第 1、2、3、6 条。学习代理、模型配置不在本稿。
+范围：`044506db:docs/design-records/answers/object-learning-status.md`（文件已删）第 3 节第 1、2、3、6 条。学习代理、模型配置不在本稿。
 
 沿用现有控制台的写法和组件：`Card`、`Notice`、`ErrorBar`、`Loading`、`Kv`、`.banner` / `.banner.warn`、`.obj-foot`、`StateTag`、`RequestLink`；文案集中在 `lib/vocab.ts` 的 `OBJECT_TEXT`；任何会改配置的操作都通过 `onApply` 进保存对话框（`SaveDialog`，含影响预估、示例请求、拦截模式下"我已查看示例请求"）。记录里的文字（位置键、原因里的路径）一律用 `SafeText` 按文本渲染。
 

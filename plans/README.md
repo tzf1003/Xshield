@@ -2,13 +2,13 @@
 
 已发现、尚未排进实施计划的问题，每条附源码位置。修复合入后删掉对应行。完成的实施计划文件直接删除，历史见 git 记录和 [CHANGELOG.md](../CHANGELOG.md)。
 
-核对记录：2026-12-07 文档审计（#316），对照 main `14f2565b`。下列各行尚未复现，动手前先复现。
+核对记录：2026-12-14 文档审计（#333），对照 main `044506db`。下列各行尚未复现，动手前先复现。
 
-下表三条尚未立项：没有对应的 issue，保留在这里作为待办记录，不转成 issue。
+下表各条尚未立项：没有对应的 issue，保留在这里作为待办记录，不转成 issue。
 
 | 发现 | 类别 | 工作量 | 证据 | 状态 |
 |---|---|---|---|---|
-| 进程级的 `limiter` 与 `origin_counts` 仍是全局 `Mutex`；每站点状态已各自加锁 | perf | M | `crates/xshield-judge/src/engine.rs:288–289`；每站点锁 `:249–250`；判定路径取 `limiter` 锁 `:1625` | 待核实：锁内是否仍有 HMAC 计算 |
+| 进程级的 `limiter` 与 `origin_counts` 仍是全局 `Mutex`；每站点状态已各自加锁 | perf | M | `crates/xshield-judge/src/engine.rs:291–292`；每站点锁 `:253`、`:259`；判定路径取 `limiter` 锁 `:1633` | 待核实：锁内是否仍有 HMAC 计算 |
 | 250 个查询参数时，发给 Jev 的 `state` 超过 8 KiB，判定为「Jev unavailable」 | bug | S | `crates/xshield-judge/src/state.rs:17`（`STATE_BYTES_MAX`） | 待核实：[docs/02-jev.md](../docs/02-jev.md) §2.4 的分批（至多 16 批）可能已覆盖这一情况 |
 | 请求详情页的浏览器套件曾记录 `TypeError: Cannot read properties of null (reading 'prev')`，被路由错误边界捕获；没有用例因此失败 | bug | S | `web/console/src/features/request-detail/DetailHead.tsx:112`；同样的读取见 `RelatedRail.tsx:33`、`RequestDetailPage.tsx:101` | 待核实：类型声明 `neighbors` 不为 null（`web/console/src/api/types.ts:479`），运行时为 null 的来源未找到 |
 
@@ -24,4 +24,4 @@
 
 ## 未审计的范围
 
-以下范围在 2026-11-13 的审计中未覆盖，本次文档审计也未检查：`crates/xshield-core/src/kind.rs`；`crates/xshield-judge/src/` 的 `tiers.rs`、`slots.rs`、`exposure.rs` 和大部分 `jev.rs`；`crates/xshield-control/src/` 的 `insights.rs`、`object_impact.rs`、`preview.rs`、`tightening.rs`；控制台的 `web/console/src/features/sites/objects/SlotDrawer.tsx`、`web/console/src/features/system/ModelCard.tsx`、`web/console/src/features/request-detail/detail-model.ts`；`fuzz/` 的种子；`cargo audit` 和 `npm audit` 没有运行；没有测量查询计划。
+以下范围在 2026-11-13 的审计中未覆盖，此后的文档审计也未检查：`crates/xshield-core/src/kind.rs`；`crates/xshield-judge/src/` 的 `tiers.rs`、`slots.rs`、`exposure.rs` 和大部分 `jev.rs`；`crates/xshield-control/src/` 的 `insights.rs`、`object_impact.rs`、`preview.rs`、`tightening.rs`；控制台的 `web/console/src/features/sites/objects/SlotDrawer.tsx`、`web/console/src/features/system/ModelCard.tsx`、`web/console/src/features/request-detail/detail-model.ts`；`fuzz/` 的种子；`cargo audit` 和 `npm audit` 没有运行；没有测量查询计划。

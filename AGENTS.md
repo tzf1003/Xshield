@@ -3,7 +3,7 @@
 本文件给在本仓库里写代码的 agent（Claude Code、Codex 等）看。`CLAUDE.md` 只导入本文件，规则只在这里维护。
 
 ## 开工前
-阅读 README 和 docs/00–03。改判定或靶场再读 docs/04；改控制台时按章节查 docs/06、docs/07（两份各十多万字，不要整篇读入）。
+阅读 README 和 docs/00–03。改判定或靶场再读 docs/04；改控制台时按章节查 docs/06、docs/07（两份都很长，不要整篇读入）。
 
 代码已按 docs/05 改造为 v4。遇到残留的 v3 代码、注释或脚本说明时以 docs/00–08 为准，按 docs/05 处理，不要照着残留扩展。代码注释和脚本头部里 docs/09 及以上的编号（如 `docs/17`、`docs/20`）指提交 `ad524d4` 中的 v3 旧文档，用 `git show ad524d4:docs/<文件名>` 查看。
 
@@ -33,7 +33,7 @@
 | 改动 | 检查（与 CI 的 `validate`、`console`、`fuzz-replay`、`supply-chain` 作业一致） |
 |---|---|
 | 任何改动 | `python3 scripts/validate_library.py`、`python3 scripts/check_env_docs.py`、`python3 scripts/check_secrets.py` |
-| Rust（`crates/`、`Cargo.*`） | `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-targets`、`cargo test --workspace --doc` |
+| Rust（`crates/`、`Cargo.*`） | `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --all-targets --locked`、`cargo test --workspace --doc --locked` |
 | 判定路径（`xshield-core`、`xshield-judge`、`xshield-edge`），以及学习代码（`xshield-control` 的 `object_learning.rs`、`object_agent.rs`、`tightening.rs`，`xshield-core` 的 `context/learning.rs`） | 另加 `python3 scripts/test_idor_lab.py`（可用 `--only A2,C4` 只跑相关场景）和 `python3 scripts/measure_effectiveness.py`（快速模式，需要 PostgreSQL，见 docs/04 4.6） |
 | `xshield-postgres`、`xshield-control`、`migrations/` | 另加 `scripts/test_postgres.sh`（需要 PostgreSQL 和 `PG*` 环境变量） |
 | `xshield-core`、`fuzz/` | 另加在 `fuzz/` 下执行 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（独立工作区） |

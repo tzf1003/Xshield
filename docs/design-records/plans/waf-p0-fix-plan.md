@@ -38,11 +38,11 @@
 | 2 | P0-1（上）+ P1-9：state 分批并行、长值分片、16 批预算（3.4） | `state.rs`、`engine.rs` 的 `ask_jev`、`xshield-core` 的 `JevRecord` | 1 | 与 4 并行 | **已合并**（PR #209，`b48c711`）。合并后的真实模型探测量到一个缺陷（分批请求的路径里带对象编号时后面的批次被判拒），补丁 PR #228 **已合并**（`188c66f`，规格 3.5，真实模型复测通过）。控制台的显示补丁 PR #229 **已合并**（`a330348`，2026-11-13） |
 | 3 | P0-1（下）：请求值读全（不截 200、multipart、`text/plain` JSON、未知类型整段送判） | `values.rs`、`status.rs`、`system.rs`、靶场 | 2 合并后 | 与 4 并行 | **已合并**（PR #227，`dfbc131`，2026-11-13 19:11 UTC）。合并前在最终头上跑过全套检查、11 组对抗用例和有效性流水线（退出码 0，`p0-1-pad-200`、`p0-1-multipart`、`p0-1-long-value`、`p1-9-big-form` 都是 `must`），真实模型探测 18 次调用通过。留给批次 6 的后续：字段名的源站改写（第 7 节末尾）。留给批次 9 的后续：请求值总字节数上限（第 10 节末尾）。 |
 | 4 | P1-5 学习部分：观察模式下本应拦截请求的响应不学 | `engine.rs` 的 `observe`、控制台就绪检查 | 1 | 与 2、3 并行 | **已合并**（PR #208，`f4e59ad`），`p1-5-observe-learns-would-block` 已是 `must` |
-| 5 | P1-2：`sent` 收窄（做法一加二） | `context.rs`、`engine.rs` 的 `observe` 和 `plan_values` | 3、4 | 与 6、7 并行 | 可开工 |
-| 6 | P2-1：批量赋值的值进判定 | `values.rs`、`state.rs` 指令 | 3 | 与 5、7 并行 | 可开工 |
+| 5 | P1-2：`sent` 收窄（做法一加二） | `context.rs`、`engine.rs` 的 `observe` 和 `plan_values` | 3、4 | 与 6、7 并行 | **已合并**（PR #287，`8b546665`） |
+| 6 | P2-1：批量赋值的值进判定 | `values.rs`、`state.rs` 指令 | 3 | 与 5、7 并行 | **已合并**（PR #288，`274ddc64`） |
 | 7 | P2-2：置信度门槛 | `state.rs` 的 `conclude`、`engine.rs`、控制台失败码 | 2 | 与 5、6 并行 | 用户 2026-11-13 12:44 UTC 选定 0.60，实现线程已开。**15:45 UTC 带标注的真实站点数据显示 0.60 有代价没有收益（见第 8 节），验收方建议暂缓本批，协调者正在请用户重新决定；决定前不合并** |
-| 8 | P2-3：请求头和非会话 Cookie 进攻击判定 | `values.rs`、`engine.rs`、`proxy.rs`、`state.rs` 指令 | 6 | 与 5、7 并行 | 可开工 |
-| 9 | 放开 413：缓冲 1 MiB、文件流式转发（16 批预算已在批次 2） | `proxy.rs`、`values.rs`、`engine.rs` | 3、8 | 单独做 | 数值已确认；设计说明 [waf-batch9-design.md](waf-batch9-design.md) 已验收通过。Pingora 的重放缓冲写死 64 KiB，要到 1 MiB 需要 vendor 一份改两行常量的 pingora-core，**用户已选定 vendor 这一做法**（2026-11-13 12:44 UTC）；代码等 3、8 合并 |
+| 8 | P2-3：请求头和非会话 Cookie 进攻击判定 | `values.rs`、`engine.rs`、`proxy.rs`、`state.rs` 指令 | 6 | 与 5、7 并行 | **已合并**（PR #292，`482c4d04`） |
+| 9 | 放开 413：缓冲 1 MiB、文件流式转发（16 批预算已在批次 2） | `proxy.rs`、`values.rs`、`engine.rs` | 3、8 | 单独做 | 数值已确认；设计说明 `044506db:docs/design-records/plans/waf-batch9-design.md`（文件已删）已验收通过。Pingora 的重放缓冲写死 64 KiB，要到 1 MiB 需要 vendor 一份改两行常量的 pingora-core，**用户已选定 vendor 这一做法**（2026-11-13 12:44 UTC）；**已合并**（PR #298，`94412de8`） |
 | 10 | 按路由平时的正文大小决定超预算是否放行 | 学习任务、`engine.rs` | 9 | 单独做 | **等观察数据和用户确认阈值** |
 | 11 | 伪造凭证的会话：淘汰只挤自己地址的，Jev 额度加地址总上限（11a） | `context.rs` 的 `ContextStore::session`、`engine.rs` 的限额检查 | PR #213 合并后 | 与 3 并行；与 5 都改 `context.rs`，后合的 rebase | **已合并**（PR #218，`8af2b5f`）；对应的有效性用例由有效性线程登记 |
 
@@ -239,7 +239,7 @@
 
 ### 4.1 `values.rs` 的 `extract_request`
 
-- 删除 200 个值的上限：`push` 不再看 `REQUEST_VALUES_MAX`。常量连同它的整条上报链路一起删：`xshield-edge/src/status.rs:237`、`xshield-control/src/system.rs:140,277`、`web/console/src/api/types.ts:977`、`features/system/ParamsPanel.tsx:88`、`tests/fixtures/system.json:197`、docs/07 第 215 行和第 780 行附近的示例。
+- 删除 200 个值的上限：`push` 不再看 `REQUEST_VALUES_MAX`。常量连同它的整条上报链路一起删（本条已由 dfbc131f（#227）完成；下列路径和行号是写计划时的，其中 `tests/fixtures/system.json` 应为 `web/console/tests/fixtures/system.json`）：`xshield-edge/src/status.rs:237`、`xshield-control/src/system.rs:140,277`、`web/console/src/api/types.ts:977`、`features/system/ParamsPanel.tsx:88`、`web/console/tests/fixtures/system.json:197`、docs/07 第 215 行和第 780 行附近的示例。
 - 删除 `BODY_PARSE_MAX`（网关已经限制了正文大小；`xshield-core/src/context/route.rs` 里同名常量是另一回事，不动）。
 - JSON 深度超过 `JSON_DEPTH_MAX` 时不再丢弃：把那棵子树序列化成文本，作为一个值放在当前位置（批次 2 会给它分片）。不再因此置 `truncated`。
 - 键名超过 64 个字符时，和带语法的键名一样作为 `#name` 值送判（改 `push_unusual_key` 的条件）。
@@ -572,7 +572,7 @@ GROUP BY 1 ORDER BY 1;
 - 后果二：每个会话各有每分钟 60 次的 Jev 额度，一个地址可以拿到任意多份。批次 1 定下的“限额超出一律 429”因此拦不住消耗模型额度；限额表（`LIMITER_MAX` 5 万个窗口）也能被填满，填满后新的键一律拒绝。
 - 不构成越权放行：伪造的凭证源站不认，这些会话只学得到公开页面的值。
 
-**与功能级越权第 1 层（T1，`designs/function-level-authz-plan-layer1.md`）的关系**：T1 会收紧建会话的条件（非入口路径的 2xx 不再建会话，用户身份站点要看到身份声明），但它之后仍然留下两条谁都能走的路径：非用户身份站点上入口的 2xx，以及匿名下发的凭证。本批限制的正是这两条路径能造成的损害，两者不重复。T1 和本批改同一批建会话的函数，后合的 rebase；本批的测试不要依赖“非入口 2xx 建会话”这一条现状（测试 8 用入口 `GET /login`）。
+**与功能级越权第 1 层（T1，已实施，规划已删）的关系**：T1 会收紧建会话的条件（非入口路径的 2xx 不再建会话，用户身份站点要看到身份声明），但它之后仍然留下两条谁都能走的路径：非用户身份站点上入口的 2xx，以及匿名下发的凭证。本批限制的正是这两条路径能造成的损害，两者不重复。T1 和本批改同一批建会话的函数，后合的 rebase；本批的测试不要依赖“非入口 2xx 建会话”这一条现状（测试 8 用入口 `GET /login`）。
 
 **为什么不能直接收紧建会话的条件**：网关分不出一个 2xx 是不是因为凭证才给的；网关重启后真实用户的会话也是靠 2xx 重新建立的；登录响应下发的凭证在匿名发 Cookie 的源站上同样可以随便拿。所以本批不去判断会话真假，只限制一个来源地址能造成的损害。
 
@@ -626,7 +626,7 @@ GROUP BY 1 ORDER BY 1;
 | 1 MiB 缓冲上限、每请求最多 16 批、超出部分转发并标记 | 9 | **已确认**（2026-11-13） |
 | 16 批预算用于 48 KiB 以内的请求 | 2、3 | **已确认**（2026-11-13），规格在 3.4 |
 | 路由正文大小的阈值和样本数 | 10 | 等观察数据 |
-| 批次 9 读正文的做法 | 9 | **已确认** vendor 一份 pingora-core 改重放缓冲常量（2026-11-13 12:44 UTC，设计线程的决定卡），落地要求见 waf-batch9-design.md 1.5 和 6 |
+| 批次 9 读正文的做法 | 9 | **已确认** vendor 一份 pingora-core 改重放缓冲常量（2026-11-13 12:44 UTC，设计线程的决定卡），落地要求见 `044506db:docs/design-records/plans/waf-batch9-design.md`（文件已删）1.5 和 6 |
 | 同一来源地址所有会话合计的 Jev 调用上限（建议单会话额度的 10 倍） | 11 | **已确认**（2026-11-13 14:23 UTC，决定卡）：加，10 倍，固定值 |
 
 ## 13. 验收方对每个 PR 做的事

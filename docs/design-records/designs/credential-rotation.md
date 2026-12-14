@@ -1,6 +1,6 @@
 # 设计稿：源站换发凭证后沿用原会话（评审稿 P1-1）
 
-- 状态：已确认（2026-11-13）。第 10 节的问题按建议定：沿用原会话，按第 4 节的四条边界断开。C1 的实现规划见 [credential-rotation-plan-c1.md](credential-rotation-plan-c1.md)。
+- 状态：已确认（2026-11-13）。第 10 节的问题按建议定：沿用原会话，按第 4 节的四条边界断开。C1 已实施（#268）；规划已删，见 `044506db:docs/design-records/designs/credential-rotation-plan-c1.md`。
 - 基线：`main` `0acae80`。依据：[waf-strategy-review.md](../answers/waf-strategy-review.md) 的 P1-1，以及 [function-level-authz.md](function-level-authz.md) 第 4 节（第 1 层）。
 - 第 10 节的问题已有答复，记在该节末尾。
 
@@ -24,7 +24,7 @@
 | 凭证在请求头里，响应用同名响应头换发 | 同上 |
 | 凭证在请求头里，新令牌在刷新接口的响应 JSON 里 | 网关不知道 JSON 里哪个值是凭证。新令牌第一次出现时没有会话：PR 193 之后按空会话判，第 1 层之后非入口 401。只有“没带凭证的入口请求”的 JSON 响应才会被暂存（登录绑定），带着旧令牌去刷新的不算 |
 | 刷新请求不带旧令牌，只带刷新令牌（请求体里，或单独的 httpOnly Cookie） | 同上，而且请求本身没有会话可以挂 |
-| JSON 登录返回的令牌超过 128 个字符（JWT 基本都是） | 登录绑定从未生效：响应提取丢弃超过 128 个字符的标量，令牌进不了凭证候选，绑定永远对不上。这是现有功能的缺陷，不等本稿确认，单独先修，规划见 [login-binding-long-token-plan.md](login-binding-long-token-plan.md)（C0） |
+| JSON 登录返回的令牌超过 128 个字符（JWT 基本都是） | 登录绑定从未生效：响应提取丢弃超过 128 个字符的标量，令牌进不了凭证候选，绑定永远对不上。这是现有功能的缺陷，不等本稿确认，单独先修，已修复（CHANGELOG.md 的 Unreleased：「JSON 凭证站点的登录绑定恢复对长令牌生效」）；规划已删，见 `044506db:docs/design-records/designs/login-binding-long-token-plan.md`（C0） |
 | 每个响应都换 Cookie | 每个响应一个新会话。会话表、按会话计的学习阈值、按会话计的 Jev 额度都被冲散 |
 
 ## 3. 规则
