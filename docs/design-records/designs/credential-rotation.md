@@ -1,6 +1,6 @@
 # 设计稿：源站换发凭证后沿用原会话（评审稿 P1-1）
 
-- 状态：已确认（2026-11-13）。第 10 节的问题按建议定：沿用原会话，按第 4 节的四条边界断开。C1 已实施（#268）；规划已删，见 `044506db:docs/design-records/designs/credential-rotation-plan-c1.md`。
+- 状态：已确认（2026-11-13）。第 10 节的问题按建议定：沿用原会话，按第 4 节的四条边界断开。C1 已实施（PR #293，Refs #268）；规划已删，见 `044506db:docs/design-records/designs/credential-rotation-plan-c1.md`。
 - 基线：`main` `0acae80`。依据：[waf-strategy-review.md](../answers/waf-strategy-review.md) 的 P1-1，以及 [function-level-authz.md](function-level-authz.md) 第 4 节（第 1 层）。
 - 第 10 节的问题已有答复，记在该节末尾。
 

@@ -11,6 +11,7 @@
 | 进程级的 `limiter` 与 `origin_counts` 仍是全局 `Mutex`；每站点状态已各自加锁 | perf | M | `crates/xshield-judge/src/engine.rs:291–292`；每站点锁 `:253`、`:259`；判定路径取 `limiter` 锁 `:1633` | 待核实：锁内是否仍有 HMAC 计算 |
 | 250 个查询参数时，发给 Jev 的 `state` 超过 8 KiB，判定为「Jev unavailable」 | bug | S | `crates/xshield-judge/src/state.rs:17`（`STATE_BYTES_MAX`） | 待核实：[docs/02-jev.md](../docs/02-jev.md) §2.4 的分批（至多 16 批）可能已覆盖这一情况 |
 | 请求详情页的浏览器套件曾记录 `TypeError: Cannot read properties of null (reading 'prev')`，被路由错误边界捕获；没有用例因此失败 | bug | S | `web/console/src/features/request-detail/DetailHead.tsx:112`；同样的读取见 `RelatedRail.tsx:33`、`RequestDetailPage.tsx:101` | 待核实：类型声明 `neighbors` 不为 null（`web/console/src/api/types.ts:479`），运行时为 null 的来源未找到 |
+| 控制台 `npm run lint:debt` 有警告（健康检查 2026-11-13 记为 25 条） | lint | — | `web/console/package.json:13`；原记录 `044506db:docs/design-records/answers/health-check-review.md:21` | 待核实：未运行 npm，先跑 `npm run lint:debt` 取当前数 |
 
 ## 已否决（不作为待办）
 
