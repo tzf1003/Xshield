@@ -32,6 +32,27 @@ pub const FINGERPRINTS_PER_SLOT_MAX: usize = 8;
 /// of its positions are the smallest of a part of each list.
 pub const RESPONSE_VALUES_MAX: usize = 2_000;
 
+/// Server evidence for the configured visitor operation. Browser diagnostics
+/// are appended by the edge after the decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceAction {
+    /// Confirmed method and path.
+    pub key: String,
+    /// Whether the relation is being previewed or enforced.
+    pub mode: super::ActionMode,
+    /// The step reached in the evidence check.
+    pub reason: String,
+    /// Gateway request ID of the original document.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_source: Option<String>,
+    /// Gateway request IDs of verified resources in configuration order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub script_sources: Vec<String>,
+    /// Optional correlation status, never the event or the raw report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+}
+
 /// The trace of one decision.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -40,6 +61,15 @@ pub struct Trace {
     /// 1 for rows the gateway writes; 0 for rows imported from the earlier
     /// format, which carry no trace.
     pub v: u8,
+    /// Log-safe label of the independent anonymous browser context.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visitor: Option<String>,
+    /// Request whose response declared this visitor's static resource.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_source: Option<String>,
+    /// Available for anonymous requests matching a configured operation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<TraceAction>,
     /// The entry pattern that covers the path, verbatim.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,

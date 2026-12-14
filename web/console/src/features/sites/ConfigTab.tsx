@@ -23,6 +23,7 @@ export const CONFIG_GROUPS: ConfigGroupId[] = [
   "routes",
   "entries",
   "bypass",
+  "visitor_actions",
   "mode",
   "advanced",
 ];
@@ -39,6 +40,8 @@ type Props = {
   issues: { errors: FieldIssue[]; warnings: FieldIssue[] };
   edit: "form" | "yaml";
   group: ConfigGroupId;
+  yamlProblem: string | null;
+  setYamlProblem: (message: string | null) => void;
   onEdit: (edit: "form" | "yaml") => void;
   onGroup: (group: ConfigGroupId) => void;
   onDraft: (next: SiteSpec) => void;
@@ -48,6 +51,7 @@ type Props = {
 };
 
 function focusIdFor(issue: FieldIssue): string {
+  if (issue.group === "visitor_actions") return `visitor-${issue.field}`;
   if (issue.field.startsWith("hosts")) return "site-field-hosts";
   if (issue.field === "name") return "site-field-name";
   if (issue.field === "origin") return "site-field-origin";
@@ -67,6 +71,8 @@ export function ConfigTab({
   issues,
   edit,
   group,
+  yamlProblem,
+  setYamlProblem,
   onEdit,
   onGroup,
   onDraft,
@@ -74,7 +80,6 @@ export function ConfigTab({
   onReview,
   onSwitchMode,
 }: Props) {
-  const [yamlProblem, setYamlProblem] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const hasErrors = issues.errors.length > 0;
   const settled = useDebounced(draft, 600);
@@ -103,6 +108,7 @@ export function ConfigTab({
   };
 
   const parsed = (result: SpecText) => {
+    setNotice(null);
     if (result.ok) {
       setYamlProblem(null);
       onDraft(result.spec);
@@ -129,6 +135,8 @@ export function ConfigTab({
       const rules = draft.routes ?? [];
       return rules.length > 0 ? String(rules.length) : null;
     }
+    if (id === "visitor_actions" && draft.visitor_actions)
+      return draft.visitor_actions.mode === "preview" ? "预览" : "生效";
     if (id === "entries") return String(draft.entries.length);
     if (id === "bypass") return String((draft.bypass ?? []).length);
     if (id === "advanced") return customCount > 0 ? `已自定义 ${customCount} 项` : null;
@@ -157,6 +165,17 @@ export function ConfigTab({
       {edit === "yaml" ? (
         <Suspense fallback={<Loading height={240} />}>
           <LazyYamlEditor spec={draft} onParsed={parsed} />
+          {yamlProblem === null &&
+            [...issues.errors, ...issues.warnings]
+              .filter((issue) => issue.group === "visitor_actions")
+              .map((issue) => (
+                <div
+                  key={issue.message}
+                  className={issues.errors.includes(issue) ? "field-error" : "field-warn"}
+                >
+                  {issue.message}
+                </div>
+              ))}
         </Suspense>
       ) : (
         <div className="cfg-layout">
@@ -219,13 +238,30 @@ export function ConfigTab({
             </span>
           ) : null}
           <span className="grow" />
-          <button type="button" className="btn" onClick={reviewFirst}>
+          <button
+            type="button"
+            className="btn"
+            disabled={yamlProblem !== null}
+            onClick={reviewFirst}
+          >
             查看差异
           </button>
-          <button type="button" className="btn" onClick={onDiscard}>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              if (edit === "yaml") onEdit("form");
+              onDiscard();
+            }}
+          >
             放弃
           </button>
-          <button type="button" className="btn-primary" onClick={reviewFirst}>
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={yamlProblem !== null}
+            onClick={reviewFirst}
+          >
             预估影响并保存 ⌘S
           </button>
         </section>

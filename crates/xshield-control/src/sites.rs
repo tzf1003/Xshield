@@ -18,7 +18,7 @@ use axum::{
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use sqlx::PgPool;
 use xshield_core::context::{Mode, SiteSpec};
 use xshield_postgres::{
@@ -364,12 +364,20 @@ async fn detail_view(state: &ControlState, record: &SiteRecord) -> ApiResult<Sit
     })
 }
 
-/// The `spec` member of a write body, validated the way the gateway validates it.
-fn spec_from_body(body: &Value) -> ApiResult<SiteSpec> {
+/// Preserve duplicate keys until the site parser has checked the original JSON.
+#[derive(Deserialize)]
+pub(crate) struct SiteWrite {
+    spec: Option<Box<RawValue>>,
+    #[serde(flatten)]
+    fields: Value,
+}
+
+pub(crate) fn spec_from_body(body: &SiteWrite) -> ApiResult<SiteSpec> {
     let spec = body
-        .get("spec")
+        .spec
+        .as_ref()
         .ok_or_else(|| ApiError::invalid_body("spec"))?;
-    let parsed = SiteSpec::from_value(spec)?;
+    let parsed = SiteSpec::from_json(spec.get())?;
     if RESERVED_SITE_NAMES.contains(&parsed.name()) {
         return Err(
             ApiError::new(StatusCode::BAD_REQUEST, "SITE_CONFIG_NAME_INVALID").in_field("name"),
@@ -460,9 +468,9 @@ pub async fn create(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<SiteDetailBody>)> {
-    let body: Value = json_body(&headers, &body)?;
+    let body: SiteWrite = json_body(&headers, &body)?;
     let spec = spec_from_body(&body)?;
-    let note = note_from(&body)?;
+    let note = note_from(&body.fields)?;
     check_hosts_free(&state.pool, &spec).await?;
     let record = site_spec_store::create(&state.pool, &spec, note.as_deref()).await?;
     Ok((
@@ -498,14 +506,14 @@ pub async fn update(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<SiteDetailBody>> {
-    let body: Value = json_body(&headers, &body)?;
+    let body: SiteWrite = json_body(&headers, &body)?;
     let spec = spec_from_body(&body)?;
     if spec.name() != name {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "SITE_NAME_MISMATCH"));
     }
-    let expected = expected_version(&body)?;
-    let note = note_from(&body)?;
-    let event = match event_from(&body)? {
+    let expected = expected_version(&body.fields)?;
+    let note = note_from(&body.fields)?;
+    let event = match event_from(&body.fields)? {
         Some(id) => {
             let record = crate::object_map::site_of(&state, &name).await?;
             Some(crate::object_map::check_save_event(&state, &record, &id).await?)
@@ -560,7 +568,7 @@ pub async fn validate(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<ValidationBody>> {
-    let body: Value = json_body(&headers, &body)?;
+    let body: SiteWrite = json_body(&headers, &body)?;
     let outcome = match spec_from_body(&body) {
         Ok(spec) => check_hosts_free(&state.pool, &spec).await,
         Err(error) => Err(error),
@@ -845,7 +853,7 @@ mod tests {
     #[test]
     fn a_reserved_site_name_is_refused() {
         let body = json!({"spec": serde_json::from_str::<Value>(&BASE.replace("juice", "validate")).expect("json")});
-        let error = spec_from_body(&body).expect_err("reserved");
+        let error = spec_from_body(&serde_json::from_value(body).unwrap()).expect_err("reserved");
         assert_eq!(
             error.validation_report().error.as_deref(),
             Some("SITE_CONFIG_NAME_INVALID")

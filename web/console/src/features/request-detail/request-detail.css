@@ -132,6 +132,10 @@
   min-width: 0;
 }
 
+.rd-related .rd-list {
+  overflow-wrap: anywhere;
+}
+
 .rd-related {
   display: flex;
   flex-direction: column;

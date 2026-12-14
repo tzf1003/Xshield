@@ -40,6 +40,7 @@ import {
   isNameValue,
   unknownTitle,
 } from "../../lib/api-name.ts";
+import { actionText, reportText, sessionText, unrecognized } from "../../lib/visitor-trace.ts";
 import { topOf } from "../../lib/explain.ts";
 import { lostReasons } from "../../lib/health.ts";
 import { clip, fmtBytes, fmtElapsed, fmtInt, FUNCTION_KEY_MAX, pct } from "../../lib/format.ts";
@@ -592,7 +593,10 @@ function modeOf(outcome: Outcome, path: DecisionPath): string | null {
   if (outcome === "would_block") return "观察模式";
   if (
     outcome === "blocked" &&
-    (path === "jev_deny" || path === "no_session" || path === "jev_unavailable")
+    (path === "jev_deny" ||
+      path === "no_session" ||
+      path === "visitor_rejected" ||
+      path === "jev_unavailable")
   ) {
     return "拦截模式";
   }
@@ -773,29 +777,54 @@ export function pipelineSteps(
     return finish();
   }
 
-  if (summary.context === "address") {
-    add({ id: "session", name: "会话", done: true, reason: "未登录请求，按客户端地址计上下文" });
-  } else if (summary.session === "") {
-    add({ id: "session", name: "会话", done: false, reason: "没有会话凭证" });
-  } else {
-    add({
-      id: "session",
-      name: "会话",
-      done: true,
-      reason: `会话 ${shortSession(summary.session)}…${sessionDetail(trace)}`,
-    });
-  }
+  const action = trace.action;
+  const active = action?.mode === "active";
+  const visitor =
+    Boolean(trace.visitor) && !unrecognized(trace) && action?.reason !== "visitor_missing";
+  add({
+    id: "session",
+    name: "会话",
+    done: visitor || Boolean(summary.session) || summary.context === "address",
+    reason: sessionText(summary, trace) + sessionDetail(trace),
+    notes: visitor
+      ? ["访客独立保存上下文，Jev 额度按客户端地址计算"]
+      : unrecognized(trace)
+        ? [summary.context === "address" ? "入口按客户端地址判定" : "不能回退到访客权限"]
+        : [],
+  });
 
-  const functions = functionStep(trace);
+  const functions = path === "visitor_rejected" ? null : functionStep(trace);
   if (functions !== null) add(functions);
   add({
     id: "entry",
     name: "入口",
     done: true,
-    decisive: path === "no_session",
+    decisive: path === "no_session" && !active,
     reason: trace.entry ? `命中 ${trace.entry}` : "未命中",
   });
-  if (path === "no_session") return finish();
+  if (trace.asset_source) {
+    add({ id: "asset", name: "静态依赖", done: true, reason: "已记录引用此资源的来源请求" });
+  }
+  const rechecked = active && path === "no_session" && jev !== null;
+  if (rechecked) {
+    add({
+      id: "action",
+      name: "访客功能",
+      done: true,
+      reason: `${action.key} · 生效 · 初次检查满足送判条件`,
+      notes: action.report ? [reportText(action.report)] : [],
+    });
+  } else if (action || path === "visitor_rejected") {
+    add({
+      id: "action",
+      name: "访客功能",
+      done: action?.reason === "action_matched",
+      decisive: path === "visitor_rejected" || (active && path === "no_session"),
+      reason: action ? `${action.key} · ${actionText(action)}` : "网关在调用 Jev 前拒绝了访客操作",
+      notes: action?.report ? [reportText(action.report)] : [],
+    });
+  }
+  if ((path === "no_session" && !rechecked) || path === "visitor_rejected") return finish();
 
   const values = trace.values ?? [];
   const names = apiValueLocations(summary.api);
@@ -818,9 +847,11 @@ export function pipelineSteps(
       done: true,
       decisive: true,
       reason:
-        counts.sent > 0
-          ? `${counts.sent} 个需核验的值都已核验${byMapNote(checked)}，没有调用 Jev`
-          : "请求里没有需要核验的值，没有调用 Jev",
+        trace.asset_source && !trace.entry
+          ? "命中访客页面的静态依赖"
+          : counts.sent > 0
+            ? `${counts.sent} 个需核验的值都已核验${byMapNote(checked)}，没有调用 Jev`
+            : "请求里没有需要核验的值，没有调用 Jev",
     });
     return finish();
   }
@@ -828,8 +859,11 @@ export function pipelineSteps(
     id: "fast",
     name: "快速放行",
     done: false,
-    reason:
-      counts.unverified > 0 ? `不满足：${counts.unverified} 未核验` : "不满足：没有需核验的值",
+    reason: active
+      ? "访客聊天每次都需送判"
+      : counts.unverified > 0
+        ? `不满足：${counts.unverified} 未核验`
+        : "不满足：没有需核验的值",
   });
 
   if (path === "cached_allow") {
@@ -852,7 +886,12 @@ export function pipelineSteps(
     });
     return finish();
   }
-  add({ id: "cache", name: "缓存", done: false, reason: "没有可复用的放行" });
+  add({
+    id: "cache",
+    name: "缓存",
+    done: false,
+    reason: active ? "访客聊天不复用放行缓存" : "没有可复用的放行",
+  });
 
   const jevDecides = path === "jev_allow" || path === "jev_deny" || path === "jev_unavailable";
   if (jev === null) {
@@ -891,6 +930,15 @@ export function pipelineSteps(
       reason: `${answerLine(jev)} · 超时 ${fmtInt(jev.timeout_ms)} ms`,
       ms: jev.millis,
       links: [{ kind: "jev", text: "查看 Jev 上下文" }],
+    });
+  }
+  if (rechecked) {
+    add({
+      id: "recheck",
+      name: "依据复核",
+      done: false,
+      decisive: true,
+      reason: actionText(action),
     });
   }
   return finish();

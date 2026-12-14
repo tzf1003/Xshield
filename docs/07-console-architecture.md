@@ -128,6 +128,7 @@ GET /api/patients ──响应里出现 id=7──┐
 | `body_not_inspectable` | 请求体超过 1 MiB 且站点设了 `on_body_over_limit: reject`，返回 413，不判定、不转发（默认的 `allow` 站点只判定前 1 MiB，不产生这个值）。旧版本的网关对超过 48 KiB 或没有 `Content-Length` 的请求体一律写这个值 | `blocked` | 简记录 |
 | `bypass` | 命中 `bypass`，直接转发（新增） | `allowed` | 简记录 |
 | `no_session` | 没有会话凭证且不是入口 | `blocked` / `would_block` | 判定记录 |
+| `visitor_rejected` | 访客功能的结构、权限或完整性检查失败 | `blocked` / `would_block` | 判定记录 |
 | `fast_allow` | 全部请求值已核验 | `allowed` | 判定记录 |
 | `cached_allow` | 缓存时长内同一请求已由 Jev 放行 | `allowed` | 判定记录 |
 | `jev_allow` | Jev 通过 | `allowed` | Jev 记录 |
@@ -168,6 +169,10 @@ GET /api/patients ──响应里出现 id=7──┐
 | `jev` | object \| null | 见 [7.5](#75-jev-调用上下文的保存) |
 
 ### 7.4.3 trace 结构
+
+访客关联使用两个可选字段。`trace.visitor` 为访客键的脱敏标签，`trace.asset_source` 为向此访客声明当前静态依赖的请求 ID。原有 `session` 保留给业务凭证，匿名入口的 `context` 仍为 `address`，表示 Jev 按地址限流。旧记录没有这两个字段，静态依赖按 `fast_allow` 或站点已有的 `bypass` 记录。
+
+配置访客功能时增加可选 `trace.action`。`key`、`mode`、`reason` 为必填，`page_source`、`script_sources` 可追溯到同一来源链。`report` 只记录诊断关联结果。来源过期时保留原判定。字段枚举见 [Schema](../schemas/decision-record.schema.json)。
 
 ```json
 {
@@ -1178,7 +1183,7 @@ objects:
 
 - **尝试越权即使请求值全部核验过，也不快速放行**。值照常进入 `state`，带 `verified: true`。网关不自己拒绝尝试越权，交 Jev 并要求 DENY（指令的说明见 [02 2.2](02-jev.md)）。
 - **放行缓存**。`remember_allow` 遇到尝试越权直接返回：即使模型没有照指令答 DENY，这个放行也不被缓存。未知功能被 Jev 放行后可以走缓存，否则一个不在基线里的轮询接口会把会话的调用额度用完。缓存键已含对象表的摘要和管理员标志，改表或换开关会让旧缓存失效，不需要改键。
-- **不受管的请求**。`bypass` 的路径最先返回，功能表管不到它。没有凭证、又不在入口上的请求仍先得到 `no_session`（401），不调 Jev，不写 `trace.function`。
+- **不受管的请求**。`bypass` 的路径最先返回，功能表管不到它。缺少业务凭证、入口、静态依赖和有效访客操作依据的请求先得到 `no_session`（401），不调 Jev，不写 `trace.function`。
 - **Jev 不可用**。尝试越权和未知功能按站点的 `on_jev_unavailable` 处理，不加新的分支。`allow` 的站点在 Jev 不可用期间会转发这些请求，与值的尝试越权一致。
 - **观察模式**。尝试越权与未知功能在观察模式下记为 `would_block`，请求照常转发。建议先在观察模式下看 `trace.function`，确认管理功能和基线没有错配，再切到拦截。
 

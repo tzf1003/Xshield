@@ -2,6 +2,7 @@
 // what Jev received (structured cards, JSON tree, raw text, instruction version). A request that never
 // called Jev says why instead, and a failed call says what the gateway did about it.
 
+import { noSessionReason } from "../../lib/visitor-trace.ts";
 import { Link } from "@tanstack/react-router";
 import { Segmented } from "antd";
 import { type KeyboardEvent, useRef, useState } from "react";
@@ -212,7 +213,7 @@ function NoCall({ detail }: { detail: RequestDetail }) {
   return (
     <Card title="Jev 上下文 · 未调用">
       <Empty title="这次请求没有调用 Jev">
-        <div className="small">{noCallReason(summary.decision_path)}</div>
+        <div className="small">{noCallReason(summary.decision_path, trace)}</div>
         {summary.decision_path === "cached_allow" && cacheSource !== null ? (
           <div className="small">
             缓存来源：<LinkedRequest id={cacheSource}>{cacheSource}</LinkedRequest>
@@ -234,14 +235,20 @@ function NoCall({ detail }: { detail: RequestDetail }) {
   );
 }
 
-function noCallReason(path: RequestDetail["summary"]["decision_path"]): string {
+function noCallReason(
+  path: RequestDetail["summary"]["decision_path"],
+  trace: RequestDetail["trace"],
+): string {
   switch (path) {
     case "fast_allow":
+      if (trace.asset_source && !trace.entry) return "访客页面引用的静态依赖已通过网关检查。";
       return "快速放行：需核验的值都已核验，所以没有调用 Jev。";
     case "cached_allow":
       return "缓存放行：同一会话里相同的请求刚由 Jev 放行，在缓存时长内直接复用，没有再调用。";
     case "no_session":
-      return "无会话：没有会话凭证，路径也不是入口，网关不调用 Jev。";
+      return noSessionReason(trace, null);
+    case "visitor_rejected":
+      return "访客操作未通过网关的本地检查，判定过程列出了具体原因。";
     case "bypass":
       return "绕过：命中绕过规则，不判定，直接转发。";
     case "body_not_inspectable":

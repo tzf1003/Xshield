@@ -49,6 +49,7 @@
       "items": {"$ref": "#/$defs/route"},
       "description": "接口名路由：由路径和请求头里的若干来源拼出接口名（逻辑路径）。省略时为空，判定按原始路径进行。"
     },
+    "visitor_actions": {"$ref": "#/$defs/visitor_actions"},
     "mode": {
       "type": "string",
       "enum": ["observe", "enforce"],
@@ -76,7 +77,97 @@
       "description": "可选：对象表（对象类别和已确认的位置）。省略时为空，判定与之前相同。"
     }
   },
+  "if": {"required": ["visitor_actions"]},
+  "then": {
+    "properties": {
+      "session": {
+        "properties": {
+          "cookie": {"not": {"enum": ["xshield-visitor", "__Host-xshield-visitor"]}},
+          "header": {"not": {"pattern": "^[Xx]-[Xx][Ss][Hh][Ii][Ee][Ll][Dd]-[Aa][Cc][Tt][Ii][Oo][Nn]$"}}
+        }
+      },
+      "entries": {"items": {"$ref": "#/$defs/action_exclusions"}},
+      "bypass": {"items": {"$ref": "#/$defs/action_exclusions"}},
+      "routes": {
+        "items": {
+          "properties": {
+            "path": {"$ref": "#/$defs/action_exclusions"},
+            "name_from": {"items": {"items": {"not": {"pattern": "^header\\.[Xx]-[Xx][Ss][Hh][Ii][Ee][Ll][Dd]-[Aa][Cc][Tt][Ii][Oo][Nn]$"}}}}
+          }
+        }
+      }
+    }
+  },
   "$defs": {
+    "action_exclusions": {
+      "description": "聊天与诊断脚本保留路径。其余前缀重叠及接口名冲突由站点解析器检查。",
+      "not": {"enum": ["/*", "/rest/*", "/rest/chat", "/_xshield/*", "/_xshield/visitor-v1.js"]}
+    },
+    "visitor_actions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "rules"],
+      "description": "经确认的访客操作。保存时检查来源入口、路由、绕过、保留路径和请求头、功能档位及对象约束。",
+      "properties": {
+        "mode": {"type": "string", "enum": ["preview", "active"]},
+        "diagnostics": {"type": "boolean", "default": false},
+        "rules": {"type": "array", "minItems": 1, "maxItems": 1, "items": {"$ref": "#/$defs/action_rule"}}
+      }
+    },
+    "action_rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "from", "json"],
+      "properties": {
+        "key": {"const": "POST /rest/chat"},
+        "from": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["entry", "html_sha256", "scripts"],
+          "properties": {
+            "entry": {"$ref": "#/$defs/action_path", "not": {"const": "/rest/chat"}},
+            "html_sha256": {"$ref": "#/$defs/sha256"},
+            "scripts": {
+              "type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": true,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "sha256"],
+                "properties": {
+                  "path": {"$ref": "#/$defs/action_path", "pattern": "\\.m?js$"},
+                  "sha256": {"$ref": "#/$defs/sha256"}
+                }
+              }
+            }
+          }
+        },
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["messages"],
+          "properties": {
+            "messages": {
+              "type": "array", "minItems": 1, "maxItems": 1,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["role", "content"],
+                "properties": {
+                  "role": {"type": "array", "minItems": 1, "maxItems": 2, "uniqueItems": true, "items": {"enum": ["user", "assistant"]}},
+                  "content": {"const": "string"}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "action_path": {
+      "$ref": "#/$defs/path_pattern",
+      "pattern": "^/[A-Za-z0-9/_.-]*$",
+      "not": {"const": "/_xshield/visitor-v1.js"}
+    },
+    "sha256": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$"},
     "host": {
       "type": "string",
       "minLength": 1,

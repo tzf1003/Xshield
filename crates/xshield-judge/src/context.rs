@@ -585,6 +585,8 @@ fn only<T: Clone + Ord>(set: &BTreeSet<T>) -> Option<T> {
 pub struct SessionContext {
     started_ms: u64,
     last_ms: u64,
+    pub(crate) assets: HashMap<Digest16, u128>,
+    pub(crate) pages: crate::actions::Pages,
     seen: HashMap<Digest16, Seen>,
     order: VecDeque<Digest16>,
     recent: VecDeque<Recent>,
@@ -623,6 +625,8 @@ impl SessionContext {
         Self {
             started_ms: now_ms,
             last_ms: now_ms,
+            assets: HashMap::new(),
+            pages: crate::actions::Pages::default(),
             seen: HashMap::new(),
             order: VecDeque::new(),
             recent: VecDeque::new(),

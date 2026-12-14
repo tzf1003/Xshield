@@ -37,7 +37,7 @@ export function DecisionTag({ path }: { path: DecisionPath }) {
       <span className="ico" aria-hidden="true">
         {info.icon}
       </span>
-      {info.name}
+      {path === "no_session" ? "无业务会话" : info.name}
     </span>
   );
 }

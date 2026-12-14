@@ -21,6 +21,7 @@ import {
 } from "./api-name.ts";
 import { clip, FUNCTION_KEY_MAX } from "./format.ts";
 import { shortRequestId } from "./ids.ts";
+import { actionText, noSessionReason } from "./visitor-trace.ts";
 import { FUNCTION_VIEW } from "./vocab.ts";
 
 export type ExplainInput = {
@@ -129,8 +130,11 @@ function reasonOf(input: ExplainInput): string {
     case "body_not_inspectable":
       return "请求体超过 1 MiB，且站点的 on_body_over_limit 设为 reject，返回 413，不调用 Jev。默认的 allow 站点只判定前 1 MiB。旧版本的记录：当时超过 48 KiB 或没有 Content-Length 就返回 413。";
     case "no_session":
-      return "请求没有会话凭证，路径也不是入口。";
+      return noSessionReason(trace, jev);
+    case "visitor_rejected":
+      return "网关在调用 Jev 前拒绝了访客操作。";
     case "fast_allow": {
+      if (trace.asset_source && !trace.entry) return "命中访客页面的静态依赖，未调用 Jev。";
       const checked = checkedValues(input);
       if (checked.length === 0) return "请求里没有需要核验的值，没有调用 Jev。";
       return `${checked.length} 个需核验的值都已核验${byMapNote(checked)}，没有调用 Jev。`;
@@ -140,6 +144,13 @@ function reasonOf(input: ExplainInput): string {
         ? `同一会话此前的相同请求已由 Jev 放行（${shortRequestId(trace.cache_source)}），在缓存时长内直接复用。`
         : "同一会话此前的相同请求已由 Jev 放行，在缓存时长内直接复用。";
     case "jev_allow":
+      if (
+        trace.action?.mode === "active" &&
+        trace.action.reason === "action_matched" &&
+        input.outcome === "allowed" &&
+        !trace.upstream_error
+      )
+        return "Jev 已通过请求判定。已转发源站。";
       return `Jev 判定访问有依据（ALLOW ${percentOf(jev?.access, "ALLOW")}）、内容无攻击（BENIGN ${percentOf(jev?.attack, "BENIGN")}）。`;
     case "jev_deny": {
       const checked = checkedValues(input);
@@ -166,7 +177,7 @@ function reasonOf(input: ExplainInput): string {
     case "jev_unavailable": {
       if (!jev) return "Jev 不可用，没有调用 Jev。";
       if (jev.failure === "JEV_CALL_LIMIT") {
-        const scope = input.context === "address" ? "地址" : "会话";
+        const scope = trace.visitor || input.context === "address" ? "地址" : "会话";
         return `本${scope}每分钟 Jev 调用已达上限，没有调用 Jev。`;
       }
       if (jev.failure === "JEV_TIMEOUT") {
@@ -212,7 +223,11 @@ export function explainRecord(input: ExplainInput): string {
   const named = input.api ?? null;
   const unknownLine = named !== null && "unknown" in named ? `${unknownTitle(named)}。` : "";
   const functionLine = functionLineOf(input.trace);
-  return [unknownLine, functionLine, reason, action, upstream]
+  const visitorLine =
+    input.trace.action && input.decision_path !== "no_session"
+      ? actionText(input.trace.action)
+      : "";
+  return [unknownLine, visitorLine, functionLine, reason, action, upstream]
     .filter((part) => part.length > 0)
     .join("");
 }

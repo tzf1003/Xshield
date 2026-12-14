@@ -5,6 +5,7 @@
 import type { Advanced, RouteRule, SiteSpec } from "../api/types.ts";
 import { ruleFor, splitSource } from "./logical-path.ts";
 import { type ParsedPattern, parsePattern } from "./patterns.ts";
+import { parseVisitorActions, validateVisitorActions } from "./visitor-actions.ts";
 import { isSiteName } from "./ids.ts";
 
 export type FieldGroup =
@@ -13,6 +14,7 @@ export type FieldGroup =
   | "routes"
   | "entries"
   | "bypass"
+  | "visitor_actions"
   | "mode"
   | "advanced";
 
@@ -224,6 +226,8 @@ export function shapeIssues(input: unknown): FieldIssue[] {
     }
   }
   issues.push(...routeShapeIssues(input.routes));
+  const actions = parseVisitorActions(input.visitor_actions);
+  if (!actions.ok) add("visitor_actions", "visitor_actions", actions.message);
   const advanced = input.advanced;
   if (!skip("advanced", "advanced", advanced, false, true)) {
     if (!isMap(advanced)) add("advanced", "advanced", "advanced 要写成键值");
@@ -293,6 +297,7 @@ export function validateSpec(input: unknown): { errors: FieldIssue[]; warnings: 
   errors.push(...validateRules("entries", spec.entries, 1));
   errors.push(...validateRules("bypass", spec.bypass ?? [], 0));
   errors.push(...validateRoutes(spec.routes ?? []));
+  validateVisitorActions(spec, errors, warnings);
   warnings.push(...unreachableRules(spec));
   for (const raw of spec.entries) {
     const parsed = parsePattern(raw);

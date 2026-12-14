@@ -196,6 +196,9 @@ impl From<ConfigError> for ApiError {
             ConfigError::Entries => refused("SITE_CONFIG_ENTRIES_INVALID").in_field("entries"),
             ConfigError::Bypass => refused("SITE_CONFIG_BYPASS_INVALID").in_field("bypass"),
             ConfigError::Routes => refused("SITE_CONFIG_ROUTES_INVALID").in_field("routes"),
+            ConfigError::VisitorActions(reason) => refused("SITE_CONFIG_VISITOR_ACTIONS_INVALID")
+                .in_field("visitor_actions")
+                .in_reason(reason),
             ConfigError::Advanced => refused("SITE_CONFIG_ADVANCED_INVALID").in_field("advanced"),
             ConfigError::Objects(issue) => {
                 let error = refused("SITE_CONFIG_OBJECTS_INVALID").in_field(issue.field());

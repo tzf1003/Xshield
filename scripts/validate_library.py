@@ -34,6 +34,7 @@ OUTCOMES_BY_PATH = {
     'jev_deny': {'blocked', 'would_block'},
     'jev_unavailable': {'blocked', 'would_block', 'unjudged'},
     'no_session': {'blocked', 'would_block'},
+    'visitor_rejected': {'blocked', 'would_block'},
 }
 def slot_site(**fields: object):
     """A mutation that gives the emr sample one object position carrying the given fields."""
