@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::actions::{self, VisitorActions};
 use super::advanced::{Advanced, AdvancedDto};
 use super::objects::{ObjectMap, ObjectMapDto, ObjectsIssue, ObjectsPlace};
 use super::route::{self, ROUTES_MAX, RequestView, Resolved, Route, overlaps};
@@ -38,6 +39,8 @@ pub enum ConfigError {
     Bypass,
     /// `routes` holds an invalid route, too many routes, or two routes that overlap.
     Routes,
+    /// Invalid visitor action shape, or a conflict with the site's access policy.
+    VisitorActions(&'static str),
     /// `advanced` holds an out of range number, an invalid or too short word, a
     /// synonym group that is not two different words, or too many entries.
     Advanced,
@@ -57,6 +60,7 @@ impl std::fmt::Display for ConfigError {
             Self::Entries => "SITE_CONFIG_ENTRIES_INVALID",
             Self::Bypass => "SITE_CONFIG_BYPASS_INVALID",
             Self::Routes => "SITE_CONFIG_ROUTES_INVALID",
+            Self::VisitorActions(_) => "SITE_CONFIG_VISITOR_ACTIONS_INVALID",
             Self::Advanced => "SITE_CONFIG_ADVANCED_INVALID",
             Self::Objects(_) => "SITE_CONFIG_OBJECTS_INVALID",
         })
@@ -211,6 +215,8 @@ pub struct SiteSpec {
     bypass: Vec<PathPattern>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     routes: Vec<Route>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    visitor_actions: Option<VisitorActions>,
     mode: Mode,
     on_jev_unavailable: OnJevUnavailable,
     #[serde(skip_serializing_if = "OnBodyOverLimit::is_default")]
@@ -240,6 +246,8 @@ struct SiteSpecDto {
     bypass: Vec<String>,
     #[serde(default)]
     routes: Vec<RouteDto>,
+    #[serde(default, deserialize_with = "actions::read_section")]
+    visitor_actions: Option<Result<VisitorActions, ConfigError>>,
     #[serde(default)]
     mode: Mode,
     #[serde(default)]
@@ -320,7 +328,7 @@ impl TryFrom<SiteSpecDto> for SiteSpec {
             .iter()
             .map(|host| host.to_ascii_lowercase())
             .collect();
-        Ok(Self {
+        let site = Self {
             name: dto.name,
             hosts,
             origin: dto.origin,
@@ -328,12 +336,15 @@ impl TryFrom<SiteSpecDto> for SiteSpec {
             entries,
             bypass,
             routes,
+            visitor_actions: dto.visitor_actions.transpose()?,
             mode: dto.mode,
             on_jev_unavailable: dto.on_jev_unavailable,
             on_body_over_limit: dto.on_body_over_limit,
             advanced,
             objects,
-        })
+        };
+        site.validate_visitor_actions()?;
+        Ok(site)
     }
 }
 
@@ -411,6 +422,12 @@ impl SiteSpec {
     #[must_use]
     pub fn objects(&self) -> &ObjectMap {
         &self.objects
+    }
+
+    /// The site's confirmed visitor actions, when configured.
+    #[must_use]
+    pub fn visitor_actions(&self) -> Option<&VisitorActions> {
+        self.visitor_actions.as_ref()
     }
 
     /// The same site with its object map replaced. The learning task writes its automatic

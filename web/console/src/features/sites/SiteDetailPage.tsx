@@ -107,6 +107,7 @@ function SiteDetailBody({ name }: { name: string }) {
   const [draft, setDraft] = useState(() => readDraft(name));
   const [pending, setPending] = useState<Pending | null>(null);
   const [settled, setSettled] = useState<Settled | null>(null);
+  const [yamlProblem, setYamlProblem] = useState<string | null>(null);
   const [saveOpen, setSaveOpen] = useState(false);
   const [modeOpen, setModeOpen] = useState(false);
   const [rollbackTo, setRollbackTo] = useState<SiteVersion | null>(null);
@@ -136,6 +137,10 @@ function SiteDetailBody({ name }: { name: string }) {
     data !== undefined && draft !== null && canonical(draft.spec) !== canonical(data.spec);
   const issues = validateSpec(working);
   const changeCount = data === undefined ? 0 : semanticChanges(data.spec, working).length;
+
+  useEffect(() => {
+    if (search.tab !== "config" || search.edit !== "yaml") setYamlProblem(null);
+  }, [search.tab, search.edit]);
 
   // The creation banner is shown once: the page that opens after a new site reads it, then forgets it.
   useEffect(() => {
@@ -215,7 +220,7 @@ function SiteDetailBody({ name }: { name: string }) {
 
   /** Save (⌘S or the draft bar): a configuration with errors goes to the first wrong group, otherwise the dialog. */
   const requestSave = () => {
-    if (!dirty) return;
+    if (!dirty || (search.tab === "config" && search.edit === "yaml" && yamlProblem)) return;
     const first = issues.errors[0];
     if (first) {
       setFlash(`有 ${fmtInt(issues.errors.length)} 项需要修正：${first.message}`);
@@ -303,6 +308,8 @@ function SiteDetailBody({ name }: { name: string }) {
     body = (
       <ConfigTab
         site={data}
+        yamlProblem={yamlProblem}
+        setYamlProblem={setYamlProblem}
         draft={working}
         dirty={dirty}
         changeCount={changeCount}

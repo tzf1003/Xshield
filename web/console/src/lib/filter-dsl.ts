@@ -19,6 +19,7 @@ const DECISIONS = [
   "jev_deny",
   "jev_unavailable",
   "no_session",
+  "visitor_rejected",
   "body_not_inspectable",
   "unknown_site",
 ];

@@ -112,6 +112,7 @@ impl Fence {
 /// gives the [`RequestFacts`] the judge takes.
 pub struct OwnedFacts {
     pub visitor_cookie: Option<String>,
+    pub origin: crate::visitor::Origin,
     pub request_id: String,
     pub method: String,
     pub path: String,
@@ -241,9 +242,13 @@ impl<J: JevPort + 'static> Judging<J> {
         let task = self.runtime.as_ref()?.spawn(async move {
             fence.wait().await?;
             let request = facts.view();
-            let visitor = facts.visitor_cookie.as_deref().and_then(|cookie| {
-                judge.visitor(site.spec().name(), site.version(), cookie, &request)
-            });
+            let visitor = facts
+                .visitor_cookie
+                .as_deref()
+                .and_then(|cookie| {
+                    judge.visitor(site.spec().name(), site.version(), cookie, &request)
+                })
+                .map(|v| facts.origin.bind(v));
             Some((
                 judge
                     .judge_with_visitor(site.spec(), &request, visitor)
@@ -252,6 +257,11 @@ impl<J: JevPort + 'static> Judging<J> {
             ))
         });
         task.await.ok().flatten()
+    }
+
+    /// Include page changes queued while DNS and the upstream connection were pending.
+    pub async fn learned_pending_responses(&self) -> Option<()> {
+        self.learner.fence().wait().await
     }
 
     /// Hands a response to the learner, which applies it after the responses handed over before it. The

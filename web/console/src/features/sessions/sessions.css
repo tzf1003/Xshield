@@ -141,6 +141,11 @@
   animation: fresh 2s ease-out;
 }
 
+/* Keep the timeline tags legible over the initial accent highlight in both themes. */
+.sx-row.hl .sx-tags {
+  color: color-mix(in srgb, var(--accent) 75%, var(--ink));
+}
+
 @media (prefers-reduced-motion: reduce) {
   .sx-row.hl {
     animation: none;

@@ -11,6 +11,7 @@ import type {
   SiteSpec,
 } from "../api/types.ts";
 import { DEFAULT_LEARNING, storedLearning } from "./objects-validate.ts";
+import { orderedActions } from "./visitor-actions.ts";
 import { shapeIssues } from "./site-validate.ts";
 
 const TOP_KEYS = [
@@ -21,6 +22,7 @@ const TOP_KEYS = [
   "routes",
   "entries",
   "bypass",
+  "visitor_actions",
   "mode",
   "on_jev_unavailable",
   "on_body_over_limit",
@@ -48,6 +50,7 @@ export function orderSpec(spec: SiteSpec): SiteSpec {
   if (spec.routes && spec.routes.length > 0) out.routes = spec.routes;
   out.entries = spec.entries;
   if (spec.bypass && spec.bypass.length > 0) out.bypass = spec.bypass;
+  if (spec.visitor_actions) out.visitor_actions = orderedActions(spec.visitor_actions);
   if (spec.mode) out.mode = spec.mode;
   if (spec.on_jev_unavailable) out.on_jev_unavailable = spec.on_jev_unavailable;
   if (spec.on_body_over_limit) out.on_body_over_limit = spec.on_body_over_limit;
@@ -150,7 +153,11 @@ export function parseSiteText(text: string): ParseResult {
   if (trimmed.length === 0) return { ok: false, line: 1, message: "内容为空" };
   if (trimmed.startsWith("{")) {
     try {
-      return checkObject(JSON.parse(trimmed) as unknown, null);
+      const value: unknown = JSON.parse(trimmed);
+      // JSON.parse silently replaces duplicate keys. Apply the same key check as YAML.
+      if (parseDocument(trimmed).errors.some((error) => error.code === "DUPLICATE_KEY"))
+        return { ok: false, line: null, message: "JSON 字段重复" };
+      return checkObject(value, null);
     } catch {
       return { ok: false, line: null, message: "JSON 格式不正确" };
     }

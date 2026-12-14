@@ -5,11 +5,137 @@ use pingora::Result;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::prelude::Session;
 use xshield_core::context::SessionCredential;
+use xshield_core::context::config::is_plain_path;
+use xshield_judge::engine::Visitor;
 
 #[derive(Default, Clone, Copy)]
 pub struct Visit {
-    pub visitor: Option<xshield_judge::engine::Visitor>,
+    pub visitor: Option<Visitor>,
     pub collect: bool,
+}
+
+/// Origin of the browser request. Keep the full authority separate from the
+/// bounded host label in the log. The edge terminates TLS itself.
+#[derive(Clone, Default)]
+pub struct Origin {
+    pub authority: String,
+    pub eligible: bool,
+}
+
+impl Origin {
+    pub fn bind(&self, visitor: Visitor) -> Visitor {
+        visitor.with_origin(&self.authority, self.eligible)
+    }
+
+    pub fn read(header: &RequestHeader, host: &str, tls: bool) -> Self {
+        let scheme = if tls { "https" } else { "http" };
+        let Some(authority) = authority(host, tls) else {
+            return Self::default();
+        };
+        let path = header.uri.path();
+        let headers = &header.headers;
+        // Check duplicates before taking the reserved cookie. The diagnostic
+        // header has already been removed and cannot change eligibility.
+        let eligible = header.raw_path() == path.as_bytes()
+            && header.uri.query().is_none()
+            && is_plain_path(path)
+            && !path.contains('%')
+            && header.uri.scheme_str().is_none_or(|s| s == scheme)
+            && header
+                .uri
+                .authority()
+                .is_none_or(|a| a.as_str().eq_ignore_ascii_case(host))
+            && headers.keys().count() == headers.len()
+            && headers.values().all(|v| v.to_str().is_ok())
+            && headers.get("content-length").is_none_or(|v| {
+                !v.is_empty()
+                    && v.as_bytes().iter().all(u8::is_ascii_digit)
+                    && !headers.contains_key("transfer-encoding")
+            })
+            && headers.get("transfer-encoding").is_none_or(|v| {
+                header.method == http::Method::POST && v.as_bytes().eq_ignore_ascii_case(b"chunked")
+            })
+            && !crate::proxy::METHOD_OVERRIDE_HEADERS
+                .iter()
+                .any(|h| headers.contains_key(*h))
+            && ![
+                "x-original-url",
+                "x-rewrite-url",
+                "content-encoding",
+                "range",
+                "trailer",
+            ]
+            .iter()
+            .any(|h| headers.contains_key(*h))
+            && headers.get("sec-fetch-site").is_none_or(|v| {
+                v == "same-origin" || (header.method == http::Method::GET && v == "none")
+            })
+            && ["origin", "referer"].iter().all(|key| {
+                headers.get(*key).is_none_or(|value| {
+                    value
+                        .to_str()
+                        .is_ok_and(|text| same_origin(text, *key == "origin", tls, &authority))
+                })
+            })
+            && match header.method {
+                http::Method::GET => true,
+                http::Method::POST => {
+                    path == "/rest/chat"
+                        && headers
+                            .get("content-type")
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|mime| utf8_media(mime, "application/json"))
+                }
+                _ => false,
+            };
+        Self {
+            authority: format!("{scheme}://{authority}"),
+            eligible,
+        }
+    }
+}
+
+fn authority(host: &str, tls: bool) -> Option<String> {
+    let parsed = host.parse::<http::uri::Authority>().ok()?;
+    let name = parsed.host();
+    if name.is_empty() || host.contains('@') {
+        return None;
+    }
+    let port = if name == host {
+        if tls { 443 } else { 80 }
+    } else {
+        parsed.port_u16()?
+    };
+    Some(format!("{}:{port}", name.to_ascii_lowercase()))
+}
+
+fn same_origin(text: &str, origin_header: bool, tls: bool, expected: &str) -> bool {
+    let prefix = if tls { "https://" } else { "http://" };
+    let Some(rest) = text.strip_prefix(prefix) else {
+        return false;
+    };
+    let host = if origin_header {
+        rest
+    } else {
+        rest.split_once('/').map_or(rest, |(h, _)| h)
+    };
+    authority(host, tls).as_deref() == Some(expected)
+}
+
+/// A single media type with at most one UTF-8 charset declaration.
+pub fn utf8_media(mime: &str, expected: &str) -> bool {
+    let (kind, charset) = mime
+        .split_once(';')
+        .map_or((mime, None), |(k, c)| (k, Some(c)));
+    kind.trim().eq_ignore_ascii_case(expected)
+        && charset.is_none_or(|param| {
+            param.split_once('=').is_some_and(|(key, value)| {
+                key.trim().eq_ignore_ascii_case("charset")
+                    && ["utf-8", "\"utf-8\""]
+                        .iter()
+                        .any(|v| value.trim().eq_ignore_ascii_case(v))
+            })
+        })
 }
 
 const SECURE: &str = "__Host-xshield-visitor";
@@ -78,6 +204,18 @@ fn take(header: &mut RequestHeader, tls: bool) -> Result<Option<String>> {
     Ok(value.filter(|_| count == 1))
 }
 
+pub fn private_cache(response: &mut ResponseHeader) -> Result<()> {
+    let cache = if response.headers.get_all("cache-control").iter().any(|v| {
+        v.to_str()
+            .is_ok_and(|s| s.to_ascii_lowercase().contains("no-transform"))
+    }) {
+        "private, no-store, no-transform"
+    } else {
+        "private, no-store"
+    };
+    response.insert_header("Cache-Control", cache)
+}
+
 pub fn set(response: &mut ResponseHeader, tls: bool, token: Option<&str>) -> Result<()> {
     let secure = if tls { "; Secure" } else { "" };
     let age = if token.is_some() {
@@ -93,12 +231,64 @@ pub fn set(response: &mut ResponseHeader, tls: bool, token: Option<&str>) -> Res
             token.unwrap_or_default()
         ),
     )?;
-    response.insert_header("Cache-Control", "private, no-store")
+    private_cache(response)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{RequestHeader, ResponseHeader, set, take};
+    use super::{Origin, RequestHeader, ResponseHeader, set, take};
+
+    #[test]
+    fn document_and_chat_share_the_full_origin_only_for_unambiguous_requests() {
+        let page = RequestHeader::build("GET", b"/", None).unwrap();
+        let page = Origin::read(&page, "APP.test", true);
+        assert!(page.eligible);
+        assert_eq!(page.authority, "https://app.test:443");
+        let mut chat = RequestHeader::build("POST", b"/rest/chat", None).unwrap();
+        let origin = |r: &RequestHeader| Origin::read(r, "app.test:443", true);
+        assert!(!origin(&chat).eligible);
+        chat.append_header("Content-Type", "application/json; charset=UTF-8")
+            .unwrap();
+        chat.append_header("Origin", "https://app.test").unwrap();
+        chat.append_header("Sec-Fetch-Site", "same-origin").unwrap();
+        chat.append_header("Referer", "https://app.test/chat")
+            .unwrap();
+        assert_eq!(origin(&chat).authority, page.authority);
+        assert!(origin(&chat).eligible);
+        assert!(!Origin::read(&chat, "app.test:443", false).eligible);
+        assert!(!Origin::read(&chat, "app.test:8443", true).eligible);
+        for (header, value) in [
+            ("Content-Type", "text/plain"),
+            ("Content-Type", "application/json, text/plain"),
+            ("Origin", "null"),
+            ("Origin", "https://app.test/"),
+            ("Referer", "https://other.test/"),
+            ("Sec-Fetch-Site", "same-site"),
+            ("Content-Encoding", "gzip"),
+            ("X-HTTP-Method-Override", "GET"),
+            ("X-Original-URL", "/"),
+            ("Range", "bytes=1-2"),
+        ] {
+            let mut bad = chat.clone();
+            bad.insert_header(header, value).unwrap();
+            assert!(!origin(&bad).eligible, "{header}");
+        }
+        for key in ["Origin", "Content-Type", "Cookie", "Host", "X-App"] {
+            let mut bad = chat.clone();
+            bad.append_header(key, "a").unwrap();
+            bad.append_header(key, "b").unwrap();
+            assert!(!origin(&bad).eligible, "{key}");
+        }
+        for path in [
+            "/rest/chat?",
+            "/rest/chat/",
+            "/rest/%63hat",
+            "https://app.test/rest/chat",
+        ] {
+            chat.set_raw_path(path.as_bytes()).unwrap();
+            assert!(!origin(&chat).eligible, "{path}");
+        }
+    }
 
     #[test]
     fn tls_uses_a_secure_host_cookie_and_ambiguous_visitors_are_ignored() {

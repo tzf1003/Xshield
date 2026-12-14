@@ -2,6 +2,7 @@
 //!
 //! The judging logic lives in the `xshield-judge` crate.
 
+mod actions;
 pub mod advanced;
 pub mod agent;
 pub mod config;
@@ -12,6 +13,9 @@ pub mod position;
 pub mod route;
 pub mod trace;
 
+pub use actions::{
+    ActionFrom, ActionJson, ActionMessage, ActionMode, ActionRule, ActionScript, VisitorActions,
+};
 pub use advanced::Advanced;
 pub use config::{
     ConfigError, Mode, OnBodyOverLimit, OnJevUnavailable, PathPattern, SessionCredential, SiteSpec,

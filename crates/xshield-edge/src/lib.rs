@@ -14,6 +14,7 @@
 //! - [`server`] puts listeners around it,
 //! - [`settings`] reads the environment.
 
+mod diagnostics;
 pub mod jev_settings;
 mod judging;
 pub mod proxy;

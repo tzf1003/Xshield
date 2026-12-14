@@ -22,7 +22,7 @@ export const CHIPS: ReadonlyArray<{ id: ChipId; label: string }> = [
   { id: "would_block", label: "本应拦截" },
   { id: "unjudged", label: "未经判定" },
   { id: "jev", label: "Jev 调用" },
-  { id: "no_session", label: "无会话" },
+  { id: "no_session", label: "无业务会话" },
   { id: "bypass", label: "绕过" },
 ];
 
@@ -46,7 +46,8 @@ export const CONDITION_MENU: ReadonlyArray<{ term: string; label: string }> = [
   { term: "outcome:allowed", label: "结论：放行" },
   { term: "decision:jev_deny", label: "判定：Jev 拒绝" },
   { term: "decision:jev_unavailable", label: "判定：Jev 不可用" },
-  { term: "decision:no_session", label: "判定：无会话" },
+  { term: "decision:no_session", label: "判定：无业务会话" },
+  { term: "decision:visitor_rejected", label: "判定：访客功能拒绝" },
   { term: "api:unknown", label: "接口名：未知接口" },
   { term: "access:DENY", label: "Jev 访问：越权" },
   { term: "attack:ATTACK", label: "Jev 内容：攻击" },

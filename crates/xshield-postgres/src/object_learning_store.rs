@@ -203,6 +203,12 @@ fn facts_of(row: &PgRow, at_millis: i64) -> Result<Option<DecisionFacts>, sqlx::
     ) else {
         return Ok(None);
     };
+    // Only the administrator publishes the public chat relation. Its requests
+    // and responses must not feed slot, tier, body-size or function learning.
+    // The batch cursor still advances over this row.
+    if trace.action.is_some() {
+        return Ok(None);
+    }
     Ok(Some(DecisionFacts {
         at_millis,
         session,

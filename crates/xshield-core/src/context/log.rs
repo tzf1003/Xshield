@@ -38,6 +38,8 @@ pub enum DecisionPath {
     JevUnavailable,
     /// No session credential on a non-entry path (step 2).
     NoSession,
+    /// A visitor operation failed a local scope or completeness check.
+    VisitorRejected,
 }
 
 /// What the gateway did with the request.

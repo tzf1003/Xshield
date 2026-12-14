@@ -2,6 +2,7 @@
 // with its redacted pairs, the one-sentence reason, the times and places, and the neighbours in the
 // same session.
 
+import { sessionText } from "../../lib/visitor-trace.ts";
 import { Link } from "@tanstack/react-router";
 import { keepScope } from "../../app/scope.ts";
 import { validateDetail } from "../../app/search-schema.ts";
@@ -9,8 +10,8 @@ import type { ApiInfo, RequestDetail, TraceValue } from "../../api/types.ts";
 import { apiFromWords, unknownTitle } from "../../lib/api-name.ts";
 import { explainRecord } from "../../lib/explain.ts";
 import { fmtElapsed, fmtLocalDateTime, fmtMs, fmtUtc } from "../../lib/format.ts";
-import { isRequestId, isSessionLabel, isSiteName, shortSession } from "../../lib/ids.ts";
-import { API_LABEL, CONTEXT_DESC } from "../../lib/vocab.ts";
+import { isRequestId, isSessionLabel, isSiteName } from "../../lib/ids.ts";
+import { API_LABEL } from "../../lib/vocab.ts";
 import { DecisionTag, JevCell, OutcomeTag } from "../../ui/Badges.tsx";
 import { CopyButton } from "../../ui/RequestRef.tsx";
 import { SafeText } from "../../ui/SafeText.tsx";
@@ -236,13 +237,13 @@ export function DetailHead({ detail, requestId }: { detail: RequestDetail; reque
                 search={timelineSearch(requestId)}
                 className="mono"
               >
-                会话 {shortSession(sessionLabel)}
+                {sessionText(summary, trace)}
               </Link>
               {trace.session ? `（已 ${fmtElapsed(trace.session.age_seconds)}）` : ""}
             </span>
           ) : (
-            <span title={summary.context ? CONTEXT_DESC[summary.context] : undefined}>
-              {summary.context === "address" ? "按客户端地址" : "无会话"}
+            <span>
+              <SafeText text={sessionText(summary, trace)} />
             </span>
           )}
           <span>

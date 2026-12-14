@@ -51,12 +51,13 @@ export function RelatedRail({ detail, requestId, onOperation }: Props) {
   );
   const unnamed = summary.api === null || "unknown" in summary.api;
   const ruleHref =
-    site !== null && (unnamed || candidate)
+    site !== null && !trace.action && (unnamed || candidate)
       ? `/sites/${site}?tab=config&route=${encodeURIComponent(summary.path)}`
       : null;
 
   return (
     <div className="stack rd-related">
+      <VisitorSources trace={trace} sources={sources} />
       <SourcesCard trace={trace} sources={sources} />
 
       {cache !== null || (issued !== null && isSessionLabel(issued)) ? (
@@ -138,6 +139,15 @@ export function RelatedRail({ detail, requestId, onOperation }: Props) {
           ))}
           {declareHref !== null ? <HrefLink href={declareHref}>把这个字段归类…</HrefLink> : null}
           {ruleHref !== null ? <HrefLink href={ruleHref}>为这条路径写接口名规则…</HrefLink> : null}
+          {site && trace.action ? (
+            <Link
+              to="/sites/$name"
+              params={{ name: site }}
+              search={{ tab: "config", group: "visitor_actions" }}
+            >
+              查看访客功能配置
+            </Link>
+          ) : null}
           {site !== null ? (
             <Link to="/sites/$name" params={{ name: site }} search={{ tab: "config" }}>
               在配置中打开
@@ -147,6 +157,37 @@ export function RelatedRail({ detail, requestId, onOperation }: Props) {
         </div>
       </Card>
     </div>
+  );
+}
+
+function VisitorSources({ trace, sources }: Pick<RequestDetail, "trace" | "sources">) {
+  const refs = new Map<string, string>();
+  if (trace.asset_source) refs.set(trace.asset_source, "静态依赖来源");
+  if (trace.action?.page_source) refs.set(trace.action.page_source, "入口页面");
+  for (const id of trace.action?.script_sources ?? []) refs.set(id, "必需脚本");
+  if (refs.size === 0) return null;
+  return (
+    <Card title="访客访问依据">
+      <ul className="rd-list">
+        {[...refs].map(([id, label]) => {
+          const source = isRequestId(id) ? sources[id] : undefined;
+          return (
+            <li key={id}>
+              <div className="small muted">{label}</div>
+              {source ? (
+                <LinkedRequest id={id} className="mono">
+                  <SafeText text={`${source.method} ${source.path} · ${id}`} />
+                </LinkedRequest>
+              ) : (
+                <span className="small dim">
+                  {isRequestId(id) ? `来源记录已过期 · ${id}` : "来源请求 ID 无效"}
+                </span>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </Card>
   );
 }
 
@@ -284,7 +325,13 @@ function operationsOf(detail: RequestDetail, requestId: string, site: string): O
   // An unknown interface is never an entry and never bypassed, so no rule is offered for it (design 4.2).
   const unknownApi = summary.api !== null && "unknown" in summary.api;
   // Rules are keyed by the logical path, the path the judgement uses (docs/06 6.4.3).
-  if (!unknownApi && summary.session === "") {
+  if (
+    !unknownApi &&
+    summary.session === "" &&
+    !trace.action &&
+    !trace.asset_source &&
+    summary.decision_path !== "visitor_rejected"
+  ) {
     operations.push({
       key: "entry",
       label: "登记为入口…",

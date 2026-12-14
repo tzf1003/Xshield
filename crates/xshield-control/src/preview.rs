@@ -17,7 +17,6 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sqlx::PgPool;
 use xshield_core::context::{Mode, Route as RouteRule, SiteSpec};
 use xshield_postgres::{
@@ -34,6 +33,7 @@ use crate::{
     },
     object_impact,
     params::{DAY_MILLIS, json_body, now_millis},
+    sites::{SiteWrite, spec_from_body},
 };
 
 const WINDOW_HOURS: i64 = 24;
@@ -564,17 +564,6 @@ fn warning_codes(
     codes
 }
 
-/// The `spec` of a preview body, validated.
-///
-/// # Errors
-/// `INVALID_BODY` when there is no `spec`; the `SITE_CONFIG_*` code when it is invalid.
-fn spec_from_body(body: &Value) -> ApiResult<SiteSpec> {
-    let spec = body
-        .get("spec")
-        .ok_or_else(|| ApiError::invalid_body("spec"))?;
-    SiteSpec::from_value(spec).map_err(ApiError::from)
-}
-
 /// Previews a proposed configuration against the site's last 24 hours of
 /// decisions (docs/07 section 7.9.10). Nothing is written.
 ///
@@ -588,7 +577,7 @@ pub async fn preview(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<PreviewBody>> {
-    let body: Value = json_body(&headers, &body)?;
+    let body: SiteWrite = json_body(&headers, &body)?;
     let proposed = spec_from_body(&body)?;
     if proposed.name() != name {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "SITE_NAME_MISMATCH"));

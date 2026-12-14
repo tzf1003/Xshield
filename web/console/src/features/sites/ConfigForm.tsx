@@ -4,9 +4,10 @@
 
 import { Segmented } from "antd";
 import type { ReactNode } from "react";
-import type { ImpactChange, ImpactPreview, SiteSpec } from "../../api/types.ts";
+import type { ImpactChange, ImpactPreview, SiteSpec, VisitorActions } from "../../api/types.ts";
 import { fmtInt } from "../../lib/format.ts";
 import { validHost, type FieldGroup, type FieldIssue } from "../../lib/site-validate.ts";
+import { CHAT_KEY, newVisitorActions, SCRIPT_LIMIT } from "../../lib/visitor-actions.ts";
 import { ROUTE_HELP, ROUTE_SOURCE_HELP } from "../../lib/vocab.ts";
 import { PatternListEditor } from "./PatternListEditor.tsx";
 import { PatternTester } from "./PatternTester.tsx";
@@ -22,7 +23,14 @@ import {
   withSession,
 } from "./spec-model.ts";
 
-export type FormGroup = "basics" | "session" | "routes" | "entries" | "bypass" | "mode";
+export type FormGroup =
+  | "basics"
+  | "session"
+  | "routes"
+  | "entries"
+  | "bypass"
+  | "visitor_actions"
+  | "mode";
 
 export const FORM_GROUP_LABEL: Record<FormGroup, string> = {
   basics: "基本信息",
@@ -30,6 +38,7 @@ export const FORM_GROUP_LABEL: Record<FormGroup, string> = {
   routes: "接口名规则",
   entries: "入口",
   bypass: "绕过",
+  visitor_actions: "访客功能",
   mode: "模式与 Jev 不可用",
 };
 
@@ -459,6 +468,174 @@ function ModeGroup({
   );
 }
 
+function VisitorGroup({
+  spec,
+  onChange,
+  issues,
+  warnings,
+}: Pick<Props, "spec" | "onChange" | "issues" | "warnings">) {
+  const actions = spec.visitor_actions;
+  const update = (next?: VisitorActions) => onChange({ ...spec, visitor_actions: next });
+  const errors = (field: string) =>
+    issues
+      .filter((item) => item.group === "visitor_actions" && item.field === field)
+      .map((item) => item.message);
+  const title = (
+    <Field
+      label="访客功能"
+      help="仅适用于向所有匿名访客开放的聊天。核对页面和脚本版本后，再由 Jev 判定每次请求。"
+      errors={errors("key")}
+    >
+      <div className="row between">
+        <strong className="mono">{CHAT_KEY}</strong>
+        {actions ? (
+          <button type="button" className="linkbtn" onClick={() => update()}>
+            移除访客规则
+          </button>
+        ) : (
+          <button type="button" className="btn" onClick={() => update(newVisitorActions())}>
+            添加访客规则
+          </button>
+        )}
+      </div>
+    </Field>
+  );
+  if (!actions) return title;
+  const rule = actions.rules[0];
+  const { from } = rule;
+  const message = rule.json.messages[0];
+  const patch = (part: Partial<typeof from>) =>
+    update({ ...actions, rules: [{ ...rule, from: { ...from, ...part } }] });
+  const input = (field: string, label: string, value: string, change: (value: string) => void) => {
+    const id = `visitor-${field}`;
+    const messages = errors(field);
+    return (
+      <Field label={label} htmlFor={id} errors={messages}>
+        <input
+          id={id}
+          className="native-input mono"
+          value={value}
+          spellCheck={false}
+          aria-invalid={messages.length > 0}
+          onChange={(event) => change(event.target.value)}
+        />
+      </Field>
+    );
+  };
+  return (
+    <div className="stack">
+      {title}
+      <Field
+        label="规则模式"
+        help={
+          actions.mode === "preview"
+            ? "预览只记录是否具备送判条件，原判定、转发和 Jev 调用次数保持不变。"
+            : `生效后按站点模式执行。${spec.mode === "enforce" ? "拦截模式会阻止被拒绝的操作。" : "观察模式下本应拦截的请求仍会转发。"}`
+        }
+      >
+        <Segmented
+          value={actions.mode}
+          options={[
+            { label: "预览", value: "preview" },
+            { label: "生效", value: "active" },
+          ]}
+          onChange={(value) =>
+            update({ ...actions, mode: value === "active" ? "active" : "preview" })
+          }
+        />
+      </Field>
+      <label className="row small">
+        <input
+          type="checkbox"
+          checked={actions.diagnostics ?? false}
+          onChange={(event) => update({ ...actions, diagnostics: event.target.checked })}
+        />
+        开启浏览器诊断（仅辅助追溯）
+      </label>
+      {warnings
+        .filter((w) => w.group === "visitor_actions")
+        .map((w) => (
+          <div key={w.message} className="field-warn">
+            ▲ {w.message}
+          </div>
+        ))}
+      <div className="notice soft">
+        请使用当前版本未压缩响应的
+        SHA-256，列全页面引用的必需脚本。版本不稳定时请保持预览。保存或回滚后，访客需重新访问入口。
+      </div>
+      {input("entry", "精确入口路径", from.entry, (entry) => patch({ entry }))}
+      {input("html_sha256", "页面 SHA-256", from.html_sha256, (html_sha256) =>
+        patch({ html_sha256 }),
+      )}
+      {from.scripts.map((script, i) => {
+        const field = `scripts[${i}]`;
+        const edit = (part: Partial<typeof script>) =>
+          patch({
+            scripts: from.scripts.map((item, index) => (i === index ? { ...item, ...part } : item)),
+          });
+        return (
+          <div className="stack-tight" key={field}>
+            {input(`${field}.path`, `脚本 ${i + 1} 路径`, script.path, (path) => edit({ path }))}
+            {input(`${field}.sha256`, `脚本 ${i + 1} SHA-256`, script.sha256, (sha256) =>
+              edit({ sha256 }),
+            )}
+            {from.scripts.length > 1 && (
+              <div className="row">
+                <button
+                  type="button"
+                  className="linkbtn"
+                  onClick={() => patch({ scripts: from.scripts.filter((_, index) => index !== i) })}
+                >
+                  移除脚本 {i + 1}
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      })}
+      <Field label="必需脚本" errors={errors("scripts")}>
+        <button
+          type="button"
+          className="btn"
+          disabled={from.scripts.length >= SCRIPT_LIMIT}
+          onClick={() => patch({ scripts: [...from.scripts, { path: "", sha256: "" }] })}
+        >
+          添加脚本
+        </button>
+      </Field>
+      <Field
+        label="允许的消息角色"
+        help="请求须为 application/json。messages 是非空数组，每项只含选定的 role 和字符串 content。历史消息不能证明身份或权限。"
+      >
+        <div className="row">
+          {(["user", "assistant"] as const).map((name) => {
+            const selected = message.role.includes(name);
+            return (
+              <label className="row small" key={name}>
+                <input
+                  type="checkbox"
+                  checked={selected}
+                  disabled={selected && message.role.length === 1}
+                  onChange={() => {
+                    const role = selected
+                      ? message.role.filter((r) => r !== name)
+                      : [...message.role, name];
+                    update({
+                      ...actions,
+                      rules: [{ ...rule, json: { messages: [{ ...message, role }] } }],
+                    });
+                  }}
+                />
+                {name}
+              </label>
+            );
+          })}
+        </div>
+      </Field>
+    </div>
+  );
+}
+
 /** One group of the configuration form. */
 export function ConfigForm(props: Props) {
   switch (props.group) {
@@ -472,6 +649,8 @@ export function ConfigForm(props: Props) {
       return <EntriesGroup {...props} />;
     case "bypass":
       return <BypassGroup {...props} />;
+    case "visitor_actions":
+      return <VisitorGroup {...props} />;
     case "mode":
       return <ModeGroup {...props} />;
   }

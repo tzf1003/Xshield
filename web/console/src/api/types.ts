@@ -18,6 +18,7 @@ export type DecisionPath =
   | "jev_deny"
   | "jev_unavailable"
   | "no_session"
+  | "visitor_rejected"
   | "body_not_inspectable"
   | "unknown_site";
 
@@ -353,6 +354,10 @@ export interface ResponseExposure {
  */
 export interface Trace {
   v: number;
+  visitor?: string;
+  asset_source?: RequestId;
+  unrecognized_credential?: boolean;
+  action?: TraceAction;
   entry?: string | null;
   bypass?: string | null;
   refused?: RefusedReason | null;
@@ -370,6 +375,25 @@ export interface Trace {
   function?: TraceFunction;
   /** The trace was cut to its 16 KiB limit. */
   trimmed?: boolean;
+}
+
+export interface TraceAction {
+  key: string;
+  mode: VisitorActions["mode"];
+  reason:
+    | "visitor_missing"
+    | "unrecognized_credential"
+    | "page_missing"
+    | "script_missing"
+    | "page_expired"
+    | "release_changed"
+    | "policy_conflict"
+    | "shape_mismatch"
+    | "action_matched"
+    | "incomplete";
+  page_source?: RequestId;
+  script_sources?: RequestId[];
+  report?: "matched" | "missing" | "invalid" | "duplicate" | "late" | "mismatch" | "ambiguous";
 }
 
 /** The function a request reaches, when the site's function table decides it (trace.function, 7.4.3). */
@@ -830,7 +854,24 @@ export interface ObjectsSpec {
   small_bodies?: string[];
 }
 
+export interface VisitorActions {
+  mode: "preview" | "active";
+  diagnostics?: boolean;
+  rules: [
+    {
+      key: "POST /rest/chat";
+      from: {
+        entry: string;
+        html_sha256: string;
+        scripts: Array<{ path: string; sha256: string }>;
+      };
+      json: { messages: [{ role: Array<"user" | "assistant">; content: "string" }] };
+    },
+  ];
+}
+
 export interface SiteSpec {
+  visitor_actions?: VisitorActions;
   name: string;
   hosts: string[];
   origin: string;
