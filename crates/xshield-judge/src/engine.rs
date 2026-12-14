@@ -69,6 +69,30 @@ const JEV_TIMEOUT_ATTEMPTS: usize = 2;
 /// to that request learns nothing rather than letting untracked tokens be echoed back.
 const TOKENS_MAX: usize = 5_000;
 
+/// Absolute lifetime of a visitor, in seconds. The edge uses the same cookie age.
+pub const VISITOR_SECONDS: u64 = 24 * 60 * 60;
+
+/// A visitor has a separate namespace and never supplies a business session id.
+#[derive(Clone, Copy)]
+pub struct Visitor {
+    id: Digest16,
+    source: Option<u128>,
+}
+
+impl Visitor {
+    /// The only representation of a visitor kept in a trace.
+    #[must_use]
+    pub fn label(self) -> String {
+        label(&self.id)
+    }
+
+    /// Whether the current request is for a dependency of this visitor's page.
+    #[must_use]
+    pub fn asset(self) -> bool {
+        self.source.is_some()
+    }
+}
+
 /// One request as the gateway sees it, before forwarding.
 #[derive(Debug, Clone)]
 pub struct RequestFacts<'a> {
@@ -390,7 +414,9 @@ struct Turn<'a> {
     /// The credential's session, when the store holds a live one (docs/01 section 1.2). A credential no
     /// session holds is judged as no credential at all.
     session_id: Option<Digest16>,
-    /// The context of the client address on this site, for a request without a session.
+    /// Visitor evidence for this exact request, independent of the business credential.
+    visitor: Option<Visitor>,
+    /// Anonymous context of this visitor, falling back to the client address.
     address: Digest16,
     /// The source address group of the request, which a session it creates is recorded under
     /// (see [`address_group`]).
@@ -789,15 +815,82 @@ impl<J: JevPort> Judge<J> {
             .mac("address-group", address_group(client).as_bytes())
     }
 
+    fn visitor_key(&self, site: &str, version: i64, cookie: &str) -> Digest16 {
+        self.key.mac(
+            "site-visitor",
+            format!("{site}\0{version}\0{cookie}").as_bytes(),
+        )
+    }
+
+    /// Mint a gateway-only cookie for a successful anonymous entry. Only a
+    /// keyed digest is retained. The edge supplies a fresh UUID per request.
+    #[must_use]
+    pub fn issue_visitor(&self, site: &str, version: i64, request_id: &str) -> (Visitor, String) {
+        let mac = self.key.mac("visitor-cookie", request_id.as_bytes());
+        let cookie = format!("xsv1_{:032x}", u128::from_be_bytes(mac));
+        let id = self.visitor_key(site, version, &cookie);
+        (Visitor { id, source: None }, cookie)
+    }
+
+    /// Resolve a cookie only against live state. Never create a context under
+    /// a client-supplied id. Validation runs behind the response learner fence.
+    #[must_use]
+    pub fn visitor(
+        &self,
+        site: &str,
+        version: i64,
+        cookie: &str,
+        request: &RequestFacts<'_>,
+    ) -> Option<Visitor> {
+        let id = self.visitor_key(site, version, cookie);
+        let path = self.key.mac("visitor-asset", request.path.as_bytes());
+        let site = self.site(site);
+        let mut guard = site.lock();
+        let context = guard.store.existing(id, request.now_ms)?;
+        if context.age_seconds(request.now_ms) >= VISITOR_SECONDS {
+            return None;
+        }
+        let source = context.assets.get(&path).copied().filter(|_| {
+            request.credential.is_none()
+                && matches!(request.method, "GET" | "HEAD")
+                && request.query.is_none()
+                && request.body.is_empty()
+                && !request.body_over_limit
+                && request.method_overrides.is_empty()
+                && request.route.is_none_or(|route| route.api().is_none())
+        });
+        Some(Visitor { id, source })
+    }
+
+    /// Drop anonymous evidence at a login boundary.
+    pub fn forget_visitor(&self, site: &str, visitor: Visitor) {
+        self.with_site(&self.site(site), |state| {
+            state.store.remove_session(&visitor.id);
+        });
+    }
+
     /// Decides one request (docs/01 section 1.4 steps 1 to 7) and returns the
     /// row that describes the decision.
+    pub async fn judge(&self, site: &SiteSpec, request: &RequestFacts<'_>) -> Judgement {
+        self.judge_with_visitor(site, request, None).await
+    }
+
+    /// Judge an edge request with its already resolved anonymous context.
     // The steps for one request stay in one function, in the order they happen, as observe() does.
     #[allow(clippy::too_many_lines)]
-    pub async fn judge(&self, site: &SiteSpec, request: &RequestFacts<'_>) -> Judgement {
+    pub async fn judge_with_visitor(
+        &self,
+        site: &SiteSpec,
+        request: &RequestFacts<'_>,
+        visitor: Option<Visitor>,
+    ) -> Judgement {
         let started = Instant::now();
         let routed = resolved_of(request);
         let resolved: &Resolved = &routed;
         let mut record = base_row(Some(site), request, resolved);
+        let visitor = visitor.filter(|_| request.credential.is_none());
+        record.trace.visitor = visitor.map(Visitor::label);
+        record.trace.asset_source = visitor.and_then(|v| v.source).and_then(request_text);
         // Entries and bypass patterns see the logical path (URL path plus the
         // interface name). An unknown interface has no such path: it is never an
         // entry and never bypassed.
@@ -819,7 +912,8 @@ impl<J: JevPort> Judge<J> {
             };
         }
         let entry = logical.and_then(|path| site.matching_entry(path));
-        let address = self.address_key(site.name(), request.client);
+        let address =
+            visitor.map_or_else(|| self.address_key(site.name(), request.client), |v| v.id);
         let origin = self.origin_key(request.client);
         let credential = request
             .credential
@@ -943,6 +1037,7 @@ impl<J: JevPort> Judge<J> {
             request,
             resolved,
             entry: entry.is_some(),
+            visitor,
             session_id,
             address,
             origin,
@@ -1037,8 +1132,29 @@ impl<J: JevPort> Judge<J> {
         echo: &mut Vec<Digest16>,
     ) -> Plan {
         let request = turn.request;
-        // Without a session (a credential no session holds counts as none) only an entry may pass (a
-        // login, a sign-up step). Its context is the client address: what the origin showed that address
+        // Only an exact dependency of this visitor can pass outside entries.
+        // Requests with additional input or business policy stay protected.
+        if turn.visitor.is_some_and(Visitor::asset)
+            && !turn.entry
+            && turn
+                .function
+                .as_ref()
+                .is_none_or(|f| !f.attempt && !f.unknown)
+            && !turn.extracted.truncated
+            && turn
+                .extracted
+                .values
+                .iter()
+                .all(|value| !is_header_at(&value.at))
+            && turn
+                .prepared_values
+                .iter()
+                .all(|p| p.request_object.is_none() && p.access.is_none())
+        {
+            return Plan::Done(Verdict::Safe(DecisionPath::FastAllow));
+        }
+        // All remaining anonymous requests need an entry (a login or sign-up step).
+        // What the origin showed this visitor or address
         // earlier (a new user's id, the security questions) is the only evidence that the next sign-up
         // request names its own data. Off an entry, enforce mode refuses and observe mode records
         // `would_block`, whose response teaches nothing, so nothing needs to be staged.
@@ -1339,7 +1455,7 @@ impl<J: JevPort> Judge<J> {
             timeout_ms: millis_u32(tuning.jev_timeout),
             ..JevRecord::default()
         };
-        let snapshot = match self.admit(turn.site, request, session_id, limit_keys, tuning) {
+        let snapshot = match self.admit(turn, session_id, limit_keys) {
             Ok(snapshot) => snapshot,
             // The budget is spent: no call is made, and the request is refused with 429 whatever
             // the site allows (docs/02 section 2.5).
@@ -1600,21 +1716,23 @@ impl<J: JevPort> Judge<J> {
     /// state and the trace are built from. The error is the code of the reason
     /// no call may be made.
     ///
-    /// Reads the session snapshot from `site_entry` first and releases the site
+    /// Reads the session snapshot from the site first and releases the site
     /// lock before acquiring `self.limiter`, so site locks and the rate limiter
     /// lock are never nested and HMACs are never computed under any lock.
     fn admit(
         &self,
-        site_entry: &SiteEntry,
-        request: &RequestFacts<'_>,
+        turn: &Turn<'_>,
         session_id: Option<Digest16>,
         limit_keys: &[Digest16],
-        tuning: &Tuning<'_>,
     ) -> Result<Snapshot, &'static str> {
-        let (origin, snapshot) = self.with_site(site_entry, |state| {
+        let request = turn.request;
+        let tuning = turn.tuning;
+        let (origin, snapshot) = self.with_site(turn.site, |state| {
             let live_id = session_id.filter(|id| state.store.contains(id, request.now_ms));
             let origin = live_id.and_then(|id| state.store.origin_of(&id, request.now_ms));
+            // Visitor history belongs in the snapshot, but only a business session changes the budget.
             let snapshot = live_id
+                .or_else(|| turn.visitor.map(|visitor| visitor.id))
                 .and_then(|id| state.store.existing(id, request.now_ms))
                 .map(|session| Snapshot {
                     age: session.age_seconds(request.now_ms),
@@ -1756,10 +1874,73 @@ impl<J: JevPort> Judge<J> {
     /// the gateway would refuse (observe mode forwards it): its values are not
     /// learned and nothing it declares is kept, as if the request had never
     /// reached the origin (docs/07 section 7.4.6).
+    pub fn observe(&self, site: &SiteSpec, observation: &Observation<'_>) -> ObservationSummary {
+        self.observe_with_visitor(site, observation, None, false)
+    }
+
+    /// Anonymous entries learn into the visitor's own context. A bundle can
+    /// only declare more dependencies, never a user, a login or business data.
+    pub fn observe_with_visitor(
+        &self,
+        site: &SiteSpec,
+        observation: &Observation<'_>,
+        visitor: Option<Visitor>,
+        collect: bool,
+    ) -> ObservationSummary {
+        let visitor = visitor.filter(|_| observation.credential.is_none());
+        let bundle = visitor.is_some_and(Visitor::asset);
+        let summary = if bundle {
+            let mut summary = ObservationSummary::new(
+                observation.content_type.map(str::to_owned),
+                observation.body.len() as u64,
+                Observed::Skipped,
+            );
+            summary.skip = observation.unread.or(Some(Skip::ContentType));
+            summary.after_would_block = observation.would_block;
+            summary
+        } else {
+            self.observe_context(site, observation, visitor.map(|v| v.id))
+        };
+        if collect
+            && !observation.would_block
+            && observation.status == 200
+            && let Some(v) = visitor
+        {
+            let paths = crate::assets::references(
+                &self.key,
+                observation.path,
+                observation.content_type.unwrap_or_default(),
+                observation.body,
+                bundle,
+            );
+            let source = request_number(observation.request_id);
+            if !paths.is_empty()
+                && let Some(context) = self
+                    .site(site.name())
+                    .lock()
+                    .store
+                    .existing(v.id, observation.now_ms)
+            {
+                for path in paths {
+                    if context.assets.len() == crate::assets::MAX {
+                        break;
+                    }
+                    context.assets.insert(path, source);
+                }
+            }
+        }
+        summary
+    }
+
     // The steps for one response stay in one function, in the order they happen: learning, then
     // the identity and the exposure alert that read what was just learned.
     #[allow(clippy::too_many_lines)]
-    pub fn observe(&self, site: &SiteSpec, observation: &Observation<'_>) -> ObservationSummary {
+    fn observe_context(
+        &self,
+        site: &SiteSpec,
+        observation: &Observation<'_>,
+        visitor: Option<Digest16>,
+    ) -> ObservationSummary {
         let routed = routed_observation(observation);
         let resolved: &Resolved = &routed;
         let logical = resolved.entry_path();
@@ -1876,7 +2057,7 @@ impl<J: JevPort> Judge<J> {
         let budget_key =
             request_credential.map(|credential| self.key.mac("session", credential.as_bytes()));
         let address_id = (success && entry && !observation.client.is_empty())
-            .then(|| self.address_key(site.name(), observation.client));
+            .then(|| visitor.unwrap_or_else(|| self.address_key(site.name(), observation.client)));
         let shape_keys = shape.map(|shape| {
             let route = self.key.mac(
                 "shape-route",
@@ -2080,11 +2261,19 @@ impl<J: JevPort> Judge<J> {
         {
             // A sign-up page shows a new user's id to a client that has no
             // session yet; the next sign-up request is judged against that.
-            let added = guard
-                .store
-                .session(addr, origin, observation.now_ms)
-                .remember_digests(&source, &values, &value_digests);
-            new_values = Some(added);
+            let anonymous = guard.store.session(addr, origin, observation.now_ms);
+            new_values = Some(anonymous.remember_digests(&source, &values, &value_digests));
+            if visitor.is_some() {
+                summary.entry_passed =
+                    anonymous.pass_entry(&shown_path, observation.now_ms, request_id);
+                anonymous.record_request(Recent {
+                    method: observation.method.to_owned(),
+                    path: shown_path.clone().into_owned(),
+                    status: observation.status,
+                    request_id,
+                    at_ms: observation.now_ms,
+                });
+            }
         }
         let mut exposure_users: Vec<Option<Digest16>> = Vec::with_capacity(2);
         for id in [seeded_id, issued_learn].into_iter().flatten() {
@@ -3137,6 +3326,32 @@ mod tests {
             skip_learning: false,
             password: false,
         }
+    }
+
+    #[test]
+    fn a_visitor_is_bound_to_the_serving_site_and_version_and_expires_even_while_active() {
+        let judge = judge(&FakeJev::new());
+        let site = site("");
+        let (visitor, cookie) = judge.issue_visitor(site.name(), 3, RID);
+        let mut request = get("/app.js", None, None, 10);
+        assert!(judge.visitor(site.name(), 3, &cookie, &request).is_none());
+        let page = Observation {
+            credential: None,
+            content_type: Some("text/html"),
+            body: br#"<script src="/app.js"></script>"#,
+            ..list_response("", 10)
+        };
+        judge.observe_with_visitor(&site, &page, Some(visitor), true);
+        assert!(judge.visitor("other", 3, &cookie, &request).is_none());
+        assert!(judge.visitor(site.name(), 4, &cookie, &request).is_none());
+        request.now_ms += super::VISITOR_SECONDS * 1000 - 1;
+        assert!(
+            judge
+                .visitor(site.name(), 3, &cookie, &request)
+                .is_some_and(super::Visitor::asset)
+        );
+        request.now_ms += 1;
+        assert!(judge.visitor(site.name(), 3, &cookie, &request).is_none());
     }
 
     /// A site with one route: the interface name is the `x-method` header.

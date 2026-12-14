@@ -130,6 +130,56 @@ fn header_of<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
+fn page_resource(path: &str, head: &str) -> (u16, String, &'static str, Vec<u8>) {
+    let (mime, body) = match path {
+        "/" => (
+            "text/html",
+            concat!(
+                r#"<script src="scripts.js"></script><script src="/static/main.js"></script>"#,
+                r#"<link rel="stylesheet" href="/static/app.css"><a href="private.js">other</a>"#,
+            )
+            .to_owned(),
+        ),
+        "/share/home" | "/share/other" | "/news/home" => (
+            "text/html",
+            format!(
+                r#"<script src="/scripts.js"></script>{}done"#,
+                " ".repeat(32 * 1024)
+            ),
+        ),
+        "/static/main.js" => (
+            "application/javascript",
+            "import {x} from '/static-chunk.js'; import(`/lazy.js`)".to_owned(),
+        ),
+        "/static/app.css" => {
+            let mut sheet = "url(/font.woff2)".to_owned();
+            for i in 0..600 {
+                write!(sheet, "url(/img-{i}.png)").unwrap();
+            }
+            ("text/css", sheet)
+        }
+        "/scripts.js" | "/static-chunk.js" | "/lazy.js" | "/font.woff2" => (
+            "application/javascript",
+            header_of(head, "cookie").unwrap_or_default().to_owned(),
+        ),
+        p if p.starts_with("/static/") => ("application/javascript", "console.log(1)".to_owned()),
+        _ => return (404, String::new(), "text/plain", b"nope".to_vec()),
+    };
+    (200, String::new(), mime, body.into_bytes())
+}
+
+fn write_payload(stream: &mut TcpStream, path: &str, payload: &[u8]) {
+    if path == "/news/home" {
+        // A browser can parse the script as soon as the first segment arrives.
+        let (script, tail) = payload.split_at(payload.len() - 4);
+        stream.write_all(script).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        stream.write_all(tail).unwrap();
+    } else {
+        let _ = stream.write_all(payload);
+    }
+}
+
 /// A tiny origin with no authorization: anyone may read any patient.
 fn origin(hits: Arc<Mutex<Vec<(String, usize)>>>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("origin bind");
@@ -214,12 +264,7 @@ fn origin(hits: Arc<Mutex<Vec<(String, usize)>>>) -> u16 {
                                 json!({"id": id, "name": "n"}).to_string().into_bytes(),
                             )
                         }
-                        ("GET", p) if p.starts_with("/static/") => (
-                            200,
-                            String::new(),
-                            "application/javascript",
-                            b"console.log(1)".to_vec(),
-                        ),
+                        ("GET", p) => page_resource(p, &head),
                         _ => (404, String::new(), "text/plain", b"nope".to_vec()),
                     };
                 let response = format!(
@@ -227,7 +272,7 @@ fn origin(hits: Arc<Mutex<Vec<(String, usize)>>>) -> u16 {
                     payload.len()
                 );
                 let _ = stream.write_all(response.as_bytes());
-                let _ = stream.write_all(&payload);
+                write_payload(&mut stream, path, &payload);
             });
         }
     });
@@ -238,7 +283,7 @@ fn site(name: &str, host: &str, origin_port: u16, extra: &str) -> Arc<EdgeSite> 
     let json = format!(
         r#"{{"name":"{name}","hosts":["{host}"],"origin":"http://127.0.0.1:{origin_port}",
            "session":{{"cookie":"SID"}},
-           "entries":["/login","/api/home","/api/patients","/share/*"],
+           "entries":["/","/login","/api/home","/api/patients","/share/*","/share/home","/news/home","/news/*"],
            "bypass":["/static/*"]{extra}}}"#
     );
     Arc::new(EdgeSite::new(SiteSpec::from_json(&json).expect("spec"), 1, 1_700).expect("site"))
@@ -309,12 +354,21 @@ fn harness() -> &'static Harness {
 }
 
 struct Reply {
+    head: String,
     status: u16,
     request_id: String,
     body: Vec<u8>,
 }
 
 impl Reply {
+    fn visitor(&self) -> &str {
+        header_of(&self.head, "set-cookie")
+            .expect("visitor cookie")
+            .split_once(';')
+            .unwrap()
+            .0
+    }
+
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
@@ -376,6 +430,7 @@ Content-Length: {}
         request_id: header_of(&head, "x-xshield-request-id")
             .unwrap_or("")
             .to_owned(),
+        head,
         body: raw[split..].to_vec(),
     }
 }
@@ -966,4 +1021,158 @@ fn f1_a_method_named_in_a_header_is_judged_by_the_stricter_method() {
     assert_eq!(origin_saw("/api/patients?who=f1-e"), 1);
     let row = record(&plain);
     assert!(row.trace.function.is_none());
+}
+
+fn visitor_get(path: &str, cookie: &str) -> Reply {
+    call_with(
+        "enforce.test",
+        "GET",
+        path,
+        None,
+        &[("Cookie", cookie)],
+        b"",
+    )
+}
+
+#[test]
+fn anonymous_page_and_its_bundle_belong_to_one_browser() {
+    let home = get("enforce.test", "/", None);
+    let cookie = home.visitor();
+    assert!(home.head.contains("HttpOnly; SameSite=Lax"));
+    assert!(home.head.contains("private, no-store"));
+    let row = record(&home);
+    assert!(row.session.is_empty());
+    assert!(row.trace.visitor.is_some());
+    let script = visitor_get("/scripts.js", &format!("theme=light; {cookie}"));
+    assert_eq!(script.status, 200);
+    assert_eq!(script.text(), "theme=light");
+    let script_row = record(&script);
+    assert_eq!(script_row.trace.visitor, row.trace.visitor);
+    assert_eq!(
+        script_row.trace.asset_source.as_ref(),
+        Some(&home.request_id)
+    );
+    assert!(
+        !serde_json::to_string(&script_row)
+            .unwrap()
+            .contains(cookie.split_once('=').unwrap().1)
+    );
+
+    let other = get("enforce.test", "/", None);
+    assert_ne!(other.visitor(), cookie);
+    assert_eq!(visitor_get("/static/app.css", cookie).status, 200);
+    let app = visitor_get("/static/main.js", cookie);
+    assert_eq!(app.status, 200);
+    for path in ["/static-chunk.js", "/lazy.js"] {
+        let chunk = visitor_get(path, cookie);
+        assert_eq!(chunk.status, 200);
+        assert_eq!(
+            record(&chunk).trace.asset_source.as_ref(),
+            Some(&app.request_id)
+        );
+        assert_eq!(visitor_get(path, other.visitor()).status, 401);
+    }
+    assert_eq!(visitor_get("/font.woff2", cookie).status, 200);
+    for path in [
+        "/private.js",
+        "/scripts.js?v=1",
+        "/api/patients/patient-B-other",
+    ] {
+        let reply = visitor_get(path, cookie);
+        assert_eq!(reply.status, 401);
+        assert_eq!(record(&reply).decision_path, DecisionPath::NoSession);
+    }
+    assert_eq!(get("enforce.test", "/scripts.js", None).status, 401);
+    assert_eq!(
+        call_with(
+            "enforce.test",
+            "POST",
+            "/scripts.js",
+            None,
+            &[("Cookie", cookie)],
+            b""
+        )
+        .status,
+        401
+    );
+    let unknown = visitor_get("/scripts.js", &format!("{cookie}; SID=unknown-visitor"));
+    assert_eq!(unknown.status, 401);
+    assert!(record(&unknown).trace.unrecognized_credential);
+}
+
+#[test]
+fn login_retires_the_visitor_and_keeps_the_business_cookie() {
+    let home = get("enforce.test", "/", None);
+    let cookie = home.visitor();
+    let login = call_with(
+        "enforce.test",
+        "POST",
+        "/login",
+        None,
+        &[("Cookie", cookie)],
+        br#"{"password":"synthetic"}"#,
+    );
+    assert_eq!(login.status, 302);
+    assert!(login.head.contains("SID=sess-nobody; Path=/"));
+    assert!(login.head.contains("xshield-visitor=; Path=/; Max-Age=0"));
+    assert_eq!(visitor_get("/scripts.js", cookie).status, 401);
+    let signed_in = get("enforce.test", "/api/home", Some("sess-nobody"));
+    let row = record(&signed_in);
+    assert!(row.trace.visitor.is_none());
+    assert!(!row.session.is_empty());
+    assert!(
+        !get("enforce.test", "/share/missing", None)
+            .head
+            .contains("xshield-visitor=")
+    );
+    assert!(
+        !get("observe.test", "/scripts.js", None)
+            .head
+            .contains("xshield-visitor=")
+    );
+}
+
+#[test]
+fn a_browser_can_load_the_first_script_as_soon_as_it_parses_it() {
+    let mut page = TcpStream::connect(("127.0.0.1", harness().edge_port)).unwrap();
+    page.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    page.write_all(b"GET /news/home HTTP/1.1\r\nHost: enforce.test\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let (head, _) = read_head(&mut page).unwrap();
+    let cookie = header_of(&head, "set-cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let script = br#"<script src="/scripts.js"></script>"#;
+    let mut first = vec![0; script.len()];
+    page.read_exact(&mut first).unwrap();
+    assert_eq!(&first, script);
+    assert_eq!(visitor_get("/scripts.js", cookie).status, 200);
+    let mut tail = String::new();
+    page.read_to_string(&mut tail).unwrap();
+    assert_eq!(tail, format!("{}done", " ".repeat(32 * 1024)));
+}
+
+#[test]
+fn a_prefix_before_an_exact_entry_does_not_hide_its_dependencies() {
+    for (path, expected) in [("/share/home", 200), ("/share/other", 401)] {
+        let page = get("enforce.test", path, None);
+        assert_eq!(page.status, 200);
+        assert_eq!(visitor_get("/scripts.js", page.visitor()).status, expected);
+    }
+}
+
+#[test]
+fn jev_receives_only_this_visitors_entry_history() {
+    for path in ["/", "/share/home"] {
+        let page = get("enforce.test", path, None);
+        let next = visitor_get("/api/home?who=visitor-724", page.visitor());
+        let row = record(&next);
+        assert!(row.session.is_empty());
+        let state: Value =
+            serde_json::from_str(row.jev.unwrap().state.as_deref().unwrap()).unwrap();
+        assert_eq!(state["session"]["entries_passed"], json!([path]));
+        assert_eq!(state["recent"][0]["path"], path);
+    }
 }

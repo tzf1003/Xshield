@@ -49,7 +49,7 @@ docker compose up -d --build
 1. 部署网关、控制台和 PostgreSQL，设置 [03.3](03-admin-config-audit.md#33-部署级环境变量) 列出的环境变量。控制台启动时先执行 `migrations/` 里尚未记录的迁移，迁移编译进二进制，记录在 `_sqlx_migrations` 表中，然后才开始服务。不需要手动执行 SQL，也不要把迁移挂到 PostgreSQL 的 `docker-entrypoint-initdb.d`。迁移失败时控制台打印失败的版本并退出，由 Compose 的重启策略重试。
 2. 在控制台新建站点，填写源站、会话凭证位置、入口和静态资源路径。站点默认处于观察模式。
    源站不能写 `localhost` 或 `127.0.0.1`：网关跑在自己的容器里，那是网关容器自己的地址，连不到源站。源站在宿主机上时，有两种写法：写宿主机的局域网 IP（源站要监听在外部地址上，不能只监听 `127.0.0.1`）；或者在 `xshield-edge` 下加 `extra_hosts: ["host.docker.internal:host-gateway"]`，源站写成 `http://host.docker.internal:端口`。仓库里的 `docker-compose.yml` 没有这一项，需要自己加。
-3. 把流量切到网关，正常使用一段时间。
+3. 把流量切到网关，正常使用一段时间。用全新浏览器打开登记的首页，检查访客 Cookie、主脚本、拆分脚本和字体是否加载。用第二个浏览器验证访客记录独立，登录后确认业务会话照常建立。生产部署应使用 TLS。如果前置代理终结 TLS 且与网关之间走明文，可在该代理上为 `xshield-visitor` 加 `Secure`。
 4. 在判定日志里查看"本应拦截"的记录：确认是真正的越权或攻击，还是漏登记的入口、Jev 误判。漏登记的入口补到 `entries`。
 5. 误判可以接受之后，切到拦截模式。切换前在控制台「系统」页的「模型」标签确认 Jev 已配置（见 [03.3.1](03-admin-config-audit.md#331-模型配置在控制台保存)）。没有配置时判定记为 `JEV_NOT_CONFIGURED`。
 
