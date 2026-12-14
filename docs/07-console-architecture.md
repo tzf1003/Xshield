@@ -169,6 +169,8 @@ GET /api/patients ──响应里出现 id=7──┐
 
 ### 7.4.3 trace 结构
 
+访客关联使用两个可选字段。`trace.visitor` 为访客键的脱敏标签，`trace.asset_source` 为向此访客声明当前静态依赖的请求 ID。原有 `session` 保留给业务凭证，匿名入口的 `context` 仍为 `address`，表示 Jev 按地址限流。旧记录没有这两个字段，静态依赖按 `fast_allow` 或站点已有的 `bypass` 记录。
+
 ```json
 {
   "v": 1,

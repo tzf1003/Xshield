@@ -40,6 +40,12 @@ pub struct Trace {
     /// 1 for rows the gateway writes; 0 for rows imported from the earlier
     /// format, which carry no trace.
     pub v: u8,
+    /// Log-safe label of the independent anonymous browser context.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visitor: Option<String>,
+    /// Request whose response declared this visitor's static resource.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_source: Option<String>,
     /// The entry pattern that covers the path, verbatim.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,

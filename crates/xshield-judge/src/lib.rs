@@ -4,6 +4,7 @@
 
 #![warn(missing_docs)]
 
+mod assets;
 pub mod context;
 pub mod engine;
 mod exposure;

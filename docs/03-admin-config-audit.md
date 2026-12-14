@@ -39,7 +39,7 @@ advanced:                      # 可选：站点级判定参数，省略的项�
 | `origin` | 是 | 源站地址 |
 | `session` | 是 | 会话凭证所在的 Cookie 名或请求头名，二选一 |
 | `entries` | 是 | 入口路径，`*` 匹配任意后缀；登录、首页、起始列表、分享兑换接口都写在这里 |
-| `bypass` | 否 | 静态资源等无需判定的路径，默认空 |
+| `bypass` | 否 | 静态资源等无需判定的路径，默认空。访客已取得来源的静态依赖可自动加载，详见 [01.2](01-request-flow.md#12-会话与上下文) |
 | `mode` | 否 | 默认 `observe` |
 | `on_jev_unavailable` | 否 | 默认 `deny`；设为 `allow` 时，Jev 超时、出错或答不上来的请求未经判定放行，在判定日志里单独标注。超出调用限额的请求始终拒绝（429），不受此项影响 |
 | `on_body_over_limit` | 否 | 默认 `allow`：请求体超过 1 MiB 时只判定前 1 MiB，其余原样转发，记录标 `body_over_limit`（[01 §1.7](01-request-flow.md#17-网关对请求和响应的处理边界)）；设为 `reject` 时，超过 1 MiB 的请求回 413，不判定、不转发，不论观察还是拦截模式，记录为 `body_not_inspectable`。声明的 `Content-Length` 超过 1 MiB 且没有 `Transfer-Encoding` 的请求，请求头到达后即回 413，不读请求体。命中 `bypass` 的路径不读请求体，不受影响；但路由要从请求体取名的请求（`routes` 的 `name_from` 取自 `body.*`）不免于此规则。适合不接受“1 MiB 之后不判定”这一缺口的站点 |

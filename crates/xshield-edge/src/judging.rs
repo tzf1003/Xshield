@@ -19,7 +19,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{oneshot, watch};
 use xshield_core::context::{ObservationSummary, Resolved, Skip};
 use xshield_judge::context::Digest16;
-use xshield_judge::engine::{Judge, Judgement, Observation, RequestFacts};
+use xshield_judge::engine::{Judge, Judgement, Observation, RequestFacts, Visitor};
 use xshield_judge::jev::JevPort;
 
 use crate::sites::EdgeSite;
@@ -111,6 +111,7 @@ impl Fence {
 /// A request as the judge sees it, owned so that it can move to a judge thread. [`OwnedFacts::view`]
 /// gives the [`RequestFacts`] the judge takes.
 pub struct OwnedFacts {
+    pub visitor_cookie: Option<String>,
     pub request_id: String,
     pub method: String,
     pub path: String,
@@ -152,6 +153,7 @@ impl OwnedFacts {
 /// A response as the judge learns from it, owned for the same reason as [`OwnedFacts`].
 /// [`OwnedObservation::view`] gives the [`Observation`] the judge takes.
 pub struct OwnedObservation {
+    pub visit: crate::visitor::Visit,
     pub request_id: String,
     pub credential: Option<String>,
     pub client: String,
@@ -200,7 +202,7 @@ impl OwnedObservation {
 
 /// The judge, the threads that judge requests, and the learner that applies responses in order.
 pub struct Judging<J: JevPort + 'static> {
-    judge: Arc<Judge<J>>,
+    pub judge: Arc<Judge<J>>,
     learner: Ordered<Judge<J>>,
     /// Shut down on drop without waiting: a runtime cannot be dropped inside another runtime's context,
     /// and a judgement still running when the proxy stops is abandoned with it.
@@ -229,12 +231,25 @@ impl<J: JevPort + 'static> Judging<J> {
     /// Judges `facts` for `site` on a judge thread, once every response handed to the learner before this
     /// call has been learned. `None` when judging has stopped: a judgement panicked, or the learner did not
     /// run. A client that goes away does not cancel the judgement.
-    pub async fn judge(&self, site: Arc<EdgeSite>, facts: OwnedFacts) -> Option<Judgement> {
+    pub async fn judge(
+        &self,
+        site: Arc<EdgeSite>,
+        facts: OwnedFacts,
+    ) -> Option<(Judgement, Option<Visitor>)> {
         let fence = self.learner.fence();
         let judge = Arc::clone(&self.judge);
         let task = self.runtime.as_ref()?.spawn(async move {
             fence.wait().await?;
-            Some(judge.judge(site.spec(), &facts.view()).await)
+            let request = facts.view();
+            let visitor = facts.visitor_cookie.as_deref().and_then(|cookie| {
+                judge.visitor(site.spec().name(), site.version(), cookie, &request)
+            });
+            Some((
+                judge
+                    .judge_with_visitor(site.spec(), &request, visitor)
+                    .await,
+                visitor,
+            ))
         });
         task.await.ok().flatten()
     }
@@ -248,7 +263,12 @@ impl<J: JevPort + 'static> Judging<J> {
     ) -> oneshot::Receiver<ObservationSummary> {
         let (summary, learned) = oneshot::channel();
         self.learner.submit(move |judge| {
-            let _ = summary.send(judge.observe(site.spec(), &observation.view()));
+            let _ = summary.send(judge.observe_with_visitor(
+                site.spec(),
+                &observation.view(),
+                observation.visit.visitor,
+                observation.visit.collect,
+            ));
         });
         learned
     }

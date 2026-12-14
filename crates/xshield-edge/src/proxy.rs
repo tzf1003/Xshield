@@ -16,13 +16,14 @@ use xshield_core::context::{
     Resolved, SessionCredential, SiteSpec, Skip, header_names,
 };
 use xshield_judge::context::Digest16;
-use xshield_judge::engine::{Judge, RequestFacts, refused_row};
+use xshield_judge::engine::{Judge, RequestFacts, Visitor, refused_row};
 use xshield_judge::jev::JevPort;
 use xshield_judge::values::{RESPONSE_PARSE_MAX, is_json_media, media_kind};
 
 use crate::judging::{Judging, OwnedFacts, OwnedObservation};
 use crate::sink::DecisionSink;
 use crate::sites::{EdgeSite, SiteTable};
+use crate::visitor;
 
 /// Most request body bytes the edge reads to judge a request. A body that is larger, chunked or unsized
 /// is read up to this, judged by what was read, and forwarded whole: the part after it is never judged
@@ -113,6 +114,7 @@ pub struct RequestContext {
     site: Option<Arc<EdgeSite>>,
     host: String,
     credential: Option<String>,
+    visit: visitor::Visit,
     client: String,
     record: Option<DecisionRecord>,
     origin_started: Option<Instant>,
@@ -581,6 +583,57 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         record
     }
 
+    /// Only a judged, successful entry can start a visitor. A business login
+    /// ends its anonymous context and keeps the origin's Set-Cookie intact.
+    fn visitor_response(
+        &self,
+        site: &EdgeSite,
+        ctx: &mut RequestContext,
+        response: &mut ResponseHeader,
+        tls: bool,
+    ) -> Result<()> {
+        let Some(record) = ctx.record.as_mut() else {
+            return Ok(());
+        };
+        if !visitor::enabled(site.spec().session())
+            || record.outcome != Outcome::Allowed
+            || !(200..400).contains(&ctx.status)
+        {
+            return Ok(());
+        }
+        if ctx.issued.is_some()
+            || ctx.learning.password
+            || (ctx.credential.is_some() && !ctx.bypass)
+        {
+            ctx.visit.collect = false;
+            if let Some(visitor) = ctx.visit.visitor.take() {
+                self.judging
+                    .judge
+                    .forget_visitor(site.spec().name(), visitor);
+                visitor::set(response, tls, None)?;
+            }
+        } else if ctx.visit.visitor.is_none()
+            && ctx.credential.is_none()
+            && !ctx.bypass
+            && ctx
+                .resolved
+                .as_ref()
+                .and_then(Resolved::entry_path)
+                .is_some_and(|path| site.spec().is_entry(path))
+            && ctx.status < 300
+        {
+            let (visitor, cookie) = self.judging.judge.issue_visitor(
+                site.spec().name(),
+                site.version(),
+                &ctx.request_id,
+            );
+            visitor::set(response, tls, Some(&cookie))?;
+            ctx.visit.visitor = Some(visitor);
+            record.trace.visitor = Some(visitor.label());
+        }
+        Ok(())
+    }
+
     /// Hands the finished response to the judge's learner (docs/01 section 1.4
     /// step 8), once per request. The summary reaches the row in `logging`.
     fn observe(&self, session: &Session, ctx: &mut RequestContext) {
@@ -606,6 +659,10 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         ctx.learned = Some(self.judging.observe(
             site,
             OwnedObservation {
+                visit: visitor::Visit {
+                    collect: ctx.visit.collect && !overflow,
+                    ..ctx.visit
+                },
                 request_id: ctx.request_id.clone(),
                 credential: ctx.credential.clone(),
                 client: ctx.client.clone(),
@@ -640,6 +697,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             site: None,
             host: String::new(),
             credential: None,
+            visit: visitor::Visit::default(),
             client: String::new(),
             record: None,
             origin_started: None,
@@ -678,6 +736,8 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         ctx.site = Some(Arc::clone(&site));
         let spec = site.spec();
 
+        let visitor_cookie = visitor::from_request(session, spec.session())?;
+
         // Resolved before any body is read. A request whose route names it from the body is
         // resolved again once that body is read; every other request keeps this resolution.
         let unread = resolve_request(spec, session.req_header(), None);
@@ -706,11 +766,12 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         }
         let header = session.req_header();
         let credential = request_credential::<J>(site.spec(), header);
-        let judgement = self
+        let (judgement, visitor) = self
             .judging
             .judge(
                 Arc::clone(&site),
                 OwnedFacts {
+                    visitor_cookie,
                     request_id: ctx.request_id.clone(),
                     method: header.method.as_str().to_owned(),
                     path: header.uri.path().to_owned(),
@@ -730,6 +791,19 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             .await
             .ok_or_else(|| Error::explain(ErrorType::InternalError, "judging stopped"))?;
         ctx.forwarded = over_limit.then_some(0);
+        ctx.visit.visitor = visitor;
+        ctx.visit.collect = header.method == http::Method::GET
+            && header.uri.query().is_none()
+            && body.is_empty()
+            && !chunked
+            && declared.unwrap_or_default() == 0
+            && !over_limit
+            && resolved.api().is_none()
+            && credential.is_none()
+            && judgement.record.outcome == Outcome::Allowed
+            && !judgement.password
+            && (visitor.is_some_and(Visitor::asset)
+                || (!bypass && spec.matching_entry(header.uri.path()) == Some(header.uri.path())));
         ctx.credential = credential;
         ctx.sent = judgement.sent;
         ctx.typed = judgement.typed;
@@ -783,10 +857,15 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         ctx: &mut Self::CTX,
     ) -> Result<()> {
         ctx.origin_started = Some(Instant::now());
-        // Compressed responses cannot be read for observation; static paths,
-        // which are never observed, keep their compression.
-        if !ctx.bypass {
+        // A declared script or stylesheet can name further dependencies even
+        // if the file itself has an explicit bypass.
+        if !ctx.bypass || ctx.visit.collect {
             upstream.remove_header("Accept-Encoding");
+        }
+        if ctx.visit.collect {
+            // Revalidation alone cannot seed a new visitor's import graph.
+            upstream.remove_header("If-None-Match");
+            upstream.remove_header("If-Modified-Since");
         }
         if !ctx.client.is_empty() {
             let forwarded = match header_text(&upstream.headers, "x-forwarded-for") {
@@ -831,6 +910,8 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         };
         ctx.status = response.status.as_u16();
         ctx.issued = issued_credential(site.spec(), response);
+        let tls = session.digest().is_some_and(|d| d.ssl_digest.is_some());
+        self.visitor_response(&Arc::clone(site), ctx, response, tls)?;
         let content_type = header_text(&response.headers, "content-type").map(str::to_owned);
         let sized = header_text(&response.headers, "content-length")
             .and_then(|value| value.trim().parse::<usize>().ok());
@@ -849,7 +930,19 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         let readable = unread.is_none()
             && content_type.as_deref().is_some_and(observable_type)
             && (200..300).contains(&ctx.status);
-        if readable {
+        ctx.visit.collect &= ctx.status == 200
+            && ctx.visit.visitor.is_some()
+            && !response.headers.contains_key("content-encoding")
+            && content_type.as_deref().is_some_and(|mime| {
+                matches!(
+                    media_kind(mime).as_str(),
+                    "text/html" | "text/javascript" | "application/javascript" | "text/css"
+                )
+            });
+        if ctx.visit.collect && ctx.visit.visitor.is_some_and(Visitor::asset) {
+            response.insert_header("Cache-Control", "private, no-store")?;
+        }
+        if readable || ctx.visit.collect {
             ctx.capture = Some(Capture {
                 bytes: Vec::new(),
                 overflow: false,
@@ -879,7 +972,12 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         if let (Some(capture), Some(chunk)) = (ctx.capture.as_mut(), body.as_ref())
             && !capture.overflow
         {
-            if capture.bytes.len() + chunk.len() > RESPONSE_PARSE_MAX {
+            let limit = if ctx.visit.collect && ctx.visit.visitor.is_some_and(Visitor::asset) {
+                2 * RESPONSE_PARSE_MAX
+            } else {
+                RESPONSE_PARSE_MAX
+            };
+            if capture.bytes.len() + chunk.len() > limit {
                 capture.overflow = true;
                 capture.bytes = Vec::new();
             } else {
