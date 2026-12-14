@@ -80,7 +80,7 @@ P1-5 的 413 部分不在本批，由批次 9 处理。PR 193 在 `observe` 开�
 - `engine.rs` 的 `observe`。
 - `Skip::WouldBlock` 的下游：`web/console/src/lib/vocab.ts` 和 `api/types.ts` 的跳过原因、`schemas/decision-record.schema.json`、docs/06 第 368 行附近、docs/07 §7.4.3。
 - 控制台文案：`detail-model.ts:563`“本应拦截请求的响应也进入了上下文”改为没有进入；`sessions/TimelineList.tsx:157` 的“本应拦截学习”标签改为“本应拦截，未学习”。
-- 就绪检查里“由本应拦截请求学到的值被后续请求引用 N 次”这一项不再有意义，整条删掉：`web/console/src/features/sites/Readiness.tsx:81` 附近、`api/types.ts` 的 `after_would_block_refs`、`xshield-control/src/insights.rs:364,1424,1434`、`xshield-postgres/src/decision_stats.rs:984` 的查询和它的测试、对应夹具、docs/07 第 852 行附近。
+- **已删**（PR #208，`f4e59ad`）：就绪检查里“由本应拦截请求学到的值被后续请求引用 N 次”这一项，原指 `web/console/src/features/sites/Readiness.tsx:81` 附近、`api/types.ts` 的 `after_would_block_refs`、`xshield-control/src/insights.rs`、`xshield-postgres/src/decision_stats.rs`。现状：`Readiness.tsx` 为 41 行，`crates/` 和 `web/console/src/` 里已无 `after_would_block_refs`；`design/console-v4/pages-config.js:364` 的原型仍有这一行，未改；docs/07 中没有这一项的描述。
 - docs/07 §7.4.6 改写为已定的行为；docs/00 §0.5 和 docs/01 §1.4 第 8 步补一句。
 
 **必须的测试**
