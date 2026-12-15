@@ -1,6 +1,6 @@
 # 在飞工作快照
 
-更新于 2026-12-15。
+更新于 2026-12-16。
 
 状态以 GitHub 上的 issue 和标签为准，这里是快照。更新规则见 [AGENTS.md](AGENTS.md) 的"协作"一节。这里只写还没结束的事，结束后从这里删掉。待办和未核实的发现见 [plans/README.md](plans/README.md)。
 
@@ -8,6 +8,7 @@
 
 - #333 每周文档审计 issue（执行/claude）：由 #334 合并时关闭。
 - #334 文档审计 PR，草稿，分支 `claude/docs-audit-2026-12-14`（执行/claude）：等新 head 的独立评审和 CI；等协调者对 PR 正文「需要协调者判断的问题」作决定。合并后删除本节。
+- #349 web/console e2e 本地完整运行不稳定（执行/claude）：草稿 PR #353，分支 `claude/349-console-e2e-flake`。e2e 改为对生产构建运行（`vite build && vite preview`）。空闲验收三次全量通过，本地 `scripts/verify_all.sh` 通过（数据库相关两步 SKIP）。还缺：协调者安排独立评审，并决定是否去掉 `.github/workflows/ci.yml` 里 e2e 失败后的串行补跑。合并后删除本节。
 
 ## 约定与已知情况
 
