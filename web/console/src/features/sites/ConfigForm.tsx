@@ -3,11 +3,12 @@
 // configuration tab of a site (one group, mode switched through its own dialog).
 
 import { Segmented } from "antd";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
+import { parseDocument } from "yaml";
 import type { ImpactChange, ImpactPreview, SiteSpec, VisitorActions } from "../../api/types.ts";
 import { fmtInt } from "../../lib/format.ts";
 import { validHost, type FieldGroup, type FieldIssue } from "../../lib/site-validate.ts";
-import { CHAT_KEY, newVisitorActions, SCRIPT_LIMIT } from "../../lib/visitor-actions.ts";
+import { newVisitorActions, parseVisitorActions, SCRIPT_LIMIT } from "../../lib/visitor-actions.ts";
 import { ROUTE_HELP, ROUTE_SOURCE_HELP } from "../../lib/vocab.ts";
 import { PatternListEditor } from "./PatternListEditor.tsx";
 import { PatternTester } from "./PatternTester.tsx";
@@ -475,7 +476,53 @@ function VisitorGroup({
   warnings,
 }: Pick<Props, "spec" | "onChange" | "issues" | "warnings">) {
   const actions = spec.visitor_actions;
+  const [selectedRule, selectRule] = useState(0);
+  const [fieldKeys, setFieldKeys] = useState(() =>
+    Array.from({ length: 32 }, (_, slot) => `visitor-field-${slot}`),
+  );
+  const [draft, setDraft] = useState("");
+  const [problem, setProblem] = useState("");
   const update = (next?: VisitorActions) => onChange({ ...spec, visitor_actions: next });
+  function newForm() {
+    const from = actions?.rules[0].from ?? newVisitorActions().rules[0].from;
+    const rule = { key: "POST ", from, json: { fields: [{ path: "", kind: "string" as const }] } };
+    selectRule(actions?.rules.length ?? 0);
+    if (actions) update({ ...actions, rules: [...actions.rules, rule] });
+    else update({ mode: "preview", rules: [rule] });
+  }
+  function addCandidates() {
+    try {
+      const document = parseDocument(draft);
+      if (document.errors.length || draft.length > 128000) throw Error();
+      const value = document.toJS({ maxAliasCount: 0 });
+      const parsed = parseVisitorActions(value?.visitor_actions ?? value);
+      if (!parsed.ok || !parsed.value) {
+        setProblem(parsed.ok ? "缺少候选" : parsed.message);
+        return;
+      }
+      const next = parsed.value;
+      if (actions) {
+        if (actions.mode === "active") {
+          setProblem("请先切换到预览模式，再追加候选。");
+          return;
+        }
+        const merged = parseVisitorActions({
+          ...actions,
+          rules: [...actions.rules, ...next.rules],
+        });
+        if (!merged.ok || !merged.value) {
+          setProblem(merged.ok ? "缺少候选" : merged.message);
+          return;
+        }
+        update(merged.value);
+      } else update({ mode: "preview", rules: next.rules });
+      selectRule(actions?.rules.length ?? 0);
+      setDraft("");
+      setProblem("");
+    } catch {
+      setProblem("请检查 JSON 或 YAML 格式，避免重复字段或引用。");
+    }
+  }
   const errors = (field: string) =>
     issues
       .filter((item) => item.group === "visitor_actions" && item.field === field)
@@ -483,14 +530,14 @@ function VisitorGroup({
   const title = (
     <Field
       label="访客功能"
-      help="仅适用于向所有匿名访客开放的聊天。核对页面和脚本版本后，再由 Jev 判定每次请求。"
+      help="只添加对所有访客公开的操作。核对页面、脚本和请求结构后，再由 Jev 判定每次请求。"
       errors={errors("key")}
     >
       <div className="row between">
-        <strong className="mono">{CHAT_KEY}</strong>
+        <strong>{actions ? `${actions.rules.length} 条关系` : "尚未配置"}</strong>
         {actions ? (
           <button type="button" className="linkbtn" onClick={() => update()}>
-            移除访客规则
+            移除全部规则
           </button>
         ) : (
           <button type="button" className="btn" onClick={() => update(newVisitorActions())}>
@@ -498,14 +545,51 @@ function VisitorGroup({
           </button>
         )}
       </div>
+      <button
+        type="button"
+        className="btn"
+        onClick={newForm}
+        disabled={actions?.mode === "active" || (actions?.rules.length ?? 0) >= 32}
+      >
+        添加 JSON 表单
+      </button>
+      <details>
+        <summary>导入录制候选</summary>
+        <p>粘贴录制器输出的 visitor_actions。导入后仅更新预览草稿，请逐条核对并保存。</p>
+        <textarea
+          className="native-input mono"
+          rows={6}
+          aria-label="录制候选"
+          maxLength={128000}
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+        {problem && <p role="alert">{problem}</p>}
+        <button type="button" className="btn" disabled={!draft.trim()} onClick={addCandidates}>
+          加入预览
+        </button>
+      </details>
     </Field>
   );
   if (!actions) return title;
-  const rule = actions.rules[0];
+  const index = actions.rules[selectedRule] ? selectedRule : 0;
+  const rule = actions.rules[index] ?? actions.rules[0];
   const { from } = rule;
-  const message = rule.json.messages[0];
-  const patch = (part: Partial<typeof from>) =>
-    update({ ...actions, rules: [{ ...rule, from: { ...from, ...part } }] });
+  const message = "messages" in rule.json ? rule.json.messages[0] : undefined;
+  const fields = "fields" in rule.json ? rule.json.fields : [];
+  const editRule = (part: Partial<typeof rule>) => {
+    const rules: VisitorActions["rules"] = [...actions.rules];
+    rules[index] = { ...rule, ...part };
+    update({ ...actions, rules });
+  };
+  const patch = (part: Partial<typeof from>) => {
+    const rules: VisitorActions["rules"] = [...actions.rules];
+    rules.forEach((item, position) => {
+      if (position === index || (!part.entry && item.from.entry === from.entry))
+        rules[position] = { ...item, from: { ...from, ...part } };
+    });
+    update({ ...actions, rules });
+  };
   const input = (field: string, label: string, value: string, change: (value: string) => void) => {
     const id = `visitor-${field}`;
     const messages = errors(field);
@@ -525,6 +609,34 @@ function VisitorGroup({
   return (
     <div className="stack">
       {title}
+      <fieldset className="stack-tight">
+        <legend>页面与接口关系</legend>
+        {actions.rules.map((item, position) => (
+          <button
+            type="button"
+            key={item.key}
+            className="btn mono"
+            aria-pressed={index === position}
+            onClick={() => selectRule(position)}
+          >
+            {index === position ? "✓ " : ""}
+            {item.from.entry} {item.route} → {item.key}
+          </button>
+        ))}
+      </fieldset>
+      {actions.rules.length > 1 && (
+        <button
+          type="button"
+          className="linkbtn"
+          onClick={() => {
+            const [first, ...rest] = actions.rules.filter((_, position) => position !== index);
+            if (first) update({ ...actions, rules: [first, ...rest] });
+            selectRule(0);
+          }}
+        >
+          移除当前关系
+        </button>
+      )}
       <Field
         label="规则模式"
         help={
@@ -561,8 +673,15 @@ function VisitorGroup({
         ))}
       <div className="notice soft">
         请使用当前版本未压缩响应的
-        SHA-256，列全页面引用的必需脚本。版本不稳定时请保持预览。保存或回滚后，访客需重新访问入口。
+        SHA-256，列全页面引用的必需脚本。同一入口共享版本。保存或回滚后，访客需重新访问入口。
       </div>
+      {!message &&
+        input("target", "目标 POST 路径", rule.key.slice(5), (path) =>
+          editRule({ key: `POST ${path}` }),
+        )}
+      {input("route", "诊断页面路由（可选）", rule.route ?? "", (route) =>
+        editRule({ route: route || undefined }),
+      )}
       {input("entry", "精确入口路径", from.entry, (entry) => patch({ entry }))}
       {input("html_sha256", "页面 SHA-256", from.html_sha256, (html_sha256) =>
         patch({ html_sha256 }),
@@ -603,35 +722,99 @@ function VisitorGroup({
           添加脚本
         </button>
       </Field>
-      <Field
-        label="允许的消息角色"
-        help="请求须为 application/json。messages 是非空数组，每项只含选定的 role 和字符串 content。历史消息不能证明身份或权限。"
-      >
-        <div className="row">
-          {(["user", "assistant"] as const).map((name) => {
-            const selected = message.role.includes(name);
+      {message ? (
+        <Field
+          label="允许的消息角色"
+          help="请求须为 application/json。messages 是非空数组，每项只含选定的 role 和字符串 content。历史消息不能证明身份或权限。"
+        >
+          <div className="row">
+            {(["user", "assistant"] as const).map((name) => {
+              const selected = message.role.includes(name);
+              return (
+                <label className="row small" key={name}>
+                  <input
+                    type="checkbox"
+                    checked={selected}
+                    disabled={selected && message.role.length === 1}
+                    onChange={() => {
+                      const role = selected
+                        ? message.role.filter((r) => r !== name)
+                        : [...message.role, name];
+                      editRule({ json: { messages: [{ ...message, role }] } });
+                    }}
+                  />
+                  {name}
+                </label>
+              );
+            })}
+          </div>
+        </Field>
+      ) : (
+        <Field
+          label="必填 JSON 字段"
+          help="只接受列出的字段及类型。嵌套属性用点号分隔，每个字段都必须出现。"
+        >
+          {fields.map((item, position) => {
+            const edit = (part: Partial<typeof item>) =>
+              editRule({
+                json: {
+                  fields: fields.map((other, slot) =>
+                    slot === position ? { ...other, ...part } : other,
+                  ),
+                },
+              });
             return (
-              <label className="row small" key={name}>
+              <div key={fieldKeys[position]} className="row between">
                 <input
-                  type="checkbox"
-                  checked={selected}
-                  disabled={selected && message.role.length === 1}
-                  onChange={() => {
-                    const role = selected
-                      ? message.role.filter((r) => r !== name)
-                      : [...message.role, name];
-                    update({
-                      ...actions,
-                      rules: [{ ...rule, json: { messages: [{ ...message, role }] } }],
-                    });
-                  }}
+                  aria-label={`字段 ${position + 1} 路径`}
+                  className="native-input mono"
+                  value={item.path}
+                  onChange={(event) => edit({ path: event.target.value })}
                 />
-                {name}
-              </label>
+                <select
+                  aria-label={`字段 ${position + 1} 类型`}
+                  className="native-input"
+                  value={item.kind}
+                  onChange={(event) => {
+                    const kind = event.target.value;
+                    if (kind === "string" || kind === "number" || kind === "boolean")
+                      edit({ kind });
+                  }}
+                >
+                  <option value="string">字符串</option>
+                  <option value="number">数字</option>
+                  <option value="boolean">布尔值</option>
+                </select>
+                <button
+                  type="button"
+                  className="linkbtn"
+                  disabled={fields.length === 1}
+                  onClick={() => {
+                    setFieldKeys((keys) => [
+                      ...keys.slice(0, position),
+                      ...keys.slice(position + 1),
+                      ...keys.slice(position, position + 1),
+                    ]);
+                    editRule({ json: { fields: fields.filter((_, slot) => slot !== position) } });
+                  }}
+                >
+                  移除字段 {position + 1}
+                </button>
+              </div>
             );
           })}
-        </div>
-      </Field>
+          <button
+            type="button"
+            className="btn"
+            disabled={fields.length >= 32}
+            onClick={() =>
+              editRule({ json: { fields: [...fields, { path: "", kind: "string" }] } })
+            }
+          >
+            添加字段
+          </button>
+        </Field>
+      )}
     </div>
   );
 }

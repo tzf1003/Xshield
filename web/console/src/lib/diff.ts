@@ -3,7 +3,7 @@
 
 import type { RouteRule, SiteSpec } from "../api/types.ts";
 import { declarationChanges, objectChanges } from "./objects-validate.ts";
-import { ACTION_MODE, CHAT_KEY, orderedActions } from "./visitor-actions.ts";
+import { ACTION_MODE, orderedActions } from "./visitor-actions.ts";
 import { orderSpec, specToYaml } from "./yaml.ts";
 
 export type LineOp = { op: "eq" | "add" | "del"; text: string };
@@ -118,9 +118,10 @@ export function semanticChanges(before: SiteSpec | null, after: SiteSpec | null)
   for (const rule of bypass.removed) changes.push(`绕过 －1：${rule}`);
   const oldActions = before.visitor_actions;
   const actions = after.visitor_actions;
+  const keys = (actions ?? oldActions)?.rules.map((rule) => rule.key).join("、");
   if (oldActions?.mode !== actions?.mode) {
     changes.push(
-      `访客功能 ${CHAT_KEY} ${oldActions ? ACTION_MODE[oldActions.mode] : "关闭"} → ${actions ? ACTION_MODE[actions.mode] : "关闭"}`,
+      `访客功能 ${keys} ${oldActions ? ACTION_MODE[oldActions.mode] : "关闭"} → ${actions ? ACTION_MODE[actions.mode] : "关闭"}`,
     );
   }
   if (
@@ -129,7 +130,7 @@ export function semanticChanges(before: SiteSpec | null, after: SiteSpec | null)
     JSON.stringify(orderedActions(oldActions)?.rules) !==
       JSON.stringify(orderedActions(actions)?.rules)
   )
-    changes.push(`访客功能 ${CHAT_KEY} 访问依据已更新`);
+    changes.push(`访客功能 ${keys} 访问依据已更新`);
   if (Boolean(oldActions?.diagnostics) !== Boolean(actions?.diagnostics))
     changes.push(`访客功能浏览器诊断${actions?.diagnostics ? "开启" : "关闭"}`);
   changes.push(...routeChanges(before.routes ?? [], after.routes ?? []));

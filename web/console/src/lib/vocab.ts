@@ -291,7 +291,7 @@ export const ERROR_TEXT: Record<string, string> = {
   SITE_CONFIG_ENTRIES_INVALID: "入口至少一条、最多 64 条；每条以 / 开头，* 只能在末尾",
   SITE_CONFIG_BYPASS_INVALID: "绕过最多 64 条，规则格式同入口",
   SITE_CONFIG_VISITOR_ACTIONS_INVALID:
-    "访客功能配置有误，请核对精确入口、版本摘要、聊天结构及功能和对象限制",
+    "访客功能配置有误，请核对精确入口、版本摘要、请求结构及功能和对象限制",
   SITE_CONFIG_ADVANCED_INVALID: "高级判定参数有误，请检查各项的取值范围",
   SITE_CONFIG_OBJECTS_INVALID: "对象表的配置有误，请检查对象表的各项",
   FUNCTION_CHANGED: "功能表已经变了，列表已刷新，请再确认一次",

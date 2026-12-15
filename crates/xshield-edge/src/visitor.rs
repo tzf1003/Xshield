@@ -27,7 +27,7 @@ impl Origin {
         visitor.with_origin(&self.authority, self.eligible)
     }
 
-    pub fn read(header: &RequestHeader, host: &str, tls: bool) -> Self {
+    pub fn read(header: &RequestHeader, host: &str, tls: bool, action: bool) -> Self {
         let scheme = if tls { "https" } else { "http" };
         let Some(authority) = authority(host, tls) else {
             return Self::default();
@@ -80,7 +80,7 @@ impl Origin {
             && match header.method {
                 http::Method::GET => true,
                 http::Method::POST => {
-                    path == "/rest/chat"
+                    action
                         && headers
                             .get("content-type")
                             .and_then(|v| v.to_str().ok())
@@ -241,11 +241,12 @@ mod tests {
     #[test]
     fn document_and_chat_share_the_full_origin_only_for_unambiguous_requests() {
         let page = RequestHeader::build("GET", b"/", None).unwrap();
-        let page = Origin::read(&page, "APP.test", true);
+        let page = Origin::read(&page, "APP.test", true, false);
         assert!(page.eligible);
         assert_eq!(page.authority, "https://app.test:443");
         let mut chat = RequestHeader::build("POST", b"/rest/chat", None).unwrap();
-        let origin = |r: &RequestHeader| Origin::read(r, "app.test:443", true);
+        let origin =
+            |r: &RequestHeader| Origin::read(r, "app.test:443", true, r.uri.path() == "/rest/chat");
         assert!(!origin(&chat).eligible);
         chat.append_header("Content-Type", "application/json; charset=UTF-8")
             .unwrap();
@@ -255,8 +256,8 @@ mod tests {
             .unwrap();
         assert_eq!(origin(&chat).authority, page.authority);
         assert!(origin(&chat).eligible);
-        assert!(!Origin::read(&chat, "app.test:443", false).eligible);
-        assert!(!Origin::read(&chat, "app.test:8443", true).eligible);
+        assert!(!Origin::read(&chat, "app.test:443", false, true).eligible);
+        assert!(!Origin::read(&chat, "app.test:8443", true, true).eligible);
         for (header, value) in [
             ("Content-Type", "text/plain"),
             ("Content-Type", "application/json, text/plain"),
