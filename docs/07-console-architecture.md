@@ -1296,7 +1296,7 @@ objects:
 | `status` | `ok`：窗口读完，候选和证据来自窗口。`over_limit`：窗口里的功能键超过 `FUNCTION_KEYS_MAX`（20,000 个），一次读不完。没有候选，功能的证据为 0、`last_seen` 为 null，提议照库里的列出，未学到的流量照常计算。`learning_off`：站点的 `objects.learning.auto_learn` 为假，没有学习，能读到的证据照实际给出。两者同时成立时给 `learning_off` |
 | `window_days`、`threshold_units` | 学习窗口的天数（7）；候选达到建议所需的单位数，即 `objects.learning.thresholds.sessions` |
 | `identified` | 站点是否声明了用户身份位置。为真时单位是用户，否则是会话 |
-| `ordinary_units`、`admin_units` | 窗口内全站的普通单位数，以及使用过管理员功能的不同单位数。后者为 0 时，控制台会提示“没有会话被认作管理员” |
+| `ordinary_units`、`admin_units` | 窗口内全站的普通单位数，以及使用过管理员功能的不同单位数。后者为 0 时，控制台会提示“没有任何会话被认作管理员” |
 
 `functions` 是配置里的每个功能，按配置里的顺序。证据按**键逐字相等**从窗口里取，取不到就是 0 和 `null`。`tier`、`reliability` 没有时省略。`ordinary_units`、`admin_units`、`refused_units` 是窗口里的不同单位数。`last_seen` 是那一天零点的 RFC 3339 UTC 时间（毫秒精度，如 `2026-11-12T00:00:00.000Z`），与对象表的位置相同。`on_entry` 表示模板落在站点的某条入口上。
 
