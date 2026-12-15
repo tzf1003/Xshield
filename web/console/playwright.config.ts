@@ -24,7 +24,10 @@ export default defineConfig({
   },
   projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
   webServer: {
-    command: `npx vite --host 127.0.0.1 --port ${port} --strictPort`,
+    // Serves the production bundle, the files the control plane embeds, not the dev server. Each dev
+    // server visit fetches about 90 modules unbundled, with Cache-Control: no-store (issue #349).
+    // `vite build` keeps dist/ in step with the source under test.
+    command: `npx vite build && npx vite preview --host 127.0.0.1 --port ${port} --strictPort`,
     url: baseURL,
     reuseExistingServer: !process.env.CI,
     timeout: 60_000,
