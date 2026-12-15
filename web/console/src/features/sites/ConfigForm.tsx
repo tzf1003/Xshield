@@ -585,7 +585,7 @@ function VisitorGroup({
   const patch = (part: Partial<typeof from>) => {
     const rules: VisitorActions["rules"] = [...actions.rules];
     rules.forEach((item, position) => {
-      if (position === index || (!part.entry && item.from.entry === from.entry))
+      if (position === index || (part.entry === undefined && item.from.entry === from.entry))
         rules[position] = { ...item, from: { ...from, ...part } };
     });
     update({ ...actions, rules });

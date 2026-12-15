@@ -131,11 +131,15 @@ test("active policy conflict is a local visitor refusal, not a model verdict", a
 test("candidate review keeps chat and registration separate and requires preview", async ({
   page,
 }) => {
-  await useFixtures(page);
+  const site = structuredClone(siteEmr);
+  site.spec.entries = ["/login", "/", "/join"];
+  await useFixtures(page, {
+    overrides: { "GET /api/sites/emr": site, "POST /api/sites/emr/preview": impactWith([]) },
+  });
   await page.goto("/sites/emr?tab=config&group=visitor_actions");
   const actions = newVisitorActions();
   const from = {
-    entry: "/api/home",
+    entry: "/",
     html_sha256: "a".repeat(64),
     scripts: [{ path: "/main.js", sha256: "b".repeat(64) }],
   };
@@ -179,6 +183,18 @@ test("candidate review keeps chat and registration separate and requires preview
   await page.getByRole("button", { name: /POST \/api\/Users/ }).click();
   await expect(page.getByLabel("字段 3 路径")).toHaveValue("question.id");
   await expect(page.getByLabel("字段 3 类型")).toHaveValue("number");
+  const entry = page.getByLabel("精确入口路径");
+  await entry.fill("");
+  await entry.fill("/join");
+  await page.getByRole("button", { name: /POST \/rest\/chat/ }).click();
+  await expect(entry).toHaveValue("/");
+  await page.getByRole("button", { name: /POST \/api\/Users/ }).click();
+  await expect(entry).toHaveValue("/join");
+  await page.getByRole("button", { name: /预估影响并保存/ }).click();
+  await expect(page.getByRole("dialog", { name: "保存 emr 的配置" })).toBeVisible();
+  expect(callsTo(page, "POST", "/api/sites/emr/preview").at(-1)?.body).toMatchObject({
+    spec: { visitor_actions: { rules: [{ from: { entry: "/" } }, { from: { entry: "/join" } }] } },
+  });
 });
 
 test("the same visitor release edits in form and YAML, blocks stale saves and submits the reviewed version", async ({
