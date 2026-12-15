@@ -75,6 +75,7 @@ export const BUILTIN_SECRET_WORDS: readonly string[] = [
   "passwd",
   "pwd",
   "secret",
+  "securityanswer",
   "token",
   "otp",
   "credential",
@@ -860,7 +861,7 @@ export function pipelineSteps(
     name: "快速放行",
     done: false,
     reason: active
-      ? "访客聊天每次都需送判"
+      ? "访客操作每次都需送判"
       : counts.unverified > 0
         ? `不满足：${counts.unverified} 未核验`
         : "不满足：没有需核验的值",
@@ -890,7 +891,7 @@ export function pipelineSteps(
     id: "cache",
     name: "缓存",
     done: false,
-    reason: active ? "访客聊天不复用放行缓存" : "没有可复用的放行",
+    reason: active ? "访客操作不复用放行缓存" : "没有可复用的放行",
   });
 
   const jevDecides = path === "jev_allow" || path === "jev_deny" || path === "jev_unavailable";

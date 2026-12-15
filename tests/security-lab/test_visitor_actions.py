@@ -47,7 +47,7 @@ class Origin(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path == '/':
+        if self.path in ['/', '/join']:
             mime, payload = 'text/html', PAGE
         elif self.path == '/main.js':
             mime, payload = 'application/javascript', self.server.script
@@ -66,6 +66,12 @@ class Origin(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers['Content-Length']))
         self.server.posts.append((self.path, HEADER in self.headers, 'Cookie' in self.headers, json.loads(body)))
         self.send_response(200)
+        if self.path == '/login':
+            self.send_header('Set-Cookie', 'SID=synthetic-business-context; HttpOnly; Path=/')
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+            return
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
         self.wfile.write(b'data: hello\n\n')
@@ -74,7 +80,7 @@ class Origin(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def gateway(mode='active', diagnostics=True, observe=False):
+def gateway(mode='active', diagnostics=True, observe=False, multi=False):
     origin = ThreadingHTTPServer((HOST, 0), Origin)
     origin.script, origin.posts, origin.csp = SCRIPT, [], ''
     threading.Thread(target=origin.serve_forever, daemon=True).start()
@@ -90,6 +96,14 @@ def gateway(mode='active', diagnostics=True, observe=False):
                      'scripts': [{'path': '/main.js', 'sha256': sha256(SCRIPT).hexdigest()}]},
             'json': {'messages': [{'role': ['user', 'assistant'], 'content': 'string'}]},
         }]}
+    if multi:
+        spec['entries'].extend(['/join','/login'])
+        rules=spec['visitor_actions']['rules']
+        rules.append({'key':'POST /api/Users/', 'route':'#/register',
+                      'from':{**rules[0]['from'],'entry':'/join'},
+                      'json':{'fields':[{'path':'profile.display','kind':'string'},
+                                        {'path':'securityAnswer','kind':'string'},
+                                        {'path':'password','kind':'string'}]}})
     try:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'sites.json'
@@ -119,6 +133,45 @@ def chat(edge, cookie, report=None, payload=None):
 
 
 class VisitorActions(unittest.TestCase):
+    def test_page_scope_and_closed_registration(self):
+        with gateway(multi=True) as (edge, origin, jev):
+            _, cookie = home(edge)
+            request(edge.port, HOST, 'GET', '/main.js', cookie=cookie)
+            def send(body):
+                result=request(edge.port, HOST, 'POST', '/api/Users/', cookie=cookie,
+                               body=body,headers={'Content-Type':'application/json'})
+                return result.status,edge.record_for(result.request_id)['trace']['action']['reason']
+            payload=b'{"profile":{"display":"demo"},"securityAnswer":"sample","password":"example"}'
+            self.assertEqual(send(payload),(401,'page_missing'))
+            request(edge.port, HOST, 'GET', '/join', cookie=cookie)
+            self.assertEqual(send(payload),(401,'script_missing'))
+            request(edge.port, HOST, 'GET', '/main.js', cookie=cookie)
+            for invalid in [payload.replace(b'"demo"',b'42'),
+                            payload.replace(b'"demo"',b'"demo","display":"demo"'),
+                            payload.replace(b'"profile":',b'"other":true,"profile":'),
+                            payload.replace(b'"profile":',b'"profile.display":')]:
+                self.assertEqual(send(invalid),(403,'shape_mismatch'))
+            self.assertEqual((len(jev.states),len(origin.posts)),(0,0))
+            self.assertEqual(send(payload),(200,'action_matched'))
+            self.assertEqual(len(origin.posts),1)
+            self.assertNotIn('"sample"',json.dumps(jev.states))
+            self.assertNotIn('"example"',json.dumps(jev.states))
+
+    @unittest.skipUnless('--browser' in sys.argv, 'pass --browser')
+    def test_dynamic_registration_and_business_session(self):
+        with gateway(multi=True) as (edge, origin, jev):
+            result=subprocess.run(['node','-e',REGISTRATION,f'http://{HOST}:{edge.port}'],
+                                  cwd=ROOT,check=True,capture_output=True,text=True,timeout=30)
+            rows=[edge.record_for(item) for item in json.loads(result.stdout)]
+            self.assertEqual([row['status'] for row in rows],[200,401,401,200,200,200])
+            action=rows[0]['trace']['action']
+            self.assertEqual((action['key'],action['report']),('POST /api/Users/','matched'))
+            self.assertTrue(all('action' not in row['trace'] for row in rows[1:]))
+            self.assertTrue(all(row['session'] for row in rows[-2:]))
+            self.assertTrue(all(not item[1] for item in origin.posts))
+            for marker in ['securitySample','passwordSample','v2;req_']:
+                self.assertNotIn(marker,json.dumps([rows,jev.bodies]))
+
     def test_baseline_and_preview(self):
         for mode in (None, 'preview'):
             with self.subTest(mode=mode), gateway(mode) as (edge, origin, jev):
@@ -210,6 +263,39 @@ const {chromium} = require('./web/console/node_modules/playwright');
     }
     console.log(JSON.stringify(ids));
   } finally { await browser.close(); }
+})();'''
+
+REGISTRATION = r'''
+const {chromium}=require('./web/console/node_modules/playwright');
+(async()=>{
+  const browser=await chromium.launch({channel:'chrome'});
+  try {
+    const page=await browser.newPage();
+    await page.goto(process.argv[1]+'/join');
+    await page.evaluate(()=>{
+      history.pushState({},'', '/join#/register');
+      const form=document.createElement('form');
+      form.innerHTML='<input name="display"><button type="submit">Register</button>';
+      document.body.append(form);
+      form.onsubmit=event=>{
+        event.preventDefault();
+        fetch('/api/Users/',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({profile:{display:'Demo'},securityAnswer:'securitySample',password:'passwordSample'})});
+      };
+    });
+    const registration=page.waitForResponse(res=>res.url().endsWith('/api/Users/'));
+    await page.getByRole('button',{name:'Register'}).click();
+    const ids=[(await registration).headers()['x-xshield-request-id']];
+    for(const path of ['/basket','/orders','/login','/basket','/orders']){
+      ids.push(await page.evaluate(async path=>{
+        const body=path==='/login'?{password:'passwordSample'}:{};
+        const response=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+        await response.text();
+        return response.headers.get('x-xshield-request-id');
+      },path));
+    }
+    console.log(JSON.stringify(ids));
+  } finally {await browser.close()}
 })();'''
 
 if __name__ == '__main__':

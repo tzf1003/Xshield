@@ -10,8 +10,7 @@ use super::route::{Body, RequestView, Route, Source};
 use crate::kind::same_field;
 use crate::path_template::MAX_PATH_BYTES;
 
-const ACTION_KEY: &str = "POST /rest/chat";
-const ACTION_PATH: &str = "/rest/chat";
+const LEGACY_CHAT: &str = "POST /rest/chat";
 const REPORT_PATH: &str = "/_xshield/visitor-v1.js";
 const REPORT_HEADER: &str = "X-Xshield-Action";
 const SCRIPTS_MAX: usize = 8;
@@ -47,7 +46,7 @@ pub struct VisitorActions {
     /// Collect optional browser diagnostics.
     #[serde(default)]
     pub diagnostics: bool,
-    /// The pilot accepts exactly one rule.
+    /// Ordered operations, numbered from one for browser diagnostics.
     #[serde(deserialize_with = "objects")]
     pub rules: Vec<ActionRule>,
 }
@@ -58,6 +57,9 @@ pub struct VisitorActions {
 pub struct ActionRule {
     /// HTTP method and exact target path.
     pub key: String,
+    /// Optional client route for correlation only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub route: String,
     /// Required origin responses.
     #[serde(deserialize_with = "object")]
     pub from: ActionFrom,
@@ -89,13 +91,34 @@ pub struct ActionScript {
     pub sha256: String,
 }
 
-/// Request body shape for the chat operation.
+/// A closed request shape, with compatibility for the original message schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionJson {
     /// One descriptor applied to every element of the nonempty messages array.
-    #[serde(deserialize_with = "objects")]
+    #[serde(
+        default,
+        deserialize_with = "nonempty_objects",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub messages: Vec<ActionMessage>,
+    /// Required leaf fields for a fixed JSON object.
+    #[serde(
+        default,
+        deserialize_with = "nonempty_objects",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub fields: Vec<ActionField>,
+}
+
+/// A required scalar in a closed JSON object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionField {
+    /// Dot-separated property path.
+    pub path: String,
+    /// JSON scalar type.
+    pub kind: String,
 }
 
 /// The two fields required on each message.
@@ -126,6 +149,16 @@ fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::
     }
 
     d.deserialize_map(Object(std::marker::PhantomData))
+}
+
+fn nonempty_objects<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Vec<T>, D::Error> {
+    let items = objects(d)?;
+    if items.is_empty() {
+        return Err(de::Error::custom("empty action descriptor"));
+    }
+    Ok(items)
 }
 
 fn objects<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Vec<T>, D::Error> {
@@ -162,8 +195,18 @@ fn local_path(path: &str) -> bool {
 }
 
 impl ActionRule {
+    /// Exact target path for this POST.
+    #[must_use]
+    pub fn target(&self) -> &str {
+        self.key.strip_prefix("POST ").unwrap_or_default()
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
-        if self.key != ACTION_KEY || !local_path(&self.from.entry) {
+        if !local_path(self.target())
+            || !local_path(&self.from.entry)
+            || (!self.route.is_empty()
+                && !local_path(self.route.strip_prefix('#').unwrap_or(&self.route)))
+        {
             return Err(ConfigError::VisitorActions("invalid_path"));
         }
         let scripts = &self.from.scripts;
@@ -179,6 +222,35 @@ impl ActionRule {
             {
                 return Err(ConfigError::VisitorActions("invalid_script"));
             }
+        }
+        if self.key != LEGACY_CHAT {
+            let fields = &self.json.fields;
+            if !self.json.messages.is_empty()
+                || !(1..=32).contains(&fields.len())
+                || fields.iter().enumerate().any(|(index, field)| {
+                    field.path.len() > 128
+                        || field.path.split('.').count() > 5
+                        || field.path.split('.').any(|part| {
+                            part.is_empty()
+                                || !part.bytes().all(|byte| {
+                                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+                                })
+                                || matches!(part, "__proto__" | "constructor" | "prototype")
+                        })
+                        || !matches!(field.kind.as_str(), "string" | "number" | "boolean")
+                        || fields[..index].iter().any(|other| {
+                            other.path == field.path
+                                || other.path.starts_with(&format!("{}.", field.path))
+                                || field.path.starts_with(&format!("{}.", other.path))
+                        })
+                })
+            {
+                return Err(ConfigError::VisitorActions("invalid_fields"));
+            }
+            return Ok(());
+        }
+        if !self.json.fields.is_empty() {
+            return Err(ConfigError::VisitorActions("invalid_fields"));
         }
         let [message] = self.json.messages.as_slice() else {
             return Err(ConfigError::VisitorActions("invalid_messages"));
@@ -206,11 +278,29 @@ impl SiteSpec {
         let Some(actions) = self.visitor_actions() else {
             return Ok(());
         };
-        let [rule] = actions.rules.as_slice() else {
+        if !(1..=32).contains(&actions.rules.len()) {
             return Err(ConfigError::VisitorActions("invalid_rules"));
-        };
-        rule.validate()?;
-        self.check_action_policy(rule)
+        }
+        let mut entries = std::collections::BTreeSet::new();
+        for (index, rule) in actions.rules.iter().enumerate() {
+            rule.validate()?;
+            entries.insert(&rule.from.entry);
+            if entries.len() > 4
+                || actions.rules[..index].iter().any(|other| {
+                    other.key == rule.key
+                        || (other.from.entry == rule.from.entry && other.from != rule.from)
+                        || other.from.scripts.iter().any(|script| {
+                            rule.from.scripts.iter().any(|next| {
+                                script.path == next.path && script.sha256 != next.sha256
+                            })
+                        })
+                })
+            {
+                return Err(ConfigError::VisitorActions("invalid_rules"));
+            }
+            self.check_action_policy(rule)?;
+        }
+        Ok(())
     }
 
     fn reserved_action_transport(&self) -> bool {
@@ -257,13 +347,14 @@ impl SiteSpec {
             return Err(ConfigError::VisitorActions("reserved_transport"));
         }
         let entry = rule.from.entry.as_str();
-        if rule.key != ACTION_KEY
+        let target = rule.target();
+        if !local_path(target)
             || !self.is_exact_entry(entry)
             || self.is_bypass(entry)
             || self.names_interface(entry)
-            || self.is_entry(ACTION_PATH)
-            || self.is_bypass(ACTION_PATH)
-            || self.names_interface(ACTION_PATH)
+            || self.is_entry(target)
+            || self.is_bypass(target)
+            || self.names_interface(target)
             || rule
                 .from
                 .scripts
@@ -271,19 +362,25 @@ impl SiteSpec {
                 .any(|s| self.names_interface(&s.path))
             || self
                 .objects()
-                .function_of("POST", ACTION_PATH)
+                .function_of("POST", target)
                 .is_some_and(|f| f.tier == Some(Tier::Admin))
             || self
                 .objects()
                 .slots()
                 .iter()
-                .any(|slot| !slot.paused && action_slot(&slot.key))
+                .any(|slot| !slot.paused && action_slot(&slot.key, target))
             || self.advanced().field_kinds().iter().any(|field| {
                 ["role", "content"]
-                    .iter()
+                    .into_iter()
+                    .filter(|_| !rule.json.messages.is_empty())
+                    .chain(
+                        rule.json
+                            .fields
+                            .iter()
+                            .flat_map(|item| item.path.split('.')),
+                    )
                     .any(|name| same_field(field.field(), name))
-                    && (field.scope().is_empty()
-                        || field.scope().iter().any(|p| p.matches(ACTION_PATH)))
+                    && (field.scope().is_empty() || field.scope().iter().any(|p| p.matches(target)))
             })
         {
             return Err(ConfigError::VisitorActions("policy_conflict"));
@@ -294,12 +391,12 @@ impl SiteSpec {
 
 // Exclude the entire endpoint, even if the object is outside today's message
 // shape. A template position can cover a literal segment of the action path.
-fn action_slot(key: &str) -> bool {
+fn action_slot(key: &str, target: &str) -> bool {
     let Some((template, _)) = key.strip_prefix("POST ").and_then(|s| s.split_once(' ')) else {
         return false;
     };
     let mut segments = template.split('/');
-    ACTION_PATH.split('/').all(|part| {
+    target.split('/').all(|part| {
         segments
             .next()
             .is_some_and(|s| s.eq_ignore_ascii_case(part) || matches!(s, "{id}" | "{name}"))

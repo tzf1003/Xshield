@@ -569,11 +569,13 @@ export function valueText(field: string, value: unknown): string {
     const parsed = parseVisitorActions(value);
     if (!parsed.ok || !parsed.value) return "配置格式有误";
     const { mode, diagnostics, rules } = parsed.value;
-    const { from, json } = rules[0];
-    const release = [{ path: from.entry, sha256: from.html_sha256 }, ...from.scripts]
-      .map((item) => `${item.path} ${item.sha256}`)
-      .join("、");
-    return `${mode === "preview" ? "预览" : "生效"} · 诊断${diagnostics ? "开启" : "关闭"} · ${json.messages[0].role.join("、")} · ${release}`;
+    const descriptions = rules.map(({ key, from, route, json }) => {
+      const release = [{ path: from.entry, sha256: from.html_sha256 }, ...from.scripts]
+        .map((item) => `${item.path} ${item.sha256}`)
+        .join("、");
+      return `${key} ${route ?? ""} · ${"messages" in json ? json.messages[0].role.join("、") : json.fields.map((field) => `${field.path} ${field.kind}`).join("、")} · ${release}`;
+    });
+    return `${mode === "preview" ? "预览" : "生效"} · 诊断${diagnostics ? "开启" : "关闭"} · ${descriptions.join(" / ")}`;
   }
   if (field === "session" && isRecord(value)) {
     if (typeof value.cookie === "string") return `Cookie ${value.cookie}`;

@@ -40,7 +40,7 @@ advanced:                      # 可选：站点级判定参数，省略的项�
 | `session` | 是 | 会话凭证所在的 Cookie 名或请求头名，二选一 |
 | `entries` | 是 | 入口路径，`*` 匹配任意后缀；登录、首页、起始列表、分享兑换接口都写在这里 |
 | `bypass` | 否 | 静态资源等无需判定的路径，默认空。访客已取得来源的静态依赖可自动加载，详见 [01.2](01-request-flow.md#12-会话与上下文) |
-| `visitor_actions` | 否 | [访客聊天规则](design-records/designs/visitor-function-evidence.md)。`mode` 为 `preview` 或 `active`，`diagnostics` 默认关闭。`rules` 只支持一条 `POST /rest/chat`，须配置精确入口、HTML 和脚本 SHA-256、消息结构。 |
+| `visitor_actions` | 否 | 访客功能关系。`mode` 为 `preview` 或 `active`，作用于整个列表。`diagnostics` 默认关闭。支持 1 至 32 条精确 POST 规则，最多 4 个入口。 |
 | `mode` | 否 | 默认 `observe` |
 | `on_jev_unavailable` | 否 | 默认 `deny`；设为 `allow` 时，Jev 超时、出错或答不上来的请求未经判定放行，在判定日志里单独标注。超出调用限额的请求始终拒绝（429），不受此项影响 |
 | `on_body_over_limit` | 否 | 默认 `allow`：请求体超过 1 MiB 时只判定前 1 MiB，其余原样转发，记录标 `body_over_limit`（[01 §1.7](01-request-flow.md#17-网关对请求和响应的处理边界)）；设为 `reject` 时，超过 1 MiB 的请求回 413，不判定、不转发，不论观察还是拦截模式，记录为 `body_not_inspectable`。声明的 `Content-Length` 超过 1 MiB 且没有 `Transfer-Encoding` 的请求，请求头到达后即回 413，不读请求体。命中 `bypass` 的路径不读请求体，不受影响；但路由要从请求体取名的请求（`routes` 的 `name_from` 取自 `body.*`）不免于此规则。适合不接受“1 MiB 之后不判定”这一缺口的站点 |
@@ -50,6 +50,14 @@ advanced:                      # 可选：站点级判定参数，省略的项�
 Jev 超时、调用限额、放行缓存时长、追加脱敏字段、同义词可以按站点在 `advanced` 里覆盖（管理员 2026-11-01 决定，原因见 [07.1.3](07-console-architecture.md#713-新增项必要性审查)）。上下文容量、会话过期时间、请求体和响应的解析上限、`state` 大小等其余参数仍是代码默认值，不出现在配置里；控制台只读展示网关的实际值。
 
 站点配置保存在 PostgreSQL，每次修改产生一个新版本（版本号、修改后的全文、变更类型、可选备注），控制台可以查看任意两个版本的差异并回滚，判定日志记下判定时生效的版本，见 [07.8.1](07-console-architecture.md#781-表)。
+
+### 3.2.1 访客功能
+
+每条 `rules` 使用唯一的 `key`，如 `POST /api/Users/`。末尾斜杠有意义。目标须与入口、绕过、接口名、管理档、对象约束和手动字段归类分开。只确认对所有访客开放的操作，登录绑定、账号或租户专属功能沿用业务会话。`from` 包含精确入口 `entry`、`html_sha256` 及 `scripts`（每项为 `path` 和 `sha256`）。同一入口共享完整版本，每个脚本路径只能对应一个摘要。
+
+`json.fields` 是 1 至 32 个必填叶子字段，如 `[{path: email, kind: string}, {path: question.id, kind: number}]`。路径最多 5 层、128 字节。支持 `string`、`number`、`boolean`。缺少字段、额外字段、重复键、点号字面键、数组和空值均不符合该结构。原有 `POST /rest/chat` 继续使用 `json.messages` 模板。完整示例可通过[受控录制](04-deployment-testing.md)生成。
+
+可选 `route` 为固定的页面路径或 Hash 路由，如 `#/register`，仅筛选浏览器诊断。SPA 内部路由不能由网关独立验证。启用诊断后，在兼容页面监听点击、回车、表单提交。只为一秒内匹配的同源 JSON POST 附带一次诊断头，多个动作重叠时可能标为 `ambiguous`。跨域、带额外签名头或不兼容的请求保持应用原行为。XHR 仅在源站 CSP 已限定 `connect-src 'self'` 时支持。浏览器未上报时，服务端判定条件保持一致。
 
 ## 3.3 部署级环境变量
 
@@ -87,7 +95,7 @@ v3 的 109 个 `XSHIELD_*` 变量逐个的去留见 [05.3](05-v3-removal.md#53-�
 
 ## 3.4 判定日志
 
-`visitor_rejected` 表示访客聊天未通过本地范围检查。`trace.action` 保存配置模式、功能键、原因、来源请求 ID 及可选报告状态。只使用网关内存中的有效来源做判定。
+`visitor_rejected` 表示访客操作未通过本地范围检查。`trace.action` 保存配置模式、功能键、原因、来源请求 ID 及可选报告状态。只使用网关内存中的有效来源做判定。
 
 网关处理的每个请求都在 PostgreSQL 写一行，包括命中 `bypass` 的请求和未知站点（404）的请求（这两类只写简记录；请求体超限的 413 也写简记录，只在站点设了 `on_body_over_limit: reject` 时出现，旧版本对所有站点都写过）：
 

@@ -47,9 +47,10 @@ export function sessionText(
 }
 
 export function actionText(action: TraceAction): string {
-  const reason = ACTION_REASON[action.reason];
+  const label = action.key === "POST /rest/chat" ? "聊天" : "功能";
+  const reason = ACTION_REASON[action.reason].replace("聊天", label);
   if (action.mode === "preview") {
-    const result = action.reason === "action_matched" ? "可进入聊天判定" : "未满足送判条件";
+    const result = action.reason === "action_matched" ? `可进入${label}判定` : "未满足送判条件";
     return `预览 · ${reason}。按拟议规则${result}，当前仍执行原策略。`;
   }
   return `生效 · ${reason}。`;

@@ -128,6 +128,75 @@ test("active policy conflict is a local visitor refusal, not a model verdict", a
   await expect(page.getByRole("tabpanel")).toContainText("网关的本地检查");
 });
 
+test("candidate review keeps chat and registration separate and requires preview", async ({
+  page,
+}) => {
+  const site = structuredClone(siteEmr);
+  site.spec.entries = ["/login", "/", "/join"];
+  await useFixtures(page, {
+    overrides: { "GET /api/sites/emr": site, "POST /api/sites/emr/preview": impactWith([]) },
+  });
+  await page.goto("/sites/emr?tab=config&group=visitor_actions");
+  const actions = newVisitorActions();
+  const from = {
+    entry: "/",
+    html_sha256: "a".repeat(64),
+    scripts: [{ path: "/main.js", sha256: "b".repeat(64) }],
+  };
+  actions.rules[0].from = from;
+  actions.rules.push({
+    key: "POST /api/Users/",
+    route: "#/register",
+    from,
+    json: {
+      fields: [
+        { path: "email", kind: "string" },
+        { path: "password", kind: "string" },
+      ],
+    },
+  });
+  await page.getByText("导入录制候选").click();
+  await page
+    .getByLabel("录制候选", { exact: true })
+    .fill(JSON.stringify({ visitor_actions: { ...actions, mode: "active", diagnostics: true } }));
+  await page.getByRole("button", { name: "加入预览" }).click();
+  await expect(page.getByRole("radio", { name: "预览", exact: true })).toBeChecked();
+  await expect(page.getByRole("checkbox", { name: /开启浏览器诊断/ })).not.toBeChecked();
+  await page.getByRole("button", { name: /POST \/api\/Users/ }).click();
+  await expect(page.getByLabel("目标 POST 路径")).toHaveValue("/api/Users/");
+  await expect(page.getByLabel("字段 2 路径")).toHaveValue("password");
+  await page.getByRole("button", { name: "添加字段" }).click();
+  await page.getByLabel("字段 3 路径").fill("question.id");
+  await page.getByLabel("字段 3 类型").selectOption("number");
+  await page.getByLabel("脚本 1 SHA-256").fill("c".repeat(64));
+  await page.getByRole("button", { name: /POST \/rest\/chat/ }).click();
+  await expect(page.getByLabel("脚本 1 SHA-256")).toHaveValue("c".repeat(64));
+  await page.getByText("YAML", { exact: true }).click();
+  const editor = page.getByRole("textbox", { name: "站点配置，YAML 或 JSON" });
+  await expect(editor).toContainText("POST /api/Users/");
+  await expect(editor).toContainText("POST /rest/chat");
+  await page
+    .locator(".cm-scroller")
+    .evaluate((element) => element.scrollTo(0, element.scrollHeight));
+  await expect(editor).toContainText("question.id");
+  await page.getByText("表单", { exact: true }).click();
+  await page.getByRole("button", { name: /POST \/api\/Users/ }).click();
+  await expect(page.getByLabel("字段 3 路径")).toHaveValue("question.id");
+  await expect(page.getByLabel("字段 3 类型")).toHaveValue("number");
+  const entry = page.getByLabel("精确入口路径");
+  await entry.fill("");
+  await entry.fill("/join");
+  await page.getByRole("button", { name: /POST \/rest\/chat/ }).click();
+  await expect(entry).toHaveValue("/");
+  await page.getByRole("button", { name: /POST \/api\/Users/ }).click();
+  await expect(entry).toHaveValue("/join");
+  await page.getByRole("button", { name: /预估影响并保存/ }).click();
+  await expect(page.getByRole("dialog", { name: "保存 emr 的配置" })).toBeVisible();
+  expect(callsTo(page, "POST", "/api/sites/emr/preview").at(-1)?.body).toMatchObject({
+    spec: { visitor_actions: { rules: [{ from: { entry: "/" } }, { from: { entry: "/join" } }] } },
+  });
+});
+
 test("the same visitor release edits in form and YAML, blocks stale saves and submits the reviewed version", async ({
   page,
 }) => {

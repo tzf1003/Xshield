@@ -1406,7 +1406,8 @@ impl<J: JevPort> Judge<J> {
         else {
             return refused;
         };
-        let evidence = session.pages.inspect(authority, now, action);
+        let entry = self.key.mac("action-entry", rule.from.entry.as_bytes());
+        let evidence = session.pages.inspect(authority, entry, now, action);
         let reason = match evidence {
             "action_matched" if conflict => "policy_conflict",
             "action_matched" if !valid => "shape_mismatch",
@@ -2113,13 +2114,13 @@ impl<J: JevPort> Judge<J> {
     ) -> ObservationSummary {
         let visitor = visitor.filter(|_| observation.credential.is_none());
         let bundle = visitor.is_some_and(Visitor::asset);
-        let chat = observation.credential.is_none()
+        let visitor_action = observation.credential.is_none()
             && site.visitor_actions().is_some_and(|a| {
                 a.rules
                     .iter()
                     .any(|r| r.key.split_once(' ') == Some((observation.method, observation.path)))
             });
-        let summary = if bundle || chat {
+        let summary = if bundle || visitor_action {
             let mut summary = ObservationSummary::new(
                 observation.content_type.map(str::to_owned),
                 observation.body.len() as u64,
@@ -2156,15 +2157,15 @@ impl<J: JevPort> Judge<J> {
                 collect && v.eligible,
                 &paths,
             );
-            if (!paths.is_empty() || evidence.is_some())
+            if (!paths.is_empty() || !evidence.is_empty())
                 && let Some(context) = self
                     .site(site.name())
                     .lock()
                     .store
                     .existing(v.id, observation.now_ms)
             {
-                if let Some(evidence) = evidence {
-                    context.pages.record(&evidence);
+                for observation in &evidence {
+                    context.pages.record(observation);
                 }
                 for path in paths {
                     if context.assets.len() == crate::assets::MAX

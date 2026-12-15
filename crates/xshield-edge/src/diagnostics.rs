@@ -58,6 +58,7 @@ pub enum Report {
     Invalid,
     Event {
         page: String,
+        rule: usize,
         sequence: u32,
         ambiguous: bool,
     },
@@ -85,17 +86,19 @@ impl Report {
     // v1;req_<32 lowercase hex>;1;<event>;<positive u32>
     fn parse(value: &str) -> Option<Self> {
         let mut parts = value.split(';');
-        if parts.next()? != "v1" {
-            return None;
-        }
+        let version = parts.next()?;
         let page = parts.next()?;
         let hex = page.strip_prefix("req_")?;
         if hex.len() != 32
             || !hex
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            || parts.next()? != "1"
         {
+            return None;
+        }
+        let slot = parts.next()?;
+        let rule = slot.parse::<usize>().ok()?;
+        if slot != rule.to_string() || !matches!((version, rule), ("v1", 1) | ("v2", 1..=32)) {
             return None;
         }
         let event = parts.next()?;
@@ -109,6 +112,7 @@ impl Report {
         }
         Some(Self::Event {
             page: page.to_owned(),
+            rule,
             sequence: number.parse().ok()?,
             ambiguous: event == "ambiguous",
         })
@@ -180,7 +184,11 @@ impl Reports {
         authority: &str,
         report: &Report,
         at: Instant,
+        spec: &SiteSpec,
     ) {
+        if !enabled(spec) {
+            return;
+        }
         let Some(action) = record.trace.action.as_mut() else {
             return;
         };
@@ -189,6 +197,7 @@ impl Reports {
             Report::Invalid => "invalid",
             Report::Event {
                 page,
+                rule,
                 sequence,
                 ambiguous,
             } => {
@@ -199,6 +208,10 @@ impl Reports {
                             && record.site_version == Some(p.version)
                             && p.authority == authority
                             && record.trace.visitor.as_ref() == Some(&p.visitor)
+                            && spec
+                                .visitor_actions()
+                                .and_then(|actions| actions.rules.get(rule.saturating_sub(1)))
+                                .is_some_and(|target| target.key == action.key)
                             && action.page_source.as_ref() == Some(page) =>
                     {
                         p.check(at, *sequence, *ambiguous)
@@ -216,6 +229,7 @@ impl Reports {
 /// representations use fresh framing and private caching.
 pub struct Rewrite {
     sha256: String,
+    targets: String,
     xhr: bool,
 }
 
@@ -259,7 +273,10 @@ impl Rewrite {
         request: &RequestHeader,
         response: &ResponseHeader,
     ) -> Option<Self> {
-        let rule = site.visitor_actions()?.rules.first()?;
+        let rules = &site.visitor_actions()?.rules;
+        let rule = rules
+            .iter()
+            .find(|item| item.from.entry == request.uri.path())?;
         let headers = &response.headers;
         if !enabled(site)
             || request.uri.path() != rule.from.entry
@@ -284,8 +301,16 @@ impl Rewrite {
             return None;
         }
         let xhr = compatible_policy(headers)?;
+        let targets = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.from.entry == rule.from.entry && !site.action_conflict(item))
+            .map(|(index, item)| format!("{}:{}:{}", index + 1, item.target(), item.route))
+            .collect::<Vec<_>>()
+            .join(",");
         Some(Self {
             sha256: rule.from.html_sha256.clone(),
+            targets,
             xhr,
         })
     }
@@ -361,7 +386,10 @@ impl Rewrite {
             return None;
         };
         let xhr = if self.xhr { " data-xhr=\"self\"" } else { "" };
-        let tag = format!(r#"<script src="{SCRIPT}" data-page="{id}"{xhr} defer></script>"#);
+        let tag = format!(
+            r#"<script src="{SCRIPT}" data-page="{id}" data-targets="{}"{xhr} defer></script>"#,
+            self.targets
+        );
         let (before, after) = html.split_at(at);
         Some(Bytes::from([before, &tag, after].concat()))
     }
@@ -423,6 +451,7 @@ mod tests {
             Report::take(&mut request, None),
             Report::Event {
                 page,
+                rule: 1,
                 sequence: 1,
                 ambiguous: false
             }

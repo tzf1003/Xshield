@@ -100,8 +100,8 @@
   },
   "$defs": {
     "action_exclusions": {
-      "description": "聊天与诊断脚本保留路径。其余前缀重叠及接口名冲突由站点解析器检查。",
-      "not": {"enum": ["/*", "/rest/*", "/rest/chat", "/_xshield/*", "/_xshield/visitor-v1.js"]}
+      "description": "诊断脚本保留路径。具体功能路径冲突由站点解析器检查。",
+      "not": {"enum": ["/*", "/_xshield/*", "/_xshield/visitor-v1.js"]}
     },
     "visitor_actions": {
       "type": "object",
@@ -111,21 +111,25 @@
       "properties": {
         "mode": {"type": "string", "enum": ["preview", "active"]},
         "diagnostics": {"type": "boolean", "default": false},
-        "rules": {"type": "array", "minItems": 1, "maxItems": 1, "items": {"$ref": "#/$defs/action_rule"}}
+        "rules": {"type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true, "items": {"$ref": "#/$defs/action_rule"}}
       }
     },
     "action_rule": {
       "type": "object",
       "additionalProperties": false,
       "required": ["key", "from", "json"],
+      "if": {"properties":{"key":{"const":"POST /rest/chat"}}},
+      "then":{"properties":{"json":{"required":["messages"],"not":{"required":["fields"]}}}},
+      "else":{"properties":{"json":{"required":["fields"],"not":{"required":["messages"]}}}},
       "properties": {
-        "key": {"const": "POST /rest/chat"},
+        "key": {"type":"string","pattern":"^POST /[A-Za-z0-9/_.-]*$"},
+        "route": {"type":"string","pattern":"^#?/[A-Za-z0-9/_.-]*$"},
         "from": {
           "type": "object",
           "additionalProperties": false,
           "required": ["entry", "html_sha256", "scripts"],
           "properties": {
-            "entry": {"$ref": "#/$defs/action_path", "not": {"const": "/rest/chat"}},
+            "entry": {"$ref": "#/$defs/action_path"},
             "html_sha256": {"$ref": "#/$defs/sha256"},
             "scripts": {
               "type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": true,
@@ -144,8 +148,12 @@
         "json": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["messages"],
           "properties": {
+            "fields": {
+              "type":"array","minItems":1,"maxItems":32,"uniqueItems":true,
+              "items":{"type":"object","additionalProperties":false,"required":["path","kind"],
+                "properties":{"path":{"type":"string","maxLength":128,"pattern":"^[a-zA-Z0-9_-]+(\\.[a-zA-Z0-9_-]+){0,4}$"},"kind":{"enum":["number","string","boolean"]}}}
+            },
             "messages": {
               "type": "array", "minItems": 1, "maxItems": 1,
               "items": {

@@ -1,58 +1,65 @@
-// Optional diagnostics for the recorded chat controls. Only the pending gesture
-// and its monotonic timestamp survive the event that produced it.
 (() => {
   'use strict';
   const tag = document.currentScript;
   const page = tag?.dataset.page;
   if (!/^req_[0-9a-f]{32}$/.test(page)) return;
   const header = 'X-Xshield-Action';
-  let pending, sequence = 0;
-  const onChat = () => /^#\/chatbot(?:\/conversation\/[^/?#]+)?(?:[?#]|$)/.test(location.hash);
+  if (!tag.dataset.targets) return;
+  let pending, expiry, sequence = 0;
+  const targets = tag.dataset.targets.split(',').map(item => item.split(':'));
+  function routes() {
+    return targets.filter(([, ,route]) => !route ||
+      route === (route.startsWith('#') ? location.hash.split('?')[0] : location.pathname));
+  }
   const current = () => pending && performance.now() - pending.at < 1000;
-  const usable = el => el && !el.matches(':disabled, [aria-disabled="true"]') &&
+  const usable = el => el instanceof Element && !el.closest(':disabled, [aria-disabled="true"],[inert]') &&
     el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
   function note(event, element, kind) {
-    if (!event.isTrusted || !onChat() || !usable(element)) return;
+    if (!event.isTrusted || !usable(element)) return;
     if (current()) {
-      // A native submit can follow the same click or Enter.
-      if (kind === 'submit' && pending.kind !== 'submit') return;
+      if (kind === 'submit' && pending.kind !== 'submit' && pending.form === element) return;
+      if (kind === 'click' && pending.kind === 'enter' && !event.detail && element.form === pending.form) return;
       kind = 'ambiguous';
     }
-    pending = { kind, at: performance.now() };
+    pending = { kind, at: performance.now(), form: kind==='submit' ? element : element.form, routes: routes() };
+    clearTimeout(expiry);
+    expiry=setTimeout(() => { pending = undefined; }, 1000);
   }
-  addEventListener('click', e => note(e, e.target.closest?.('button.send-button'), 'click'), true);
+  const button='button,a[href],input[type=submit],input[type=button],[role=button],[role=link],[role=menuitem]';
+  addEventListener('click', event => note(event, event.composedPath().find(item => item.matches?.(button)), 'click'), true);
   addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.isComposing && !e.repeat && !e.shiftKey &&
-        e.target.matches?.('textarea.chat-textarea')) note(e, e.target, 'enter');
+        e.target.matches?.(`textarea,input,[contenteditable=true],${button}`)) note(e, e.target, 'enter');
   }, true);
-  addEventListener('submit', e => {
-    if (e.target.querySelector?.('textarea.chat-textarea'))
-      note(e, e.target.querySelector('button.send-button'), 'submit');
-  }, true);
-  addEventListener('hashchange', () => { if (!onChat()) pending = undefined; });
-  addEventListener('pagehide', () => { pending = undefined; });
+  addEventListener('submit', event => note(event, event.target, 'submit'), true);
+  for (const type of ['hashchange','popstate','pagehide']) addEventListener(type, () => { pending = undefined; });
 
   function target(method, url) {
-    return method === 'POST' && typeof url === 'string' &&
-      new URL(url, document.baseURI).href === location.origin + '/rest/chat';
+    if (method !== 'POST' || !(typeof url === 'string' || url instanceof URL)) return;
+    const resolved=new URL(url, document.baseURI);
+    return targets.find(([,path]) => resolved.href === location.origin + path)?.[0];
   }
-  function report() {
-    if (!current() || !onChat() || sequence >= 0xffffffff) return;
+  function report(slot) {
+    if (!slot || !current() || sequence >= 0xffffffff) return;
+    if (!routes().some(item => item[0] === slot && pending.routes.includes(item))) return;
     const kind = pending.kind;
     pending = undefined;
-    return `v1;${page};1;${kind};${++sequence}`;
+    return `${slot==='1'?'v1':'v2'};${page};${slot};${kind};${++sequence}`;
   }
   const json = value => /^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(value);
   const fetch = window.fetch;
   window.fetch = function(input, init) {
     let next = init;
     try {
-      if (current() && target(init?.method, input) && (!init.mode || ['cors', 'same-origin'].includes(init.mode))) {
-        const headers = new Headers(init.headers);
+      const request=input instanceof Request ? input : undefined;
+      const slot=current() && target(init?.method ?? request?.method, request?.url ?? input);
+      const mode=init?.mode ?? request?.mode;
+      if (slot && (!mode || ['cors', 'same-origin'].includes(mode))) {
+        const headers = new Headers(init?.headers ?? request?.headers);
         // Restrict to the recorded unsigned request. A new application header
         // may be part of a signature.
         if ([...headers.keys()].every(k => k === 'accept' || k === 'content-type') && json(headers.get('content-type'))) {
-          const value = report();
+          const value = report(slot);
           if (value) {
             headers.set(header, value);
             next = { ...init, headers, mode: 'same-origin' };
@@ -73,7 +80,8 @@
     requests.delete(this);
     const result = open.call(this, method, url, ...args);
     try {
-      if (args.length <= 1 && target(method, url)) requests.set(this, { json: false });
+      const slot=args.length <= 1 && target(method,url);
+      if (slot) requests.set(this, { json: false,slot });
     } catch { requests.delete(this); }
     return result;
   };
@@ -91,7 +99,7 @@
     const state = requests.get(this);
     requests.delete(this);
     try {
-      const value = state?.json && report();
+      const value = state?.json && report(state.slot);
       if (value) setRequestHeader.call(this, header, value);
     } catch { /* Preserve the application's send. */ }
     return send.apply(this, args);

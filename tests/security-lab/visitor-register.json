@@ -1,0 +1,22 @@
+[
+  {
+    "entry": "/",
+    "route": "#/register",
+    "scripts": ["/main.js"],
+    "assets": [
+      "/polyfills.js", "/scripts.js", "/styles.css", "/assets/i18n/en.json",
+      "/rest/admin/application-configuration", "/api/SecurityQuestions/",
+      "/chunk-DBPdFzgj.js", "/rolldown-runtime-BoHGiXSq.js", "/chunk-DAJ4olp_.js", "/chunk-eYAgyLdn.js"
+    ],
+    "steps": [
+      {"action": "click", "selector": "[aria-label='Close Welcome Banner']"},
+      {"action": "fill", "selector": "#emailControl", "format": "email"},
+      {"action": "fill", "selector": "#passwordControl"},
+      {"action": "fill", "selector": "#repeatPasswordControl"},
+      {"action": "click", "selector": ".mat-mdc-select-arrow-wrapper"},
+      {"action": "click", "selector": "mat-option"},
+      {"action": "fill", "selector": "#securityAnswerControl"}
+    ],
+    "submit": {"action": "click", "selector": "#registerButton"}
+  }
+]

@@ -529,10 +529,9 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         record.edge.clone_from(&self.edge);
         record.host.clone_from(&ctx.host);
         record.site_version = Some(site.version());
-        if diagnostics::enabled(spec) {
-            self.reports
-                .attach(&mut record, &ctx.origin.authority, &report, ctx.started);
-        }
+        let authority = &ctx.origin.authority;
+        self.reports
+            .attach(&mut record, authority, &report, ctx.started, spec);
         let refuse_status = judgement.refuse_status;
         ctx.record = Some(record);
         if judgement.forward {
@@ -934,6 +933,12 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             session.req_header(),
             host.as_deref().unwrap_or_default(),
             tls,
+            spec.visitor_actions().is_some_and(|actions| {
+                actions
+                    .rules
+                    .iter()
+                    .any(|rule| rule.target() == session.req_header().uri.path())
+            }),
         );
         if session.req_header().method == http::Method::GET {
             ctx.origin.eligible &= session.as_downstream_mut().is_body_empty();
