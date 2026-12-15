@@ -439,7 +439,7 @@ GROUP BY 1 ORDER BY 1;
 
 ## 10. 批次 9：放开 413
 
-**已合并**：PR #298（`94412de8`）。验收结果：`p0-1-big-upload`（`tests/security-lab/effectiveness/regressions.py:363`）和 `p0-1-big-json`（同文件 :365）为 `must` 且放行。请求值总量上限已实现：`crates/xshield-judge/src/values.rs:537-538` 定义 `READINGS_PER_BODY_MAX`（4）和 `READINGS_MIN_BYTES`（2 MiB），上限取正文大小的 4 倍与 2 MiB 中较大者，超出的读法不再展开、请求标 `truncated`，测试是 `values.rs:2126` 的 `the_readings_of_one_body_are_capped_at_four_times_its_size`。声明超限即回 413 的后续见 PR #309（`ee3e1757`）。现状见 [docs/01 §1.7](../../01-request-flow.md#17-网关对请求和响应的处理边界)。规格全文在 git 历史里（`41109ac1:docs/design-records/plans/waf-p0-fix-plan.md` 第 10 节）。
+**已合并**：PR #298（`94412de8`）。验收结果：`p0-1-big-upload`（`tests/security-lab/effectiveness/regressions.py:363`）和 `p0-1-big-json`（同文件 :365）为 `must` 且放行。批次 3 留给本批的请求值总字节数上限已实现（测试 `the_readings_of_one_body_are_capped_at_four_times_its_size`，`crates/xshield-judge/src/values.rs`）。声明超限即回 413 的后续见 PR #309（`ee3e1757`）。现状见 [docs/01 §1.7](../../01-request-flow.md#17-网关对请求和响应的处理边界)。规格全文在 git 历史里（`41109ac1:docs/design-records/plans/waf-p0-fix-plan.md` 第 10 节）。
 
 ## 11. 批次 10：按路由平时的正文大小决定超预算是否放行
 
