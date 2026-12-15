@@ -8,6 +8,8 @@ const POST: &[u8] = br#"{"messages":[{"role":"user","content":"hi"}]}"#;
 const APP_ID: &str = "req_00000000000000000000000000000011";
 const CHAT_ID: &str = "req_00000000000000000000000000000012";
 
+mod continuation;
+
 fn spec(mode: &str, extra: &str) -> SiteSpec {
     let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
     let actions = json!({"mode":mode,"rules":[{"key":"POST /rest/chat",

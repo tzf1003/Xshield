@@ -46,7 +46,9 @@ docker compose up -d --build
 
 ## 4.2 上线步骤
 
-**访客功能录制。** 升级全部网关和控制面后，在本机隔离副本用 `node scripts/record_visitor_actions.cjs http://127.0.0.1:53000 tests/security-lab/visitor-register.json` 录制注册。聊天沿用 `node scripts/record_visitor_chat.cjs http://127.0.0.1:53000`。浏览器保持离线，由录制器代取清单内固定的 GET。POST 只在浏览器模拟，输出供管理员核对的预览配置。每个场景比较一次空闲和两次操作，要求操作各自只产生一次相同结构的标准 JSON POST。录制前核对资源、路径和字段名不含敏感数据。前端更新时按实际资源和控件修改场景，重新录制。
+**访客功能录制。** 升级全部网关和控制面后，在本机隔离副本用 `node scripts/record_visitor_actions.cjs http://127.0.0.1:53000 tests/security-lab/visitor-register.json` 录制注册。聊天沿用 `node scripts/record_visitor_chat.cjs http://127.0.0.1:53000`。浏览器保持离线，由录制器代取清单内固定的 GET。POST 只在浏览器模拟，输出供管理员核对的预览配置。每个场景比较一次空闲和两次操作。单步操作各产生一次相同结构的标准 JSON POST。录制前核对资源、路径和字段名不含敏感数据。前端更新时按实际资源和控件修改场景，重新录制。
+
+多步场景指定 `continuation.created`、`into` 和可选 `selection`，用 `choice: true` 标记列表选项。录制器用两个不同的合成编号、两种选择和一次 1.5 秒延迟核对两次提交，在模拟创建失败时检查后继未触发。已有相同的创建规则时，可单独追加预览后继。先确认源站实际返回完整 201，检查后继的 `trace.action.flow` 及两个来源链接，再启用后继。在隔离环境复测诊断开关、业务成功提示和创建失败。回滚后继时切回预览或恢复原站点版本，降级到不支持后继的程序前删除 `continuation`。
 
 场景文件是数组。指定 `entry`、必要脚本 `scripts`、辅助资源 `assets`、可选 `route`、准备步骤 `steps` 和提交动作 `submit`。准备步骤使用 `selector` 及 `click` 或 `fill`，填入随机值，`format: email` 使用合成邮箱。提交支持 `click` 或 `enter`。用控制台“访客功能 → 导入录制候选”加入预览。保存前检查全部规则、专属权限和敏感字段。保存预览后重新访问入口，核对 `action_matched` 再切到 `active`。预览会同时暂停原有访客规则送判。回滚到旧程序前，恢复其支持的单条聊天配置或移除 `visitor_actions`，确认网关已加载。
 

@@ -15,7 +15,7 @@ pub mod trace;
 
 pub use actions::{
     ActionField, ActionFrom, ActionJson, ActionMessage, ActionMode, ActionRule, ActionScript,
-    VisitorActions,
+    Continuation, Selection, VisitorActions,
 };
 pub use advanced::Advanced;
 pub use config::{

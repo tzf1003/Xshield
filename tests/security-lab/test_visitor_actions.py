@@ -51,6 +51,8 @@ class Origin(BaseHTTPRequestHandler):
             mime, payload = 'text/html', PAGE
         elif self.path == '/main.js':
             mime, payload = 'application/javascript', self.server.script
+        elif self.path == '/options':
+            mime, payload = 'application/json', b'{"data":[{"id":5},{"id":6}]}'
         else:
             self.send_error(404)
             return
@@ -65,6 +67,12 @@ class Origin(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers['Content-Length']))
         self.server.posts.append((self.path, HEADER in self.headers, 'Cookie' in self.headers, json.loads(body)))
+        if self.server.flow and self.path in ('/api/Users/', '/complete'):
+            self.send_response(201)
+            self.send_header('Content-Type','application/json')
+            self.end_headers()
+            self.wfile.write(b'{"data":{"id":42}}')
+            return
         self.send_response(200)
         if self.path == '/login':
             self.send_header('Set-Cookie', 'SID=synthetic-business-context; HttpOnly; Path=/')
@@ -80,9 +88,10 @@ class Origin(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def gateway(mode='active', diagnostics=True, observe=False, multi=False):
+def gateway(mode='active', diagnostics=True, observe=False, multi=False, flow=None):
     origin = ThreadingHTTPServer((HOST, 0), Origin)
     origin.script, origin.posts, origin.csp = SCRIPT, [], ''
+    origin.flow = flow
     threading.Thread(target=origin.serve_forever, daemon=True).start()
     jev = FakeJev()
     jev.start()
@@ -104,6 +113,15 @@ def gateway(mode='active', diagnostics=True, observe=False, multi=False):
                       'json':{'fields':[{'path':'profile.display','kind':'string'},
                                         {'path':'securityAnswer','kind':'string'},
                                         {'path':'password','kind':'string'}]}})
+    if flow:
+        spec['entries'].extend(['/options','/complete'])
+        spec['advanced']={'secret_fields':['answer']}
+        root=spec['visitor_actions']['rules'][1]
+        root['json']['fields'].append({'path':'choice.id','kind':'number'})
+        root['continuation']={'mode':flow,'key':'POST /complete','created':'data.id','into':'UserId',
+            'fields':[{'path':'UserId','kind':'number'},{'path':'QuestionId','kind':'number'},
+                      {'path':'answer','kind':'string'}],
+            'selection':{'list':'/options','items':'data[].id','chosen':'choice.id','into':'QuestionId'}}
     try:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'sites.json'
@@ -133,6 +151,32 @@ def chat(edge, cookie, report=None, payload=None):
 
 
 class VisitorActions(unittest.TestCase):
+    @unittest.skipUnless('--browser' in sys.argv, 'pass --browser')
+    def test_followup_after_click_window_with_and_without_reports(self):
+        for mode, diagnostics in [('preview',True),('active',True),('active',False)]:
+            with self.subTest(mode=mode, diagnostics=diagnostics), gateway(
+                    multi=True,flow=mode,diagnostics=diagnostics) as (edge,origin,jev):
+                result=subprocess.run(['node','-e',FLOW,f'http://{HOST}:{edge.port}'],
+                                      cwd=ROOT,check=True,capture_output=True,text=True,timeout=30)
+                rows=[edge.record_for(item) for item in json.loads(result.stdout)]
+                self.assertEqual([row['status'] for row in rows],[200,201,201])
+                options,created,child=rows
+                action=child['trace']['action']
+                self.assertEqual(action['flow']['root'],created['request_id'])
+                self.assertEqual(action['flow']['list'],options['request_id'])
+                self.assertEqual(action['flow']['reason'],'matched')
+                self.assertEqual(action.get('report'),'matched' if diagnostics else None)
+                self.assertEqual(len(origin.posts),2)
+                self.assertTrue(all(not item[1] for item in origin.posts))
+                calls=[state for state in jev.states if state['request']['path']=='/complete']
+                self.assertEqual(len(calls),1)
+                self.assertEqual(calls[0]['entry']['matched'],mode=='preview')
+                sources={v['at']:v.get('seen_as') for v in calls[0]['request']['values'] if v.get('verified')}
+                self.assertEqual(sources,{'body.UserId':['data.id @ POST /api/Users/'],
+                                          'body.QuestionId':['data[].id @ GET /options']} if mode=='active' else {})
+                for marker in ['securitySample','passwordSample','v3;req_']:
+                    self.assertNotIn(marker,json.dumps([rows,jev.bodies]))
+
     def test_page_scope_and_closed_registration(self):
         with gateway(multi=True) as (edge, origin, jev):
             _, cookie = home(edge)
@@ -263,6 +307,33 @@ const {chromium} = require('./web/console/node_modules/playwright');
     }
     console.log(JSON.stringify(ids));
   } finally { await browser.close(); }
+})();'''
+
+FLOW = r'''
+const {chromium}=require('./web/console/node_modules/playwright');
+(async()=>{
+  const browser=await chromium.launch({channel:'chrome'});
+  try {
+    const page=await browser.newPage();
+    await page.goto(process.argv[1]+'/join#/register');
+    await page.evaluate(async()=>{
+      const options=await fetch('/options');
+      const choice=(await options.json()).data[0];
+      const post=(path,body)=>fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+      window.done=new Promise(resolve=>{
+        document.querySelector('button').onclick=async()=>{
+          const root=await post('/api/Users/',{profile:{display:'Demo'},securityAnswer:'securitySample',password:'passwordSample',choice});
+          const user=(await root.json()).data;
+          await new Promise(ready=>setTimeout(ready,1500));
+          const child=await post('/complete',{UserId:user.id,QuestionId:choice.id,answer:'securitySample'});
+          await child.text();
+          resolve([options,root,child].map(response=>response.headers.get('x-xshield-request-id')));
+        };
+      });
+    });
+    await page.locator('button').click();
+    console.log(JSON.stringify(await page.evaluate(()=>window.done)));
+  } finally {await browser.close()}
 })();'''
 
 REGISTRATION = r'''

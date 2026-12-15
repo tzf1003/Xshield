@@ -42,7 +42,7 @@ export function parseVisitorActions(
     return fail("需要 1 至 32 条规则");
   const result: VisitorRule[] = [];
   for (const item of rules) {
-    if (!only(item, "key", "from", "json", "route")) return fail("请核对规则字段");
+    if (!only(item, "key", "from", "json", "route", "continuation")) return fail("请核对规则字段");
     const { key, from, json, route } = item;
     if (
       typeof key !== "string" ||
@@ -99,9 +99,64 @@ export function parseVisitorActions(
           return fail("请核对字段路径、类型及重复项");
         fields.push({ path, kind });
       }
-      result.push({ ...source, json: { fields } });
+      const rule: VisitorRule = { ...source, json: { fields } };
+      const next = item.continuation;
+      if (next !== undefined) {
+        if (
+          !only(next, "key", "mode", "fields", "created", "into", "selection") ||
+          next.key === CHAT_KEY ||
+          (next.mode !== "preview" && next.mode !== "active") ||
+          typeof next.created !== "string" ||
+          typeof next.into !== "string" ||
+          next.created.length > 128 ||
+          !/^[\w-]+(?:\.[\w-]+){0,4}$/.test(next.created)
+        )
+          return fail("请核对后继请求和创建字段");
+        const child = parseVisitorActions({
+          mode: next.mode,
+          rules: [{ key: next.key, from, json: { fields: next.fields } }],
+        });
+        if (!child.ok || !child.value) return fail("请核对后继路径和字段结构");
+        const target = child.value.rules[0];
+        if (!("fields" in target.json)) return fail("后继请求须为封闭对象");
+        const required = target.json.fields;
+        const numeric = (path: unknown) =>
+          required.some((field) => field.path === path && field.kind === "number");
+        if (!numeric(next.into)) return fail("后继请求须包含数字类型的创建编号");
+        rule.continuation = {
+          key: target.key,
+          mode: next.mode,
+          created: next.created,
+          into: next.into,
+          fields: required,
+        };
+        const selection = next.selection;
+        if (selection !== undefined) {
+          if (
+            !only(selection, "list", "items", "chosen", "into") ||
+            typeof selection.list !== "string" ||
+            !exactPath(selection.list) ||
+            typeof selection.items !== "string" ||
+            !/^[\w-]+(?:\.[\w-]+){0,4}\[\]\.[\w-]+(?:\.[\w-]+){0,4}$/.test(selection.items) ||
+            typeof selection.chosen !== "string" ||
+            !fields.some((field) => field.path === selection.chosen && field.kind === "number") ||
+            typeof selection.into !== "string" ||
+            selection.into === next.into ||
+            !numeric(selection.into)
+          )
+            return fail("请核对列表来源、选择和后继数字字段");
+          rule.continuation.selection = {
+            list: selection.list,
+            items: selection.items,
+            chosen: selection.chosen,
+            into: selection.into,
+          };
+        }
+      }
+      result.push(rule);
       continue;
     }
+    if (item.continuation !== undefined) return fail("创建请求须使用 fields");
     if (key !== CHAT_KEY) return fail(`的消息模板 key 固定为 ${CHAT_KEY}，其他功能请使用 fields`);
     if (
       !only(json, "messages") ||
@@ -122,6 +177,10 @@ export function parseVisitorActions(
       return fail("的 role 需列出 user、assistant 中至少一个且不重复，content 固定为 string");
     result.push({ ...source, json: { messages: [{ role, content }] } });
   }
+  const targets = result.flatMap((rule) =>
+    rule.continuation ? [rule.key, rule.continuation.key] : [rule.key],
+  );
+  if (new Set(targets).size !== targets.length) return fail("后继路径和创建路径须各自唯一");
   const [first, ...rest] = result;
   if (!first) return fail("缺少规则");
   const actions: VisitorActions = {
@@ -221,6 +280,26 @@ export function validateVisitorActions(
       error("entry", "页面须登记为精确入口，且不能命中绕过或接口名规则");
     }
     const target = rule.key.slice(5);
+    const next = rule.continuation;
+    if (next) {
+      if (
+        next.fields.some((field) => field.path.toLowerCase().split(".").includes("answer")) &&
+        !spec.advanced?.secret_fields?.some((word) => "answer".includes(word.toLowerCase()))
+      )
+        error("key", "请在高级判定参数的敏感字段中加入 answer");
+      const path = next.key.slice(5);
+      const list = next.selection?.list;
+      if (
+        match(path).kind === "bypass" ||
+        named(path) ||
+        governingFunction(spec.objects?.functions ?? [], path)?.tier === "admin"
+      )
+        error("key", `${next.key} 与绕过、接口名或管理档冲突`);
+      if (list && (match(list).kind !== "entry" || named(list)))
+        error("key", `${list} 须登记为列表入口`);
+      if (next.mode === "active" && actions.mode === "active" && match(path).kind === "entry")
+        warnings.push(issue("mode", `${next.key} 将收紧现有匿名入口，缺少创建依据时拒绝。`));
+    }
     const label = rule.key === CHAT_KEY ? "聊天接口" : "访客接口";
     if (match(target).kind !== "needs_session" || named(target))
       error("key", `${rule.key} 与入口、绕过或接口名规则冲突`);

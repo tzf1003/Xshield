@@ -389,9 +389,18 @@ export interface TraceAction {
     | "release_changed"
     | "policy_conflict"
     | "shape_mismatch"
+    | "flow_missing"
     | "action_matched"
     | "incomplete";
   page_source?: RequestId;
+  flow?: {
+    stage: "create" | "successor";
+    mode: VisitorActions["mode"];
+    reason: string;
+    root?: RequestId;
+    list?: RequestId;
+    fields: string[];
+  };
   script_sources?: RequestId[];
   report?: "matched" | "missing" | "invalid" | "duplicate" | "late" | "mismatch" | "ambiguous";
 }
@@ -862,6 +871,14 @@ export interface VisitorActions {
 
 export interface VisitorRule {
   key: string;
+  continuation?: {
+    key: string;
+    mode: VisitorActions["mode"];
+    fields: Array<{ path: string; kind: "string" | "number" | "boolean" }>;
+    created: string;
+    into: string;
+    selection?: { list: string; items: string; chosen: string; into: string };
+  };
   route?: string;
   from: {
     entry: string;

@@ -174,6 +174,8 @@ GET /api/patients ──响应里出现 id=7──┐
 
 配置访客功能时增加可选 `trace.action`。`key`、`mode`、`reason` 为必填，`page_source`、`script_sources` 可追溯到同一来源链。浏览器按配置顺序给规则编号，第一条沿用 `v1`，其余使用 `v2`。网关剥离诊断请求头，`report` 只记录关联结果。来源过期时保留原判定。字段枚举见 [Schema](../schemas/decision-record.schema.json)。
 
+可选 `trace.action.flow` 记录 `stage`（`create` 或 `successor`）、独立 `mode`、`reason`、目标字段名 `fields` 和来源请求 ID `root`、`list`。后继诊断使用 `v3`，只在站点版本、访客、页面、规则及父请求与网关记录一致时标为匹配。控制面按站点读取来源摘要。原始上报、编号摘要和表单内容均不写入 `flow`。
+
 ```json
 {
   "v": 1,

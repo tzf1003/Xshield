@@ -66,6 +66,76 @@ pub struct ActionRule {
     /// Closed JSON body schema.
     #[serde(deserialize_with = "object")]
     pub json: ActionJson,
+    /// Optional, independently previewable second operation.
+    #[serde(
+        default,
+        deserialize_with = "optional_object",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub continuation: Option<Continuation>,
+}
+
+fn optional_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    object(d).map(Some)
+}
+
+/// An anonymous POST bound to the result of a successful creation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Continuation {
+    /// Whether to require this evidence before judging.
+    pub mode: ActionMode,
+    /// Exact POST and path, even when covered by a broader entry.
+    pub key: String,
+    /// Closed scalar request shape.
+    #[serde(deserialize_with = "nonempty_objects")]
+    pub fields: Vec<ActionField>,
+    /// Positive integer field in the 201 response.
+    pub created: String,
+    /// Destination of the new identifier.
+    pub into: String,
+    /// Optional public selection constrained by the creation request.
+    #[serde(
+        default,
+        deserialize_with = "optional_object",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub selection: Option<Selection>,
+}
+
+/// A public collection and the choice carried into a second request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    /// Exact GET path.
+    pub list: String,
+    /// Response array and integer field, for example data[].id.
+    pub items: String,
+    /// Field on the root POST.
+    pub chosen: String,
+    /// Field on the following POST.
+    pub into: String,
+}
+
+impl Continuation {
+    /// Exact path of the follow-up operation.
+    #[must_use]
+    pub fn target(&self) -> &str {
+        self.key.strip_prefix("POST ").unwrap_or_default()
+    }
+}
+
+impl VisitorActions {
+    /// A single root owns each continuation.
+    #[must_use]
+    pub fn successor(&self, method: &str, path: &str) -> Option<(&ActionRule, &Continuation)> {
+        self.rules.iter().find_map(|rule| {
+            let next = rule.continuation.as_ref()?;
+            (next.key.split_once(' ') == Some((method, path))).then_some((rule, next))
+        })
+    }
 }
 
 /// A public entry page and its required scripts.
@@ -299,8 +369,92 @@ impl SiteSpec {
                 return Err(ConfigError::VisitorActions("invalid_rules"));
             }
             self.check_action_policy(rule)?;
+            if let Some(next) = &rule.continuation {
+                self.check_continuation(actions, rule, next)?;
+            }
         }
         Ok(())
+    }
+
+    fn check_continuation(
+        &self,
+        actions: &VisitorActions,
+        rule: &ActionRule,
+        next: &Continuation,
+    ) -> Result<(), ConfigError> {
+        let numeric = |fields: &[ActionField], path: &str| {
+            fields
+                .iter()
+                .any(|item| item.path == path && item.kind == "number")
+        };
+        let valid = |path: &str| {
+            path.len() <= 128
+                && path.split('.').count() <= 5
+                && path.split('.').all(|part| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                })
+        };
+        if rule.json.fields.is_empty()
+            || next.key == LEGACY_CHAT
+            || !valid(&next.created)
+            || next.fields.iter().any(|field| {
+                field
+                    .path
+                    .split('.')
+                    .any(|part| part.eq_ignore_ascii_case("answer"))
+            }) && !self
+                .advanced()
+                .secret_fields()
+                .iter()
+                .any(|word| "answer".contains(word))
+            || !numeric(&next.fields, &next.into)
+            || rule.json.fields.iter().any(|f| {
+                f.path.eq_ignore_ascii_case(&next.created)
+                    || same_field(&f.path, next.created.rsplit('.').next().unwrap_or_default())
+                    || same_field(&f.path, &next.into)
+            })
+            || actions.rules.iter().any(|r| r.key == next.key)
+            || actions
+                .rules
+                .iter()
+                .filter_map(|r| r.continuation.as_ref())
+                .filter(|c| c.key == next.key)
+                .count()
+                != 1
+            || next.selection.as_ref().is_some_and(|s| {
+                !local_path(&s.list)
+                    || !self.is_entry(&s.list)
+                    || self.is_bypass(&s.list)
+                    || self.names_interface(&s.list)
+                    || self
+                        .objects()
+                        .function_of("GET", &s.list)
+                        .is_some_and(|f| f.tier == Some(Tier::Admin))
+                    || !s
+                        .items
+                        .split_once("[].")
+                        .is_some_and(|(array, leaf)| valid(array) && valid(leaf))
+                    || !numeric(&rule.json.fields, &s.chosen)
+                    || !numeric(&next.fields, &s.into)
+                    || s.into == next.into
+            })
+        {
+            return Err(ConfigError::VisitorActions("invalid_continuation"));
+        }
+        let child = ActionRule {
+            key: next.key.clone(),
+            json: ActionJson {
+                fields: next.fields.clone(),
+                messages: vec![],
+            },
+            continuation: None,
+            ..rule.clone()
+        };
+        child.validate()?;
+        self.check_target(&child, true)
     }
 
     fn reserved_action_transport(&self) -> bool {
@@ -340,9 +494,17 @@ impl SiteSpec {
     #[must_use]
     pub fn action_conflict(&self, rule: &ActionRule) -> bool {
         self.check_action_policy(rule).is_err()
+            || rule.continuation.as_ref().is_some_and(|next| {
+                self.visitor_actions()
+                    .is_none_or(|actions| self.check_continuation(actions, rule, next).is_err())
+            })
     }
 
     fn check_action_policy(&self, rule: &ActionRule) -> Result<(), ConfigError> {
+        self.check_target(rule, false)
+    }
+
+    fn check_target(&self, rule: &ActionRule, child: bool) -> Result<(), ConfigError> {
         if self.reserved_action_transport() {
             return Err(ConfigError::VisitorActions("reserved_transport"));
         }
@@ -352,7 +514,7 @@ impl SiteSpec {
             || !self.is_exact_entry(entry)
             || self.is_bypass(entry)
             || self.names_interface(entry)
-            || self.is_entry(target)
+            || (!child && self.is_entry(target))
             || self.is_bypass(target)
             || self.names_interface(target)
             || rule

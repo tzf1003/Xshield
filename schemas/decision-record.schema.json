@@ -93,9 +93,18 @@
       "properties": {
         "key": {"type": "string", "minLength": 1},
         "mode": {"type": "string", "enum": ["preview", "active"]},
-        "reason": {"type": "string", "enum": ["visitor_missing", "unrecognized_credential", "page_missing", "script_missing", "page_expired", "release_changed", "policy_conflict", "shape_mismatch", "action_matched", "incomplete"]},
+        "reason": {"type": "string", "enum": ["visitor_missing", "unrecognized_credential", "page_missing", "script_missing", "page_expired", "release_changed", "policy_conflict", "shape_mismatch", "flow_missing", "action_matched", "incomplete"]},
         "page_source": {"type": "string"},
         "script_sources": {"type": "array", "items": {"type": "string"}},
+        "flow": {
+          "type":"object","additionalProperties":false,
+          "required":["stage","mode","reason","fields"],
+          "properties":{
+            "stage":{"enum":["create","successor"]},"mode":{"enum":["preview","active"]},
+            "reason":{"type":"string"},"fields":{"type":"array","items":{"type":"string"}},
+            "root":{"type":"string"},"list":{"type":"string"}
+          }
+        },
         "report": {"type": "string", "enum": ["matched", "missing", "invalid", "duplicate", "late", "mismatch", "ambiguous"]}
       }
     },

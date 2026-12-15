@@ -501,7 +501,41 @@ function VisitorGroup({
         return;
       }
       const next = parsed.value;
+      for (const item of next.rules) {
+        if (item.continuation) item.continuation.mode = "preview";
+      }
       if (actions) {
+        const candidate = next.rules[0];
+        const position = actions.rules.findIndex((item) => item.key === candidate.key);
+        const existing = actions.rules[position];
+        if (
+          next.rules.length === 1 &&
+          candidate.continuation &&
+          existing &&
+          !existing.continuation
+        ) {
+          const same = (rule: typeof candidate) =>
+            JSON.stringify([
+              rule.route,
+              rule.from.entry,
+              rule.from.html_sha256,
+              rule.from.scripts.map((script) => [script.path, script.sha256]),
+              "fields" in rule.json
+                ? rule.json.fields.map((field) => [field.path, field.kind]).sort()
+                : null,
+            ]);
+          if (same(existing) !== same(candidate)) {
+            setProblem("创建请求的页面版本或字段有变化，请先核对已有规则。");
+            return;
+          }
+          const rules: VisitorActions["rules"] = [...actions.rules];
+          rules[position] = { ...existing, continuation: candidate.continuation };
+          update({ ...actions, rules });
+          selectRule(position);
+          setDraft("");
+          setProblem("");
+          return;
+        }
         if (actions.mode === "active") {
           setProblem("请先切换到预览模式，再追加候选。");
           return;
@@ -575,6 +609,7 @@ function VisitorGroup({
   const index = actions.rules[selectedRule] ? selectedRule : 0;
   const rule = actions.rules[index] ?? actions.rules[0];
   const { from } = rule;
+  const next = rule.continuation;
   const message = "messages" in rule.json ? rule.json.messages[0] : undefined;
   const fields = "fields" in rule.json ? rule.json.fields : [];
   const editRule = (part: Partial<typeof rule>) => {
@@ -621,6 +656,7 @@ function VisitorGroup({
           >
             {index === position ? "✓ " : ""}
             {item.from.entry} {item.route} → {item.key}
+            {item.continuation && ` → ${item.continuation.key}`}
           </button>
         ))}
       </fieldset>
@@ -681,6 +717,47 @@ function VisitorGroup({
         )}
       {input("route", "诊断页面路由（可选）", rule.route ?? "", (route) =>
         editRule({ route: route || undefined }),
+      )}
+      {next && (
+        <fieldset className="stack-tight">
+          <legend>创建后的业务链路</legend>
+          <div className="mono">
+            {rule.key} · 201 · {next.created} → {next.key} · {next.into}
+          </div>
+          {next.selection && (
+            <div className="mono">
+              GET {next.selection.list} · {next.selection.items} → {next.selection.chosen} →{" "}
+              {next.selection.into}
+            </div>
+          )}
+          <div>
+            后继必填字段 {next.fields.map((item) => `${item.path} (${item.kind})`).join("、")}
+          </div>
+          <Field
+            label="后继请求模式"
+            help="单独预览保留原入口判定。两层模式均生效时，匿名请求需在创建成功后 30 秒内使用一次，并单独送 Jev 判定。可在 YAML 中调整字段映射。"
+          >
+            <Segmented
+              value={next.mode}
+              options={[
+                { label: "预览后继", value: "preview" },
+                { label: "启用后继", value: "active" },
+              ]}
+              onChange={(value) =>
+                editRule({
+                  continuation: { ...next, mode: value === "active" ? "active" : "preview" },
+                })
+              }
+            />
+          </Field>
+          <button
+            type="button"
+            className="linkbtn"
+            onClick={() => editRule({ continuation: undefined })}
+          >
+            移除后继关系
+          </button>
+        </fieldset>
       )}
       {input("entry", "精确入口路径", from.entry, (entry) => patch({ entry }))}
       {input("html_sha256", "页面 SHA-256", from.html_sha256, (html_sha256) =>

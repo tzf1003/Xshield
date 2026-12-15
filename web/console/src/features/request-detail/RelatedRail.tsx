@@ -164,6 +164,9 @@ function VisitorSources({ trace, sources }: Pick<RequestDetail, "trace" | "sourc
   const refs = new Map<string, string>();
   if (trace.asset_source) refs.set(trace.asset_source, "静态依赖来源");
   if (trace.action?.page_source) refs.set(trace.action.page_source, "入口页面");
+  const flow = trace.action?.flow;
+  if (flow?.root && flow.stage === "successor") refs.set(flow.root, "创建请求");
+  if (flow?.list) refs.set(flow.list, "选项列表");
   for (const id of trace.action?.script_sources ?? []) refs.set(id, "必需脚本");
   if (refs.size === 0) return null;
   return (

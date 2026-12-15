@@ -14,9 +14,13 @@
       {"action": "fill", "selector": "#passwordControl"},
       {"action": "fill", "selector": "#repeatPasswordControl"},
       {"action": "click", "selector": ".mat-mdc-select-arrow-wrapper"},
-      {"action": "click", "selector": "mat-option"},
+      {"action": "click", "selector": "mat-option", "choice": true},
       {"action": "fill", "selector": "#securityAnswerControl"}
     ],
-    "submit": {"action": "click", "selector": "#registerButton"}
+    "submit": {"action": "click", "selector": "#registerButton"},
+    "continuation": {
+      "created": "data.id", "into": "UserId",
+      "selection": {"list": "/api/SecurityQuestions/", "items": "data[].id", "chosen": "securityQuestion.id", "into": "SecurityQuestionId"}
+    }
   }
 ]

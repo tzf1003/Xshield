@@ -32,14 +32,32 @@
         e.target.matches?.(`textarea,input,[contenteditable=true],${button}`)) note(e, e.target, 'enter');
   }, true);
   addEventListener('submit', event => note(event, event.target, 'submit'), true);
-  for (const type of ['hashchange','popstate','pagehide']) addEventListener(type, () => { pending = undefined; });
+  for (const type of ['hashchange','popstate','pagehide']) addEventListener(type, () => { pending = undefined; roots.clear(); });
 
+  const roots = new Map();
+  const follows = new Map(targets.filter(item => item[3]).map(item => [item[3],item[0]]));
+  function created(slot, status, url, id) {
+    const item=targets.find(item => item[0]===slot);
+    if (!item?.[3] || status!==201 || url!==location.origin+item[1] ||
+        !routes().includes(item) || !/^req_[0-9a-f]{32}$/.test(id)) return;
+    const now=performance.now();
+    const fresh=(roots.get(slot)||[]).filter(root=>now-root.at<30000);
+    roots.set(slot,[...fresh.slice(-1),{id,at:now}]);
+  }
   function target(method, url) {
     if (method !== 'POST' || !(typeof url === 'string' || url instanceof URL)) return;
     const resolved=new URL(url, document.baseURI);
+    if (resolved.href===location.origin+resolved.pathname && follows.has(resolved.pathname)) return 'follow-'+follows.get(resolved.pathname);
     return targets.find(([,path]) => resolved.href === location.origin + path)?.[0];
   }
   function report(slot) {
+    if (slot?.startsWith('follow-')) {
+      const parent=slot.slice(7);
+      const fresh=(roots.get(parent)||[]).filter(root=>performance.now()-root.at<30000);
+      if (fresh.length!==1 || sequence>=0xffffffff || !routes().some(item=>item[0]===parent)) return;
+      roots.delete(parent);
+      return `v3;${page};${parent};follow;${++sequence};${fresh[0].id}`;
+    }
     if (!slot || !current() || sequence >= 0xffffffff) return;
     if (!routes().some(item => item[0] === slot && pending.routes.includes(item))) return;
     const kind = pending.kind;
@@ -49,10 +67,10 @@
   const json = value => /^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(value);
   const fetch = window.fetch;
   window.fetch = function(input, init) {
-    let next = init;
+    let next = init, root;
     try {
       const request=input instanceof Request ? input : undefined;
-      const slot=current() && target(init?.method ?? request?.method, request?.url ?? input);
+      const slot=(current() || roots.size) && target(init?.method ?? request?.method, request?.url ?? input);
       const mode=init?.mode ?? request?.mode;
       if (slot && (!mode || ['cors', 'same-origin'].includes(mode))) {
         const headers = new Headers(init?.headers ?? request?.headers);
@@ -62,12 +80,18 @@
           const value = report(slot);
           if (value) {
             headers.set(header, value);
+            if (targets.some(item=>item[0]===slot && item[3])) root=slot;
             next = { ...init, headers, mode: 'same-origin' };
           }
         }
       }
     } catch { next = init; }
-    return fetch.call(this, input, next);
+    const result=fetch.call(this, input, next);
+    if (!root) return result;
+    return result.then(response=>{
+      try { created(root,response.status,response.url,response.headers.get('X-Xshield-Request-Id')); } catch {}
+      return response;
+    });
   };
 
   // XHR follows redirects automatically. Only install this adapter on pages
@@ -100,7 +124,17 @@
     requests.delete(this);
     try {
       const value = state?.json && report(state.slot);
-      if (value) setRequestHeader.call(this, header, value);
+      if (value) {
+        setRequestHeader.call(this, header, value);
+        if (targets.some(item=>item[0]===state.slot && item[3])) {
+          const ready=()=>{
+            if (this.readyState!==4) return;
+            this.removeEventListener('readystatechange',ready,true);
+            try { created(state.slot,this.status,this.responseURL,this.getResponseHeader('X-Xshield-Request-Id')); } catch {}
+          };
+          this.addEventListener('readystatechange',ready,true);
+        }
+      }
     } catch { /* Preserve the application's send. */ }
     return send.apply(this, args);
   };

@@ -114,15 +114,37 @@
         "rules": {"type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true, "items": {"$ref": "#/$defs/action_rule"}}
       }
     },
+    "continuation": {
+      "type":"object","additionalProperties":false,
+      "required":["key","mode","created","into","fields"],
+      "properties":{
+        "key":{"type":"string","pattern":"^POST /[A-Za-z0-9/_.-]*$"},
+        "mode":{"enum":["preview","active"]},
+        "created":{"type":"string","maxLength":128,"pattern":"^[a-zA-Z0-9_-]+(\\.[a-zA-Z0-9_-]+){0,4}$"},
+        "into":{"type":"string","minLength":1,"maxLength":128},
+        "fields":{"$ref":"#/$defs/action_rule/properties/json/properties/fields"},
+        "selection":{
+          "type":"object","additionalProperties":false,
+          "required":["list","items","chosen","into"],
+          "properties":{
+            "list":{"$ref":"#/$defs/action_path"},
+            "items":{"type":"string","maxLength":259,"pattern":"^[a-zA-Z0-9_.-]+\\[\\]\\.[a-zA-Z0-9_.-]+$"},
+            "chosen":{"type":"string","minLength":1,"maxLength":128},
+            "into":{"type":"string","minLength":1,"maxLength":128}
+          }
+        }
+      }
+    },
     "action_rule": {
       "type": "object",
       "additionalProperties": false,
       "required": ["key", "from", "json"],
       "if": {"properties":{"key":{"const":"POST /rest/chat"}}},
-      "then":{"properties":{"json":{"required":["messages"],"not":{"required":["fields"]}}}},
+      "then":{"not":{"required":["continuation"]},"properties":{"json":{"required":["messages"],"not":{"required":["fields"]}}}},
       "else":{"properties":{"json":{"required":["fields"],"not":{"required":["messages"]}}}},
       "properties": {
         "key": {"type":"string","pattern":"^POST /[A-Za-z0-9/_.-]*$"},
+        "continuation":{"$ref":"#/$defs/continuation"},
         "route": {"type":"string","pattern":"^#?/[A-Za-z0-9/_.-]*$"},
         "from": {
           "type": "object",

@@ -60,6 +60,7 @@ pub enum Report {
         page: String,
         rule: usize,
         sequence: u32,
+        parent: Option<String>,
         ambiguous: bool,
     },
 }
@@ -98,12 +99,29 @@ impl Report {
         }
         let slot = parts.next()?;
         let rule = slot.parse::<usize>().ok()?;
-        if slot != rule.to_string() || !matches!((version, rule), ("v1", 1) | ("v2", 1..=32)) {
+        if slot != rule.to_string() || !matches!((version, rule), ("v1", 1) | ("v2" | "v3", 1..=32))
+        {
             return None;
         }
         let event = parts.next()?;
         let number = parts.next()?;
-        if !matches!(event, "click" | "enter" | "submit" | "ambiguous")
+        let parent = if version == "v3" {
+            let id = parts.next()?;
+            if event != "follow"
+                || !id.strip_prefix("req_").is_some_and(|suffix| {
+                    suffix.len() == 32
+                        && suffix
+                            .bytes()
+                            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+                })
+            {
+                return None;
+            }
+            Some(id.to_owned())
+        } else {
+            None
+        };
+        if (parent.is_none() && !matches!(event, "click" | "enter" | "submit" | "ambiguous"))
             || number.starts_with('0')
             || !number.bytes().all(|b| b.is_ascii_digit())
             || parts.next().is_some()
@@ -111,6 +129,7 @@ impl Report {
             return None;
         }
         Some(Self::Event {
+            parent,
             page: page.to_owned(),
             rule,
             sequence: number.parse().ok()?,
@@ -200,6 +219,7 @@ impl Reports {
                 rule,
                 sequence,
                 ambiguous,
+                parent,
             } => {
                 let mut pages = self.0.lock().unwrap_or_else(PoisonError::into_inner);
                 match pages.get_mut(page) {
@@ -211,7 +231,19 @@ impl Reports {
                             && spec
                                 .visitor_actions()
                                 .and_then(|actions| actions.rules.get(rule.saturating_sub(1)))
-                                .is_some_and(|target| target.key == action.key)
+                                .is_some_and(|target| match parent {
+                                    None => target.key == action.key,
+                                    Some(id) => {
+                                        target
+                                            .continuation
+                                            .as_ref()
+                                            .is_some_and(|next| next.key == action.key)
+                                            && action.flow.as_ref().is_some_and(|flow| {
+                                                flow.reason == "matched"
+                                                    && flow.root.as_ref() == Some(id)
+                                            })
+                                    }
+                                })
                             && action.page_source.as_ref() == Some(page) =>
                     {
                         p.check(at, *sequence, *ambiguous)
@@ -305,7 +337,14 @@ impl Rewrite {
             .iter()
             .enumerate()
             .filter(|(_, item)| item.from.entry == rule.from.entry && !site.action_conflict(item))
-            .map(|(index, item)| format!("{}:{}:{}", index + 1, item.target(), item.route))
+            .map(|(index, item)| {
+                let mut base = format!("{}:{}:{}", index + 1, item.target(), item.route);
+                if let Some(next) = &item.continuation {
+                    base.push(':');
+                    base.push_str(next.target());
+                }
+                base
+            })
             .collect::<Vec<_>>()
             .join(",");
         Some(Self {
@@ -453,6 +492,7 @@ mod tests {
                 page,
                 rule: 1,
                 sequence: 1,
+                parent: None,
                 ambiguous: false
             }
         );

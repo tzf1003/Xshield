@@ -209,6 +209,46 @@ impl Pages {
         page.reason(now)
     }
 
+    pub(crate) fn select_page(
+        &self,
+        authority: Digest16,
+        entry: Digest16,
+        now: u64,
+    ) -> Option<u128> {
+        self.0
+            .iter()
+            .rev()
+            .find(|page| {
+                page.authority == authority
+                    && page.entry == entry
+                    && page.reason(now) == "action_matched"
+            })
+            .map(|page| page.source)
+    }
+
+    pub(crate) fn restore_sources(
+        &self,
+        authority: Digest16,
+        now: u64,
+        action: &mut TraceAction,
+    ) -> bool {
+        let Some(id) = action.page_source.as_deref().map(request_number) else {
+            return false;
+        };
+        let Some(page) = self.0.iter().find(|p| {
+            p.source == id && p.authority == authority && p.reason(now) == "action_matched"
+        }) else {
+            return false;
+        };
+        action.script_sources = page
+            .scripts
+            .iter()
+            .copied()
+            .filter_map(request_text)
+            .collect();
+        true
+    }
+
     pub(crate) fn recheck(&self, authority: Digest16, now: u64, source: &str) -> &'static str {
         let id = request_number(source);
         self.0
@@ -233,7 +273,7 @@ struct Message {
     _content: String,
 }
 
-struct Members<'a>(Vec<(String, &'a RawValue)>);
+pub(crate) struct Members<'a>(pub(crate) Vec<(String, &'a RawValue)>);
 
 impl<'de> Deserialize<'de> for Members<'de> {
     fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
@@ -295,6 +335,20 @@ fn field_count(body: &[u8], prefix: &str, fields: &[ActionField]) -> Option<usiz
 /// Serde structs also accept positional arrays. Check object syntax at both
 /// levels and deserialize directly so duplicate keys cannot collapse into one.
 pub(crate) fn accepts(rule: &ActionRule, request: &RequestFacts<'_>) -> bool {
+    if !transport(request) {
+        return false;
+    }
+    if !rule.json.fields.is_empty() {
+        return fields_match(request, &rule.json.fields);
+    }
+    chat(rule, request)
+}
+
+pub(crate) fn fields_match(request: &RequestFacts<'_>, fields: &[ActionField]) -> bool {
+    transport(request) && field_count(request.body, "", fields) == Some(fields.len())
+}
+
+fn transport(request: &RequestFacts<'_>) -> bool {
     if request.query.is_some()
         || request.body_over_limit
         || !request.method_overrides.is_empty()
@@ -306,9 +360,10 @@ pub(crate) fn accepts(rule: &ActionRule, request: &RequestFacts<'_>) -> bool {
     {
         return false;
     }
-    if !rule.json.fields.is_empty() {
-        return field_count(request.body, "", &rule.json.fields) == Some(rule.json.fields.len());
-    }
+    true
+}
+
+fn chat(rule: &ActionRule, request: &RequestFacts<'_>) -> bool {
     let Some(template) = rule.json.messages.first() else {
         return false;
     };
