@@ -66,7 +66,7 @@ fn visitor_rules_survive_version_storage_and_preserve_old_sites() {
 }
 
 #[test]
-fn only_the_closed_chat_contract_is_publishable() {
+fn invalid_message_contracts_are_not_publishable() {
     let proposal = proposal();
     let rule = &proposal["visitor_actions"]["rules"][0];
     for (field, invalid) in [
@@ -121,6 +121,43 @@ fn only_the_closed_chat_contract_is_publishable() {
         .to_string()
         .replace(r#""role":"#, r#""role":["assistant"],"role":"#);
     assert!(SiteSpec::from_json(&text).is_err());
+}
+
+#[test]
+fn distinct_operations_share_a_single_consistent_release() {
+    let mut spec = proposal();
+    let from = spec["visitor_actions"]["rules"][0]["from"].clone();
+    let extra = json!({"key":"POST /api/Users/","route":"#/register","from":from,
+        "json":{"fields":[{"path":"email","kind":"string"},{"path":"question.id","kind":"number"}]}});
+    spec["visitor_actions"]["rules"]
+        .as_array_mut()
+        .unwrap()
+        .push(extra);
+    let site = SiteSpec::from_json(&spec.to_string()).unwrap();
+    assert_eq!(
+        site.visitor_actions().unwrap().rules[1].target(),
+        "/api/Users/"
+    );
+    for (field, value) in [
+        ("/key", json!("POST /rest/chat")),
+        ("/key", json!("POST /api/*")),
+        ("/route", json!("#/register?value=1")),
+        ("/from/html_sha256", json!("d".repeat(64))),
+        ("/json/fields/1/path", json!("email")),
+        ("/json/fields/1/path", json!("email.id")),
+        ("/json/fields/0/kind", json!("any")),
+    ] {
+        let mut candidate = spec.clone();
+        *candidate["visitor_actions"]["rules"][1]
+            .pointer_mut(field)
+            .unwrap() = value;
+        assert!(
+            SiteSpec::from_json(&candidate.to_string()).is_err(),
+            "{field}"
+        );
+    }
+    spec["visitor_actions"]["rules"][1]["json"]["messages"] = json!([]);
+    assert!(SiteSpec::from_json(&spec.to_string()).is_err());
 }
 
 #[test]

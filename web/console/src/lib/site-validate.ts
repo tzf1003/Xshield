@@ -25,6 +25,7 @@ export const BUILTIN_SECRET_WORDS = [
   "passwd",
   "pwd",
   "secret",
+  "securityanswer",
   "token",
   "otp",
   "credential",

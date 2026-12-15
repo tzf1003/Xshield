@@ -29,7 +29,7 @@ pub const RESPONSE_BYTES_MAX: usize = 64 * 1024;
 pub const REDACTED: &str = "<redacted>";
 /// The words that mark a field name as a secret on every site, sorted. The
 /// heartbeat and the console report this same list (docs/07 section 7.9.8).
-pub const SECRET_WORDS: [&str; 9] = [
+pub const SECRET_WORDS: [&str; 10] = [
     "authorization",
     "credential",
     "cvv",
@@ -38,6 +38,7 @@ pub const SECRET_WORDS: [&str; 9] = [
     "password",
     "pwd",
     "secret",
+    "securityanswer",
     "token",
 ];
 

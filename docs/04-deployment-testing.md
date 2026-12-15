@@ -46,9 +46,11 @@ docker compose up -d --build
 
 ## 4.2 上线步骤
 
-**访客聊天试点。** 控制面和网关都升级后，在隔离副本运行 `node scripts/record_visitor_chat.cjs http://127.0.0.1:53000`，按[录制说明](design-records/designs/visitor-function-evidence.md)核对版本、资源和公开范围。保存预览后重新访问入口，确认追溯中 `action_matched` 再考虑切到 `active`。每次改版需重新录制。为旧版二进制回滚前先删除 `visitor_actions`，确认配置已下发。
+**访客功能录制。** 升级全部网关和控制面后，在本机隔离副本用 `node scripts/record_visitor_actions.cjs http://127.0.0.1:53000 tests/security-lab/visitor-register.json` 录制注册。聊天沿用 `node scripts/record_visitor_chat.cjs http://127.0.0.1:53000`。浏览器保持离线，由录制器代取清单内固定的 GET。POST 只在浏览器模拟，输出供管理员核对的预览配置。每个场景比较一次空闲和两次操作，要求操作各自只产生一次相同结构的标准 JSON POST。录制前核对资源、路径和字段名不含敏感数据。前端更新时按实际资源和控件修改场景，重新录制。
 
-回归使用 `node --test scripts/test_record_visitor_chat.cjs`、`cargo build --locked -p xshield-edge`、`python3 tests/security-lab/test_visitor_actions.py --browser`。浏览器测试需要控制台的 Playwright 依赖与本机 Chrome，省略 `--browser` 可单跑 HTTP 对照。
+场景文件是数组。指定 `entry`、必要脚本 `scripts`、辅助资源 `assets`、可选 `route`、准备步骤 `steps` 和提交动作 `submit`。准备步骤使用 `selector` 及 `click` 或 `fill`，填入随机值，`format: email` 使用合成邮箱。提交支持 `click` 或 `enter`。用控制台“访客功能 → 导入录制候选”加入预览。保存前检查全部规则、专属权限和敏感字段。保存预览后重新访问入口，核对 `action_matched` 再切到 `active`。预览会同时暂停原有访客规则送判。回滚到旧程序前，恢复其支持的单条聊天配置或移除 `visitor_actions`，确认网关已加载。
+
+回归使用 `node --test scripts/test_record_visitor_chat.cjs scripts/test_record_visitor_actions.cjs`、`cargo build --locked -p xshield-edge`、`python3 tests/security-lab/test_visitor_actions.py --browser`。浏览器测试需要控制台的 Playwright 依赖与本机 Chrome，省略 `--browser` 可单跑 HTTP 对照。
 
 1. 部署网关、控制台和 PostgreSQL，设置 [03.3](03-admin-config-audit.md#33-部署级环境变量) 列出的环境变量。控制台启动时先执行 `migrations/` 里尚未记录的迁移，迁移编译进二进制，记录在 `_sqlx_migrations` 表中，然后才开始服务。不需要手动执行 SQL，也不要把迁移挂到 PostgreSQL 的 `docker-entrypoint-initdb.d`。迁移失败时控制台打印失败的版本并退出，由 Compose 的重启策略重试。
 2. 在控制台新建站点，填写源站、会话凭证位置、入口和静态资源路径。站点默认处于观察模式。

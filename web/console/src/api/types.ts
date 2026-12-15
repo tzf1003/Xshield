@@ -857,17 +857,20 @@ export interface ObjectsSpec {
 export interface VisitorActions {
   mode: "preview" | "active";
   diagnostics?: boolean;
-  rules: [
-    {
-      key: "POST /rest/chat";
-      from: {
-        entry: string;
-        html_sha256: string;
-        scripts: Array<{ path: string; sha256: string }>;
-      };
-      json: { messages: [{ role: Array<"user" | "assistant">; content: "string" }] };
-    },
-  ];
+  rules: [VisitorRule, ...VisitorRule[]];
+}
+
+export interface VisitorRule {
+  key: string;
+  route?: string;
+  from: {
+    entry: string;
+    html_sha256: string;
+    scripts: Array<{ path: string; sha256: string }>;
+  };
+  json:
+    | { messages: [{ role: Array<"user" | "assistant">; content: "string" }] }
+    | { fields: Array<{ path: string; kind: "string" | "number" | "boolean" }> };
 }
 
 export interface SiteSpec {

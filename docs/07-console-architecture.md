@@ -172,7 +172,7 @@ GET /api/patients ──响应里出现 id=7──┐
 
 访客关联使用两个可选字段。`trace.visitor` 为访客键的脱敏标签，`trace.asset_source` 为向此访客声明当前静态依赖的请求 ID。原有 `session` 保留给业务凭证，匿名入口的 `context` 仍为 `address`，表示 Jev 按地址限流。旧记录没有这两个字段，静态依赖按 `fast_allow` 或站点已有的 `bypass` 记录。
 
-配置访客功能时增加可选 `trace.action`。`key`、`mode`、`reason` 为必填，`page_source`、`script_sources` 可追溯到同一来源链。`report` 只记录诊断关联结果。来源过期时保留原判定。字段枚举见 [Schema](../schemas/decision-record.schema.json)。
+配置访客功能时增加可选 `trace.action`。`key`、`mode`、`reason` 为必填，`page_source`、`script_sources` 可追溯到同一来源链。浏览器按配置顺序给规则编号，第一条沿用 `v1`，其余使用 `v2`。网关剥离诊断请求头，`report` 只记录关联结果。来源过期时保留原判定。字段枚举见 [Schema](../schemas/decision-record.schema.json)。
 
 ```json
 {
@@ -254,7 +254,7 @@ GET /api/patients ──响应里出现 id=7──┐
 
 ### 7.4.4 脱敏与上限
 
-- 值和查询串的脱敏与 `state` 用同一函数：字段名或位置含内置 9 个词（`password`、`passwd`、`pwd`、`secret`、`token`、`otp`、`credential`、`authorization`、`cvv`）或站点 `advanced.secret_fields` 中的词的值，以及含会话凭证原文的值，写成 `<redacted>`，另记 `len`。查询串按 `k=v` 逐对脱敏后重新拼接。
+- 值和查询串的脱敏与 `state` 用同一函数：字段名或位置含内置词（`password`、`passwd`、`pwd`、`secret`、`token`、`otp`、`credential`、`authorization`、`cvv`、`securityanswer`）或站点 `advanced.secret_fields` 中的词的值，以及含会话凭证原文的值，写成 `<redacted>`，另记 `len`。查询串按 `k=v` 逐对脱敏后重新拼接。
 - 单个值最长保存 256 个字符，超出截断并标 `clipped: true`、原长 `len`。
 - `trace` 序列化后不超过 16 KiB；网关在写出记录前裁剪（`Trace::fit`，每条记录都经过）。超出时依次去掉惰性值、把来源减到 1 个、值截到 64 字符，并标 `trimmed: true`；仍超出时，若只去掉响应的结构（`shape`）和指纹（`fingerprints`）就够，就只去掉它们，保留值；否则清空 `values` 并标 `values_truncated: true`；还超出时去掉余下的响应结构和指纹、字段计数、内容类型，以及会话的 `recent` 与 `entries_passed`。这样剩下的部分只有两个路径模式（各不超过 256 字节）、长度有上限的身份标签（角色至多 32 字节）和固定长度的字段，体积有上限，单条记录不会超过 16 KiB。
 - 响应只存字段名、计数和值指纹（`response.fingerprints`），不存响应里的值；请求头的值只存 `Host`；带特殊字符的头或 cookie 值作为请求值存在 `trace.values`，凭证和名字含脱敏词的不存。
@@ -435,7 +435,7 @@ advanced:
 | `session_calls_per_minute` | 60 | 1–600 | 每个会话每分钟 Jev 调用上限，超出的请求回 429 拒绝，不论 `on_jev_unavailable`；同一来源地址建立的所有会话合计另有这个值 10 倍的上限，同样回 429（[02.5](02-jev.md#25-延迟费用与限流)） | 调大：单个会话能消耗的模型费用上限提高，同一地址的合计上限也按 10 倍提高 |
 | `address_calls_per_minute` | 30 | 1–600 | 没有会话的请求（登录、注册等入口）按客户端地址的同一上限 | NAT 或代理后多个用户共用一个地址时需要调大；调大后未登录请求能消耗的额度也提高 |
 | `allow_cache_minutes` | 10 | 0–60 | 同一会话、同一请求被 Jev 放行后直接复用结论的时长 | 调大：调用次数减少；修改配置或提示词后，旧的放行结论仍复用到期。已缓存的条目按写入时的时长到期 |
-| `secret_fields` | 空 | 最多 32 个词，每个 3–32 个字符，小写字母、数字、`_`、`-` | 追加在内置 9 个脱敏词之后（不能删除内置词），按“字段名或位置包含该词”匹配；命中的值发给 Jev 和写日志时都写成 `<redacted>` | 被脱敏的值 Jev 只看到长度，无法判断它是否越权。只加纯输入字段（身份证号、银行卡号），不要加对象引用字段；最短 3 个字符就是为了挡住 `id`、`no` 这类会把所有 ID 都脱敏的词 |
+| `secret_fields` | 空 | 最多 32 个词，每个 3–32 个字符，小写字母、数字、`_`、`-` | 追加在内置脱敏词之后（不能删除内置词），按“字段名或位置包含该词”匹配；命中的值发给 Jev 和写日志时都写成 `<redacted>` | 被脱敏的值 Jev 只看到长度，无法判断它是否越权。只加纯输入字段（身份证号、银行卡号），不要加对象引用字段；最短 3 个字符就是为了挡住 `id`、`no` 这类会把所有 ID 都脱敏的词 |
 | `synonyms` | 空 | 最多 32 组，每组两个不同的词，每个 3–24 个小写字母 | 追加在内置的 `payment ↔ card` 之后。字段名里的词与展示该值的接口名属于同一类对象时，短值（少于 8 个字符）也算已核验，来源排序也按同类处理 | 加错会让短 ID 跨对象类型被当成已核验，放宽越权判定。只加确实指同一对象的词，例如字段 `paymentId` 的值来自 `/api/Cards` |
 | `field_kinds` | 空 | 最多 32 条。`field` 1–32 个字符（字母、数字、`_`、`-`；大小写和分隔符不计）；`kind` 3–24 个小写字母（去掉结尾 `s` 后仍至少 3 个字母，且不是 `api`、`rest`、`data`、`value` 等通用词）；`in` 可省略（全站），否则最多 8 个路径模式，空列表无效 | 声明某个字段名或参数名装的对象类别。只作用于字段名和参数名，不作用于路径词；单向；命中的字段只算声明的类别，不再同时算名字里的词。展示侧按返回该值的请求匹配 `in`，使用侧按当前请求匹配 `in` | 声明错类别会放宽或收紧判定。同一字段名在重叠路径上不能声明两个类别（保存时报错）。站点里同名字段指两种对象时必须写 `in`，否则两处都按声明的同一类别判定 |
 
@@ -821,7 +821,7 @@ CREATE TABLE jev_prompts (
     "site_overridable": {
       "jev_timeout_ms": 2000, "session_calls_per_minute": 60, "address_calls_per_minute": 30,
       "allow_cache_minutes": 10, "secret_fields": ["authorization", "credential", "cvv", "otp",
-      "passwd", "password", "pwd", "secret", "token"], "synonyms": [["card", "payment"]]
+      "passwd", "password", "pwd", "secret", "securityanswer", "token"], "synonyms": [["card", "payment"]]
     },
     "fixed": {
       "seen_max": 5000, "sources_max": 6, "recent_max": 50, "idle_hours": 24, "sessions_max": 20000,
@@ -1296,7 +1296,7 @@ objects:
 | `status` | `ok`：窗口读完，候选和证据来自窗口。`over_limit`：窗口里的功能键超过 `FUNCTION_KEYS_MAX`（20,000 个），一次读不完。没有候选，功能的证据为 0、`last_seen` 为 null，提议照库里的列出，未学到的流量照常计算。`learning_off`：站点的 `objects.learning.auto_learn` 为假，没有学习，能读到的证据照实际给出。两者同时成立时给 `learning_off` |
 | `window_days`、`threshold_units` | 学习窗口的天数（7）；候选达到建议所需的单位数，即 `objects.learning.thresholds.sessions` |
 | `identified` | 站点是否声明了用户身份位置。为真时单位是用户，否则是会话 |
-| `ordinary_units`、`admin_units` | 窗口内全站的普通单位数，以及使用过管理员功能的不同单位数。后者为 0 时，控制台会提示“没有会话被认作管理员” |
+| `ordinary_units`、`admin_units` | 窗口内全站的普通单位数，以及使用过管理员功能的不同单位数。后者为 0 时，控制台会提示“没有任何会话被认作管理员” |
 
 `functions` 是配置里的每个功能，按配置里的顺序。证据按**键逐字相等**从窗口里取，取不到就是 0 和 `null`。`tier`、`reliability` 没有时省略。`ordinary_units`、`admin_units`、`refused_units` 是窗口里的不同单位数。`last_seen` 是那一天零点的 RFC 3339 UTC 时间（毫秒精度，如 `2026-11-12T00:00:00.000Z`），与对象表的位置相同。`on_entry` 表示模板落在站点的某条入口上。
 

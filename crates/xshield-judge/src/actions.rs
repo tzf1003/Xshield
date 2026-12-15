@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use xshield_core::context::trace::TraceAction;
-use xshield_core::context::{ActionRule, SiteSpec, Skip};
+use xshield_core::context::{ActionField, ActionRule, SiteSpec, Skip};
 
 use crate::context::{ContextKey, Digest16, request_number, request_text};
 use crate::engine::{Observation, RequestFacts};
@@ -22,6 +22,7 @@ pub(crate) struct Pages(Vec<Page>);
 
 #[derive(Debug)]
 struct Page {
+    entry: Digest16,
     authority: Digest16,
     source: u128,
     received: u64,
@@ -48,8 +49,9 @@ impl Page {
     }
 }
 
-/// Precomputed outside the site lock; configuration permits a single relation.
+/// Precomputed outside the site lock for each distinct release.
 pub(crate) struct Evidence {
+    entry: Digest16,
     authority: Digest16,
     source: u128,
     parent: Option<u128>,
@@ -69,55 +71,68 @@ impl Evidence {
         obs: &Observation<'_>,
         complete: bool,
         paths: &HashSet<Digest16>,
-    ) -> Option<Self> {
-        let rule = site.visitor_actions()?.rules.first()?;
-        let authority = authority?;
+    ) -> Vec<Self> {
+        let (Some(actions), Some(authority)) = (site.visitor_actions(), authority) else {
+            return Vec::new();
+        };
         if obs.method != "GET"
             || obs.status != 200
             || obs.would_block
             || obs.issued_credential.is_some()
         {
-            return None;
+            return Vec::new();
         }
-        let from = &rule.from;
-        let index = from.scripts.iter().position(|s| s.path == obs.path);
-        let mime = media_kind(obs.content_type.unwrap_or_default());
-        let (expected, mime_ok) = if let Some(i) = index {
-            (
-                &from.scripts[i].sha256,
-                matches!(mime.as_str(), "application/javascript" | "text/javascript"),
-            )
-        } else if from.entry == obs.path {
-            (&from.html_sha256, mime == "text/html")
-        } else {
-            return None;
-        };
-        let count = from.scripts.len();
-        if !(1..=MAX_SCRIPTS).contains(&count) {
-            return None;
-        }
-        let source = request_number(obs.request_id);
-        let matches = complete
-            && mime_ok
-            && source != 0
-            && !obs.skip_learning
-            && !obs.body.is_empty()
-            && matches!(obs.unread, None | Some(Skip::Bypass))
-            && format!("{:x}", Sha256::digest(obs.body)).eq_ignore_ascii_case(expected);
-        let mut referenced = [false; MAX_SCRIPTS];
-        for (slot, script) in referenced.iter_mut().zip(&from.scripts) {
-            *slot = paths.contains(&key.mac("visitor-asset", script.path.as_bytes()));
-        }
-        Some(Self {
-            authority,
-            source,
-            parent,
-            received: obs.now_ms,
-            matches,
-            index,
-            referenced,
-            count,
-        })
+        let digest = std::cell::LazyCell::new(|| format!("{:x}", Sha256::digest(obs.body)));
+        let mut seen = HashSet::new();
+        actions
+            .rules
+            .iter()
+            .filter_map(|rule| {
+                let from = &rule.from;
+                if !seen.insert(&from.entry) {
+                    return None;
+                }
+                let index = from.scripts.iter().position(|s| s.path == obs.path);
+                let mime = media_kind(obs.content_type.unwrap_or_default());
+                let (expected, mime_ok) = if let Some(i) = index {
+                    (
+                        &from.scripts[i].sha256,
+                        matches!(mime.as_str(), "application/javascript" | "text/javascript"),
+                    )
+                } else if from.entry == obs.path {
+                    (&from.html_sha256, mime == "text/html")
+                } else {
+                    return None;
+                };
+                let count = from.scripts.len();
+                if !(1..=MAX_SCRIPTS).contains(&count) {
+                    return None;
+                }
+                let source = request_number(obs.request_id);
+                let matches = complete
+                    && mime_ok
+                    && source != 0
+                    && !obs.skip_learning
+                    && !obs.body.is_empty()
+                    && matches!(obs.unread, None | Some(Skip::Bypass))
+                    && digest.eq_ignore_ascii_case(expected);
+                let mut referenced = [false; MAX_SCRIPTS];
+                for (slot, script) in referenced.iter_mut().zip(&from.scripts) {
+                    *slot = paths.contains(&key.mac("visitor-asset", script.path.as_bytes()));
+                }
+                Some(Self {
+                    entry: key.mac("action-entry", from.entry.as_bytes()),
+                    authority,
+                    source,
+                    parent,
+                    received: obs.now_ms,
+                    matches,
+                    index,
+                    referenced,
+                    count,
+                })
+            })
+            .collect()
     }
 }
 
@@ -127,7 +142,7 @@ impl Pages {
         if !evidence.matches {
             for page in pages
                 .iter_mut()
-                .filter(|p| p.authority == evidence.authority)
+                .filter(|p| p.authority == evidence.authority && p.entry == evidence.entry)
             {
                 page.changed = true;
             }
@@ -137,6 +152,7 @@ impl Pages {
                 pages.remove(0);
             }
             pages.push(Page {
+                entry: evidence.entry,
                 authority: evidence.authority,
                 source: evidence.source,
                 received: evidence.received,
@@ -153,6 +169,7 @@ impl Pages {
         if let Some(page) = pages.iter_mut().rev().find(|p| {
             !p.changed
                 && p.authority == evidence.authority
+                && p.entry == evidence.entry
                 && p.referenced[index]
                 && (p.source == parent || p.scripts.contains(&parent))
         }) {
@@ -166,10 +183,15 @@ impl Pages {
     pub(crate) fn inspect(
         &self,
         authority: Digest16,
+        entry: Digest16,
         now: u64,
         action: &mut TraceAction,
     ) -> &'static str {
-        let mut local = self.0.iter().rev().filter(|p| p.authority == authority);
+        let mut local = self
+            .0
+            .iter()
+            .rev()
+            .filter(|p| p.authority == authority && p.entry == entry);
         let Some(page) = local
             .clone()
             .find(|p| p.reason(now) == "action_matched")
@@ -211,6 +233,65 @@ struct Message {
     _content: String,
 }
 
+struct Members<'a>(Vec<(String, &'a RawValue)>);
+
+impl<'de> Deserialize<'de> for Members<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct Reader;
+        impl<'de> serde::de::Visitor<'de> for Reader {
+            type Value = Members<'de>;
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("closed object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut members = Vec::new();
+                while let Some((name, raw)) = map.next_entry::<String, &RawValue>()? {
+                    if members.len() >= 32
+                        || name.contains('.')
+                        || members.iter().any(|(key, _)| key == &name)
+                    {
+                        return Err(serde::de::Error::custom("invalid member"));
+                    }
+                    members.push((name, raw));
+                }
+                Ok(Members(members))
+            }
+        }
+        decoder.deserialize_map(Reader)
+    }
+}
+
+fn field_count(body: &[u8], prefix: &str, fields: &[ActionField]) -> Option<usize> {
+    let Members(members) = serde_json::from_slice::<Members<'_>>(body).ok()?;
+    let mut count = 0;
+    for (name, value) in members {
+        let path = format!("{prefix}{name}");
+        let raw = value.get();
+        if raw.starts_with('{') {
+            let nested = format!("{path}.");
+            if !fields.iter().any(|field| field.path.starts_with(&nested)) {
+                return None;
+            }
+            count += field_count(raw.as_bytes(), &nested, fields)?;
+        } else {
+            let field = fields.iter().find(|field| field.path == path)?;
+            if !match field.kind.as_str() {
+                "number" => serde_json::from_str::<serde_json::Number>(raw).is_ok(),
+                "boolean" => matches!(raw, "true" | "false"),
+                "string" => serde_json::from_str::<String>(raw).is_ok(),
+                _ => false,
+            } {
+                return None;
+            }
+            count += 1;
+        }
+    }
+    (count > 0).then_some(count)
+}
+
 /// Serde structs also accept positional arrays. Check object syntax at both
 /// levels and deserialize directly so duplicate keys cannot collapse into one.
 pub(crate) fn accepts(rule: &ActionRule, request: &RequestFacts<'_>) -> bool {
@@ -224,6 +305,9 @@ pub(crate) fn accepts(rule: &ActionRule, request: &RequestFacts<'_>) -> bool {
         || !request.body.trim_ascii_start().starts_with(b"{")
     {
         return false;
+    }
+    if !rule.json.fields.is_empty() {
+        return field_count(request.body, "", &rule.json.fields) == Some(rule.json.fields.len());
     }
     let Some(template) = rule.json.messages.first() else {
         return false;
