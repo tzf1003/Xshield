@@ -13,6 +13,7 @@ import type {
 import {
   type BootstrapChoice,
   bannerGroups,
+  blockedBy,
   candidateName,
   declarationFor,
   fieldOfKey,
@@ -387,6 +388,33 @@ test("a cold start writes every chosen position as a slot under its key, and the
     { key: "GET /doctor/{id} path[1]", class: "doctor", source: "admin" },
   ]);
   assert.deepEqual(written.objects?.classes, [{ id: "doctor", name: "医生" }]);
+});
+
+test("a cold start position the votes dispute, or the draft already holds, says why it cannot be picked", () => {
+  const names = new Map([["patient", "患者"]]);
+  const plain = candidate("GET /api/doctors [].id", "doctor", "医生");
+  const disputed: BootstrapCandidate = { ...plain, conflict: "patient" };
+  const bare: SiteSpec = { ...base, objects: undefined };
+  const held: SiteSpec = {
+    ...bare,
+    objects: { slots: [{ key: "GET /api/doctors [].id", class: "patient", source: "admin" }] },
+  };
+  const votes = "同一批请求的票里，超过一成的票指向患者，与名字推断的类别相反，暂不能确认。";
+  assert.equal(blockedBy(disputed, "doctor", bare, names), votes);
+  // A class id that the names do not give is shown as it is.
+  assert.equal(
+    blockedBy({ ...disputed, conflict: "prescription" }, "doctor", bare, names),
+    "同一批请求的票里，超过一成的票指向prescription，与名字推断的类别相反，暂不能确认。",
+  );
+  // The votes come before the draft.
+  assert.equal(blockedBy(disputed, "doctor", held, names), votes);
+  // The draft holds the position under another class, or under the same class.
+  assert.equal(
+    blockedBy(plain, "doctor", held, names),
+    "草稿里这个位置已归为patient，保存或撤销草稿后再改。",
+  );
+  assert.equal(blockedBy(plain, "patient", held, names), "已在草稿里");
+  assert.equal(blockedBy(plain, "doctor", bare, names), null);
 });
 
 test("confirming a named response field writes one slot, and leaves the field kinds and the sibling fields of its path alone", () => {

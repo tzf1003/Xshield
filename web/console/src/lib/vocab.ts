@@ -1190,6 +1190,8 @@ export const OBJECT_TEXT = {
     newClassId: "新类别的 id",
     newClassName: "名字",
     conflict: (cls: string) => `草稿里这个位置已归为${cls}，保存或撤销草稿后再改。`,
+    voteConflict: (cls: string) =>
+      `同一批请求的票里，超过一成的票指向${cls}，与名字推断的类别相反，暂不能确认。`,
     inDraft: "已在草稿里",
   },
   wizard: {
