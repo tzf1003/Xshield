@@ -1382,7 +1382,7 @@ objects:
 
 ### 7.10.1 技术栈与依赖
 
-沿用现有 `web/console`：React 19、TypeScript、Vite、TanStack Router、TanStack Query、antd 6、dayjs、Biome、Playwright、axe-core。新增：
+沿用现有 `web/console`：React 19、TypeScript、Vite、TanStack Router、TanStack Query、antd 6、Biome、Playwright、`@axe-core/playwright`。新增：
 
 | 依赖 | 用途 | 许可证 | 加载方式 |
 |---|---|---|---|
@@ -1439,9 +1439,9 @@ web/console/src/
 | 请求详情 | `['request', id]` | 记录不会再变，`staleTime: Infinity`；列表行悬停 150 ms 预取 |
 | 计数、统计 | `['counts', filters]`、`['stats', …]` | 30 s |
 | 网关与 Jev 状态 | `['status']` | 每 15 s 轮询 `/api/status`（顶栏状态灯、顶栏铃铛的“需要处理”）；`['system']`、`['jev-status']` 只在系统页、Jev 页读取 |
-| 站点、版本 | `['sites']`、`['site', name]`、`['versions', name]` | 保存后失效；保存后每 1 s 轮询 `['site', name]` 直到 `rollout` 显示全部在线网关已加载新版本，最长 30 s（7.9.13） |
-| 参数证据 | `['evidence', name]` | 60 s，只在打开“高级”分组时请求 |
-| 功能表 | `['objects', name, 'functions']` | 30 s；打开对象表的“功能”标签时读取，不轮询；确认、驳回后随 `['objects', name]` 一起失效 |
+| 站点、版本 | `['sites']`、`['site', name]`、`['versions', name]` | 保存后失效；站点详情页保存后每 1 s 轮询 `['site', name]`，直到 `rollout` 显示全部在线网关已加载新版本，最长 120 s；超过 30 s 仍未全部加载时显示过期警告（7.9.13）；快速规则对话框保存后同样每 1 s 轮询，最长 30 s，超时仍未加载时提示“网关 30 秒内没有加载，请到站点页查看状态” |
+| 参数证据 | `['evidence', name]` | 60 s，只在打开“高级”分组（挂载 `AdvancedParams`）或快速规则对话框调整 Jev 超时、调用上限时请求 |
+| 功能表 | `['objects', name, 'functions']` | 30 s；打开对象表时读取（`ObjectsTab` 挂载即调用，让“功能 N”的数字首屏就有），不轮询；确认、驳回后随 `['objects', name]` 一起失效 |
 | 指令全文 | `['prompt', id]` | `Infinity` |
 
 不使用 SSE 或 WebSocket。
@@ -1463,14 +1463,14 @@ web/console/src/
 
 ### 7.10.7 性能预算
 
-- 首屏 JS（gzip）不超过 400 KiB；除登录页外，每个页面随路由加载（`lazyRouteComponent`），编辑器、YAML、图表因此都不进首屏。
+- 首屏 JS（gzip）目标不超过 400 KiB（规划中：构建和 CI 还没有检查这个预算）；除登录页外，每个页面随路由加载（`lazyRouteComponent`），编辑器、YAML、图表因此都不进首屏。
 - 请求列表直接渲染表格行，不做虚拟滚动：一次最多保留 2000 行，到上限时提示“缩小时间范围或增加条件”。行高固定、单元格只有文字，2000 行的渲染不需要窗口化，也省得为此引入依赖并处理键盘选中行的滚动定位。
-- 服务端：24 小时窗、带站点条件的列表首页 300 ms 内；按 ID 打开详情 100 ms 内（单分区索引查找）。
+- 服务端（目标；规划中：尚未有性能测试）：24 小时窗、带站点条件的列表首页 300 ms 内；按 ID 打开详情 100 ms 内（单分区索引查找）。
 
 ### 7.10.8 测试
 
-- 单元（`node --test`）：`filter-dsl.ts` 解析与序列化往返；`explain.ts` 覆盖每种判定路径和失败码；`patterns.ts` 与 Rust `PathPattern` 共用一组用例（从 `crates/xshield-core/src/context/config.rs` 的测试复制，含 `;` 路径参数）；`site-validate.ts` 的 `advanced` 范围与词规则，Host（不带端口）、源站地址、凭证名和路径规则与 Rust 的 `valid_host`、`valid_origin`、`valid_token`、`PathPattern::parse` 共用一组边界用例（Host 带端口或含 `..`、源站地址带路径或端口越界、路径含 `\\`、超过 256 字节；路径长度按 UTF-8 字节算（`TextEncoder`），不是 `String.length`，中文、emoji 跨过 256 字节的用例要有；Rust 只拒绝空格和 ASCII 控制字符，不拒绝全角空格等其他空白）；`yaml.ts` 在 YAML/JSON 转成配置对象后先检查字段类型（Host、入口、绕过是文本列表，名称、源站、模式是文本，`session`、`advanced` 是键值），缺少必填字段、写了键却留空（`hosts:`、`bypass:`、`mode:` 读出来是 null，不能当成空列表或默认值）、数字 Host、`hosts: a.example.com`（单个文本）、列表里夹数字或嵌套列表都要变成指出字段的报错（能定位时带行号），只有 `advanced` 和它下面的参数可以留空，`validateSpec` 对任何类型的输入都不抛异常，也不会把类型不对的值当成合法，这一组用例要有；`web/console/src/app/scope.ts` 的 `keepScope` 把当前范围带到不含 `site` 的地址、已含 `site` 的地址不改，缺省的 `site` 读成全部站点；`align.ts` 处理裁剪（`seen_as` 比 `sources` 短仍对得上）、次序互换（对不上）、数组值和对不上时的 `aligned: false`（7.5.2）；实时模式的合并去重（按 `request_id`，回看窗口内重复行不重复插入）；YAML↔JSON 往返；CSV 防公式注入。
-- 端到端（Playwright，`page.route` 返回固定数据，不需要后端）：登录；⌘K 输入请求 ID 打开详情；筛选本应拦截并用 j/k、Enter 浏览；Jev 视图三种模式切换和来源跳转；从无会话记录“登记为入口”、看影响预估、保存、等到“已生效”；改 Jev 超时并看影响预估；版本差异与回滚；观察切拦截；粘贴 TSV 批量对照。每个页面跑一次 axe，明暗两种主题。
+- 单元（`node --test`）：`filter-dsl.ts` 解析与序列化往返；`explain.ts` 覆盖各判定路径（`web/console/tests/explain.test.ts` 11 个用例）；失败码（`JEV_TIMEOUT`、`JEV_CALL_LIMIT` 等）的说明规划中补单元测试；`patterns.ts` 与 Rust `PathPattern` 共用一组用例（从 `crates/xshield-core/src/context/config.rs` 的测试复制；config.rs 里含 `;` 路径参数的用例（如 `/static/;x/../api/patients`）还没有对应的 TS 用例，规划中补上）；`site-validate.ts` 的 `advanced` 范围与词规则，Host（不带端口）、源站地址、凭证名和路径规则与 Rust 的 `valid_host`、`valid_origin`、`valid_token`、`PathPattern::parse` 共用一组边界用例（Host 带端口或含 `..`、源站地址带路径或端口越界、路径含 `\\`、超过 256 字节；路径长度按 UTF-8 字节算（`TextEncoder`），不是 `String.length`，中文、emoji 跨过 256 字节的用例要有；Rust 只拒绝空格和 ASCII 控制字符，不拒绝全角空格等其他空白）；`yaml.ts` 在 YAML/JSON 转成配置对象后先检查字段类型（Host、入口、绕过是文本列表，名称、源站、模式是文本，`session`、`advanced` 是键值），缺少必填字段、写了键却留空（`hosts:`、`bypass:`、`mode:` 读出来是 null，不能当成空列表或默认值）、数字 Host、`hosts: a.example.com`（单个文本）、列表里夹数字或嵌套列表都要变成指出字段的报错（能定位时带行号），只有 `advanced` 和它下面的参数可以留空，`validateSpec` 对任何类型的输入都不抛异常，也不会把类型不对的值当成合法，这一组用例要有；`web/console/src/app/scope.ts` 的 `keepScope` 把当前范围带到不含 `site` 的地址、已含 `site` 的地址不改，缺省的 `site` 读成全部站点；`align.ts` 处理裁剪（`seen_as` 比 `sources` 短仍对得上）、次序互换（对不上）、数组值和对不上时的 `aligned: false`（7.5.2）；实时模式的合并去重（按 `request_id`，回看窗口内重复行不重复插入；规划中：`merge` 是 `web/console/src/features/requests/RequestsPage.tsx` 的私有函数，还没有单元测试，实时模式也没有端到端用例）；YAML↔JSON 往返；CSV 防公式注入。
+- 端到端（Playwright，`page.route` 返回固定数据，不需要后端）：登录；⌘K 输入请求 ID 打开详情；筛选本应拦截并用 j/k、Enter 浏览；Jev 视图三种模式切换和来源跳转；从无会话记录“登记为入口”、看影响预估、保存、等到“已生效”；新增快速放行、改回 Jev 的影响预估（`sites-save-impact.spec.ts`）；改 Jev 超时的影响预估规划中；版本差异与回滚；观察切拦截；粘贴 TSV 批量对照。axe 检查由 `web/console/tests/helpers/axe.ts` 提供；reduced-motion、sites-judgements、sites-objects、table-layout、visitor-actions 几组 spec 还没有 axe 检查（规划中）；其余页面的 axe 检查并非都覆盖明暗两种主题。
 - 契约：Rust 侧对 `DecisionRecord`、API 响应做 serde 往返测试，样例 JSON 与前端端到端测试使用同一批文件（放在 `web/console/tests/fixtures/`）。
 
 ## 7.11 安全与隐私
