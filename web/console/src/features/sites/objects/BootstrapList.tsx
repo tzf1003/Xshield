@@ -18,6 +18,7 @@ import { SafeText } from "../../../ui/SafeText.tsx";
 import { ClassPicker, NEW_CLASS } from "./ClassPicker.tsx";
 import { PathSlotLabel } from "./PathSlotLabel.tsx";
 import {
+  blockedBy,
   type BootstrapChoice,
   type BootstrapPlan,
   candidateName,
@@ -107,7 +108,7 @@ export function useBootstrapSelection(
       blocked:
         pathSlotOf(candidate.key) !== null && !pathConfirm
           ? OBJECT_TEXT.pathParam.unsupported
-          : blockedBy(candidate, kind, working),
+          : blockedBy(candidate, kind, working, names),
       problem,
     };
   });
@@ -143,16 +144,6 @@ export function useBootstrapSelection(
     setRow: (id, edit) =>
       setEdits((previous) => ({ ...previous, [id]: { ...previous[id], ...edit } })),
   };
-}
-
-/** Why a position cannot take this class: the backend's conflict, or the slot the draft already holds for its key. */
-function blockedBy(candidate: BootstrapCandidate, kind: string, working: SiteSpec): string | null {
-  if (candidate.conflict !== null) return OBJECT_TEXT.coldStart.conflict(candidate.conflict);
-  const same = (working.objects?.slots ?? []).find((item) => item.key === candidate.key);
-  if (same === undefined) return null;
-  return same.class === kind
-    ? OBJECT_TEXT.coldStart.inDraft
-    : OBJECT_TEXT.coldStart.conflict(same.class);
 }
 
 /** The source of a candidate in words: the rule that named its class (console design 1.5). */

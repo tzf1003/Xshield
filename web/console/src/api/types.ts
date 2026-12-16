@@ -1955,7 +1955,8 @@ export interface BootstrapCandidate {
   sessions: number;
   /** Why the candidate needs a look, e.g. the name is an abbreviation; null when it is clear. */
   note: string | null;
-  /** The class the saved configuration already gives this position, when it is not `kind`; null otherwise. */
+  /** The kind the votes of the same batch give instead of `kind`, when more than a tenth of the comparable votes
+   *  dispute it; null when they do not. */
   conflict: string | null;
 }
 

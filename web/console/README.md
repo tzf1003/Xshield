@@ -15,7 +15,7 @@ npm run dev       # 开发服务器
 npm run lint      # Biome 检查
 npm test          # 单元测试（node --test）
 npm run build     # 类型检查，然后构建到 dist/
-npm run test:e2e  # Playwright 浏览器测试，需要 Chromium
+npm run test:e2e  # Playwright 浏览器测试，针对生产构建（需要 Chromium）
 ```
 
 ## 目录

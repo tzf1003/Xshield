@@ -19,6 +19,7 @@ import type {
   SiteSpec,
 } from "../../../api/types.ts";
 import { declarationKey, fieldKey, kindKey } from "../../../lib/objects-validate.ts";
+import { OBJECT_TEXT } from "../../../lib/vocab.ts";
 
 /** The name a candidate goes by: its class's name, or its kind while the map has no class for it yet. */
 export function candidateName(candidate: BootstrapCandidate): string {
@@ -260,6 +261,27 @@ export function withPlan(spec: SiteSpec, plan: BootstrapPlan): SiteSpec {
   let next = withClasses(spec, plan.classes);
   for (const slot of plan.slots) next = withSlot(next, slot);
   return next;
+}
+
+/**
+ * Why a cold start position cannot take this class: the votes of the same batch of requests dispute its kind, or the
+ * draft already holds a slot for its key. Null when neither does. `names` gives a class id's name for the copy; an id
+ * it lacks is shown as it is.
+ */
+export function blockedBy(
+  candidate: BootstrapCandidate,
+  kind: string,
+  working: SiteSpec,
+  names: ReadonlyMap<string, string>,
+): string | null {
+  if (candidate.conflict !== null) {
+    return OBJECT_TEXT.coldStart.voteConflict(names.get(candidate.conflict) ?? candidate.conflict);
+  }
+  const same = (working.objects?.slots ?? []).find((item) => item.key === candidate.key);
+  if (same === undefined) return null;
+  return same.class === kind
+    ? OBJECT_TEXT.coldStart.inDraft
+    : OBJECT_TEXT.coldStart.conflict(same.class);
 }
 
 /** The learning state of each position, as the events it has in the banner: pauses and anomalies apart, and the

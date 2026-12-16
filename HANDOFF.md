@@ -1,15 +1,13 @@
 # 在飞工作快照
 
-更新于 2026-12-15。
+更新于 2026-12-17。
 
 状态以 GitHub 上的 issue 和标签为准，这里是快照。更新规则见 [AGENTS.md](AGENTS.md) 的"协作"一节。这里只写还没结束的事，结束后从这里删掉。待办和未核实的发现见 [plans/README.md](plans/README.md)。
 
 ## 在飞
 
-- #350 访客创建与后继请求关联，分支 `antigravity/350-visitor-flow`（执行/antigravity）。草稿待评审。隔离验收使用模拟 Jev，现场站点继续沿用原配置。
-
-- #333 每周文档审计 issue（执行/claude）：由 #334 合并时关闭。
-- #334 文档审计 PR，草稿，分支 `claude/docs-audit-2026-12-14`（执行/claude）：等新 head 的独立评审和 CI；等协调者对 PR 正文「需要协调者判断的问题」作决定。合并后删除本节。
+- #350 访客创建与后继请求关联（PR #352，分支 `antigravity/350-visitor-flow`，执行/claude 接管）。已合入最新 main，草稿待新 head 的本地验证、CI 和独立评审；隔离验收使用模拟 Jev，现场站点继续沿用原配置。合并后删除本条。
+- `.github/workflows/ci.yml` 的 e2e 失败后串行补跑（`npx playwright test --last-failed --workers=1`）：#353 未动，是否去掉待协调者决定；需要的话另开 PR。决定后删掉这条。
 
 ## 约定与已知情况
 

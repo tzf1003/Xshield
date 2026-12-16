@@ -1,6 +1,6 @@
 # 07 控制台与请求追溯：技术方案
 
-版本 4.1｜2026-11-01｜状态：设计稿，待实现。界面见 [06 控制台界面设计](06-console-ui.md)，可点击原型在 [design/console-v4](../design/console-v4/README.md)。本章取代 [03.4](03-admin-config-audit.md#34-判定日志) 中判定日志的字段清单和 [03.5](03-admin-config-audit.md#35-控制台范围) 的控制台范围，并定义 [03.2](03-admin-config-audit.md#32-站点配置) 新增的 `advanced` 段。判定规则本身（[01](01-request-flow.md)、[02](02-jev.md)）不变。
+版本 4.1｜2026-11-01｜状态：主体已实现。2026-12-14 核对：§7.10.2 的目录已按实际文件更新，其余章节未逐条核对。界面见 [06 控制台界面设计](06-console-ui.md)，可点击原型在 [design/console-v4](../design/console-v4/README.md)。本章取代 [03.4](03-admin-config-audit.md#34-判定日志) 中判定日志的字段清单和 [03.5](03-admin-config-audit.md#35-控制台范围) 的控制台范围，并定义 [03.2](03-admin-config-audit.md#32-站点配置) 新增的 `advanced` 段。判定规则本身（[01](01-request-flow.md)、[02](02-jev.md)）不变。
 
 ## 7.1 目标与约束
 
@@ -226,7 +226,7 @@ GET /api/patients ──响应里出现 id=7──┐
 | `values[].kind` | `reference` / `route` / `privilege` / `input` / `header`（请求头或 Cookie 的值，位置 `header.<名>` / `cookie.<名>`），与 `state` 里的 `kind` 同一函数（`values::value_kind`） |
 | `values[].at`、`key`、`slot` | 位置、键名和位置标识超过 256 字节（`TRACE_NAME_BYTES_MAX`）时截到 256 字节，不切断字符；`values[].at_len` 记截断前的 `at` 长度（字节），只用于显示“已裁剪”，判定不看它。来源的字段名和请求不截，因为 `seen_as` 要逐字相同 |
 | `values[].seen` / `verified` | 会话里见过这个值 / 网关已按同类对象核验（快速放行的依据） |
-| `values[].sources[]` | 最多 3 个来源，顺序与 `state` 里的 `seen_as` 相同（最相关的在前，[7.5.2](#752-state-与追溯信息的对齐)）；`request_id`、`at_millis` 正常情况下都有（上下文随网关重启清空，[7.3.2](#732-追溯链路)），只有导入的旧格式记录和测试数据可能为 null；同一 `(field, request)` 再次出现时保留最早的那次（[7.7.1](#771-会话上下文增加请求-id)） |
+| `values[].sources[]` | 最多 3 个来源，顺序与 `state` 里的 `seen_as` 相同（最相关的在前，[7.5.2](#752-state-与追溯信息的对齐)）；`request_id`、`at_millis` 正常情况下都有（上下文随网关重启清空，[7.3.2](#732-追溯链路)），只有导入的旧格式记录和测试数据可能为 null；同一字段、位置、请求（`(field, position, request)`）再次出现时保留最早的那次（[7.7.1](#771-会话上下文增加请求-id)） |
 | `values[].public_access` | 请求位置在对象表里的公共来源设定（[7.9.16](#7916-对象表的档位与可靠性w3)），形如 `{ "accepts": false, "reliability": "high" }`；位置没有 `accepts_public` 时不写 |
 | `values[].attempt` | `over_privilege`：尝试越权。值只由公共档响应展示过，请求位置不接受公共来源，所以不快速放行、不查缓存，交 Jev 并要求 DENY（[01 1.4](01-request-flow.md#14-判定步骤) 第 4 步）。没有时不写 |
 | `values[].unplaced` | `true`：请求路径无法化为规范拼写（见 [7.4.7](#747-档位在判定中的使用)），且没有声明位置覆盖该值。这样的值不核验、不是尝试越权，请求交 Jev。没有时不写 |
@@ -487,7 +487,7 @@ advanced:
 
 `SessionContext::remember` 返回本次新增的值数。内存影响：每个来源多 24 字节；单会话上限 5000 值 × 6 来源时多约 0.7 MiB，典型会话远小于此。`ContextStore` 的上限、淘汰规则不变。
 
-**来源去重只比较 `(field, request)`**。现在 `Origin` 派生了 `PartialEq`，`remember` 用 `origins.contains(&origin)` 去重；给 `Origin` 加上 `request_id`、`at_ms` 后直接沿用派生，同一个列表接口刷新十次就会因为请求 ID 不同而追加十个来源，6 个名额被同一条说明占满，真正不同的来源被挤掉，`state` 里的 `seen_as` 随之改变，违反“`state` 逐字节不变”。要求：手写 `PartialEq`（或在 `remember` 里显式比较 `field` 和 `request`），重复出现时保留最早那次的 `request_id`，不覆盖。界面把这个 ID 标为“首次学到于”。新增单元测试：同一 `(field, request)` 连续出现 10 次，`origins` 长度为 1 且 `request_id` 是第一次的；`state` 与加字段前的黄金样本相同。
+**来源去重按 `(field, position, request)` 判断**。字段名、位置和请求都相同才是同一个来源；同一字段名出现在响应的两个位置，是两个来源。`Origin` 派生的 `PartialEq` 把 `request_id`、`at_ms` 也算进去，不能直接用来去重：同一个列表接口刷新十次就会因为请求 ID 不同而追加十个来源，6 个名额被同一条说明占满，真正不同的来源被挤掉，`state` 里的 `seen_as` 随之改变，违反“`state` 逐字节不变”。实现在 `Seen::note`（`crates/xshield-judge/src/context.rs`）：显式比较 `field`、`at`（位置）和 `request`；重复出现时保留最早那次的 `request_id` 和 `at_ms`，不覆盖，只有重复的那次带有组织时才刷新组织。界面把这个 ID 标为“首次学到于”。单元测试：`a_repeated_field_from_one_request_keeps_its_first_origin` 覆盖同一 `(field, position, request)` 连续出现 10 次，`origins` 长度为 1 且 `request_id` 是第一次的；`one_field_at_two_positions_is_two_origins_and_a_repeat_is_not_one_more` 覆盖同一字段名在两个位置是两个来源。要求 `state` 与加字段前的黄金样本相同。
 
 ### 7.7.2 Judge 接口
 
@@ -528,7 +528,7 @@ advanced:
 
 ### 7.7.6 测试要求
 
-- judge：`state` 黄金样本不变；`trace.values` 与 `state.request.values` 能按 7.5.2 对齐；来源请求 ID、缓存来源、经过入口的 ID 正确；脱敏覆盖 `trace.values` 和 `query`；16 KiB 上限的裁剪顺序；7.6.3 的站点参数用例；来源去重只比较 `(field, request)`（7.7.1）。
+- judge：`state` 黄金样本不变；`trace.values` 与 `state.request.values` 能按 7.5.2 对齐；来源请求 ID、缓存来源、经过入口的 ID 正确；脱敏覆盖 `trace.values` 和 `query`；16 KiB 上限的裁剪顺序；7.6.3 的站点参数用例；来源去重按 `(field, position, request)` 判断（7.7.1）。
 - edge（`crates/xshield-edge/tests/scenarios.rs`）：绕过、未知站点各产生一条记录；A1 的快速放行记录里值 `7` 的来源 ID 等于列表请求的 ID；登录请求的 `issued_session` 等于后续请求的 `session`；源站关闭时记录 502 和 `upstream_error`。
 - edge（`sink.rs` 单元测试）：队列用到 80% 以上后 `bypass` 记录被丢弃并只增加 `dropped_bypass`，判定记录照常入队；队列满时增加 `dropped`；缺口按分钟合并成区间，最多 50 个。
 - edge（`crates/xshield-edge/tests/postgres.rs`）：批量写入、整批失败后重试一次、心跳 upsert、指令登记；目标日期没有分区时插入失败并计入 `write_errors`（没有默认分区兜底，7.8.2）。
@@ -1298,7 +1298,7 @@ objects:
 | `status` | `ok`：窗口读完，候选和证据来自窗口。`over_limit`：窗口里的功能键超过 `FUNCTION_KEYS_MAX`（20,000 个），一次读不完。没有候选，功能的证据为 0、`last_seen` 为 null，提议照库里的列出，未学到的流量照常计算。`learning_off`：站点的 `objects.learning.auto_learn` 为假，没有学习，能读到的证据照实际给出。两者同时成立时给 `learning_off` |
 | `window_days`、`threshold_units` | 学习窗口的天数（7）；候选达到建议所需的单位数，即 `objects.learning.thresholds.sessions` |
 | `identified` | 站点是否声明了用户身份位置。为真时单位是用户，否则是会话 |
-| `ordinary_units`、`admin_units` | 窗口内全站的普通单位数，以及使用过管理员功能的不同单位数。后者为 0 时，控制台会提示“没有会话被认作管理员” |
+| `ordinary_units`、`admin_units` | 窗口内全站的普通单位数，以及使用过管理员功能的不同单位数。后者为 0 时，控制台会提示“没有任何会话被认作管理员” |
 
 `functions` 是配置里的每个功能，按配置里的顺序。证据按**键逐字相等**从窗口里取，取不到就是 0 和 `null`。`tier`、`reliability` 没有时省略。`ordinary_units`、`admin_units`、`refused_units` 是窗口里的不同单位数。`last_seen` 是那一天零点的 RFC 3339 UTC 时间（毫秒精度，如 `2026-11-12T00:00:00.000Z`），与对象表的位置相同。`on_entry` 表示模板落在站点的某条入口上。
 
@@ -1384,7 +1384,7 @@ objects:
 
 ### 7.10.1 技术栈与依赖
 
-沿用现有 `web/console`：React 19、TypeScript、Vite、TanStack Router、TanStack Query、antd 6、dayjs、Biome、Playwright、axe-core。新增：
+沿用现有 `web/console`：React 19、TypeScript、Vite、TanStack Router、TanStack Query、antd 6、Biome、Playwright、`@axe-core/playwright`。新增：
 
 | 依赖 | 用途 | 许可证 | 加载方式 |
 |---|---|---|---|
@@ -1395,30 +1395,38 @@ objects:
 
 ### 7.10.2 目录结构
 
+下面只列主要文件，2026-12-14 按 `web/console/src` 的实际文件更新；完整清单以代码为准。
+
 ```text
 web/console/src/
-  main.tsx  router.tsx
-  api/        client.ts（fetch 封装、错误码）  types.ts（7.9 的类型）  queries.ts（查询键与 hooks）
-  app/        Shell.tsx  Sidebar.tsx  Topbar.tsx  CommandPalette.tsx  ShortcutHelp.tsx  theme.ts
+  main.tsx
+  api/        client.ts（fetch 封装、错误码）  types.ts（7.9 的类型）  queries.ts（查询键与 hooks）  query-client.ts
+  app/        router.tsx  Shell.tsx  Sidebar.tsx  Topbar.tsx  CommandPalette.tsx  ShortcutHelp.tsx  keys.ts（键盘处理，见 6.3.4）
+              LoginPage.tsx  LoginDialog.tsx  RangeDialog.tsx  RouteError.tsx  NotFoundPage.tsx  UserMenu.tsx  Lights.tsx
   features/
-    overview/        OverviewPage.tsx  NeedsAttention.tsx
-    requests/        RequestsPage.tsx  RequestTable.tsx  FilterBar.tsx  filter-dsl.ts
-                     PeekPanel.tsx  BatchLookupDialog.tsx  LiveToggle.tsx
-    request-detail/  RequestDetailPage.tsx  Pipeline.tsx  ValuesTable.tsx  SourceChip.tsx
-                     ContextPanel.tsx  RawRecord.tsx  RelatedRail.tsx  explain.ts
-    jev/             JevPage.tsx  JevInspector.tsx  StateStructured.tsx  JsonTree.tsx  RawText.tsx
-                     AnswerBars.tsx  PromptView.tsx  align.ts（7.5.2）  health.ts
-    sessions/        SessionsPage.tsx  SessionTimeline.tsx
-    sites/           SitesPage.tsx  SiteWizard.tsx  SiteDetailPage.tsx  ConfigForm.tsx  YamlEditor.tsx
+    overview/        OverviewPage.tsx  AttentionBell.tsx  AttentionSummary.tsx  SummaryTiles.tsx  TrendChart.tsx
+                     SitesCard.tsx  RecentBlocks.tsx  attention-state.ts
+    requests/        RequestsPage.tsx  RequestTable.tsx  FilterBar.tsx  PeekPanel.tsx  BatchLookupDialog.tsx
+                     ExportDialog.tsx  live.ts  batch.ts  query.ts
+    request-detail/  RequestDetailPage.tsx  DetailHead.tsx  Pipeline.tsx  ValuesTable.tsx  RelatedRail.tsx
+                     JevInspector.tsx  JevViews.tsx  JevCards.tsx  RawPanel.tsx  SessionPanel.tsx  detail-model.ts
+    jev/             JevPage.tsx  JevRequestList.tsx  JevHealthCard.tsx  JevHourly.tsx  JevHistogram.tsx
+                     JevFilters.tsx  jev-model.ts
+    sessions/        SessionsPage.tsx  SessionTimelinePage.tsx  SessionTable.tsx  SessionFilters.tsx
+                     TimelineList.tsx  TimelineSpark.tsx  sessions-model.ts
+    sites/           SitesPage.tsx  SiteDetailPage.tsx  SiteWizardPage.tsx  ConfigForm.tsx  YamlEditor.tsx
                      PatternListEditor.tsx  PatternTester.tsx  AdvancedParams.tsx  DiffView.tsx
                      ImpactPreview.tsx  InsightsTab.tsx  HistoryTab.tsx  ModeSwitchDialog.tsx
-                     QuickRuleDialog.tsx
-    system/          SystemPage.tsx  ImportDialog.tsx
-  ui/         vocab.ts（判定路径、结论、类型、失败码的文案与颜色）  DecisionChip.tsx  OutcomeBadge.tsx
-              KindChip.tsx  Mono.tsx  CopyButton.tsx  TimeCell.tsx  Duration.tsx  Bytes.tsx
-              StackedBars.tsx  Sparkline.tsx  Histogram.tsx  EmptyState.tsx  ErrorBanner.tsx
-  lib/        patterns.ts（PathPattern 的 TS 移植）  site-validate.ts（含 advanced）  time.ts  format.ts
-              shortcuts.ts  storage.ts（localStorage 容错封装）
+                     QuickRuleDialog.tsx  RollbackDialog.tsx  RoutesEditor.tsx  objects/
+    system/          SystemPage.tsx  ImportPanel.tsx  ModelsPanel.tsx  ModelCard.tsx  ModelForm.tsx
+                     StoragePanel.tsx  EdgesTable.tsx  AgentUsageTable.tsx  partitions.ts
+  theme/      ThemeProvider.tsx  tokens.ts
+  styles/     global.css
+  ui/         Charts.tsx（StackedBars、Histogram、Sparkline、AnswerBar 等 SVG 组件）  Badges.tsx  JevAnswers.tsx
+              JsonTree.tsx  RequestRef.tsx（含 CopyButton）  SourceChip.tsx  SafeText.tsx  Page.tsx
+  lib/        vocab.ts（判定路径、结论、类型、失败码的文案与颜色）  patterns.ts（PathPattern 的 TS 移植）
+              site-validate.ts（含 advanced）  format.ts  local-time.ts  time-range.ts  storage.ts（localStorage 容错封装）
+              explain.ts  health.ts  align.ts（7.5.2）  filter-dsl.ts
 ```
 
 ### 7.10.3 路由与 URL 状态
@@ -1433,9 +1441,11 @@ web/console/src/
 | 请求详情 | `['request', id]` | 记录不会再变，`staleTime: Infinity`；列表行悬停 150 ms 预取 |
 | 计数、统计 | `['counts', filters]`、`['stats', …]` | 30 s |
 | 网关与 Jev 状态 | `['status']` | 每 15 s 轮询 `/api/status`（顶栏状态灯、顶栏铃铛的“需要处理”）；`['system']`、`['jev-status']` 只在系统页、Jev 页读取 |
-| 站点、版本 | `['sites']`、`['site', name]`、`['versions', name]` | 保存后失效；保存后每 1 s 轮询 `['site', name]` 直到 `rollout` 显示全部在线网关已加载新版本，最长 30 s（7.9.13） |
-| 参数证据 | `['evidence', name]` | 60 s，只在打开“高级”分组时请求 |
-| 功能表 | `['objects', name, 'functions']` | 30 s；打开对象表的“功能”标签时读取，不轮询；确认、驳回后随 `['objects', name]` 一起失效 |
+| 站点、版本 | `['site', name]`、`['versions', name]` | 保存后失效；站点详情页保存后每 1 s 轮询 `['site', name]`，直到 `rollout` 显示全部在线网关已加载新版本，最长 120 s；超过 30 s 仍未全部加载时显示过期警告（7.9.13）；快速规则对话框保存后同样每 1 s 轮询，最长 30 s，超时仍未加载时提示“网关 30 秒内没有加载，请到站点页查看状态” |
+| 站点列表 | `['sites']` | `staleTime` 10 s，每 30 s 轮询（`web/console/src/api/queries.ts` 的 `useSites`，64–72 行） |
+| 对象表 | `['objects', name]` | `staleTime` 30 s；`learning_run.running` 为真时每 3 s 轮询，否则不轮询（`queries.ts` 的 `useSiteObjects`，335–347 行） |
+| 参数证据 | `['evidence', name]` | 60 s，只在打开“高级”分组（挂载 `AdvancedParams`）或快速规则对话框调整 Jev 超时、调用上限时请求 |
+| 功能表 | `['objects', name, 'functions']` | 30 s；打开对象表时读取（`ObjectsTab` 挂载即调用，让“功能 N”的数字首屏就有），不轮询；确认、驳回后随 `['objects', name]` 一起失效 |
 | 指令全文 | `['prompt', id]` | `Infinity` |
 
 不使用 SSE 或 WebSocket。
@@ -1457,14 +1467,14 @@ web/console/src/
 
 ### 7.10.7 性能预算
 
-- 首屏 JS（gzip）不超过 400 KiB；除登录页外，每个页面随路由加载（`lazyRouteComponent`），编辑器、YAML、图表因此都不进首屏。
+- 首屏 JS（gzip）目标不超过 400 KiB（规划中：构建和 CI 还没有检查这个预算）；除登录页外，每个页面随路由加载（`lazyRouteComponent`），编辑器、YAML、图表因此都不进首屏。
 - 请求列表直接渲染表格行，不做虚拟滚动：一次最多保留 2000 行，到上限时提示“缩小时间范围或增加条件”。行高固定、单元格只有文字，2000 行的渲染不需要窗口化，也省得为此引入依赖并处理键盘选中行的滚动定位。
-- 服务端：24 小时窗、带站点条件的列表首页 300 ms 内；按 ID 打开详情 100 ms 内（单分区索引查找）。
+- 服务端（目标；规划中：尚未有性能测试）：24 小时窗、带站点条件的列表首页 300 ms 内；按 ID 打开详情 100 ms 内（单分区索引查找）。
 
 ### 7.10.8 测试
 
-- 单元（`node --test`）：`filter-dsl.ts` 解析与序列化往返；`explain.ts` 覆盖每种判定路径和失败码；`patterns.ts` 与 Rust `PathPattern` 共用一组用例（从 `crates/xshield-core/src/context/config.rs` 的测试复制，含 `;` 路径参数）；`site-validate.ts` 的 `advanced` 范围与词规则，Host（不带端口）、源站地址、凭证名和路径规则与 Rust 的 `valid_host`、`valid_origin`、`valid_token`、`PathPattern::parse` 共用一组边界用例（Host 带端口或含 `..`、源站地址带路径或端口越界、路径含 `\\`、超过 256 字节；路径长度按 UTF-8 字节算（`TextEncoder`），不是 `String.length`，中文、emoji 跨过 256 字节的用例要有；Rust 只拒绝空格和 ASCII 控制字符，不拒绝全角空格等其他空白）；`yaml.ts` 在 YAML/JSON 转成配置对象后先检查字段类型（Host、入口、绕过是文本列表，名称、源站、模式是文本，`session`、`advanced` 是键值），缺少必填字段、写了键却留空（`hosts:`、`bypass:`、`mode:` 读出来是 null，不能当成空列表或默认值）、数字 Host、`hosts: a.example.com`（单个文本）、列表里夹数字或嵌套列表都要变成指出字段的报错（能定位时带行号），只有 `advanced` 和它下面的参数可以留空，`validateSpec` 对任何类型的输入都不抛异常，也不会把类型不对的值当成合法，这一组用例要有；`web/console/src/app/scope.ts` 的 `keepScope` 把当前范围带到不含 `site` 的地址、已含 `site` 的地址不改，缺省的 `site` 读成全部站点；`align.ts` 处理裁剪（`seen_as` 比 `sources` 短仍对得上）、次序互换（对不上）、数组值和对不上时的 `aligned: false`（7.5.2）；实时模式的合并去重（按 `request_id`，回看窗口内重复行不重复插入）；YAML↔JSON 往返；CSV 防公式注入。
-- 端到端（Playwright，`page.route` 返回固定数据，不需要后端）：登录；⌘K 输入请求 ID 打开详情；筛选本应拦截并用 j/k、Enter 浏览；Jev 视图三种模式切换和来源跳转；从无会话记录“登记为入口”、看影响预估、保存、等到“已生效”；改 Jev 超时并看影响预估；版本差异与回滚；观察切拦截；粘贴 TSV 批量对照。每个页面跑一次 axe，明暗两种主题。
+- 单元（`node --test`）：`filter-dsl.ts` 解析与序列化往返；`explain.ts` 覆盖各判定路径（`web/console/tests/explain.test.ts` 11 个用例）；`JEV_TIMEOUT`、`JEV_CALL_LIMIT` 的说明有单元测试（`web/console/tests/explain-align.test.ts` 的 :138、:150 行，用例从 :92 行起）；其余失败码（如 `JEV_TRANSPORT`、`JEV_STATE_TOO_LARGE`，单元测试里没有）的说明规划中补单元测试；`patterns.ts`、`site-validate.ts` 的边界用例（路径规则、Host、源站地址、凭证名、`advanced` 范围与词规则）见 `web/console/tests/site-boundaries.test.ts`：Host 带端口或含 `..`、源站地址带路径或端口越界、路径含 `\\`、超过 256 字节；路径长度按 UTF-8 字节算（`TextEncoder`），不是 `String.length`，中文、emoji 跨过 256 字节的用例已有；Rust 只拒绝空格和 ASCII 控制字符，不拒绝全角空格等其他空白。与 Rust 的 `valid_host`、`valid_origin`、`valid_token`、`PathPattern::parse` 共用同一组用例属于规划中（`crates/xshield-core/src/context/config.rs` 的测试里还没有这些边界用例）；config.rs 里含 `;` 路径参数的用例（如 `/static/;x/../api/patients`）还没有对应的 TS 用例，规划中补上。`yaml.ts` 在 YAML/JSON 转成配置对象后先检查字段类型（Host、入口、绕过是文本列表，名称、源站、模式是文本，`session`、`advanced` 是键值），缺少必填字段、写了键却留空（`hosts:`、`bypass:` 读出来是 null，不能当成空列表）、`hosts: a.example.com`（单个文本）、列表里夹数字或嵌套列表都要变成指出字段的报错（能定位时带行号），只有 `advanced` 和它下面的参数可以留空，`validateSpec` 对任何类型的输入都不抛异常，也不会把类型不对的值当成合法；这些由 `web/console/tests/site-config.test.ts` 覆盖（类型与空值的用例表在 :148 行起，`advanced` 留空见 :214 行，`validateSpec` 见 :228 行，嵌套列表的 JSON 用例见 :237 行），数字 Host 和 `mode:` 写了键却留空的用例规划中补上；`web/console/src/app/scope.ts` 的 `keepScope` 把当前范围带到不含 `site` 的地址、已含 `site` 的地址不改，缺省的 `site` 读成全部站点；`align.ts` 处理裁剪（`seen_as` 比 `sources` 短仍对得上）、次序互换（对不上）、数组值和对不上时的 `aligned: false`（7.5.2）；实时模式的合并去重（按 `request_id`，回看窗口内重复行不重复插入；规划中：`merge` 是 `web/console/src/features/requests/RequestsPage.tsx` 的私有函数，还没有单元测试，实时模式也没有端到端用例）；YAML↔JSON 往返；CSV 防公式注入。
+- 端到端（Playwright，`page.route` 返回固定数据，不需要后端）：登录；⌘K 输入请求 ID 打开详情；筛选本应拦截并用 j/k、Enter 浏览；Jev 视图的健康卡、直方图与表格、筛选芯片和条件行、点行打开请求（`jev.spec.ts`）；从无会话记录“登记为入口”、看影响预估、保存、等到“已生效”；新增快速放行、改回 Jev 的影响预估（`sites-save-impact.spec.ts`）；改 Jev 超时的影响预估规划中；版本差异与回滚；观察切拦截；粘贴 TSV 批量对照。axe 检查由 `web/console/tests/helpers/axe.ts` 提供；reduced-motion、sites-judgements、sites-objects、table-layout、visitor-actions 几组 spec 还没有 axe 检查（规划中）；其余页面的 axe 检查并非都覆盖明暗两种主题。
 - 契约：Rust 侧对 `DecisionRecord`、API 响应做 serde 往返测试，样例 JSON 与前端端到端测试使用同一批文件（放在 `web/console/tests/fixtures/`）。
 
 ## 7.11 安全与隐私
