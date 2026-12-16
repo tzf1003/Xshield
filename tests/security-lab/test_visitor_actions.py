@@ -40,6 +40,8 @@ document.querySelector('button').onclick = send;
 input.onkeydown = e => {if (e.key==='Enter') send()};'''
 MESSAGE = {'messages': [{'role': 'user', 'content': 'hi'}]}
 STREAM = b'data: hello\n\ndata: [DONE]\n\n'
+REGISTER_BODY = b'{"profile":{"display":"demo"},"securityAnswer":"sample","password":"example","choice":{"id":5}}'
+COMPLETE_BODY = b'{"UserId":42,"QuestionId":5,"answer":"synthetic-answer"}'
 
 
 class Origin(BaseHTTPRequestHandler):
@@ -88,7 +90,7 @@ class Origin(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def gateway(mode='active', diagnostics=True, observe=False, multi=False, flow=None):
+def gateway(mode='active', diagnostics=True, observe=False, multi=False, flow=None, previews=0):
     origin = ThreadingHTTPServer((HOST, 0), Origin)
     origin.script, origin.posts, origin.csp = SCRIPT, [], ''
     origin.flow = flow
@@ -122,6 +124,11 @@ def gateway(mode='active', diagnostics=True, observe=False, multi=False, flow=No
             'fields':[{'path':'UserId','kind':'number'},{'path':'QuestionId','kind':'number'},
                       {'path':'answer','kind':'string'}],
             'selection':{'list':'/options','items':'data[].id','chosen':'choice.id','into':'QuestionId'}}
+    for index in range(previews):
+        rules=spec['visitor_actions']['rules']
+        root=rules[1]
+        rules.append({'key':f'POST /api/Users/preview-{index}','from':root['from'],'json':root['json'],
+                      'continuation':{**root['continuation'],'mode':'preview','key':f'POST /complete-{index}'}})
     try:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'sites.json'
@@ -200,6 +207,25 @@ class VisitorActions(unittest.TestCase):
             self.assertEqual(len(origin.posts),1)
             self.assertNotIn('"sample"',json.dumps(jev.states))
             self.assertNotIn('"example"',json.dumps(jev.states))
+
+    def test_formal_registration_is_forwarded_once_beside_preview_rules(self):
+        for previews in (0, 4):
+            with self.subTest(previews=previews), gateway(multi=True,flow='active',
+                                                          previews=previews) as (edge,origin,jev):
+                _, cookie = home(edge)
+                for path in ['/join','/main.js','/options']:
+                    request(edge.port, HOST, 'GET', path, cookie=cookie)
+                json_headers={'Content-Type':'application/json'}
+                created=request(edge.port, HOST, 'POST', '/api/Users/', cookie=cookie,
+                                body=REGISTER_BODY, headers=json_headers)
+                self.assertEqual(created.status,201,edge.record_for(created.request_id)['trace'].get('action'))
+                follow=request(edge.port, HOST, 'POST', '/complete', cookie=cookie,
+                               body=COMPLETE_BODY, headers=json_headers)
+                self.assertEqual(follow.status,201)
+                flow=edge.record_for(follow.request_id)['trace']['action']['flow']
+                self.assertEqual((flow['root'],flow['reason']),(created.request_id,'matched'))
+                self.assertEqual([path for path, *_ in origin.posts],['/api/Users/','/complete'])
+                self.assertNotIn('synthetic-answer',json.dumps(jev.bodies))
 
     @unittest.skipUnless('--browser' in sys.argv, 'pass --browser')
     def test_dynamic_registration_and_business_session(self):

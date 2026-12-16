@@ -339,13 +339,18 @@ pub(crate) fn accepts(rule: &ActionRule, request: &RequestFacts<'_>) -> bool {
         return false;
     }
     if !rule.json.fields.is_empty() {
-        return fields_match(request, &rule.json.fields);
+        return body_fields_match(request, &rule.json.fields);
     }
     chat(rule, request)
 }
 
 pub(crate) fn fields_match(request: &RequestFacts<'_>, fields: &[ActionField]) -> bool {
-    transport(request) && field_count(request.body, "", fields) == Some(fields.len())
+    transport(request) && body_fields_match(request, fields)
+}
+
+/// The closed field schema alone. `accepts` has already run `transport` for this branch.
+fn body_fields_match(request: &RequestFacts<'_>, fields: &[ActionField]) -> bool {
+    field_count(request.body, "", fields) == Some(fields.len())
 }
 
 fn transport(request: &RequestFacts<'_>) -> bool {

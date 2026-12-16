@@ -43,9 +43,15 @@ struct Root {
     used: bool,
 }
 
-fn bounded_push<T>(items: &mut Vec<T>, value: T) {
-    if items.len() >= MAX {
-        items.remove(0);
+/// Appends `value`. Once its rule already holds `MAX` records, the rule's oldest record goes, so
+/// each rule keeps its own budget and no other rule's records are evicted.
+fn bounded_push<T, K: PartialEq>(items: &mut Vec<T>, value: T, rule_of: impl Fn(&T) -> K) {
+    let rule = rule_of(&value);
+    let held = items.iter().filter(|item| rule_of(item) == rule).count();
+    if held >= MAX
+        && let Some(oldest) = items.iter().position(|item| rule_of(item) == rule)
+    {
+        items.remove(oldest);
     }
     items.push(value);
 }
@@ -288,6 +294,7 @@ impl Flows {
                 lease: None,
                 used: false,
             },
+            |root| root.rule,
         );
         "pending".clone_into(&mut flow.reason);
     }
@@ -421,6 +428,7 @@ impl<J: JevPort> Judge<J> {
                             at: now,
                             values,
                         },
+                        |list| list.rule,
                     );
                 }
             } else if let Some(flow) = record
@@ -543,4 +551,21 @@ pub(super) fn bind(
         }];
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX, bounded_push};
+
+    #[test]
+    fn each_rule_evicts_only_its_own_oldest_record() {
+        let mut items = vec![('b', 0)];
+        for n in 0..=MAX {
+            bounded_push(&mut items, ('a', n), |item| item.0);
+        }
+        assert_eq!(items.iter().filter(|item| item.0 == 'a').count(), MAX);
+        assert_eq!(items.first(), Some(&('b', 0)));
+        assert!(!items.contains(&('a', 0)));
+        assert_eq!(items.last(), Some(&('a', MAX)));
+    }
 }

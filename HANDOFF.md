@@ -6,7 +6,7 @@
 
 ## 在飞
 
-- #350 访客创建与后继请求关联（PR #352，分支 `antigravity/350-visitor-flow`，执行/claude 接管）。已合入最新 main，草稿待新 head 的本地验证、CI 和独立评审；隔离验收使用模拟 Jev，现场站点继续沿用原配置。合并后删除本条。
+- #350 访客创建与后继请求关联（PR #352，分支 `antigravity/350-visitor-flow`，执行/claude 接管）。已合入最新 main。独立评审 6376101789 的 P1（预览规则挤掉正式注册的列表和创建记录）已在新 head 修复并补回归；待新 head 的完整验证、CI、Codex 与独立复审，PR 保持草稿。隔离验收使用模拟 Jev，现场站点继续沿用原配置。合并后删除本条。
 - `.github/workflows/ci.yml` 的 e2e 失败后串行补跑（`npx playwright test --last-failed --workers=1`）：#353 未动，是否去掉待协调者决定；需要的话另开 PR。决定后删掉这条。
 
 ## 约定与已知情况
