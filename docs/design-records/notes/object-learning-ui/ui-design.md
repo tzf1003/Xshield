@@ -1,6 +1,6 @@
 # 对象学习：控制台界面设计（冷启动、自动变更、暂停、路径参数确认）
 
-2026-11-03 · 设计稿，尚未实现 · 依据仓库 HEAD `4c13997` · 接 [console-design-objects-routes.md](../console-design-objects-routes.md)
+2026-11-03 · 设计稿，部分已落地（2026-12-14 核对）：冷启动（`web/console/src/features/sites/objects/BootstrapList.tsx`、`WizardObjectsStep.tsx`）和暂停（`SuspensionSection.tsx`）已在控制台实现；依据仓库 HEAD `4c13997`，未逐条核对 · 接 [console-design-objects-routes.md](../console-design-objects-routes.md)
 
 范围：`044506db:docs/design-records/answers/object-learning-status.md`（文件已删）第 3 节第 1、2、3、6 条。学习代理、模型配置不在本稿。
 

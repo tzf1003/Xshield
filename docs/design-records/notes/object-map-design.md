@@ -1,6 +1,6 @@
 # 对象表学习方案
 
-2026-11-02 · 设计意见，尚未实现 · 接 [field-kinds-design.md](field-kinds-design.md)
+2026-11-02 · 设计意见，部分已落地（2026-12-14 核对）：对象表已实现，见 `crates/xshield-control/src/object_map.rs` 和 `web/console/src/features/sites/objects/`；未逐条核对本稿各节 · 接 [field-kinds-design.md](field-kinds-design.md)
 
 ## 结论
 

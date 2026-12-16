@@ -1,6 +1,6 @@
 # 控制台前端设计：接口名规则与对象表
 
-2026-11-02 · 设计稿，尚未实现
+2026-11-02 · 设计稿，部分已落地（2026-12-14 核对）：对象表与路由编辑已在控制台和控制面实现，见 `web/console/src/features/sites/objects/`、`web/console/src/features/sites/RoutesEditor.tsx`、`crates/xshield-control/src/object_map.rs`；§10 分期的完成情况未逐条核对
 
 范围：本线程里的整套方案，即接口名规则（[header-routes-design.md](header-routes-design.md)）、字段归类与对象表（[field-kinds-design.md](field-kinds-design.md)、[object-map-design.md](object-map-design.md)，含复合值和按条件取类别）。写法沿用 docs/06：ASCII 线框、控件与校验表、文案集中在 `ui/vocab.ts`。原则全部沿用 06.1.2，尤其是"结论先行"、"用业务话，代码名随手可查"、"记录里的内容一律当作不可信文本"。
 

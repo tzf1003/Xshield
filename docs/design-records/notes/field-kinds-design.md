@@ -1,6 +1,6 @@
 # 缩写字段名的对象归类方案
 
-2026-11-02 · 设计意见，尚未实现
+2026-11-02 · 设计意见，部分已落地（2026-12-14 核对）：`field_kinds` 已在 `crates/xshield-core/src/context/advanced.rs`、`crates/xshield-core/src/kind.rs` 和判定路径（`crates/xshield-judge/src/engine.rs`）中使用，控制台 `web/console/src/features/sites/AdvancedParams.tsx` 可配置；未逐条核对本稿各节
 
 ## 结论
 

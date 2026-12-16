@@ -6,9 +6,8 @@
 
 ## 在飞
 
-- #333 每周文档审计 issue（执行/claude）：由 #334 合并时关闭。
-- #334 文档审计 PR，草稿，分支 `claude/docs-audit-2026-12-14`（执行/claude）：等新 head 的独立评审和 CI；等协调者对 PR 正文「需要协调者判断的问题」作决定。合并后删除本节。
-- #349 web/console e2e 本地完整运行不稳定（执行/claude）：草稿 PR #353，分支 `claude/349-console-e2e-flake`。e2e 改为对生产构建运行（`vite build && vite preview`）。空闲验收三次全量通过，本地 `scripts/verify_all.sh` 通过（数据库相关两步 SKIP）。还缺：协调者安排独立评审，并决定是否去掉 `.github/workflows/ci.yml` 里 e2e 失败后的串行补跑。合并后删除本节。
+- #335 文档审计待判断项跟进（执行/claude），分支 `claude/335-docs-audit-followup`，PR #336 关联 #335。业主 2026-12-15 的决定已写入 PR 正文和计划表（§1、§8、§11、§12）。业主接受由 #346 一次合并全部批次（第 4 项，#341 已关闭）；第 5 项两句已实现、文档不改（#342 已由 #345 关闭）；第 2 项的按路由清除开 #348；第 8 项开 #343。第 6 项（导入上限）待业主定（峰值已测，见 plans/README.md 第 15 行）。console-e2e 低负载重跑通过（见 PR 正文）；#349 已由 #353 关闭。等交叉评审（业主安排）和 CI；合并后删除本节。
+- `.github/workflows/ci.yml` 的 e2e 失败后串行补跑（`npx playwright test --last-failed --workers=1`）：#353 未动，是否去掉待协调者决定；需要的话另开 PR。决定后删掉这条。
 
 ## 约定与已知情况
 

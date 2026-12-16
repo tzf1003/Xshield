@@ -1,6 +1,6 @@
 # 控制台界面设计：学习代理与模型配置
 
-2026-11-03 · 设计稿，尚未实现 · 接 [console-design-objects-routes.md](../console-design-objects-routes.md)（对象表）和 docs/06
+2026-11-03 · 设计稿，部分已落地（2026-12-14 核对）：学习代理和模型配置已有实现，见 `crates/xshield-control/src/models.rs`、`crates/xshield-control/src/object_agent.rs` 和 `web/console/src/features/system/ModelsPanel.tsx`；§0 的现状核对停在 HEAD `4c13997`，未逐条核对 · 接 [console-design-objects-routes.md](../console-design-objects-routes.md)（对象表）和 docs/06
 
 范围：两块。
 
