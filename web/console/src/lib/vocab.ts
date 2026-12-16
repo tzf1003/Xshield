@@ -1191,7 +1191,7 @@ export const OBJECT_TEXT = {
     newClassName: "名字",
     conflict: (cls: string) => `草稿里这个位置已归为${cls}，保存或撤销草稿后再改。`,
     voteConflict: (cls: string) =>
-      `同一批请求的票里，与名字推断的类别相反的票超过一成，其中指向${cls}的票数不少于其他类别，暂不能确认。`,
+      `能判断类别的票里，与名字推断的类别相反的票超过一成，其中指向${cls}的票数不少于其他类别，暂不能确认。`,
     inDraft: "已在草稿里",
   },
   wizard: {

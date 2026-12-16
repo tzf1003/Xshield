@@ -400,12 +400,12 @@ test("a cold start position the votes dispute, or the draft already holds, says 
     objects: { slots: [{ key: "GET /api/doctors [].id", class: "patient", source: "admin" }] },
   };
   const votes =
-    "同一批请求的票里，与名字推断的类别相反的票超过一成，其中指向患者的票数不少于其他类别，暂不能确认。";
+    "能判断类别的票里，与名字推断的类别相反的票超过一成，其中指向患者的票数不少于其他类别，暂不能确认。";
   assert.equal(blockedBy(disputed, "doctor", bare, names), votes);
   // A class id that the names do not give is shown as it is.
   assert.equal(
     blockedBy({ ...disputed, conflict: "prescription" }, "doctor", bare, names),
-    "同一批请求的票里，与名字推断的类别相反的票超过一成，其中指向prescription的票数不少于其他类别，暂不能确认。",
+    "能判断类别的票里，与名字推断的类别相反的票超过一成，其中指向prescription的票数不少于其他类别，暂不能确认。",
   );
   // The votes come before the draft.
   assert.equal(blockedBy(disputed, "doctor", held, names), votes);

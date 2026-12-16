@@ -236,7 +236,7 @@ test("a position its votes dispute is not picked, and the list says why", async 
   await expect(page.getByRole("checkbox", { name: "响应 GET /api/doctors [].id" })).toBeDisabled();
   await expect(
     page.getByText(
-      "同一批请求的票里，与名字推断的类别相反的票超过一成，其中指向患者的票数不少于其他类别，暂不能确认。",
+      "能判断类别的票里，与名字推断的类别相反的票超过一成，其中指向患者的票数不少于其他类别，暂不能确认。",
     ),
   ).toBeVisible();
   await expect(page.getByText("草稿里这个位置已归为")).toHaveCount(0);
