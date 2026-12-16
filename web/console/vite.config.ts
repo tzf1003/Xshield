@@ -23,8 +23,7 @@ export default defineConfig({
     port: 55173,
     strictPort: true,
     // Routes are lazily loaded chunks that the dev server compiles on first use. Transforming the
-    // app at start-up keeps the first visit as fast as the hundredth, which matters on a cold CI
-    // runner where a slow first load would make a spec's waits time out.
+    // app at start-up keeps the first visit as fast as the hundredth when developing in the browser.
     warmup: { clientFiles: ["./index.html", "./src/main.tsx", "./src/**/*.{ts,tsx}"] },
     headers: {
       "Cache-Control": "no-store",
