@@ -224,7 +224,7 @@ GET /api/patients ──响应里出现 id=7──┐
 | `values[].kind` | `reference` / `route` / `privilege` / `input` / `header`（请求头或 Cookie 的值，位置 `header.<名>` / `cookie.<名>`），与 `state` 里的 `kind` 同一函数（`values::value_kind`） |
 | `values[].at`、`key`、`slot` | 位置、键名和位置标识超过 256 字节（`TRACE_NAME_BYTES_MAX`）时截到 256 字节，不切断字符；`values[].at_len` 记截断前的 `at` 长度（字节），只用于显示“已裁剪”，判定不看它。来源的字段名和请求不截，因为 `seen_as` 要逐字相同 |
 | `values[].seen` / `verified` | 会话里见过这个值 / 网关已按同类对象核验（快速放行的依据） |
-| `values[].sources[]` | 最多 3 个来源，顺序与 `state` 里的 `seen_as` 相同（最相关的在前，[7.5.2](#752-state-与追溯信息的对齐)）；`request_id`、`at_millis` 正常情况下都有（上下文随网关重启清空，[7.3.2](#732-追溯链路)），只有导入的旧格式记录和测试数据可能为 null；同一 `(field, request)` 再次出现时保留最早的那次（[7.7.1](#771-会话上下文增加请求-id)） |
+| `values[].sources[]` | 最多 3 个来源，顺序与 `state` 里的 `seen_as` 相同（最相关的在前，[7.5.2](#752-state-与追溯信息的对齐)）；`request_id`、`at_millis` 正常情况下都有（上下文随网关重启清空，[7.3.2](#732-追溯链路)），只有导入的旧格式记录和测试数据可能为 null；同一字段、位置、请求（`(field, position, request)`）再次出现时保留最早的那次（[7.7.1](#771-会话上下文增加请求-id)） |
 | `values[].public_access` | 请求位置在对象表里的公共来源设定（[7.9.16](#7916-对象表的档位与可靠性w3)），形如 `{ "accepts": false, "reliability": "high" }`；位置没有 `accepts_public` 时不写 |
 | `values[].attempt` | `over_privilege`：尝试越权。值只由公共档响应展示过，请求位置不接受公共来源，所以不快速放行、不查缓存，交 Jev 并要求 DENY（[01 1.4](01-request-flow.md#14-判定步骤) 第 4 步）。没有时不写 |
 | `values[].unplaced` | `true`：请求路径无法化为规范拼写（见 [7.4.7](#747-档位在判定中的使用)），且没有声明位置覆盖该值。这样的值不核验、不是尝试越权，请求交 Jev。没有时不写 |
@@ -485,7 +485,7 @@ advanced:
 
 `SessionContext::remember` 返回本次新增的值数。内存影响：每个来源多 24 字节；单会话上限 5000 值 × 6 来源时多约 0.7 MiB，典型会话远小于此。`ContextStore` 的上限、淘汰规则不变。
 
-**来源去重只比较 `(field, request)`**。现在 `Origin` 派生了 `PartialEq`，`remember` 用 `origins.contains(&origin)` 去重；给 `Origin` 加上 `request_id`、`at_ms` 后直接沿用派生，同一个列表接口刷新十次就会因为请求 ID 不同而追加十个来源，6 个名额被同一条说明占满，真正不同的来源被挤掉，`state` 里的 `seen_as` 随之改变，违反“`state` 逐字节不变”。要求：手写 `PartialEq`（或在 `remember` 里显式比较 `field` 和 `request`），重复出现时保留最早那次的 `request_id`，不覆盖。界面把这个 ID 标为“首次学到于”。新增单元测试：同一 `(field, request)` 连续出现 10 次，`origins` 长度为 1 且 `request_id` 是第一次的；`state` 与加字段前的黄金样本相同。
+**来源去重按 `(field, position, request)` 判断**。字段名、位置和请求都相同才是同一个来源；同一字段名出现在响应的两个位置，是两个来源。`Origin` 派生的 `PartialEq` 把 `request_id`、`at_ms` 也算进去，不能直接用来去重：同一个列表接口刷新十次就会因为请求 ID 不同而追加十个来源，6 个名额被同一条说明占满，真正不同的来源被挤掉，`state` 里的 `seen_as` 随之改变，违反“`state` 逐字节不变”。实现在 `Seen::note`（`crates/xshield-judge/src/context.rs`）：显式比较 `field`、`at`（位置）和 `request`；重复出现时保留最早那次的 `request_id` 和 `at_ms`，不覆盖，只有重复的那次带有组织时才刷新组织。界面把这个 ID 标为“首次学到于”。单元测试：`a_repeated_field_from_one_request_keeps_its_first_origin` 覆盖同一 `(field, position, request)` 连续出现 10 次，`origins` 长度为 1 且 `request_id` 是第一次的；`one_field_at_two_positions_is_two_origins_and_a_repeat_is_not_one_more` 覆盖同一字段名在两个位置是两个来源。要求 `state` 与加字段前的黄金样本相同。
 
 ### 7.7.2 Judge 接口
 
@@ -526,7 +526,7 @@ advanced:
 
 ### 7.7.6 测试要求
 
-- judge：`state` 黄金样本不变；`trace.values` 与 `state.request.values` 能按 7.5.2 对齐；来源请求 ID、缓存来源、经过入口的 ID 正确；脱敏覆盖 `trace.values` 和 `query`；16 KiB 上限的裁剪顺序；7.6.3 的站点参数用例；来源去重只比较 `(field, request)`（7.7.1）。
+- judge：`state` 黄金样本不变；`trace.values` 与 `state.request.values` 能按 7.5.2 对齐；来源请求 ID、缓存来源、经过入口的 ID 正确；脱敏覆盖 `trace.values` 和 `query`；16 KiB 上限的裁剪顺序；7.6.3 的站点参数用例；来源去重按 `(field, position, request)` 判断（7.7.1）。
 - edge（`crates/xshield-edge/tests/scenarios.rs`）：绕过、未知站点各产生一条记录；A1 的快速放行记录里值 `7` 的来源 ID 等于列表请求的 ID；登录请求的 `issued_session` 等于后续请求的 `session`；源站关闭时记录 502 和 `upstream_error`。
 - edge（`sink.rs` 单元测试）：队列用到 80% 以上后 `bypass` 记录被丢弃并只增加 `dropped_bypass`，判定记录照常入队；队列满时增加 `dropped`；缺口按分钟合并成区间，最多 50 个。
 - edge（`crates/xshield-edge/tests/postgres.rs`）：批量写入、整批失败后重试一次、心跳 upsert、指令登记；目标日期没有分区时插入失败并计入 `write_errors`（没有默认分区兜底，7.8.2）。
