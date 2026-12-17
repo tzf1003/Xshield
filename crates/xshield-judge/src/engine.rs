@@ -1,6 +1,7 @@
 //! The decision flow of docs/01 section 1.4, and the row that describes each
 //! decision (docs/07 sections 7.4 and 7.5).
 
+pub(crate) mod flow;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
@@ -82,6 +83,7 @@ pub struct Visitor {
     authority: Option<Digest16>,
     eligible: bool,
     minted: bool,
+    shadow: bool,
 }
 
 impl Visitor {
@@ -92,7 +94,14 @@ impl Visitor {
             authority: None,
             eligible: false,
             minted,
+            shadow: false,
         }
+    }
+
+    /// Diagnostic-only handles cannot be used for ordinary visitor operations.
+    #[must_use]
+    pub fn live(self) -> bool {
+        !self.shadow
     }
 
     /// Bind this request to the authority seen by the edge, including its port.
@@ -483,7 +492,13 @@ impl Turn<'_> {
         state: &mut SiteState,
         action: &TraceAction,
     ) -> Result<(), &'static str> {
-        state.check_visitor_source(self.visitor, action, self.current_ms())
+        state.check_visitor_source(
+            self.visitor,
+            action,
+            self.current_ms(),
+            self.request.request_id,
+            false,
+        )
     }
 }
 
@@ -493,6 +508,8 @@ impl SiteState {
         visitor: Option<Visitor>,
         action: &TraceAction,
         now: u64,
+        request: &str,
+        commit: bool,
     ) -> Result<(), &'static str> {
         let visitor = visitor.ok_or("visitor_missing")?;
         let authority = visitor.authority.ok_or("page_missing")?;
@@ -503,6 +520,10 @@ impl SiteState {
             .filter(|c| c.age_seconds(now) < VISITOR_SECONDS)
             .ok_or("visitor_missing")?;
         match ctx.pages.recheck(authority, now, source) {
+            "action_matched" if ctx.flows.shadow => Err("visitor_missing"),
+            "action_matched" if !ctx.flows.check(action, request, now, commit) => {
+                Err("flow_missing")
+            }
             "action_matched" => Ok(()),
             other => Err(other),
         }
@@ -930,7 +951,9 @@ impl<J: JevPort> Judge<J> {
                 && request.method_overrides.is_empty()
                 && request.route.is_none_or(|route| route.api().is_none())
         });
-        Some(Visitor::new(id, source, false))
+        let mut visitor = Visitor::new(id, source, false);
+        visitor.shadow = context.flows.shadow;
+        Some(visitor)
     }
 
     /// Recheck the selected page after connecting to the origin, including on retries.
@@ -954,10 +977,13 @@ impl<J: JevPort> Judge<J> {
         if record.outcome == Outcome::WouldBlock {
             return true;
         }
-        let check = self
-            .site(site.name())
-            .lock()
-            .check_visitor_source(visitor, action, now);
+        let check = self.site(site.name()).lock().check_visitor_source(
+            visitor,
+            action,
+            now,
+            &record.request_id,
+            true,
+        );
         let Err(reason) = check else { return true };
         reason.clone_into(&mut action.reason);
         let (path, outcome, forward, _) =
@@ -997,7 +1023,8 @@ impl<J: JevPort> Judge<J> {
         let routed = resolved_of(request);
         let resolved: &Resolved = &routed;
         let mut record = base_row(Some(site), request, resolved);
-        let visitor = visitor.filter(|_| request.credential.is_none());
+        let correlation = visitor.filter(|_| request.credential.is_none());
+        let visitor = correlation.filter(|v| v.live());
         record.trace.visitor = visitor.map(Visitor::label);
         record.trace.asset_source = visitor.and_then(|v| v.source).and_then(request_text);
         // Entries and bypass patterns see the logical path (URL path plus the
@@ -1089,6 +1116,15 @@ impl<J: JevPort> Judge<J> {
             }
             self.sync_store(before, &mut guard.store);
         }
+        let entry = entry.filter(|_| {
+            session_id.is_some()
+                || !site.visitor_actions().is_some_and(|config| {
+                    config.mode == ActionMode::Active
+                        && config
+                            .successor(request.method, request.path)
+                            .is_some_and(|(_, next)| next.mode == ActionMode::Active)
+                })
+        });
         let unrecognized = credential_id.is_some() && session_id.is_none();
         // The headers and cookies with a special character join the request values, except those
         // this session already had allowed (docs/01 section 1.3).
@@ -1217,6 +1253,31 @@ impl<J: JevPort> Judge<J> {
         record.decision_path = decision_path;
         record.outcome = outcome;
         record.jev = jev;
+        if matches!(outcome, Outcome::Blocked | Outcome::WouldBlock)
+            && let Some(visitor) = visitor
+            && let Some(flow) = record.trace.action.as_mut().and_then(|a| a.flow.as_mut())
+            && matches!(flow.reason.as_str(), "matched" | "pending")
+        {
+            if let Some(session) = turn
+                .site
+                .lock()
+                .store
+                .existing(visitor.id, turn.current_ms())
+            {
+                session.flows.close(request.request_id);
+            }
+            if flow.stage == "create" {
+                flow.reason = "closed".into();
+            }
+        }
+        if let Some(handle) = correlation
+            && site
+                .visitor_actions()
+                .and_then(|config| config.successor(request.method, request.path))
+                .is_some_and(|(_, next)| next.mode == ActionMode::Preview)
+        {
+            self.flow_trace(site, request, handle, &mut record, turn.current_ms());
+        }
         if outcome == Outcome::Blocked {
             record.trace.refused = Some(
                 match refuse_status {
@@ -1363,26 +1424,25 @@ impl<J: JevPort> Judge<J> {
             return refused;
         };
         let request = turn.request;
-        let Some(rule) = config
-            .rules
-            .iter()
-            .find(|r| r.key.split_once(' ') == Some((request.method, request.path)))
-        else {
+        let successor = config
+            .successor(request.method, request.path)
+            .filter(|(_, next)| {
+                next.mode == ActionMode::Active && config.mode == ActionMode::Active
+            });
+        let Some(rule) = successor.map(|(root, _)| root).or_else(|| {
+            config
+                .rules
+                .iter()
+                .find(|r| r.key.split_once(' ') == Some((request.method, request.path)))
+        }) else {
             return refused;
         };
-        let action = trace.action.insert(TraceAction {
-            key: rule.key.clone(),
-            mode: config.mode,
-            page_source: None,
-            script_sources: Vec::new(),
-            reason: if request.credential.is_some() {
-                "unrecognized_credential"
-            } else {
-                "visitor_missing"
-            }
-            .to_owned(),
-            report: None,
-        });
+        let action = trace.action.insert(flow::action(
+            rule,
+            config.mode,
+            successor.map(|(_, next)| next),
+            request.credential.is_some(),
+        ));
         let Some(visitor) = turn.visitor else {
             return refused;
         };
@@ -1395,7 +1455,11 @@ impl<J: JevPort> Judge<J> {
                 .prepared_values
                 .iter()
                 .any(|v| v.request_object.is_some() || v.access.is_some());
-        let valid = visitor.eligible && crate::actions::accepts(rule, request);
+        let valid = visitor.eligible
+            && successor.map_or_else(
+                || crate::actions::accepts(rule, request),
+                |(_, next)| crate::actions::fields_match(request, &next.fields),
+            );
         let address_limit = self.budget_key(request, false);
         let mut guard = turn.site.lock();
         let now = turn.current_ms();
@@ -1422,12 +1486,28 @@ impl<J: JevPort> Judge<J> {
             trace.function = turn.function.as_ref().and_then(FunctionView::trace);
             return Plan::Done(Verdict::Unsafe(DecisionPath::VisitorRejected));
         }
+        if let Some(next) = &rule.continuation
+            && !flow::prepare(session, &self.key, next, request, authority, action, now)
+        {
+            action.reason = "flow_missing".into();
+            return Plan::Done(Verdict::Unsafe(DecisionPath::VisitorRejected));
+        }
         match Self::finish_plan(turn, session, trace, sent, typed, echo) {
-            Ok(values) => Plan::Ask {
-                session_id: None,
-                limit_keys: vec![address_limit],
-                values,
-            },
+            Ok(mut values) => {
+                if let Some((_, next)) = successor
+                    && !flow::bind(rule, next, &mut values, trace)
+                {
+                    if let Some(action) = trace.action.as_mut() {
+                        action.reason = "incomplete".into();
+                    }
+                    return Plan::Done(Verdict::Unsafe(DecisionPath::VisitorRejected));
+                }
+                Plan::Ask {
+                    session_id: None,
+                    limit_keys: vec![address_limit],
+                    values,
+                }
+            }
             Err(verdict) => Plan::Done(verdict),
         }
     }
@@ -2119,6 +2199,9 @@ impl<J: JevPort> Judge<J> {
                 a.rules
                     .iter()
                     .any(|r| r.key.split_once(' ') == Some((observation.method, observation.path)))
+                    || (a.mode == ActionMode::Active
+                        && a.successor(observation.method, observation.path)
+                            .is_some_and(|(_, next)| next.mode == ActionMode::Active))
             });
         let summary = if bundle || visitor_action {
             let mut summary = ObservationSummary::new(
@@ -2126,7 +2209,9 @@ impl<J: JevPort> Judge<J> {
                 observation.body.len() as u64,
                 Observed::Skipped,
             );
-            summary.skip = observation.unread.or(Some(Skip::ContentType));
+            summary.skip = observation
+                .unread
+                .or_else(|| (!visitor_action).then_some(Skip::ContentType));
             summary.after_would_block = observation.would_block;
             summary
         } else {

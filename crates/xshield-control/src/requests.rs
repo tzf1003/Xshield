@@ -494,6 +494,8 @@ fn collect_trace_ids(trace: &Value, out: &mut BTreeSet<String>) {
     push_id(out, trace.get("cache_source"));
     push_id(out, trace.get("asset_source"));
     push_id(out, trace.pointer("/action/page_source"));
+    push_id(out, trace.pointer("/action/flow/root"));
+    push_id(out, trace.pointer("/action/flow/list"));
     if let Some(scripts) = trace
         .pointer("/action/script_sources")
         .and_then(Value::as_array)
@@ -1218,7 +1220,7 @@ mod tests {
             "values": [{"sources": [{"request_id": "req_a"}, {"request_id": null}]}],
             "cache_source": "req_b",
             "asset_source": "req_e",
-            "action": {"page_source":"req_e", "script_sources":["req_f","req_g"]},
+            "action": {"page_source":"req_e", "script_sources":["req_f","req_g"],"flow":{"root":"req_h","list":"req_i"}},
             "session": {
                 "recent": [{"request_id": "req_c"}],
                 "entries_passed": [{"request_id": "req_d"}],
@@ -1235,7 +1237,9 @@ mod tests {
                 "req_d".to_owned(),
                 "req_e".to_owned(),
                 "req_f".to_owned(),
-                "req_g".to_owned()
+                "req_g".to_owned(),
+                "req_h".to_owned(),
+                "req_i".to_owned()
             ]
         );
     }

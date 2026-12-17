@@ -10,6 +10,7 @@ export const ACTION_REASON: Record<TraceAction["reason"], string> = {
   release_changed: "当前页面或脚本与已确认版本不符，原有访问依据已失效",
   policy_conflict: "访客功能与站点的访问限制冲突",
   shape_mismatch: "请求结构超出已确认的聊天范围",
+  flow_missing: "后继请求缺少可用的创建依据",
   action_matched: "访客已取得入口页面和匹配的脚本，请求符合聊天结构",
   incomplete: "请求未读全或无法完整送判",
 };
@@ -46,9 +47,31 @@ export function sessionText(
   return summary.context === "address" ? "按客户端地址" : "无会话";
 }
 
+const FLOW_REASON: Record<string, string> = {
+  missing: "没有可关联的创建记录",
+  pending: "等待创建结果",
+  created: "已记录源站分配的编号",
+  matched: "服务端已关联字段来源",
+  list_missing: "缺少有效列表",
+  choice_missing: "选择不在列表中",
+  invalid_id: "编号格式无效",
+  different_object: "编号与创建结果或选择不一致",
+  expired: "关联已过期",
+  ambiguous: "对应多条创建记录",
+  used: "关联已使用",
+  busy: "已有请求占用关联",
+  unavailable: "未取得完整的创建结果",
+  unknown: "源站写入结果未知",
+  closed: "关联已关闭",
+};
+
 export function actionText(action: TraceAction): string {
   const label = action.key === "POST /rest/chat" ? "聊天" : "功能";
-  const reason = ACTION_REASON[action.reason].replace("聊天", label);
+  const flow = action.flow;
+  const detail = flow
+    ? `。${flow.mode === "preview" ? "预览" : "生效"}链路 · ${FLOW_REASON[flow.reason] ?? flow.reason}（${flow.fields.join("、")}）`
+    : "";
+  const reason = ACTION_REASON[action.reason].replace("聊天", label) + detail;
   if (action.mode === "preview") {
     const result = action.reason === "action_matched" ? `可进入${label}判定` : "未满足送判条件";
     return `预览 · ${reason}。按拟议规则${result}，当前仍执行原策略。`;

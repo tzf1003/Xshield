@@ -791,7 +791,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             return Ok(());
         }
         if ctx.issued.is_some()
-            || ctx.learning.password
+            || (ctx.learning.password && !ctx.visit.flow)
             || (ctx.credential.is_some() && !ctx.bypass)
         {
             ctx.visit.collect = false;
@@ -821,6 +821,70 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             record.trace.visitor = Some(visitor.label());
         }
         Ok(())
+    }
+
+    fn flow_response(
+        &self,
+        site: &EdgeSite,
+        ctx: &mut RequestContext,
+        request: &RequestHeader,
+        response: &ResponseHeader,
+    ) {
+        let root = ctx.status == 201
+            && ctx
+                .record
+                .as_ref()
+                .and_then(|r| r.trace.action.as_ref())
+                .and_then(|a| a.flow.as_ref())
+                .is_some_and(|f| f.stage == "create" && f.reason == "pending");
+        let list = ctx.status == 200
+            && request.method == http::Method::GET
+            && site.spec().visitor_actions().is_some_and(|cfg| {
+                cfg.rules
+                    .iter()
+                    .filter_map(|r| r.continuation.as_ref()?.selection.as_ref())
+                    .any(|s| s.list == request.uri.path())
+            });
+        ctx.visit.flow = (list || root)
+            && ctx.origin.eligible
+            && ctx.visit.visitor.is_some()
+            && ctx.issued.is_none()
+            && ctx.credential.is_none()
+            && ctx
+                .record
+                .as_ref()
+                .is_some_and(|r| r.outcome == Outcome::Allowed && !r.trace.partly_judged)
+            && response.headers.get_all("content-type").iter().count() == 1
+            && header_text(&response.headers, "content-type")
+                .is_some_and(|mime| visitor::utf8_media(mime, "application/json"))
+            && !response.headers.contains_key("content-encoding")
+            && !response.headers.contains_key("content-range")
+            && response
+                .headers
+                .get_all("transfer-encoding")
+                .iter()
+                .all(|v| v.as_bytes().eq_ignore_ascii_case(b"chunked"))
+            && (!response.headers.contains_key("content-length")
+                || (response.headers.get_all("content-length").iter().count() == 1
+                    && !response.headers.contains_key("transfer-encoding")
+                    && header_text(&response.headers, "content-length")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .is_some_and(|size| (1..=65536).contains(&size))));
+        if root
+            && ctx.visit.flow
+            && ctx.learning.password
+            && let Some(visitor) = ctx.visit.visitor
+            && ctx
+                .record
+                .as_ref()
+                .and_then(|r| r.trace.action.as_ref())
+                .and_then(|a| a.flow.as_ref())
+                .is_some_and(|f| f.mode == xshield_core::context::ActionMode::Preview)
+        {
+            self.judging
+                .judge
+                .retire_for_preview(site.spec().name(), visitor, now_ms());
+        }
     }
 
     /// Hands the finished response to the judge's learner (docs/01 section 1.4
@@ -934,10 +998,13 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             host.as_deref().unwrap_or_default(),
             tls,
             spec.visitor_actions().is_some_and(|actions| {
-                actions
-                    .rules
-                    .iter()
-                    .any(|rule| rule.target() == session.req_header().uri.path())
+                actions.rules.iter().any(|rule| {
+                    rule.target() == session.req_header().uri.path()
+                        || rule
+                            .continuation
+                            .as_ref()
+                            .is_some_and(|next| next.target() == session.req_header().uri.path())
+                })
             }),
         );
         if session.req_header().method == http::Method::GET {
@@ -1067,6 +1134,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         ctx.issued = issued_credential(site.spec(), response);
         let site = Arc::clone(site);
         let tls = session.digest().is_some_and(|d| d.ssl_digest.is_some());
+        self.flow_response(&site, ctx, session.req_header(), response);
         self.visitor_response(&site, ctx, response, tls)?;
         let content_type = header_text(&response.headers, "content-type").map(str::to_owned);
         let sized = header_text(&response.headers, "content-length")
@@ -1131,7 +1199,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
                 bytes: Vec::new(),
                 overflow: false,
                 limit,
-                hold: ctx.visit.collect,
+                hold: ctx.visit.collect || ctx.visit.flow,
                 expected: sized,
                 rewrite,
             });
@@ -1160,6 +1228,19 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         if let Some(capture) = ctx.capture.as_mut() {
             capture.push(body);
             if end_of_stream && capture.hold && !capture.overflow {
+                if ctx.visit.flow
+                    && capture.complete()
+                    && let (Some(site), Some(visitor), Some(record)) =
+                        (&ctx.site, ctx.visit.visitor, ctx.record.as_mut())
+                {
+                    self.judging.judge.publish_flow(
+                        site.spec(),
+                        visitor,
+                        record,
+                        &capture.bytes,
+                        now_ms(),
+                    );
+                }
                 // Keep the original bytes in capture for the ordered learner.
                 *body = if let Some(rewrite) = capture.rewrite.take()
                     && capture.complete()
@@ -1213,6 +1294,35 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         record.trace.upstream_error = error.map(|error| upstream_error_label(error).to_owned());
         // Last, once every part of the trace is set, so the row that is written
         // is the trimmed one (docs/07 section 7.4.4).
+        if let Some(flow) = record
+            .trace
+            .action
+            .as_mut()
+            .and_then(|action| action.flow.as_mut())
+        {
+            if flow.stage == "create" && flow.reason == "pending" {
+                flow.reason = "unavailable".into();
+                if ctx.visit.flow
+                    && ctx.learning.password
+                    && let (Some(site), Some(visitor)) = (&ctx.site, ctx.visit.visitor)
+                {
+                    self.judging
+                        .judge
+                        .forget_visitor(site.spec().name(), visitor);
+                }
+            } else if flow.stage == "successor"
+                && flow.reason == "matched"
+                && flow.mode == xshield_core::context::ActionMode::Active
+                && error.is_some()
+            {
+                flow.reason = if ctx.origin_started.is_some() {
+                    "unknown"
+                } else {
+                    "closed"
+                }
+                .into();
+            }
+        }
         record.trace.fit();
         self.sink.send(record);
     }

@@ -47,6 +47,32 @@ test('动态表单录制对比空闲页，合成提交留在浏览器', async ()
   } finally {server.close();}
 });
 
+test('录制创建成功后才产生的后继请求，核对动态编号和延迟结果',async()=>{
+  const methods=[];
+  const server=http.createServer((req,res)=>{
+    methods.push(req.method);
+    if(req.url==='/'){
+      res.setHeader('Content-Type','text/html');
+      res.end('<button>Submit</button><script src="/app.js"></script>');
+    }else{
+      res.setHeader('Content-Type','application/javascript');
+      res.end(`const post=(path,data)=>fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+        document.querySelector('button').onclick=async()=>{
+          const response=await post('/create',{name:'example'});
+          if(response.ok) await post('/done',{createdId:(await response.json()).data.id});
+        };`);
+    }
+  });
+  server.listen(0,'127.0.0.1');
+  try{
+    await once(server,'listening');
+    const proposal=await candidates(`http://127.0.0.1:${server.address().port}`,[{entry:'/',scripts:['/app.js'],steps:[],
+      submit:{action:'click',selector:'button'},continuation:{created:'data.id',into:'createdId'}}]);
+    assert.deepEqual(proposal.visitor_actions.rules[0].continuation,{mode:'preview',key:'POST /done',created:'data.id',into:'createdId',fields:[{path:'createdId',kind:'number'}]});
+    assert.deepEqual(methods,Array(8).fill('GET'));
+  }finally{server.close();}
+});
+
 test('路由匹配、动态控件、后台请求与受限 XHR',async()=>{
   const { chromium }=require('../web/console/node_modules/playwright');
   const browser=await chromium.launch({channel:'chrome'});

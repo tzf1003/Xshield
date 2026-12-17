@@ -93,6 +93,8 @@ v4 把 Jev 放进请求路径：网关在 [01.4](01-request-flow.md#14-判定步
 
 启用访客功能后，每次符合页面依据的操作均消耗来源地址的调用额度，按访客读取上下文。`messages[].role` 保留权限字段判定，正文按既有提取和脱敏规则处理。注册字段 `securityAnswer` 默认脱敏。独立接口若使用 `answer` 等其他命名，先在 `advanced.secret_fields` 增补。JS、页面原文和浏览器报告不进入模型。请求无法完整分批时网关直接拒绝，模型不可用按 `on_jev_unavailable` 执行。
 
+后继关系生效并匹配后，只有该次请求的指定编号取得 `verified=true` 和 `seen_as`。例如 `UserId` 来自 `data.id @ POST /api/Users/`，`SecurityQuestionId` 来自 `data[].id @ GET /api/SecurityQuestions/`，还须等于创建时的选择。两次请求独立送判，后继的 `entry.matched` 为 `false`。该关联不产生业务身份或通用对象权限。单链预览只在原判定结束后追加追溯信息。
+
 - 请求体读到 1 MiB 为止（[01 §1.7](01-request-flow.md#17-网关对请求和响应的处理边界)）。更长的请求只把前 1 MiB 里的值交给 Jev，记录标 `body_over_limit` 和 `values_truncated`，放行不进缓存。**已知缺口**：1 MiB 之后的内容不被判定；超过 1 MiB 的 JSON 请求体被切断后不是合法 JSON，整段按文本分批发送，批数上限（`JEV_BATCHES_MAX`）之外的部分也不被判定。平时正文较小的路由由批次 10 收口：站点设了 `learning.over_budget_bodies: refuse` 且为拦截模式时，这些路由超出 16 批的请求直接 403（见 2.4 的最后一条）。观察模式和默认的 `observe` 下超出的部分照常转发、只记 `WouldBlock`，这一段缺口不收口。平时正文就大的路由仍是这个缺口。不接受这个缺口的站点可在站点配置里设 `on_body_over_limit: reject`：超过 1 MiB 的请求直接回 413，不判定、不转发（默认 `allow`，即上面的行为）。
 - 单次调用超时默认 2 秒，部署时可用 `XSHIELD_JEV_TIMEOUT_MS` 改默认值，站点可用 `advanced.jev_timeout_ms` 覆盖（[07.6](07-console-architecture.md#76-站点级判定参数advanced)）。超时的调用重发一次，即每次调用最多两次尝试（`JEV_TIMEOUT_ATTEMPTS`）：只有超时才重发，HTTP 错误、连接失败、答案无效都不重发；两次都超时才按 `on_jev_unavailable` 处理，失败码 `JEV_TIMEOUT`。重发不另计调用额度（见下面的分批规则）。分批时各批并行，整单的最坏耗时随批数增长：16 批、默认 2 秒、所有调用都超时两次时约 8 秒。
 - 配置来源：控制台保存的 Jev 配置（[03.3.1](03-admin-config-audit.md#331-模型配置在控制台保存)）优先，没有时读环境变量。两者都没有时网关照常启动，判定记为 `JEV_NOT_CONFIGURED`，不发出调用。

@@ -17,6 +17,46 @@ fn proposal() -> Value {
 }
 
 #[test]
+fn continuation_can_tighten_an_entry_but_requires_distinct_declared_sources() {
+    let mut value = proposal();
+    value["entries"] = json!(["/", "/catalog/*"]);
+    value["advanced"] = json!({"secret_fields":["answer"]});
+    let rule = &mut value["visitor_actions"]["rules"][0];
+    rule["key"] = json!("POST /create");
+    rule["json"] = json!({"fields":[{"path":"choice.id","kind":"number"}]});
+    rule["continuation"] = json!({"mode":"preview","key":"POST /catalog/complete","created":"data.id","into":"UserId",
+        "fields":[{"path":"UserId","kind":"number"},{"path":"choice","kind":"number"},{"path":"answer","kind":"string"}],
+        "selection":{"list":"/catalog/options","items":"data[].id","chosen":"choice.id","into":"choice"}});
+    let spec = SiteSpec::from_value(&value).unwrap();
+    assert_eq!(
+        serde_json::to_value(spec).unwrap()["visitor_actions"]["rules"],
+        value["visitor_actions"]["rules"]
+    );
+    for (pointer, replacement) in [
+        ("/key", json!("POST /create")),
+        ("/key", json!("POST /main.js")),
+        ("/key", json!("POST /catalog/*")),
+        ("/created", json!("choice.id")),
+        ("/into", json!("answer")),
+        ("/selection/into", json!("UserId")),
+        ("/selection/items", json!("id")),
+        ("/selection/list", json!("/not-public")),
+        ("/selection/chosen", json!("unlisted")),
+        ("/fields/0/kind", json!("string")),
+        ("/mode", json!("auto")),
+        ("/selection", Value::Null),
+    ] {
+        let mut invalid = value.clone();
+        *invalid["visitor_actions"]["rules"][0]["continuation"]
+            .pointer_mut(pointer)
+            .unwrap() = replacement;
+        assert!(SiteSpec::from_value(&invalid).is_err(), "{pointer}");
+    }
+    value["advanced"] = json!({});
+    assert!(SiteSpec::from_value(&value).is_err());
+}
+
+#[test]
 fn visitor_rules_survive_version_storage_and_preserve_old_sites() {
     let mut value = proposal();
     let site = SiteSpec::from_value(&value).unwrap();

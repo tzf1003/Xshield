@@ -128,6 +128,59 @@ test("active policy conflict is a local visitor refusal, not a model verdict", a
   await expect(page.getByRole("tabpanel")).toContainText("网关的本地检查");
 });
 
+test("an existing operation can preview and enable its continuation independently", async ({
+  page,
+}) => {
+  const site = structuredClone(siteEmr);
+  const actions = newVisitorActions();
+  actions.mode = "active";
+  actions.rules[0].from = {
+    entry: "/api/home",
+    html_sha256: "a".repeat(64),
+    scripts: [{ path: "/main.js", sha256: "b".repeat(64) }],
+  };
+  const root = {
+    key: "POST /create",
+    from: actions.rules[0].from,
+    json: { fields: [{ path: "name", kind: "string" as const }] },
+  };
+  actions.rules.push(root);
+  site.spec.visitor_actions = actions;
+  await useFixtures(page, {
+    overrides: { "GET /api/sites/emr": site, "POST /api/sites/emr/preview": impactWith([]) },
+  });
+  await page.goto("/sites/emr?tab=config&group=visitor_actions");
+  await page.getByText("导入录制候选").click();
+  const continuation = {
+    key: "POST /complete",
+    mode: "active",
+    created: "data.id",
+    into: "UserId",
+    fields: [{ path: "UserId", kind: "number" }],
+  };
+  await page
+    .getByLabel("录制候选", { exact: true })
+    .fill(JSON.stringify({ mode: "active", rules: [{ ...root, continuation }] }));
+  await page.getByRole("button", { name: "加入预览" }).click();
+  await expect(page.getByRole("radio", { name: "生效", exact: true })).toBeChecked();
+  await expect(page.getByRole("radio", { name: "预览后继" })).toBeChecked();
+  await page.getByText("启用后继", { exact: true }).click();
+  await page.getByText("YAML", { exact: true }).click();
+  await page.getByText("表单", { exact: true }).click();
+  await page.getByRole("button", { name: /POST \/complete/ }).click();
+  await expect(page.getByRole("radio", { name: "启用后继" })).toBeChecked();
+  await page.getByRole("button", { name: /预估影响并保存/ }).click();
+  await expect(page.getByRole("dialog", { name: "保存 emr 的配置" })).toBeVisible();
+  expect(callsTo(page, "POST", "/api/sites/emr/preview").at(-1)?.body).toMatchObject({
+    spec: {
+      visitor_actions: {
+        mode: "active",
+        rules: [{ key: "POST /rest/chat" }, { ...root, continuation }],
+      },
+    },
+  });
+});
+
 test("candidate review keeps chat and registration separate and requires preview", async ({
   page,
 }) => {

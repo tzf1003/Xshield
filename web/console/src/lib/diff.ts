@@ -118,6 +118,15 @@ export function semanticChanges(before: SiteSpec | null, after: SiteSpec | null)
   for (const rule of bypass.removed) changes.push(`绕过 －1：${rule}`);
   const oldActions = before.visitor_actions;
   const actions = after.visitor_actions;
+  for (const rule of actions?.rules ?? []) {
+    const previous = oldActions?.rules.find((item) => item.key === rule.key)?.continuation;
+    const next = rule.continuation;
+    if (JSON.stringify(previous) !== JSON.stringify(next)) {
+      changes.push(
+        `${rule.key} 的后继请求 ${next?.key ?? previous?.key} · ${next ? ACTION_MODE[next.mode] : "移除"}`,
+      );
+    }
+  }
   const keys = (actions ?? oldActions)?.rules.map((rule) => rule.key).join("、");
   if (oldActions?.mode !== actions?.mode) {
     changes.push(

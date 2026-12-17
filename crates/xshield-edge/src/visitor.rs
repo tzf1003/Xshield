@@ -12,6 +12,7 @@ use xshield_judge::engine::Visitor;
 pub struct Visit {
     pub visitor: Option<Visitor>,
     pub collect: bool,
+    pub flow: bool,
 }
 
 /// Origin of the browser request. Keep the full authority separate from the

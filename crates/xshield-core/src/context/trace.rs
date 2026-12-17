@@ -51,6 +51,28 @@ pub struct TraceAction {
     /// Optional correlation status, never the event or the raw report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub report: Option<String>,
+    /// Server-side correlation, independent of the optional browser report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow: Option<TraceFlow>,
+}
+
+/// A one-step continuation, without any business values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceFlow {
+    /// Creation or follow-up.
+    pub stage: String,
+    /// Effective mode of this relation.
+    pub mode: super::ActionMode,
+    /// Evidence outcome.
+    pub reason: String,
+    /// Request that created the object.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    /// Request that supplied the list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list: Option<String>,
+    /// Destination field names only.
+    pub fields: Vec<String>,
 }
 
 /// The trace of one decision.

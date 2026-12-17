@@ -253,7 +253,7 @@ impl<J: JevPort + 'static> Judging<J> {
                 judge
                     .judge_with_visitor(site.spec(), &request, visitor)
                     .await,
-                visitor,
+                visitor.filter(|v| v.live()),
             ))
         });
         task.await.ok().flatten()

@@ -61,6 +61,31 @@ Jev 超时、调用限额、放行缓存时长、追加脱敏字段、同义词�
 
 可选 `route` 为固定的页面路径或 Hash 路由，如 `#/register`，仅筛选浏览器诊断。SPA 内部路由不能由网关独立验证。启用诊断后，在兼容页面监听点击、回车、表单提交。只为一秒内匹配的同源 JSON POST 附带一次诊断头，多个动作重叠时可能标为 `ambiguous`。跨域、带额外签名头或不兼容的请求保持应用原行为。XHR 仅在源站 CSP 已限定 `connect-src 'self'` 时支持。浏览器未上报时，服务端判定条件保持一致。
 
+#### 创建后的单个后继请求
+
+在已生效的创建规则下添加 `continuation`。以下片段属于 `POST /api/Users/` 的规则，创建表单须含 `securityQuestion.id` 数字字段，站点 `advanced.secret_fields` 须包含 `answer`。先确认源站只为新建成功的对象分配编号，且用户有权在这一步设置答案。若需要验证账号所有权，请使用源站的业务身份校验。
+
+```yaml
+continuation:
+  mode: preview
+  key: POST /api/SecurityAnswers/
+  created: data.id
+  into: UserId
+  fields:
+    - {path: UserId, kind: number}
+    - {path: SecurityQuestionId, kind: number}
+    - {path: answer, kind: string}
+  selection:
+    list: /api/SecurityQuestions/
+    items: data[].id
+    chosen: securityQuestion.id
+    into: SecurityQuestionId
+```
+
+`created` 是源站 201 JSON 的字段路径，`into` 为后继必填的数字字段。可选 `selection` 把已登记 GET 入口列表的编号、创建时选择和后继字段关联起来。编号限正整数，最大值为 9007199254740991。`fields` 采用同一封闭对象约束。后继为唯一的精确 POST，可收紧已有匿名入口，须避开绕过、管理档、字段覆盖及对象约束。两层 `mode` 均为 `active` 时生效。已认可的业务会话走原策略，未认可的凭证不能回退到访客权限。
+
+首请求的诊断窗口保持一秒。开启诊断时，浏览器可在已登记的 201 响应后 30 秒内给对应后继附带父请求 ID，多条候选时省略。该提示只用于追溯，服务端独立核对字段来源。
+
 ## 3.3 部署级环境变量
 
 v4 代码读取的环境变量只有这些（TLS 多证书、PROXY 协议、运维监听等 v3 部署项不再提供，见 [05.3](05-v3-removal.md#53-环境变量去留)）：
