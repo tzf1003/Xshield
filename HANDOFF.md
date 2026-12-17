@@ -1,12 +1,12 @@
 # 在飞工作快照
 
-更新于 2026-12-16。
+更新于 2026-12-17。
 
 状态以 GitHub 上的 issue 和标签为准，这里是快照。更新规则见 [AGENTS.md](AGENTS.md) 的"协作"一节。这里只写还没结束的事，结束后从这里删掉。待办和未核实的发现见 [plans/README.md](plans/README.md)。
 
 ## 在飞
 
-- `.github/workflows/ci.yml` 的 e2e 失败后串行补跑（`npx playwright test --last-failed --workers=1`）：#353 未动，是否去掉待协调者决定；需要的话另开 PR。决定后删掉这条。
+暂无。
 
 ## 约定与已知情况
 
