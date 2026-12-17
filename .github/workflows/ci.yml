@@ -250,12 +250,18 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: npx playwright install --with-deps chromium --only-shell
-      # A two-core runner running two Chromium workers and the preview server sometimes starves a
-      # spec past even two retries (the mock tells a duplicate read by timing). Specs that
-      # still failed get one more serial pass on a quiet machine; if they fail again the job fails.
+      # A two-core runner running two Chromium workers and the preview server can still trigger
+      # concurrency-sensitive flakes. When the full suite fails, run failed specs once serially
+      # for diagnostics only, then always exit with the original failure status so the job still
+      # blocks merge.
       - name: Browser end-to-end suite
         run: |
-          npm run test:e2e || {
-            echo "::warning::re-running only the failed specs once, serially"
-            npx playwright test --last-failed --workers=1
-          }
+          status=0
+          npm run test:e2e || status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "::warning::full e2e suite failed (exit $status); re-running failed specs once serially for diagnostics"
+            rerun_status=0
+            npx playwright test --last-failed --workers=1 || rerun_status=$?
+            echo "::notice::serial diagnostic rerun exited $rerun_status; failing job with original exit $status"
+            exit "$status"
+          fi
