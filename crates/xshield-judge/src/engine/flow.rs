@@ -6,6 +6,7 @@ use super::{
 };
 use crate::actions::{Members, fields_match};
 use serde_json::value::RawValue;
+use std::sync::Arc;
 use xshield_core::context::trace::TraceFlow;
 use xshield_core::context::{ActionRule, Continuation, TraceSource};
 
@@ -15,19 +16,26 @@ const CREATION_MS: u64 = 30_000;
 
 #[derive(Default, Debug)]
 pub(crate) struct Flows {
-    lists: Vec<List>,
+    lists: Vec<ListBinding>,
     roots: Vec<Root>,
     pub(super) shadow: bool,
 }
 
+/// One rule's binding to a shared list record. Each rule keeps its own budget, eviction and expiry
+/// while identical list payloads share one underlying allocation per visitor.
 #[derive(Debug)]
-struct List {
+struct ListBinding {
+    rule: Digest16,
+    list: Arc<ListRecord>,
+}
+
+#[derive(Debug)]
+struct ListRecord {
     page: u128,
     authority: Digest16,
-    rule: Digest16,
     source: u128,
     at: u64,
-    values: Vec<Digest16>,
+    values: Arc<[Digest16]>,
 }
 
 #[derive(Debug)]
@@ -84,11 +92,11 @@ fn choices(key: &ContextKey, body: &[u8], path: &str) -> Option<Vec<Digest16>> {
     }
     let mut ids = Vec::with_capacity(rows.len());
     for row in rows {
-        let value = id(key, row.get().as_bytes(), leaf, "flow-selection-u64")?;
-        if ids.contains(&value) {
-            return None;
-        }
-        ids.push(value);
+        ids.push(id(key, row.get().as_bytes(), leaf, "flow-selection-u64")?);
+    }
+    ids.sort_unstable();
+    if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return None;
     }
     Some(ids)
 }
@@ -132,6 +140,39 @@ fn trace(next: &Continuation, stage: &str) -> TraceFlow {
 }
 
 impl Flows {
+    fn prune_expired_lists(&mut self, now: u64) {
+        self.lists
+            .retain(|binding| now.saturating_sub(binding.list.at) < CHOICE_MS);
+    }
+
+    fn intern_list_values(&self, values: Vec<Digest16>) -> Arc<[Digest16]> {
+        if let Some(existing) = self
+            .lists
+            .iter()
+            .find(|binding| binding.list.values.as_ref() == values.as_slice())
+        {
+            return Arc::clone(&existing.list.values);
+        }
+        Arc::from(values)
+    }
+
+    fn push_list(&mut self, rule: Digest16, list: Arc<ListRecord>) {
+        bounded_push(&mut self.lists, ListBinding { rule, list }, |item| {
+            item.rule
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn list_storage_stats(&self) -> (usize, usize, usize) {
+        let mut records = std::collections::HashSet::new();
+        let mut value_slices = std::collections::HashSet::new();
+        for binding in &self.lists {
+            records.insert(Arc::as_ptr(&binding.list) as usize);
+            value_slices.insert(Arc::as_ptr(&binding.list.values).cast::<()>() as usize);
+        }
+        (self.lists.len(), records.len(), value_slices.len())
+    }
+
     pub(super) fn close(&mut self, request: &str) {
         let id = request_number(request);
         self.roots.retain(|r| r.source != id);
@@ -260,23 +301,25 @@ impl Flows {
         let rule = key.mac("flow-rule", next.key.as_bytes());
         let mut expires = now.saturating_add(CREATION_MS);
         let choice = if let Some(selection) = &next.selection {
+            self.prune_expired_lists(now);
             let selected = id(key, request.body, &selection.chosen, "flow-selection-u64");
-            let Some(list) = self.lists.iter().rev().find(|list| {
-                list.rule == rule
-                    && list.page == page
-                    && list.authority == authority
-                    && now.saturating_sub(list.at) < CHOICE_MS
+            let Some(binding) = self.lists.iter().rev().find(|binding| {
+                binding.rule == rule
+                    && binding.list.page == page
+                    && binding.list.authority == authority
+                    && now.saturating_sub(binding.list.at) < CHOICE_MS
             }) else {
                 "list_missing".clone_into(&mut flow.reason);
                 return;
             };
-            flow.list = request_text(list.source);
-            expires = expires.min(list.at.saturating_add(CHOICE_MS));
-            let Some(value) = selected.filter(|v| list.values.contains(v)) else {
+            flow.list = request_text(binding.list.source);
+            expires = expires.min(binding.list.at.saturating_add(CHOICE_MS));
+            let Some(value) = selected.filter(|v| binding.list.values.binary_search(v).is_ok())
+            else {
                 "choice_missing".clone_into(&mut flow.reason);
                 return;
             };
-            Some((list.source, value))
+            Some((binding.list.source, value))
         } else {
             None
         };
@@ -323,6 +366,74 @@ pub(super) fn prepare(
             .flow
             .as_ref()
             .is_some_and(|flow| flow.reason == "pending")
+}
+
+struct PreparedLists {
+    unique_values: Vec<Option<Vec<Digest16>>>,
+    pending: Vec<(Digest16, Digest16, usize)>,
+}
+
+fn prepare_lists(
+    key: &ContextKey,
+    config: &xshield_core::context::VisitorActions,
+    path: &str,
+    body: &[u8],
+) -> PreparedLists {
+    let mut by_path: Vec<(&str, Option<usize>)> = Vec::new();
+    let mut unique_values: Vec<Option<Vec<Digest16>>> = Vec::new();
+    let mut entry_digests: Vec<(&str, Digest16)> = Vec::new();
+    let mut pending: Vec<(Digest16, Digest16, usize)> = Vec::new();
+
+    for (parent, next) in config
+        .rules
+        .iter()
+        .filter_map(|r| Some((r, r.continuation.as_ref()?)))
+    {
+        let Some(selection) = next.selection.as_ref().filter(|s| s.list == path) else {
+            continue;
+        };
+        let values_idx = if let Some((_, cached)) = by_path
+            .iter()
+            .find(|(item_path, _)| *item_path == selection.items)
+        {
+            *cached
+        } else {
+            let idx = choices(key, body, &selection.items).map(|vals| {
+                if let Some(pos) = unique_values
+                    .iter()
+                    .position(|existing| existing.as_ref() == Some(&vals))
+                {
+                    pos
+                } else {
+                    let pos = unique_values.len();
+                    unique_values.push(Some(vals));
+                    pos
+                }
+            });
+            by_path.push((selection.items.as_str(), idx));
+            idx
+        };
+        let Some(values_idx) = values_idx else {
+            continue;
+        };
+        let entry = if let Some((_, digest)) = entry_digests
+            .iter()
+            .find(|(entry_path, _)| *entry_path == parent.from.entry)
+        {
+            *digest
+        } else {
+            let digest = key.mac("action-entry", parent.from.entry.as_bytes());
+            entry_digests.push((parent.from.entry.as_str(), digest));
+            digest
+        };
+        let rule = key.mac("flow-rule", next.key.as_bytes());
+        pending.push((rule, entry, values_idx));
+    }
+
+    PreparedLists {
+        unique_values,
+        pending,
+    }
 }
 
 impl<J: JevPort> Judge<J> {
@@ -399,39 +510,19 @@ impl<J: JevPort> Judge<J> {
         {
             return;
         }
+        if record.method == "GET" {
+            self.publish_lists(site, visitor, authority, record, body, now);
+            return;
+        }
         let source = request_number(&record.request_id);
         let handle = self.site(site.name());
-        for (parent, next) in config
+        for (_, next) in config
             .rules
             .iter()
             .filter_map(|r| Some((r, r.continuation.as_ref()?)))
         {
             let rule = self.key.mac("flow-rule", next.key.as_bytes());
-            if record.method == "GET"
-                && let Some(selection) = next.selection.as_ref().filter(|s| s.list == record.path)
-            {
-                if let Some(values) = choices(&self.key, body, &selection.items)
-                    && let Some(session) = handle.lock().store.existing(visitor.id, now)
-                    && let Some(page) = session.pages.select_page(
-                        authority,
-                        self.key.mac("action-entry", parent.from.entry.as_bytes()),
-                        now,
-                    )
-                {
-                    bounded_push(
-                        &mut session.flows.lists,
-                        List {
-                            authority,
-                            page,
-                            rule,
-                            source,
-                            at: now,
-                            values,
-                        },
-                        |list| list.rule,
-                    );
-                }
-            } else if let Some(flow) = record
+            if let Some(flow) = record
                 .trace
                 .action
                 .as_mut()
@@ -469,6 +560,99 @@ impl<J: JevPort> Judge<J> {
                 }
             }
         }
+    }
+
+    fn publish_lists(
+        &self,
+        site: &SiteSpec,
+        visitor: Visitor,
+        authority: Digest16,
+        record: &DecisionRecord,
+        body: &[u8],
+        now: u64,
+    ) {
+        let Some(config) = site.visitor_actions() else {
+            return;
+        };
+        let mut prepared = prepare_lists(&self.key, config, &record.path, body);
+        if prepared.pending.is_empty() {
+            return;
+        }
+
+        let source = request_number(&record.request_id);
+        let handle = self.site(site.name());
+        let mut state = handle.lock();
+        let Some(session) = state.store.existing(visitor.id, now) else {
+            return;
+        };
+        session.flows.prune_expired_lists(now);
+
+        let mut pages_by_entry: Vec<(Digest16, Option<u128>)> = Vec::new();
+        let mut interned: Vec<Option<Arc<[Digest16]>>> = vec![None; prepared.unique_values.len()];
+        let mut records: Vec<(u128, usize, Arc<ListRecord>)> = Vec::new();
+
+        for (rule, entry, values_idx) in prepared.pending {
+            let page = if let Some((_, cached)) =
+                pages_by_entry.iter().find(|(digest, _)| *digest == entry)
+            {
+                *cached
+            } else {
+                let found = session.pages.select_page(authority, entry, now);
+                pages_by_entry.push((entry, found));
+                found
+            };
+            let Some(page) = page else {
+                continue;
+            };
+            let list = if let Some((_, _, existing)) = records
+                .iter()
+                .find(|(p, idx, _)| *p == page && *idx == values_idx)
+            {
+                Arc::clone(existing)
+            } else {
+                let Some(slot) = interned.get_mut(values_idx) else {
+                    continue;
+                };
+                let values = if let Some(shared) = slot {
+                    Arc::clone(shared)
+                } else {
+                    let Some(raw) = prepared
+                        .unique_values
+                        .get_mut(values_idx)
+                        .and_then(Option::take)
+                    else {
+                        continue;
+                    };
+                    let shared = session.flows.intern_list_values(raw);
+                    *slot = Some(Arc::clone(&shared));
+                    shared
+                };
+                let created = Arc::new(ListRecord {
+                    authority,
+                    page,
+                    source,
+                    at: now,
+                    values,
+                });
+                records.push((page, values_idx, Arc::clone(&created)));
+                created
+            };
+            session.flows.push_list(rule, list);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn flow_list_storage_stats(
+        &self,
+        site: &str,
+        visitor: Visitor,
+        now: u64,
+    ) -> Option<(usize, usize, usize)> {
+        self.site(site)
+            .lock()
+            .store
+            .existing(visitor.id, now)
+            .map(|session| session.flows.list_storage_stats())
     }
 
     /// Preserve a diagnostic lookup while retiring the old visitor for normal requests.
@@ -555,7 +739,29 @@ pub(super) fn bind(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX, bounded_push};
+    use std::sync::Arc;
+
+    use super::{CHOICE_MS, Digest16, Flows, ListRecord, MAX, bounded_push};
+
+    fn digest(byte: u8) -> Digest16 {
+        [byte; 16]
+    }
+
+    fn make_record(
+        flows: &Flows,
+        source: u128,
+        at: u64,
+        mut values: Vec<Digest16>,
+    ) -> Arc<ListRecord> {
+        values.sort_unstable();
+        Arc::new(ListRecord {
+            authority: digest(1),
+            page: 10,
+            source,
+            at,
+            values: flows.intern_list_values(values),
+        })
+    }
 
     #[test]
     fn each_rule_evicts_only_its_own_oldest_record() {
@@ -567,5 +773,125 @@ mod tests {
         assert_eq!(items.first(), Some(&('b', 0)));
         assert!(!items.contains(&('a', 0)));
         assert_eq!(items.last(), Some(&('a', MAX)));
+    }
+
+    #[test]
+    fn shared_list_values_are_stored_once_across_rules_and_rounds() {
+        let mut flows = Flows::default();
+        let rules: Vec<Digest16> = (0u8..32).map(digest).collect();
+
+        // Round 1: 32 rules share one response record and one underlying digest slice.
+        let round1 = make_record(&flows, 1, 500, vec![digest(5), digest(6)]);
+        for &rule in &rules {
+            flows.push_list(rule, Arc::clone(&round1));
+        }
+        drop(round1);
+        assert_eq!(flows.list_storage_stats(), (32, 1, 1));
+
+        // Round 2: same IDs in reversed order produce a new response record (new source/at)
+        // while reusing the exact same underlying Arc<[Digest16]> allocation.
+        let round2 = make_record(&flows, 2, 1_000, vec![digest(6), digest(5)]);
+        for &rule in &rules {
+            flows.push_list(rule, Arc::clone(&round2));
+        }
+        assert!(Arc::ptr_eq(&flows.lists[0].list.values, &round2.values));
+        drop(round2);
+        assert_eq!(flows.list_storage_stats(), (64, 2, 1));
+
+        // Round 3: different list content allocates a distinct underlying slice.
+        let round3 = make_record(&flows, 3, 1_500, vec![digest(7), digest(8)]);
+        flows.push_list(rules[0], Arc::clone(&round3));
+        assert!(!Arc::ptr_eq(&flows.lists[0].list.values, &round3.values));
+        drop(round3);
+        assert_eq!(flows.list_storage_stats(), (65, 3, 2));
+    }
+
+    #[test]
+    fn eviction_expiration_and_update_preserve_other_rules_and_reclaim_on_last_drop() {
+        let mut flows = Flows::default();
+        let rule_a = digest(10);
+        let rule_b = digest(20);
+        let capacity = u8::try_from(MAX).unwrap();
+
+        // 1) Eviction: Rule A and Rule B share one record/slice. Evicting Rule A leaves Rule B
+        //    intact; evicting Rule B drops the final reference and reclaims both allocations.
+        let initial = make_record(&flows, 1, 500, vec![digest(5), digest(6)]);
+        let record_probe = Arc::downgrade(&initial);
+        let slice_probe = Arc::downgrade(&initial.values);
+        flows.push_list(rule_a, Arc::clone(&initial));
+        flows.push_list(rule_b, initial);
+        assert_eq!(record_probe.strong_count(), 2);
+        assert_eq!(slice_probe.strong_count(), 1);
+
+        for step in 0..capacity {
+            let next = make_record(
+                &flows,
+                10 + u128::from(step),
+                600 + u64::from(step),
+                vec![digest(30 + step)],
+            );
+            flows.push_list(rule_a, next);
+        }
+        assert_eq!(flows.lists.iter().filter(|b| b.rule == rule_a).count(), MAX);
+        assert_eq!(record_probe.strong_count(), 1);
+        assert!(slice_probe.upgrade().is_some());
+        assert!(
+            flows
+                .lists
+                .iter()
+                .any(|b| b.rule == rule_b && b.list.source == 1)
+        );
+
+        for step in 0..capacity {
+            let next = make_record(
+                &flows,
+                20 + u128::from(step),
+                700 + u64::from(step),
+                vec![digest(50 + step)],
+            );
+            flows.push_list(rule_b, next);
+        }
+        assert!(record_probe.upgrade().is_none());
+        assert!(slice_probe.upgrade().is_none());
+
+        // 2) Expiration: Rule A and Rule B share the same values slice across different
+        //    timestamps. Expiring Rule A keeps Rule B and the slice alive; expiring Rule B
+        //    reclaims the slice completely.
+        flows.lists.clear();
+        let early = make_record(&flows, 30, 500, vec![digest(70), digest(71)]);
+        let early_probe = Arc::downgrade(&early);
+        let shared_probe = Arc::downgrade(&early.values);
+        flows.push_list(rule_a, early);
+
+        let late = make_record(&flows, 31, 100_000, vec![digest(71), digest(70)]);
+        assert!(Arc::ptr_eq(&flows.lists[0].list.values, &late.values));
+        flows.push_list(rule_b, late);
+        assert_eq!(shared_probe.strong_count(), 2);
+
+        flows.prune_expired_lists(500 + CHOICE_MS);
+        assert!(early_probe.upgrade().is_none());
+        assert_eq!(shared_probe.strong_count(), 1);
+        assert_eq!(flows.lists.len(), 1);
+        assert_eq!(flows.lists[0].rule, rule_b);
+
+        flows.prune_expired_lists(100_000 + CHOICE_MS);
+        assert!(flows.lists.is_empty());
+        assert!(shared_probe.upgrade().is_none());
+
+        // 3) Update: updating Rule A with a newer list does not alter Rule B's shared reference.
+        let baseline = make_record(&flows, 40, 200_000, vec![digest(80), digest(81)]);
+        let baseline_values = Arc::clone(&baseline.values);
+        flows.push_list(rule_a, Arc::clone(&baseline));
+        flows.push_list(rule_b, baseline);
+
+        let replacement = make_record(&flows, 41, 200_500, vec![digest(90), digest(91)]);
+        flows.push_list(rule_a, replacement);
+
+        let latest_a = flows.lists.iter().rev().find(|b| b.rule == rule_a);
+        let latest_b = flows.lists.iter().rev().find(|b| b.rule == rule_b);
+        assert!(latest_a.is_some_and(|b| b.list.source == 41));
+        assert!(latest_b.is_some_and(|b| {
+            b.list.source == 40 && Arc::ptr_eq(&b.list.values, &baseline_values)
+        }));
     }
 }

@@ -444,3 +444,376 @@ async fn pending_registration_survives_preview_creations() {
     assert_eq!(flow.root.as_deref(), Some(CREATED));
     assert_eq!(fake.calls(), before + 6);
 }
+
+async fn publish_list_at(
+    judge: &Judge<FakeJev>,
+    site: &SiteSpec,
+    visitor: Visitor,
+    request_id: &str,
+    path: &str,
+    options: &[u8],
+    now_ms: u64,
+) {
+    let list = RequestFacts {
+        request_id,
+        ..get(path, None, None, now_ms.saturating_sub(20))
+    };
+    let mut read = judge.judge_with_visitor(site, &list, Some(visitor)).await;
+    judge.publish_flow(site, visitor, &mut read.record, options, now_ms);
+}
+
+#[tokio::test]
+async fn shared_list_storage_deduplicates_across_preview_and_active_rules_in_every_order() {
+    const LIST_SECOND: &str = "req_00000000000000000000000000000039";
+    for active in 0..5 {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let site = shared(active, 5);
+        let (visitor, _) = load(&judge, &site, RID);
+
+        publish_list(&judge, &site, visitor, CHOICE).await;
+        assert_eq!(
+            judge.flow_list_storage_stats(site.name(), visitor, 520),
+            Some((5, 1, 1)),
+            "formal rule at position {active} after first list"
+        );
+
+        // Same IDs in reversed order create a new response record (new request id/timestamp)
+        // while still deduplicating the underlying choice digest slice to 1 allocation.
+        publish_list_at(
+            &judge,
+            &site,
+            visitor,
+            LIST_SECOND,
+            "/share/options",
+            br#"{"data":[{"id":6},{"id":5}]}"#,
+            600,
+        )
+        .await;
+        assert_eq!(
+            judge.flow_list_storage_stats(site.name(), visitor, 600),
+            Some((10, 2, 1)),
+            "formal rule at position {active} after second identical list"
+        );
+
+        let created = submit(&judge, &site, visitor, "/create", CREATED).await;
+        assert_eq!(created.reason, "created");
+        assert_eq!(created.list.as_deref(), Some(LIST_SECOND));
+        let result = judge
+            .judge_with_visitor(&site, &follow(), Some(visitor))
+            .await;
+        assert!(result.forward);
+        let flow = result.record.trace.action.unwrap().flow.unwrap();
+        assert_eq!(flow.reason, "matched");
+        assert_eq!(flow.root.as_deref(), Some(CREATED));
+        assert_eq!(flow.list.as_deref(), Some(LIST_SECOND));
+    }
+}
+
+fn mixed_list_site() -> SiteSpec {
+    let base = spec("active", "");
+    let from = &base.visitor_actions().unwrap().rules[0].from;
+    let rule = |key: &str, next: &str, mode: &str, list: &str| {
+        json!({
+            "key": key,
+            "from": from,
+            "json": {"fields":[{"path":"choice.id","kind":"number"}]},
+            "continuation": {
+                "mode": mode,
+                "key": next,
+                "created": "data.id",
+                "into": "UserId",
+                "fields": [
+                    {"path":"UserId","kind":"number"},
+                    {"path":"QuestionId","kind":"number"},
+                    {"path":"answer","kind":"string"}
+                ],
+                "selection": {
+                    "list": list,
+                    "items": "data[].id",
+                    "chosen": "choice.id",
+                    "into": "QuestionId"
+                }
+            }
+        })
+    };
+    let actions = json!({
+        "mode": "active",
+        "rules": [
+            rule("POST /create-same", "POST /share/done-same", "preview", "/share/options"),
+            rule("POST /create", "POST /share/done", "active", "/share/options"),
+            rule("POST /create-alias", "POST /share/done-alias", "preview", "/share/alias-options"),
+            rule("POST /create-other", "POST /share/done-other", "preview", "/share/other-options")
+        ]
+    });
+    site(&format!(
+        r#", "mode":"enforce", "advanced":{{"secret_fields":["answer"]}}, "visitor_actions":{actions}"#
+    ))
+}
+
+async fn attempt_choice(
+    judge: &Judge<FakeJev>,
+    site: &SiteSpec,
+    visitor: Visitor,
+    request_id: &str,
+    path: &str,
+    body: &[u8],
+    now_ms: u64,
+) -> (u16, String) {
+    let result = judge
+        .judge_with_visitor(
+            site,
+            &RequestFacts {
+                request_id,
+                path,
+                body,
+                now_ms,
+                ..post()
+            },
+            Some(visitor),
+        )
+        .await;
+    let reason = result.record.trace.action.unwrap().flow.unwrap().reason;
+    (result.refuse_status, reason)
+}
+
+async fn seed_mixed_lists(judge: &Judge<FakeJev>, site: &SiteSpec, visitor: Visitor) {
+    let items = [
+        (
+            "req_00000000000000000000000000000050",
+            "/share/options",
+            CHOICE,
+            520,
+        ),
+        (
+            "req_00000000000000000000000000000051",
+            "/share/alias-options",
+            br#"{"data":[{"id":6},{"id":5}]}"#.as_slice(),
+            100_000,
+        ),
+        (
+            "req_00000000000000000000000000000052",
+            "/share/other-options",
+            br#"{"data":[{"id":7},{"id":8}]}"#.as_slice(),
+            100_100,
+        ),
+    ];
+    for (req_id, path, payload, ts) in items {
+        publish_list_at(judge, site, visitor, req_id, path, payload, ts).await;
+    }
+    assert_eq!(
+        judge.flow_list_storage_stats(site.name(), visitor, 100_100),
+        Some((4, 3, 2))
+    );
+}
+
+#[tokio::test]
+async fn shared_list_distinct_contents_and_eviction_stay_isolated() {
+    let site = mixed_list_site();
+    let fake = FakeJev::new();
+    let judge = judge(&fake);
+    let (visitor, _) = load(&judge, &site, RID);
+    seed_mixed_lists(&judge, &site, visitor).await;
+
+    // Distinct list contents stay isolated between active and preview rules.
+    assert_eq!(
+        attempt_choice(
+            &judge,
+            &site,
+            visitor,
+            "req_00000000000000000000000000000053",
+            "/create",
+            br#"{"choice":{"id":7}}"#,
+            100_200,
+        )
+        .await,
+        (403, "choice_missing".into())
+    );
+    assert_eq!(
+        attempt_choice(
+            &judge,
+            &site,
+            visitor,
+            "req_00000000000000000000000000000054",
+            "/create-other",
+            br#"{"choice":{"id":5}}"#,
+            100_300,
+        )
+        .await
+        .1,
+        "choice_missing"
+    );
+
+    // Fill /create-alias past capacity with 4 distinct lists so its [5, 6] binding is evicted;
+    // active /create must retain its own /share/options binding untouched.
+    for (req_id, payload, ts) in [
+        (
+            "req_00000000000000000000000000000061",
+            br#"{"data":[{"id":10},{"id":11}]}"#.as_slice(),
+            101_000,
+        ),
+        (
+            "req_00000000000000000000000000000062",
+            br#"{"data":[{"id":12},{"id":13}]}"#.as_slice(),
+            102_000,
+        ),
+        (
+            "req_00000000000000000000000000000063",
+            br#"{"data":[{"id":14},{"id":15}]}"#.as_slice(),
+            103_000,
+        ),
+        (
+            "req_00000000000000000000000000000064",
+            br#"{"data":[{"id":16},{"id":17}]}"#.as_slice(),
+            104_000,
+        ),
+    ] {
+        publish_list_at(
+            &judge,
+            &site,
+            visitor,
+            req_id,
+            "/share/alias-options",
+            payload,
+            ts,
+        )
+        .await;
+    }
+
+    let req = RequestFacts {
+        request_id: CREATED,
+        path: "/create",
+        body: br#"{"choice":{"id":5}}"#,
+        now_ms: 105_000,
+        ..post()
+    };
+    let mut parent = judge.judge_with_visitor(&site, &req, Some(visitor)).await;
+    assert!(parent.forward);
+    assert!(judge.recheck_forwarding(&site, Some(visitor), &mut parent.record, 105_100));
+    judge.publish_flow(&site, visitor, &mut parent.record, RESULT, 105_200);
+    assert_eq!(
+        parent.record.trace.action.unwrap().flow.unwrap().reason,
+        "created"
+    );
+    let next = RequestFacts {
+        now_ms: 106_000,
+        ..follow()
+    };
+    let follow_ok = judge.judge_with_visitor(&site, &next, Some(visitor)).await;
+    assert!(follow_ok.forward);
+    assert_eq!(
+        follow_ok.record.trace.action.unwrap().flow.unwrap().reason,
+        "matched"
+    );
+}
+
+#[tokio::test]
+async fn shared_list_expiry_prunes_only_expired_rules_and_reclaims_slice() {
+    let site = mixed_list_site();
+    let fake = FakeJev::new();
+    let judge = judge(&fake);
+    let (visitor, _) = load(&judge, &site, RID);
+    seed_mixed_lists(&judge, &site, visitor).await;
+
+    // At 300_520 ms, /share/options (recorded at 520 ms) has expired while /share/alias-options
+    // (100_000 ms) and /share/other-options (100_100 ms) remain valid and keep both slices live.
+    assert_eq!(
+        attempt_choice(
+            &judge,
+            &site,
+            visitor,
+            "req_00000000000000000000000000000070",
+            "/create",
+            br#"{"choice":{"id":5}}"#,
+            300_520,
+        )
+        .await,
+        (403, "list_missing".into())
+    );
+    assert_eq!(
+        judge.flow_list_storage_stats(site.name(), visitor, 300_520),
+        Some((2, 2, 2))
+    );
+    assert_eq!(
+        attempt_choice(
+            &judge,
+            &site,
+            visitor,
+            "req_00000000000000000000000000000071",
+            "/create-alias",
+            br#"{"choice":{"id":5}}"#,
+            300_520,
+        )
+        .await
+        .1,
+        "pending"
+    );
+    assert_eq!(
+        attempt_choice(
+            &judge,
+            &site,
+            visitor,
+            "req_00000000000000000000000000000072",
+            "/create-other",
+            br#"{"choice":{"id":7}}"#,
+            300_520,
+        )
+        .await
+        .1,
+        "pending"
+    );
+
+    // At 400_000 ms, /share/alias-options expires too, reclaiming the shared [5, 6] slice while
+    // /share/other-options (recorded at 100_100 ms) stays valid until 400_100 ms.
+    assert_eq!(
+        attempt_choice(
+            &judge,
+            &site,
+            visitor,
+            "req_00000000000000000000000000000073",
+            "/create-alias",
+            br#"{"choice":{"id":5}}"#,
+            400_000,
+        )
+        .await
+        .1,
+        "list_missing"
+    );
+    assert_eq!(
+        judge.flow_list_storage_stats(site.name(), visitor, 400_000),
+        Some((1, 1, 1))
+    );
+    assert_eq!(
+        attempt_choice(
+            &judge,
+            &site,
+            visitor,
+            "req_00000000000000000000000000000074",
+            "/create-other",
+            br#"{"choice":{"id":7}}"#,
+            400_000,
+        )
+        .await
+        .1,
+        "pending"
+    );
+    // At 400_100 ms, the final remaining list expires and all list storage is empty.
+    assert_eq!(
+        attempt_choice(
+            &judge,
+            &site,
+            visitor,
+            "req_00000000000000000000000000000075",
+            "/create-other",
+            br#"{"choice":{"id":7}}"#,
+            400_100,
+        )
+        .await
+        .1,
+        "list_missing"
+    );
+    assert_eq!(
+        judge.flow_list_storage_stats(site.name(), visitor, 400_100),
+        Some((0, 0, 0))
+    );
+}
