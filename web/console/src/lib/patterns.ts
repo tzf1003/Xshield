@@ -5,7 +5,7 @@
 
 export const PATTERN_MAX = 256;
 
-export type ParsedPattern = { raw: string; prefix: boolean; literal: string };
+export type ParsedPattern = { raw: string; prefix: boolean; literal: string; method?: string };
 
 export type PatternParse = { ok: true; value: ParsedPattern } | { ok: false; reason: string };
 
@@ -39,6 +39,65 @@ export function parsePattern(raw: string): PatternParse {
   return { ok: true, value: { raw, prefix, literal } };
 }
 
+/** Only entries and authorization keys accept a method. Bypass and route patterns stay path-only. */
+export function parseMethodKey(raw: string): PatternParse {
+  const parts = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) (\/.*)$/.exec(raw);
+  const path = parts?.[2];
+  if (!path) return { ok: false, reason: "请填写大写方法、一个空格和路径，例如 GET /share/{id}" };
+  const parsed = parsePattern(path);
+  if (!parsed.ok) return parsed;
+  const segments = path.split("/");
+  if (
+    !isPlainPath(path) ||
+    segments.filter((part) => part === "{id}").length > 1 ||
+    segments.some((part) => part !== "{id}" && !/^[\w.~-]*$/.test(part))
+  ) {
+    return { ok: false, reason: "路径段可用英文字母、数字、- . _ ~，最多一段写成 {id}" };
+  }
+  return { ok: true, value: { raw, prefix: false, literal: path, method: parts?.[1] } };
+}
+
+export function parseEntry(raw: string): PatternParse {
+  return raw.startsWith("/") ? parsePattern(raw) : parseMethodKey(raw);
+}
+
+export function methodEntries(entries: readonly string[]): boolean {
+  return entries.length > 0 && entries.every((entry) => parseMethodKey(entry).ok);
+}
+
+export function staticFile(path: string): boolean {
+  return (
+    isPlainPath(path) &&
+    /^[\w.~/\-]+\.(?:js|mjs|css|woff2?|ttf|ico|png|jpg|jpeg|webp|svg|gif)$/.test(path)
+  );
+}
+
+/** Use the same segment comparison both for matching and detecting ambiguous policies. */
+export function pathsOverlap(left: string, right: string): boolean {
+  const parts = left.split("/");
+  const other = right.split("/");
+  return (
+    parts.length === other.length &&
+    parts.every((a, i) => {
+      const b = other[i];
+      return a === b || (a === "{id}" && !!b) || (b === "{id}" && !!a);
+    })
+  );
+}
+
+export function entryProblem(entries: readonly string[]): string | null {
+  if (entries.some((rule) => rule.startsWith("/")) && entries.some((rule) => !rule.startsWith("/")))
+    return "入口须全部使用纯路径，或全部写明 HTTP 方法。迁移时请先核对方法。";
+  if (methodEntries(entries) && new Set(entries).size !== entries.length) return "方法入口重复";
+  return null;
+}
+
+/** A proposal for review. A partial-segment prefix must be rewritten by the administrator. */
+export function suggestEntry(path: string): string {
+  const method = /\/(?:login|signin|register)\/?$/i.test(path) ? "POST" : "GET";
+  return `${method} ${path.replace(/\/\*$/, "/{id}")}`;
+}
+
 /** True when a request path has exactly one spelling the origin would also resolve. */
 export function isPlainPath(path: string): boolean {
   if (!path.startsWith("/")) return false;
@@ -51,8 +110,16 @@ export function isPlainPath(path: string): boolean {
 }
 
 /** Whether a request path (without query) is covered by a parsed rule. */
-export function matchesPattern(pattern: ParsedPattern, path: string): boolean {
+export function matchesPattern(pattern: ParsedPattern, path: string, method?: string): boolean {
   if (!isPlainPath(path)) return false;
+  if (pattern.method) {
+    return (
+      method === pattern.method &&
+      path.length <= PATTERN_MAX &&
+      /^[\w.~/\-]+$/.test(path) &&
+      pathsOverlap(pattern.literal, path)
+    );
+  }
   return pattern.prefix ? path.startsWith(pattern.literal) : path === pattern.raw;
 }
 
@@ -66,15 +133,23 @@ export type PathVerdict =
  * What the gateway would do with a path under a draft: bypass is checked first (docs/06 6.4.9
  * rule tester), then entries. Rules that do not parse never match.
  */
-export function judgePath(path: string, entries: string[], bypass: string[]): PathVerdict {
+export function judgePath(
+  path: string,
+  entries: string[],
+  bypass: string[],
+  method?: string,
+): PathVerdict {
   if (!isPlainPath(path)) return { kind: "invalid_spelling" };
+  const strict = methodEntries(entries);
   for (const raw of bypass) {
+    if (strict && ((method !== "GET" && method !== "HEAD") || !staticFile(raw))) continue;
     const parsed = parsePattern(raw);
     if (parsed.ok && matchesPattern(parsed.value, path)) return { kind: "bypass", rule: raw };
   }
   for (const raw of entries) {
-    const parsed = parsePattern(raw);
-    if (parsed.ok && matchesPattern(parsed.value, path)) return { kind: "entry", rule: raw };
+    const parsed = parseEntry(raw);
+    if (parsed.ok && matchesPattern(parsed.value, path, method))
+      return { kind: "entry", rule: raw };
   }
   return { kind: "needs_session" };
 }

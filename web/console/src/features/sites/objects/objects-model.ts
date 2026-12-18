@@ -342,7 +342,7 @@ export function pathWordWarnings(
   sentence: (word: string, other: string) => string,
 ): string[] {
   const paths = [
-    ...spec.entries,
+    ...spec.entries.map((entry) => entry.slice(entry.indexOf("/"))),
     ...(spec.bypass ?? []),
     ...(spec.routes ?? []).map((rule) => rule.path),
   ];

@@ -7,6 +7,7 @@ import { useScope } from "../../app/scope.ts";
 import { RANGE_LABEL } from "../../lib/vocab.ts";
 import { PageHead } from "../../ui/Page.tsx";
 import { AttentionSummary } from "./AttentionSummary.tsx";
+import { AuthorizationReportDialog } from "./AuthorizationReportDialog.tsx";
 import { RecentBlocks } from "./RecentBlocks.tsx";
 import { SitesCard } from "./SitesCard.tsx";
 import { SummaryTiles } from "./SummaryTiles.tsx";
@@ -20,7 +21,11 @@ export function OverviewPage() {
 
   return (
     <>
-      <PageHead title="总览" sub={`${siteText} · ${windowText}`} />
+      <PageHead
+        title="总览"
+        sub={`${siteText} · ${windowText}`}
+        actions={<AuthorizationReportDialog />}
+      />
       <section className="ov-section">
         <AttentionSummary />
       </section>

@@ -33,9 +33,13 @@
       "type": "array",
       "minItems": 1,
       "maxItems": 64,
-      "items": {"$ref": "#/$defs/path_pattern"},
-      "description": "入口：访问时不要求会话里已有上下文，但仍做攻击判定。登录、首页、起始列表、分享兑换接口都写在这里。以 * 结尾的为前缀匹配。"
+      "oneOf": [
+        {"items": {"$ref": "#/$defs/path_pattern"}},
+        {"$ref": "#/$defs/method_entries"}
+      ],
+      "description": "入口统一使用纯路径或带 HTTP 方法的路径。纯路径支持末尾 * 前缀匹配。方法入口支持精确路径或一个独立的 {id} 段，如 GET /share/{id}。"
     },
+    "authorization": {"$ref": "#/$defs/authorization"},
     "bypass": {
       "type": "array",
       "maxItems": 64,
@@ -77,6 +81,18 @@
       "description": "可选：对象表（对象类别和已确认的位置）。省略时为空，判定与之前相同。"
     }
   },
+  "allOf": [{
+    "if": {"properties": {"entries": {"$ref": "#/$defs/method_entries"}}},
+    "then": {
+      "properties": {
+        "bypass": {
+          "items": {"pattern": "^/[A-Za-z0-9/._~-]*\\.(?:js|mjs|css|woff|woff2|ttf|ico|png|jpg|jpeg|webp|svg|gif)$"},
+          "description": "使用方法入口时，绕过仅限精确登记的 GET 和 HEAD 静态文件。"
+        }
+      }
+    },
+    "else": {"not": {"required": ["authorization"]}}
+  }],
   "if": {"required": ["visitor_actions"]},
   "then": {
     "properties": {
@@ -99,9 +115,112 @@
     }
   },
   "$defs": {
+    "method_entries": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/method_key"}
+    },
+    "method_key": {
+      "type": "string",
+      "pattern": "^(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS) (?=.{1,256}$)/(?:[A-Za-z0-9._~-]+/)*(?:\\{id\\}(?:/[A-Za-z0-9._~-]+)*/?|[A-Za-z0-9._~-]*)$",
+      "not": {"pattern": "/\\.\\.?(?:/|$)|[\\r\\n]"},
+      "description": "大写方法、一个空格和绝对路径。{id} 匹配一个非空段，末尾斜杠有意义。"
+    },
+    "authorization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rules"],
+      "description": "站点授权规则要求全部入口指定方法。站点加载时检查路径交集、请求位置和流程状态的引用及可达性。",
+      "properties": {
+        "rules": {
+          "type": "array", "minItems": 1, "maxItems": 256, "uniqueItems": true,
+          "items": {"$ref": "#/$defs/authorization_rule"}
+        }
+      }
+    },
+    "authorization_rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "action"],
+      "properties": {
+        "key": {"$ref": "#/$defs/method_key"},
+        "action": {"enum": ["read", "create", "update", "delete", "export", "approve", "grant"]},
+        "role": {"type": "string", "pattern": "^[a-z0-9_.:-]{1,32}$"},
+        "tenant": {"$ref": "#/$defs/request_position"},
+        "object": {
+          "type": "string",
+          "anyOf": [
+            {"$ref": "#/$defs/request_position"},
+            {"pattern": "^body(?=\\.?.{1,128}$)(?:\\[\\]|\\.[A-Za-z0-9_-]+){1,16}$"}
+          ],
+          "description": "对象的请求位置。数组如 body.items[].id 中的每个值都须有可信来源。"
+        },
+        "sources": {
+          "type": "array", "maxItems": 32, "uniqueItems": true,
+          "items": {"$ref": "#/$defs/authorization_source"},
+          "description": "可信源站的响应位置，按方法、路径和完整字段路径核对，如 GET /mine data[].id。"
+        },
+        "write_fields": {"$ref": "#/$defs/authorization_fields", "description": "允许写入的 JSON 叶子路径。"},
+        "deny_response_fields": {"$ref": "#/$defs/authorization_fields", "description": "禁止返回的 JSON 叶子路径。"},
+        "flow": {"$ref": "#/$defs/flow_step"}
+      },
+      "if": {"required": ["object"]},
+      "then": {"required": ["sources"], "properties": {"sources": {"minItems": 1}}},
+      "else": {"properties": {"sources": {"maxItems": 0}}}
+    },
+    "authorization_source": {
+      "type": "string", "maxLength": 256,
+      "pattern": "^(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS) /(?:[A-Za-z0-9._~-]+/)*(?:\\{id\\}(?:/[A-Za-z0-9._~-]+)*/?|[A-Za-z0-9._~-]*) (?=.{1,128}$)(?:[A-Za-z0-9_-]+|\\[\\])(?:\\[\\]|\\.[A-Za-z0-9_-]+){0,15}$",
+      "not": {"pattern": "/\\.\\.?(?:/| )|[\\r\\n]"}
+    },
+    "request_position": {
+      "type": "string",
+      "pattern": "^(?:path\\[(?:0|[1-9][0-9]{0,2})\\]|(?:body|query)\\.(?=.{1,128}$)[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+){0,15})$",
+      "description": "单个请求值的位置。路径从 0 计数，如 path[2]、body.tenantId 或 query.org。"
+    },
+    "authorization_fields": {
+      "type": "array", "maxItems": 64, "uniqueItems": true,
+      "items": {
+        "type": "string", "maxLength": 128,
+        "pattern": "^(?:[A-Za-z0-9_-]+|\\[\\])(?:\\[\\]|\\.[A-Za-z0-9_-]+){0,15}$",
+        "description": "JSON 叶子路径，数组使用 []，如 items[].name 或 [].id。"
+      }
+    },
+    "flow_label": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+    "flow_step": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "ttl_seconds"],
+      "properties": {
+        "name": {"$ref": "#/$defs/flow_label"},
+        "from": {
+          "type": "array", "default": [], "maxItems": 32, "uniqueItems": true,
+          "items": {"$ref": "#/$defs/flow_label"},
+          "description": "任一可接受的前置状态，空列表表示起始步骤。"
+        },
+        "to": {
+          "anyOf": [{"const": ""}, {"$ref": "#/$defs/flow_label"}], "default": "",
+          "description": "成功后进入的状态，空字符串表示结束流程。"
+        },
+        "bind": {"$ref": "#/$defs/request_position"},
+        "capture": {
+          "type": "string", "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+){0,15}$",
+          "description": "从成功响应中保存的单个 JSON 字段，供后续步骤绑定。"
+        },
+        "ttl_seconds": {"type": "integer", "minimum": 1, "maximum": 3600}
+      },
+      "if": {"required": ["to"], "properties": {"to": {"minLength": 1}}},
+      "else": {
+        "required": ["from"], "properties": {"from": {"minItems": 1}},
+        "not": {"required": ["capture"]}
+      }
+    },
     "action_exclusions": {
       "description": "诊断脚本保留路径。具体功能路径冲突由站点解析器检查。",
-      "not": {"enum": ["/*", "/_xshield/*", "/_xshield/visitor-v1.js"]}
+      "not": {"enum": [
+        "/*", "/_xshield/*", "/_xshield/visitor-v1.js",
+        "GET /_xshield/visitor-v1.js", "GET /_xshield/{id}", "GET /{id}/visitor-v1.js"
+      ]}
     },
     "visitor_actions": {
       "type": "object",

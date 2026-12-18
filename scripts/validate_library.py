@@ -35,7 +35,10 @@ OUTCOMES_BY_PATH = {
     'jev_unavailable': {'blocked', 'would_block', 'unjudged'},
     'no_session': {'blocked', 'would_block'},
     'visitor_rejected': {'blocked', 'would_block'},
+    'authorization_denied': {'blocked', 'would_block'},
 }
+
+
 def slot_site(**fields: object):
     """A mutation that gives the emr sample one object position carrying the given fields."""
     def mutate(site: dict) -> None:
@@ -201,7 +204,39 @@ def path_outcome_ok(row: dict) -> bool:
     return row['outcome'] in OUTCOMES_BY_PATH.get(row['decision_path'], set())
 
 
+def file_decision_schema(schema: dict) -> dict:
+    """Use for stdout from SiteSource::File. The row itself has no source discriminator."""
+    properties = {**schema['properties'], 'site_version': schema['$defs']['file_site_version']}
+    return {**schema, 'properties': properties}
+
+
+def check_site_versions(schema: dict, sample: dict) -> None:
+    file_schema = file_decision_schema(schema)
+    missing = {key: value for key, value in sample.items() if key != 'site_version'}
+    check('negative:missing_site_version', not valid(schema, missing) and not valid(file_schema, missing))
+    # Postgres counts from one. SiteSource::File reinterprets the whole u64 hash as i64.
+    for label, version, postgres_ok, file_ok in (
+        ('null', None, True, True),
+        ('first', 1, True, True),
+        ('zero', 0, False, True),
+        ('negative', -1, False, True),
+        ('min', -(2**63), False, True),
+        ('max', 2**63 - 1, True, True),
+        ('underflow', -(2**63) - 1, False, False),
+        ('overflow', 2**63, False, False),
+        ('fraction', 1.5, False, False),
+        ('string', '1', False, False),
+        ('boolean', True, False, False),
+    ):
+        row = dict(sample, site_version=version)
+        check(f'decision_log:postgres_version_{label}', valid(schema, row) == postgres_ok)
+        check(f'decision_log:file_version_{label}', valid(file_schema, row) == file_ok)
+
+
 def check_decision_log(schema: dict, site_names: list[str]) -> None:
+    paths = set(schema['properties']['decision_path']['enum'])
+    check('decision_log:outcome_paths_match_schema', paths == OUTCOMES_BY_PATH.keys(),
+          ', '.join(sorted(paths ^ OUTCOMES_BY_PATH.keys())))
     rows = [json.loads(line) for line in read(DECISION_LOG).splitlines() if line.strip()]
     check('decision_log:nonempty', bool(rows))
     ids = [row.get('request_id') for row in rows]
@@ -224,8 +259,16 @@ def check_decision_log(schema: dict, site_names: list[str]) -> None:
             if jev[question]:
                 total = sum(jev[question].values())
                 check(f'{name}:jev_{question}_sums_to_one', abs(total - 1) < 1e-6, str(total))
-    # Negative samples: a row that contradicts its decision path, or lacks a required field.
+    # Exercise both source contracts with an authorization denial for a known site.
     judged = next(row for row in rows if row['decision_path'] == 'jev_deny' and row['outcome'] == 'would_block')
+    denied = dict(judged, decision_path='authorization_denied', jev=None,
+                  trace={'v': 1, 'timing': {'judge_ms': 0},
+                         'authorization': {'reason': 'role_denied', 'high_risk': True}})
+    check_site_versions(schema, denied)
+    for outcome in schema['properties']['outcome']['enum']:
+        check(f'decision_log:authorization_denied_{outcome}',
+              path_outcome_ok(dict(denied, outcome=outcome)) == (outcome in {'blocked', 'would_block'}))
+    # Negative samples: a row that contradicts its decision path, or lacks a required field.
     forged = copy.deepcopy(judged)
     forged['outcome'] = 'allowed'
     check('negative:jev_deny_allowed_rejected', not path_outcome_ok(forged))

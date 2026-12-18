@@ -14,6 +14,8 @@ import type {
   SuggestionAction,
 } from "../../api/types.ts";
 import { judgementChoiceOf, judgementKey, withJudgement } from "../../lib/judgement.ts";
+import { orderedAuthorization, parseAuthorization } from "../../lib/authorization.ts";
+import { methodEntries } from "../../lib/patterns.ts";
 import {
   declarationKey,
   declarationsOf,
@@ -269,6 +271,8 @@ export function normalizeSpec(raw: unknown): Check<SiteSpec> {
   if (!session.ok) return session;
   const entries = listOf(raw.entries, "入口", "[/login]");
   if (!entries.ok) return entries;
+  const authorization = parseAuthorization(raw.authorization);
+  if (!authorization.ok) return authorization;
   const bypass = listOf(raw.bypass, "绕过", "[/static/*]");
   if (!bypass.ok) return bypass;
   const mode = enumOf(raw.mode, ["observe", "enforce"] as const, "模式");
@@ -294,6 +298,7 @@ export function normalizeSpec(raw: unknown): Check<SiteSpec> {
     bypass: bypass.value,
   };
   if (actions.value) spec.visitor_actions = actions.value;
+  if (authorization.value) spec.authorization = authorization.value;
   if (mode.value !== undefined) spec.mode = mode.value;
   if (unavailable.value !== undefined) spec.on_jev_unavailable = unavailable.value;
   if (overLimit.value !== undefined) spec.on_body_over_limit = overLimit.value;
@@ -335,6 +340,8 @@ export type Choices = Record<string, "mine" | "theirs">;
 const CONFLICT_LABELS: Record<string, string> = {
   origin: "源站地址",
   session: "会话凭证",
+  entries: "入口",
+  authorization: "授权规则",
   visitor_actions: "访客功能",
   mode: "模式",
   on_jev_unavailable: "Jev 不可用时",
@@ -517,7 +524,11 @@ export function rebaseSpec(
     hosts: mergeList(base.hosts, mine.hosts, latest.hosts, (host) => host),
     origin: pick("origin", base.origin, mine.origin, latest.origin),
     session: pick("session", base.session, mine.session, latest.session),
-    entries: mergeList(base.entries, mine.entries, latest.entries, (rule) => rule),
+    entries:
+      methodEntries(base.entries) !== methodEntries(mine.entries) ||
+      methodEntries(base.entries) !== methodEntries(latest.entries)
+        ? pick("entries", base.entries, mine.entries, latest.entries)
+        : mergeList(base.entries, mine.entries, latest.entries, (rule) => rule),
     bypass: mergeList(base.bypass ?? [], mine.bypass ?? [], latest.bypass ?? [], (rule) => rule),
     mode: pick("mode", base.mode, mine.mode, latest.mode),
     on_jev_unavailable: pick(
@@ -543,6 +554,14 @@ export function rebaseSpec(
     orderedActions(latest.visitor_actions),
   );
   if (actions) spec.visitor_actions = actions;
+  // Rules can be successive steps of the same flow. Keep concurrent choices together.
+  const authorization = pick(
+    "authorization",
+    orderedAuthorization(base.authorization),
+    orderedAuthorization(mine.authorization),
+    orderedAuthorization(latest.authorization),
+  );
+  if (authorization) spec.authorization = authorization;
   // A rule is identified by its whole text: an edited rule is a removal and an addition.
   const routes = mergeList(base.routes ?? [], mine.routes ?? [], latest.routes ?? [], (rule) =>
     JSON.stringify(rule),
@@ -560,6 +579,7 @@ const VALUE_UNITS: Record<string, string> = {
 
 /** A configuration value in words, for the conflict choices and the change summaries. */
 export function valueText(field: string, value: unknown): string {
+  if (field === "authorization") return value ? JSON.stringify(value) : "未配置";
   if (value === undefined || value === null) return "默认";
   if (field === "objects.learning") {
     const learning = parseLearning(value);

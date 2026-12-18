@@ -144,6 +144,8 @@ pub struct StateInput<'a> {
     pub secret_words: &'a [String],
     /// What the site's function table says about the request, when it decides it.
     pub function: Option<StateFunction>,
+    /// Locally established facts, limited to operation, risk and result.
+    pub authorization: Option<xshield_core::context::trace::TraceAuthorization>,
 }
 
 /// Whether a field name or a location names a secret: a built-in word or one
@@ -367,6 +369,11 @@ fn render(
     });
     if let Some(function) = input.function {
         request["function"] = function_json(function);
+    }
+    if let Some(evidence) = &input.authorization {
+        request["authorization"] = json!({
+            "action": evidence.action, "high_risk": evidence.high_risk, "reason": evidence.reason,
+        });
     }
     let state = json!({
         "entry": { "matched": input.entry_matched },
@@ -796,6 +803,7 @@ mod tests {
             credential,
             secret_words: &[],
             function: None,
+            authorization: None,
         }
     }
 

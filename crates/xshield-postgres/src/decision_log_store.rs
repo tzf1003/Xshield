@@ -37,13 +37,13 @@ const DETAIL_WINDOW_MILLIS: i64 = 60_000;
 pub(crate) const SUMMARY_COLUMNS: &str = "id, at_millis, request_id, site, site_version, edge, host, \
      client, session, context, method, path, COALESCE(logical_path, path) AS logical_path, api, \
      query, status, decision_path, outcome, total_ms, jev_ms, jev_access, jev_attack, \
-     jev_confidence, jev_failure, (jev IS NOT NULL) AS has_jev";
+     jev_confidence, jev_failure, trace #>> '{authorization,reason}' AS authorization_reason, (jev IS NOT NULL) AS has_jev";
 
 /// Columns of a full row: the list columns, the header names, the trace and the Jev document.
 pub(crate) const DETAIL_COLUMNS: &str = "id, at_millis, request_id, site, site_version, edge, host, \
      client, session, context, method, path, COALESCE(logical_path, path) AS logical_path, api, \
      query, status, decision_path, outcome, total_ms, jev_ms, jev_access, jev_attack, \
-     jev_confidence, jev_failure, (jev IS NOT NULL) AS has_jev, request_headers, trace, jev";
+     jev_confidence, jev_failure, trace #>> '{authorization,reason}' AS authorization_reason, (jev IS NOT NULL) AS has_jev, request_headers, trace, jev";
 
 /// Failure of a decision log storage operation.
 #[derive(Debug)]
@@ -116,6 +116,8 @@ pub struct RequestSummary {
     pub status: Option<i16>,
     /// The deciding step, as stored (`fast_allow`, `jev_deny`, ...).
     pub decision_path: String,
+    /// Result of the configured permission checks, when present.
+    pub authorization_reason: Option<String>,
     /// What the gateway did (`allowed`, `blocked`, `would_block`, `unjudged`).
     pub outcome: String,
     /// Total handling time in milliseconds.
@@ -190,6 +192,8 @@ pub struct RequestFilter {
     pub outcomes: Vec<String>,
     /// Any of these decision paths.
     pub decision_paths: Vec<String>,
+    /// Match this reason in the local authorization trace.
+    pub authorization_reason: Option<String>,
     /// Exact method.
     pub method: Option<String>,
     /// Status code or class.
@@ -283,6 +287,11 @@ fn push_common_filter(query: &mut QueryBuilder<Postgres>, filter: &RequestFilter
         .push_bind(filter.until_millis);
     if let Some(site) = &filter.site {
         query.push(" AND site = ").push_bind(site.clone());
+    }
+    if let Some(reason) = &filter.authorization_reason {
+        query
+            .push(" AND trace #>> '{authorization,reason}' = ")
+            .push_bind(reason.clone());
     }
     if let Some(method) = &filter.method {
         query.push(" AND method = ").push_bind(method.clone());
@@ -428,6 +437,7 @@ pub(crate) fn summary_from_row(row: &PgRow) -> Result<RequestSummary, sqlx::Erro
         query: row.try_get("query")?,
         status: row.try_get("status")?,
         decision_path: row.try_get("decision_path")?,
+        authorization_reason: row.try_get("authorization_reason")?,
         outcome: row.try_get("outcome")?,
         total_ms: row.try_get("total_ms")?,
         jev_ms: row.try_get("jev_ms")?,

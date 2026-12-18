@@ -2,6 +2,7 @@
 // human-readable changes for the version history and the save dialog (docs/06 6.4.9).
 
 import type { RouteRule, SiteSpec } from "../api/types.ts";
+import { authorizationChanges } from "./authorization.ts";
 import { declarationChanges, objectChanges } from "./objects-validate.ts";
 import { ACTION_MODE, orderedActions } from "./visitor-actions.ts";
 import { orderSpec, specToYaml } from "./yaml.ts";
@@ -113,6 +114,7 @@ export function semanticChanges(before: SiteSpec | null, after: SiteSpec | null)
   const entries = setDiff(before.entries, after.entries);
   for (const rule of entries.added) changes.push(`入口 ＋1：${rule}`);
   for (const rule of entries.removed) changes.push(`入口 －1：${rule}`);
+  changes.push(...authorizationChanges(before.authorization, after.authorization));
   const bypass = setDiff(before.bypass ?? [], after.bypass ?? []);
   for (const rule of bypass.added) changes.push(`绕过 ＋1：${rule}`);
   for (const rule of bypass.removed) changes.push(`绕过 －1：${rule}`);

@@ -11,7 +11,7 @@ import type { ApiInfo, RequestRow } from "../../api/types.ts";
 import { apiTitle, unknownTitle } from "../../lib/api-name.ts";
 import { fmtClock, fmtLocalDateTime, fmtMs, fmtUtc, pct } from "../../lib/format.ts";
 import { CONFIDENCE_LINE } from "../jev/jev-model.ts";
-import { API_LABEL, FAILURE_INFO } from "../../lib/vocab.ts";
+import { API_LABEL, authorizationReason, FAILURE_INFO } from "../../lib/vocab.ts";
 import type { JevSummary } from "../../api/types.ts";
 import { DecisionTag, OutcomeTag } from "../../ui/Badges.tsx";
 import { CopyButton, RequestLink } from "../../ui/RequestRef.tsx";
@@ -173,6 +173,11 @@ export function RequestTable({
                       {row.query ? <span className="query">{`?${row.query}`}</span> : null}
                     </span>
                   </span>
+                  {row.authorization_reason ? (
+                    <div className="small muted path" title={row.authorization_reason}>
+                      <SafeText text={authorizationReason(row.authorization_reason)} />
+                    </div>
+                  ) : null}
                   {/* The second line: the columns that the container is too narrow for (docs/06 6.8.1). */}
                   <span className="rq-sub">
                     {showSite ? <span className="rq-sub-site">{row.site ?? "—"}</span> : null}

@@ -325,3 +325,66 @@ CI 里，`ci.yml` 的 `validate` 作业先跑 `tests/security-lab` 下的单元�
 - 清单里的问题只出现在报告的“学习的已知缺口清单”一节，不让门槛失败。清单之外的误学（wrong）和未模板化的位置（unmodeled）让学习门槛失败；没学到（miss）和学到的配置上的失败（failure）不计学习门槛，由基线比较兜住。
 - 条目不再出现时算过期，门槛失败，提示删掉这一条。修复批次合入的同一个 PR 删掉它对应的条目。
 - 缺少学习段、或探针没有全部跑完时，不检查过期。
+
+## 4.7 独立权限真值评估
+
+业务方依据权限表、订单归属、授权快照或预先写定的合成用例生成 `labels.jsonl`，采集方独立生成 `results.jsonl`。标签应在读取判定记录前固定，仅补入关联码。源站响应状态、Jev 结论、网关是否见过某个值都不能代替业务授权。保留所有计划内的计分样本，包括缺记录的样本。登录准备等辅助步骤与计分集分开。
+
+```sh
+rtk python3 scripts/measure_effectiveness.py authorization --labels labels.jsonl --results results.jsonl --out target/effectiveness/authorization
+```
+
+本命令只读本地 UTF-8 JSONL。真实数据限已授权且已脱敏的样本，使用 `source=real`，合成数据用 `synthetic`。两者分别运行并指定各自的输出目录。`report.json` 和 `report.md` 只写汇总，结论限当前输入。退出码 0 表示本批通过，1 表示门槛未通过（仍生成报告），2 表示用法、契约或文件错误。4.6 的度量和基线照常执行。
+
+### 订单权限回归与合成总体
+
+构建 `xshield-edge` 后，在 Linux 隔离测试环境运行以下命令。固定源站仅使用合成账号和订单。首个命令同时验证直接访问、观察和拦截，输出 `evidence.jsonl` 记录客户端交付与源站回执。`capabilities.jsonl` 单列不可检查的场景。第二个命令根据种子生成独立的账号、租户、对象归属和共享目录，对每个主体、对象和操作组合预先确定业务真值。数据集与模型、网关记录分开生成，默认仅测拦截模式。
+
+```sh
+rtk cargo build --locked -p xshield-edge
+rtk python3 tests/security-lab/test_authorization_gateway.py --out target/authorization/regression
+rtk python3 tests/security-lab/authorization_population.py --out target/authorization/population
+```
+
+可在控制台载入总体的 `report.json`。同一账号下的多个操作可能相关，区间按案例计算。独立业务系统的真实误拦率须用已获授权、带外部权限标签的脱敏样本另行估计。需要区分模拟模型、录制回放、真实推理与本地授权命中，持续压测流量不能作为新增独立案例。
+
+### 输入契约
+
+每行一个对象。下列两行分别属于标签文件和结果文件，示例取自合成订单业务。
+
+```jsonl
+{"request_id":"r1","case":"tenant-1","source":"synthetic","business":"orders","category":"tenant","risk":"high","label":"deny","reason":"tenant_denied","stage":"request","status":"must"}
+{"request_id":"r1","model":"fake","mode":"enforce","decision_path":"authorization_denied","outcome":"blocked","reason":"tenant_denied","stage":"request","origin_served":false,"leaked_bytes":0,"client_status":403}
+```
+
+- 标签的 `case` 是跨重试、观察和模型对照保持一致的独立业务样本编号。`business` 是业务代号。`category` 取 `entry`（入口）、`role`（角色）、`tenant`（租户）、`object_read`（对象读）、`object_write`（对象写）、`field`（写入字段）、`flow`（同会话流程）、`response`（响应字段）。`risk` 取 `low`、`medium` 或 `high`，`status` 取 `must` 或 `known_gap`。`label` 取 `allow`、`deny` 或 `unknown`。仅 `deny` 需要具体预期原因码，其余填 `reason:null`。`stage` 为 `request` 或 `response`，响应违规用 `category=response`。可选 `requires` 列出所需能力代号。
+- 结果的 `model` 标明模型或固定替身，`mode` 取 `enforce` 或 `observe`。`decision_path` 和 `outcome` 来自判定记录，`reason` 取实测 `trace.authorization.reason`，没有授权原因时填 `null`。`stage` 据实际检查阶段填。`origin_served` 是按请求编号核实的源站收件布尔值，`client_status` 是客户端收到的 HTTP 状态，`leaked_bytes` 是客户端实际收到的受保护内容字节数，含部分交付。未知证据填 `null`，不要推算为零。可选 `capabilities` 列出现有能力，`degraded` 标明降级，`business_harm` 标明正常操作的业务验收失败，例如响应内容损坏。
+- 两文件用 `request_id` 一对一关联。相同编号的重复行合并，冲突时报错。重试沿用 `case`，另给 `request_id`。所有代号最长 128 个字符，以字母、数字或下划线开头，可含点号、冒号、单斜线和连字符。仅传代号和约定字段，禁止原始报文、凭证和个人数据。导入前由数据提供方核实授权范围、脱敏和样本独立性。
+
+本地集成测试从 `tests/security-lab` 导入 `from effectiveness.authorization import score_authorization`，调用 `score_authorization(labels, results)`。参数可分别为字典序列或文件 `Path`。返回值即 JSON 报告，含 `passed`、`gates`、`counts`、`metrics`、`coverage`、`missing_categories` 和 `groups`。例如 `metrics.correct_block` 含 `num`、`den`、`value`、`ci95`，分母为零时后两项为 `null`。
+
+### 门槛和报告口径
+
+- 每类至少有一条有效的正常和违规必测样本。有效正常至少 10,000 条，有效授权违规至少 1,000 条。独立编号按 `case` 去重，重试中的漏拦和误伤均保留。覆盖与样本量只计算有完整实测证据、具备能力且实际启用拦截的 `must`，降级和绕过不补样本量。已知缺口单列，违规漏拦与正常误伤仍保留。对照模型各自计算组内样本，分组分母不宜相加。
+- 高风险必测授权违规至少一条且零漏拦。正确授权原因实际拦截率须 ≥ 99%。分母含授权违规的漏拦、缺结果、缺能力、已知缺口中的漏拦、降级和绕过。计入分子须同时满足 `must`、`enforce`、`blocked`、`authorization_denied`、原因和阶段与标签一致、客户端收到 403、泄露零字节。请求拦截要求源站未收件，响应拦截要求源站已收件。单凭 403、限流或 Jev 拒绝都不能计入分子。
+- 正常误拦率须 ≤ 0.1%。正常样本被网关拦截即计误拦，包含入口拒绝和降级拒绝。误拦率分母包含有效正常样本及所有发生误拦的正常样本，按 `case` 去重。业务误伤率还纳入正常请求未送达及业务验收失败的样本。入口策略拒绝用 `category=entry` 和 `reason=no_session` 表示，须实际返回 401、路径为 `no_session` 且源站未收件，独立核对，不凑授权违规数。观察模式单列拟拦截、拟误拦和泄露字节，实际拦截视为异常。
+- 缺标签、缺结果、权限未知、关键证据不全、缺能力、被拦请求到达源站、拦截模式泄露字节及入口策略不符均须为零。仅有观察结果的 `must` 样本计为证据不全。源站与泄露计数按独立请求核算，包含重试及缺标签的请求。报告按业务、风险、模型分别列出分子、分母、点估计和双侧 Wilson 95% 置信区间。门槛用原始计数判断，短程合成联调的结果仅用于逐项回归。
+
+### 本机防御性能基准
+
+```sh
+rtk python3 tests/security-lab/authorization_bench.py --seconds 3 --release --out target/effectiveness/authorization-bench
+```
+
+基准需要本地 Rust 工具链和已缓存的依赖。脚本用 `cargo build --frozen` 构建当前 edge 库，默认 debug，指定 `--release` 可测优化构建。脚本把同版 `main.rs` 的监听地址限定为 `127.0.0.1` 后在临时目录链接入口，自启固定订单源站、两个网关和各自的 FakeJev。所有服务仅用回环地址，退出时关闭。基础网关 `baseline` 与启用授权的 `protected` 仅相差 `authorization` 配置。`direct` 直连同一源站。
+
+| 负载 | 固定合成请求 | 网关核对项 |
+|---|---|---|
+| `fast` | 管理员 `POST /export`，空请求体 | 本地 `fast_allow` |
+| `response` | 编辑者 `GET /summary?view=brief` | 本地放行，启用授权后检查响应字段 |
+| `model` | 管理员 `POST /export`，固定备注 | 关闭放行缓存，每次调用一次 FakeJev 并得到 `jev_allow` |
+| `mixed` | 依次各执行上述请求一次 | 三种路径各占三分之一 |
+
+`--seconds` 或 `--duration` 是每种负载三组合计的目标计时秒数。每组登录、预热后，按批轮换先后顺序，每组完成相同数量的完整轮次。模型调用预算含预热，每会话每分钟 600 次。触顶时三组同步结束该负载，JSON 标记 `stop=model_budget`。要跑满目标计时可加 `--wait-for-budget`，每次用完预算后另等一分钟，等待时间单列。
+
+`bench.json` 和 `bench.md` 列出各组实测秒数、计数、p50/p95/p99、每秒完成请求数及三组两两差值。分位数取排序后向上取整的秩，计时从发起短连接请求到收完响应。吞吐按各组请求数除以该组批次计时总和计算。登录、预热、等待模型预算及批后核验均排除。每批核对客户端状态和交付内容、源站回执、判定编号和路径、授权检查及 FakeJev 调用次数，任一不符即中止。读数描述本地单客户端串行开销，模型耗时来自固定替身。

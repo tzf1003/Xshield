@@ -7,7 +7,13 @@ import { useState } from "react";
 import type { RouteRule } from "../../api/types.ts";
 import { ruleBase, ruleFor, typedUnderRule } from "../../lib/logical-path.ts";
 import { fmtInt } from "../../lib/format.ts";
-import { parsePattern } from "../../lib/patterns.ts";
+import {
+  entryProblem,
+  methodEntries,
+  parseEntry,
+  parsePattern,
+  staticFile,
+} from "../../lib/patterns.ts";
 import type { FieldIssue } from "../../lib/site-validate.ts";
 import { ROUTE_REWRITE_HINT } from "../../lib/vocab.ts";
 import { RouteCandidates } from "./RouteCandidates.tsx";
@@ -43,6 +49,7 @@ export function PatternListEditor({
   onChange,
   notice = null,
   presets = [],
+  staticOnly = false,
 }: {
   kind: "entries" | "bypass";
   label: string;
@@ -58,24 +65,37 @@ export function PatternListEditor({
   onChange: (rules: string[]) => void;
   notice?: string | null;
   presets?: RulePreset[];
+  staticOnly?: boolean;
 }) {
   const [text, setText] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
   const groupIssues = issues.filter((issue) => issue.field === kind);
   const typed = text.trim();
+  const parse = kind === "entries" ? parseEntry : parsePattern;
+  const typedMethod = kind === "entries" ? (/^[A-Z]+ /.exec(typed)?.[0] ?? "") : "";
+  const typedPath = typed.slice(typedMethod.length);
   const typedRule =
-    site === null ? null : (routes.find((rule) => typedUnderRule(typed, rule)) ?? null);
+    site === null ? null : (routes.find((rule) => typedUnderRule(typedPath, rule)) ?? null);
 
   const add = () => {
     const raw = text.trim();
     if (raw.length === 0) return;
-    const parsed = parsePattern(raw);
+    const parsed = parse(raw);
     if (!parsed.ok) {
       setProblem(parsed.reason);
       return;
     }
+    if (staticOnly && !staticFile(raw)) {
+      setProblem("方法入口仅支持精确静态文件绕过，如 /assets/app.js");
+      return;
+    }
     if (rules.includes(raw)) {
       setProblem("这条规则已经在列表里");
+      return;
+    }
+    const mixed = kind === "entries" && entryProblem([...rules, raw]);
+    if (mixed) {
+      setProblem(mixed);
       return;
     }
     if (rules.length >= MAX_RULES) {
@@ -115,12 +135,13 @@ export function PatternListEditor({
       ))}
       <ul className="rulelist" aria-label={label}>
         {rules.map((rule, index) => {
-          const parsed = parsePattern(rule);
+          const parsed = parse(rule);
           const rowIssue = issues.find((issue) => issue.field === `${kind}[${index}]`);
           const error = parsed.ok ? (rowIssue?.message ?? null) : parsed.reason;
           const wide = kind === "entries" && isWidePrefix(rule);
           const rowWarning = warnings.find((item) => item.field === `${kind}[${index}]`);
-          const covering = site === null ? null : ruleFor(routes, rule);
+          const method = parsed.ok && parsed.value.method ? `${parsed.value.method} ` : "";
+          const covering = site === null ? null : ruleFor(routes, rule.slice(method.length));
           const coveringBase = covering === null ? null : ruleBase(covering);
           return (
             <li key={rule} className={`rulerow${error ? " err" : ""}`}>
@@ -151,7 +172,11 @@ export function PatternListEditor({
                     rule={covering}
                     prefix={`${coveringBase}/`}
                     onPick={(logical) =>
-                      onChange(rules.map((item, position) => (position === index ? logical : item)))
+                      onChange(
+                        rules.map((item, position) =>
+                          position === index ? method + logical : item,
+                        ),
+                      )
                     }
                   />
                 </div>
@@ -165,7 +190,13 @@ export function PatternListEditor({
           className="native-input mono"
           value={text}
           placeholder={
-            kind === "entries" ? "添加入口，例如 /rest/admin/*" : "添加绕过，例如 /static/*"
+            kind === "entries"
+              ? methodEntries(rules)
+                ? "例如 GET /share/{id}"
+                : "例如 /login 或 POST /login"
+              : staticOnly
+                ? "例如 /assets/app.js"
+                : "添加绕过，例如 /static/*"
           }
           aria-label={`添加${label}规则`}
           onChange={(event) => {
@@ -188,9 +219,9 @@ export function PatternListEditor({
         <RouteCandidates
           site={site}
           rule={typedRule}
-          prefix={typed}
+          prefix={typedPath}
           onPick={(logical) => {
-            setText(logical);
+            setText(typedMethod + logical);
             setProblem(null);
           }}
         />

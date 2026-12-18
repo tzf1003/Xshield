@@ -40,7 +40,8 @@ advanced:                      # 可选：站点级判定参数，省略的项�
 | `hosts` | 是 | 网关按 Host 头把请求分配到站点 |
 | `origin` | 是 | 源站地址 |
 | `session` | 是 | 会话凭证所在的 Cookie 名或请求头名，二选一 |
-| `entries` | 是 | 入口路径，`*` 匹配任意后缀；登录、首页、起始列表、分享兑换接口都写在这里 |
+| `entries` | 是 | 统一使用方法加逻辑路径，或沿用所有条目只写路径的旧格式 |
+| `authorization` | 否 | 使用严格入口时，可为指定操作配置来源、身份、可写字段、受限响应及流程 |
 | `bypass` | 否 | 静态资源等无需判定的路径，默认空。访客已取得来源的静态依赖可自动加载，详见 [01.2](01-request-flow.md#12-会话与上下文) |
 | `visitor_actions` | 否 | 访客功能关系。`mode` 为 `preview` 或 `active`，作用于整个列表。`diagnostics` 默认关闭。支持 1 至 32 条精确 POST 规则，最多 4 个入口。 |
 | `mode` | 否 | 默认 `observe` |
@@ -86,6 +87,43 @@ continuation:
 
 首请求的诊断窗口保持一秒。开启诊断时，浏览器可在已登记的 201 响应后 30 秒内给对应后继附带父请求 ID，多条候选时省略。该提示只用于追溯，服务端独立核对字段来源。
 
+### 3.2.2 按方法登记入口与操作权限
+
+先在 `observe` 站点核对方法、逻辑路径、登录凭证和完整授权来源。`entries` 统一写成 `GET /`、`POST /login`、`GET /share/{id}` 这类条目。`{id}` 匹配一个非空路径段，每个模板最多一个，路径大小写和末尾斜杠有意义。严格形式只接受登记的静态文件作为绕过。旧格式保留原来的路径匹配与通配语义。保护接口与同方法入口、静态绕过或访客操作冲突会拒绝保存。
+
+下面的业务允许从个人列表或共享目录查看订单，只有个人列表授予修改标题的权限。站点已配置 `name`、`hosts`、`origin`、`session`。数组下标从零开始。
+
+```yaml
+entries: ["GET /", "POST /login", "GET /share/{id}"]
+mode: observe
+authorization:
+  rules:
+    - key: "GET /orders/{id}"
+      action: read
+      object: "path[1]"
+      sources: ["GET /mine data[].id", "GET /catalog data[].id"]
+      deny_response_fields: ["data.internal"]
+    - key: "PATCH /orders/{id}"
+      action: update
+      object: "path[1]"
+      sources: ["GET /mine data[].id"]
+      write_fields: ["profile.title"]
+    - key: "POST /drafts"
+      action: create
+      flow: {name: approval, from: [], to: draft, capture: data.id, ttl_seconds: 60}
+    - key: "POST /drafts/{id}/approve"
+      action: approve
+      flow: {name: approval, from: [draft], to: "", bind: "path[1]", ttl_seconds: 60}
+```
+
+- `key` 必须唯一且无匹配歧义。`action` 可选 `read`、`create`、`update`、`delete`、`export`、`approve`、`grant`。权限由该规则所列条件共同确定。操作名称本身不声明角色、对象归属或字段范围。纯 `read` 且没有额外约束的规则为低风险。
+- `role` 匹配已声明的角色，`tenant` 指定与会话机构比较的请求位置，均依赖 `objects.slots[].identity` 的可信声明。可选 `user` 声明一经配置，受保护操作还必须有明确用户。每一份来源响应都应针对当前用户和当前组织过滤。
+- `object` 与非空 `sources` 配套。`path[1]`、`query.orderId`、`body.items[].id` 分别读取路径、查询和 JSON。批量操作逐项核验。`sources` 使用方法、逻辑路径和精确 JSON 字段位置。读取和更新要分别确认来源。
+- `write_fields` 约束完整 JSON 中允许提交的叶子，`deny_response_fields` 指定禁止返回的 JSON 位置。字段名按层级匹配，如 `items[].cost`。格式歧义、重复键和无法完整读取的数据无法作为可靠依据。受保护响应正文上限 1 MiB，缓冲并发有界。限制作用于正文，响应头、流式数据及源站已有写入需分别治理。
+- `flow.name` 在会话内标识流程。`from` 为空表示开始，`to` 为空表示结束。`capture` 指向源站返回的单个标识，`bind` 指向后续请求中的绑定位置。流程应从入口状态到达终点，不接受环路。状态时效由 `ttl_seconds` 指定，最长一小时。
+
+迁移时保存原配置版本，先升级控制面和所有网关，按方法列出入口，再分批确认规则。检查观察记录、独立标签和业务回执后改为 `enforce`。启用或修改严格策略后，用户需要再次经入口建立上下文。回滚时先还原原配置，确认各网关已加载，再切回旧二进制。授权策略随站点版本保存，判定结果沿用 JSON 日志列。
+
 ## 3.3 部署级环境变量
 
 v4 代码读取的环境变量只有这些（TLS 多证书、PROXY 协议、运维监听等 v3 部署项不再提供，见 [05.3](05-v3-removal.md#53-环境变量去留)）：
@@ -121,6 +159,8 @@ Jev 判定模型和学习代理模型在控制台“系统”页的“模型”�
 v3 的 109 个 `XSHIELD_*` 变量逐个的去留见 [05.3](05-v3-removal.md#53-环境变量去留)。
 
 ## 3.4 判定日志
+
+`authorization_denied` 表示本地权限检查拒绝。列表可按判定路径过滤，`authorization_reason` 来自 `trace.authorization.reason`。详情显示配置的 `rule`、`action`、`high_risk`、`source`、`flow` 和可选 `response`。响应检查结果为 `allowed`、`denied` 或 `uninspectable`。`matched` 只表示已满足本地条件，最终动作看 `outcome`。日志只供审计，无法用来恢复权限。
 
 `visitor_rejected` 表示访客操作未通过本地范围检查。`trace.action` 保存配置模式、功能键、原因、来源请求 ID 及可选报告状态。只使用网关内存中的有效来源做判定。
 

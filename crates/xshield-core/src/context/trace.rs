@@ -75,6 +75,30 @@ pub struct TraceFlow {
     pub fields: Vec<String>,
 }
 
+/// Authorization evidence contains only configured names and reason codes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceAuthorization {
+    /// Configured logical method and route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// Configured permission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// Result of the local checks.
+    pub reason: String,
+    /// Missing model evidence closes this operation.
+    pub high_risk: bool,
+    /// Result of checking the whole origin response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response: Option<String>,
+    /// Configured workflow name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow: Option<String>,
+    /// Configured position that supplied object rights.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
 /// The trace of one decision.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -92,6 +116,9 @@ pub struct Trace {
     /// Available for anonymous requests matching a configured operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<TraceAction>,
+    /// Local policy evidence, independent of the model verdict.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<TraceAuthorization>,
     /// The entry pattern that covers the path, verbatim.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,

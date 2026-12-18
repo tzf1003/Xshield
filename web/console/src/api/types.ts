@@ -19,6 +19,7 @@ export type DecisionPath =
   | "jev_unavailable"
   | "no_session"
   | "visitor_rejected"
+  | "authorization_denied"
   | "body_not_inspectable"
   | "unknown_site";
 
@@ -136,6 +137,7 @@ export interface RequestRow {
   query: string | null;
   status: number | null;
   decision_path: DecisionPath;
+  authorization_reason?: string | null;
   outcome: Outcome;
   /** 16-hex session label, or an empty string when there is no context. */
   session: string;
@@ -358,6 +360,7 @@ export interface Trace {
   asset_source?: RequestId;
   unrecognized_credential?: boolean;
   action?: TraceAction;
+  authorization?: TraceAuthorization;
   entry?: string | null;
   bypass?: string | null;
   refused?: RefusedReason | null;
@@ -375,6 +378,16 @@ export interface Trace {
   function?: TraceFunction;
   /** The trace was cut to its 16 KiB limit. */
   trimmed?: boolean;
+}
+
+export interface TraceAuthorization {
+  rule?: string;
+  action?: string;
+  reason: string;
+  high_risk: boolean;
+  response?: string;
+  flow?: string;
+  source?: string;
 }
 
 export interface TraceAction {
@@ -890,8 +903,28 @@ export interface VisitorRule {
     | { fields: Array<{ path: string; kind: "string" | "number" | "boolean" }> };
 }
 
+export interface AuthorizationRule {
+  key: string;
+  action: "read" | "create" | "update" | "delete" | "export" | "approve" | "grant";
+  role?: string;
+  tenant?: string;
+  object?: string;
+  sources?: string[];
+  write_fields?: string[];
+  deny_response_fields?: string[];
+  flow?: {
+    name: string;
+    from?: string[];
+    to?: string;
+    bind?: string;
+    capture?: string;
+    ttl_seconds: number;
+  };
+}
+
 export interface SiteSpec {
   visitor_actions?: VisitorActions;
+  authorization?: { rules: AuthorizationRule[] };
   name: string;
   hosts: string[];
   origin: string;

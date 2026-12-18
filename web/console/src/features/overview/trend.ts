@@ -21,7 +21,12 @@ export const TREND_GROUPS: TrendGroup[] = [
   { key: "free", name: "免调用放行", cls: "s1", paths: ["fast_allow", "cached_allow"] },
   { key: "jev", name: "Jev 判定", cls: "s2", paths: ["jev_allow", "jev_deny", "jev_unavailable"] },
   { key: "none", name: "无会话", cls: "s3", paths: ["no_session"] },
-  { key: "other", name: "其他", cls: "neutral", paths: ["body_not_inspectable", "unknown_site"] },
+  {
+    key: "other",
+    name: "其他",
+    cls: "neutral",
+    paths: ["body_not_inspectable", "unknown_site", "visitor_rejected", "authorization_denied"],
+  },
 ];
 
 export type GroupCount = {

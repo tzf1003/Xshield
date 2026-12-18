@@ -11,6 +11,7 @@ import { canonical, semanticChanges, yamlDiff } from "../../lib/diff.ts";
 import { ErrorBar, Loading } from "../../ui/Page.tsx";
 import { DiffView } from "./DiffView.tsx";
 import { ImpactView } from "./ImpactPreview.tsx";
+import { authorizationChanges } from "../../lib/authorization.ts";
 import { requestProblem } from "./site-messages.ts";
 
 /**
@@ -117,7 +118,12 @@ export function RollbackDialog({ site, target, dirty, onClose, onDone }: Props) 
             ) : preview.isError ? (
               <ErrorBar error={preview.error} onRetry={() => void preview.refetch()} />
             ) : preview.data ? (
-              <ImpactView preview={preview.data} />
+              <ImpactView
+                preview={preview.data}
+                authorizationChanged={
+                  authorizationChanges(site.spec.authorization, targetSpec.authorization).length > 0
+                }
+              />
             ) : null}
           </div>
         ) : null}

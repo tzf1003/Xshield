@@ -20,6 +20,7 @@ const DECISIONS = [
   "jev_unavailable",
   "no_session",
   "visitor_rejected",
+  "authorization_denied",
   "body_not_inspectable",
   "unknown_site",
 ];
@@ -64,10 +65,16 @@ export function isClassId(value: string): boolean {
   return CLASS_ID_PATTERN.test(value);
 }
 
+/** Accept new gateway reason codes even if their translations have not shipped yet. */
+export function isAuthorizationReason(value: string): boolean {
+  return /^[a-z_]{1,32}$/.test(value);
+}
+
 /** Key names the bar accepts, in the order the "＋条件" menu lists them. */
 export const FILTER_KEYS = [
   "outcome",
   "decision",
+  "auth",
   "path",
   "api",
   "object",
@@ -92,6 +99,7 @@ export type FilterKey = (typeof FILTER_KEYS)[number];
 const API_NAME: Record<FilterKey, string> = {
   outcome: "outcome",
   decision: "decision_path",
+  auth: "authorization_reason",
   path: "path",
   api: "api",
   object: "object",
@@ -140,6 +148,10 @@ function parseKeyed(
         ? { name: "decision_path", value: list }
         : { error: explainBadList(value, DECISIONS, "判定路径") };
     }
+    case "auth":
+      return isAuthorizationReason(value)
+        ? { name: "authorization_reason", value }
+        : { error: "授权原因需为小写原因码，如 auth:role_denied" };
     case "path": {
       if (!value.startsWith("/")) return { error: "路径必须以 / 开头" };
       if (value.length > 256) return { error: "路径过长" };

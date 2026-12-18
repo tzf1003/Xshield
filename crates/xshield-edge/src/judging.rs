@@ -6,10 +6,11 @@
 //! budget (#312). The judgements, and the learning from each response, therefore run on threads of their
 //! own, and the proxy only awaits their results.
 //!
-//! Learning keeps its order. [`Ordered`] applies the responses one at a time in the order they were
-//! submitted. A judgement starts only after every response submitted before it has been learned, so the
+//! Learning keeps its order within a site, including aliases and pending logins. [`Ordered`] applies the responses one at a time in the order they were
+//! submitted. A judgement waits for every earlier response on its own shard, so the
 //! client's next request sees what the response before it taught (docs/01 section 1.4 step 8).
 
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -27,6 +28,11 @@ use crate::sites::EdgeSite;
 /// Threads that run judgements. Fixed rather than configured: judging needs no more cores than this at
 /// once, and the count is not a setting.
 const JUDGE_THREADS: usize = 4;
+/// Different sites may learn concurrently. A session can span several credentials
+/// and a credential can arrive before its login is learned, so keep a site together.
+const LEARNERS: usize = 4;
+/// Bound jobs waiting for a judge thread, including outstanding model calls.
+const JUDGEMENTS: usize = 1024;
 
 /// A job that changes the context it is given, run on the thread of an [`Ordered`].
 type Job<C> = Box<dyn FnOnce(&C) + Send>;
@@ -204,7 +210,9 @@ impl OwnedObservation {
 /// The judge, the threads that judge requests, and the learner that applies responses in order.
 pub struct Judging<J: JevPort + 'static> {
     pub judge: Arc<Judge<J>>,
-    learner: Ordered<Judge<J>>,
+    learners: Vec<Ordered<Judge<J>>>,
+    routing: RandomState,
+    admission: Arc<tokio::sync::Semaphore>,
     /// Shut down on drop without waiting: a runtime cannot be dropped inside another runtime's context,
     /// and a judgement still running when the proxy stops is abandoned with it.
     runtime: Option<Runtime>,
@@ -216,7 +224,9 @@ impl<J: JevPort + 'static> Judging<J> {
     /// # Errors
     /// When those threads cannot be started.
     pub fn new(judge: Arc<Judge<J>>) -> io::Result<Self> {
-        let learner = Ordered::new(Arc::clone(&judge))?;
+        let learners = (0..LEARNERS)
+            .map(|_| Ordered::new(Arc::clone(&judge)))
+            .collect::<io::Result<_>>()?;
         let runtime = Builder::new_multi_thread()
             .worker_threads(JUDGE_THREADS)
             .thread_name("xshield-judge")
@@ -224,9 +234,16 @@ impl<J: JevPort + 'static> Judging<J> {
             .build()?;
         Ok(Self {
             judge,
-            learner,
+            learners,
+            routing: RandomState::new(),
+            admission: Arc::new(tokio::sync::Semaphore::new(JUDGEMENTS)),
             runtime: Some(runtime),
         })
+    }
+
+    fn learner(&self, site: &str) -> &Ordered<Judge<J>> {
+        let index = self.routing.hash_one(site) % (LEARNERS as u64);
+        &self.learners[usize::try_from(index).unwrap_or_default()]
     }
 
     /// Judges `facts` for `site` on a judge thread, once every response handed to the learner before this
@@ -237,9 +254,11 @@ impl<J: JevPort + 'static> Judging<J> {
         site: Arc<EdgeSite>,
         facts: OwnedFacts,
     ) -> Option<(Judgement, Option<Visitor>)> {
-        let fence = self.learner.fence();
+        let permit = Arc::clone(&self.admission).acquire_owned().await.ok()?;
+        let fence = self.learner(site.spec().name()).fence();
         let judge = Arc::clone(&self.judge);
         let task = self.runtime.as_ref()?.spawn(async move {
+            let _permit = permit;
             fence.wait().await?;
             let request = facts.view();
             let visitor = facts
@@ -260,8 +279,8 @@ impl<J: JevPort + 'static> Judging<J> {
     }
 
     /// Include page changes queued while DNS and the upstream connection were pending.
-    pub async fn learned_pending_responses(&self) -> Option<()> {
-        self.learner.fence().wait().await
+    pub async fn learned_pending_responses(&self, site: &str) -> Option<()> {
+        self.learner(site).fence().wait().await
     }
 
     /// Hands a response to the learner, which applies it after the responses handed over before it. The
@@ -272,7 +291,7 @@ impl<J: JevPort + 'static> Judging<J> {
         observation: OwnedObservation,
     ) -> oneshot::Receiver<ObservationSummary> {
         let (summary, learned) = oneshot::channel();
-        self.learner.submit(move |judge| {
+        self.learner(site.spec().name()).submit(move |judge| {
             let _ = summary.send(judge.observe_with_visitor(
                 site.spec(),
                 &observation.view(),

@@ -7,7 +7,7 @@ import { useState } from "react";
 import type { ApiInfo, RouteRule } from "../../api/types.ts";
 import { fmtInt } from "../../lib/format.ts";
 import { type Hidden, isUnknownApi, splitSource, testRequest } from "../../lib/logical-path.ts";
-import { judgePath, type PathVerdict } from "../../lib/patterns.ts";
+import { judgePath, methodEntries, type PathVerdict } from "../../lib/patterns.ts";
 import {
   ROUTE_SOURCE_LABEL,
   ROUTE_TEST_FAILURE,
@@ -102,7 +102,10 @@ export function testView(input: string, basis: TestBasis): TestView | null {
       kind: "ok",
       name: null,
       logical: null,
-      verdict: judgeText(verdict, basis),
+      verdict:
+        verdict.kind === "needs_session" && methodEntries(entries)
+          ? "请在路径前写明方法，例如 GET /share/42，以便核对入口。"
+          : judgeText(verdict, basis),
       hidden: null,
     };
   }
@@ -118,7 +121,7 @@ export function testView(input: string, basis: TestBasis): TestView | null {
     };
   }
   const logical = outcome.logical.logical_path;
-  const verdict = judgePath(logical, entries, bypass);
+  const verdict = judgePath(logical, entries, bypass, outcome.method);
   return {
     kind: "ok",
     name: nameText(api),

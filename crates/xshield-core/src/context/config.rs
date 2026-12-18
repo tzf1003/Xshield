@@ -6,10 +6,16 @@
 //! redaction words, synonyms) live in the optional `advanced` section
 //! (docs/07 section 7.6).
 
-use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
 
 use super::actions::{self, VisitorActions};
 use super::advanced::{Advanced, AdvancedDto};
+use super::authorization::{Authorization, literal_path, parse_key, paths_overlap};
 use super::objects::{ObjectMap, ObjectMapDto, ObjectsIssue, ObjectsPlace};
 use super::route::{self, ROUTES_MAX, RequestView, Resolved, Route, overlaps};
 
@@ -37,6 +43,8 @@ pub enum ConfigError {
     Entries,
     /// `bypass` holds an invalid pattern.
     Bypass,
+    /// Invalid authorization rules, or a protected route is also public.
+    Authorization,
     /// `routes` holds an invalid route, too many routes, or two routes that overlap.
     Routes,
     /// Invalid visitor action shape, or a conflict with the site's access policy.
@@ -59,6 +67,7 @@ impl std::fmt::Display for ConfigError {
             Self::Session => "SITE_CONFIG_SESSION_INVALID",
             Self::Entries => "SITE_CONFIG_ENTRIES_INVALID",
             Self::Bypass => "SITE_CONFIG_BYPASS_INVALID",
+            Self::Authorization => "SITE_CONFIG_AUTHORIZATION_INVALID",
             Self::Routes => "SITE_CONFIG_ROUTES_INVALID",
             Self::VisitorActions(_) => "SITE_CONFIG_VISITOR_ACTIONS_INVALID",
             Self::Advanced => "SITE_CONFIG_ADVANCED_INVALID",
@@ -197,10 +206,140 @@ pub fn is_plain_path(path: &str) -> bool {
     {
         return false;
     }
+    if !path.contains('%') {
+        return true;
+    }
     let lower = path.to_ascii_lowercase();
     !["%2e", "%2f", "%5c", "%00"]
         .iter()
         .any(|bad| lower.contains(bad))
+}
+
+/// Keep the two entry grammars separate. Routes, field scopes and legacy
+/// sites all share `PathPattern` and retain its exact and prefix semantics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+enum Entries {
+    Paths(Vec<PathPattern>),
+    Methods(Vec<String>),
+}
+
+impl Entries {
+    fn parse(raw: Vec<String>) -> Option<Self> {
+        if raw.len() > PATTERNS_MAX {
+            return None;
+        }
+        if raw.first()?.starts_with('/') {
+            return parse_patterns(&raw).map(Self::Paths);
+        }
+        for (index, key) in raw.iter().enumerate() {
+            parse_key(key)?;
+            if raw[..index].contains(key) {
+                return None;
+            }
+        }
+        Some(Self::Methods(raw))
+    }
+
+    // Policy conflicts can involve templates on both sides. Request paths are
+    // checked as literals before using this same segment comparison.
+    fn overlapping(&self, method: &str, path: &str) -> Option<&str> {
+        let Self::Methods(keys) = self else {
+            return None;
+        };
+        keys.iter().find_map(|key| {
+            let (verb, template) = key.split_once(' ')?;
+            (verb == method && paths_overlap(template, path)).then_some(key.as_str())
+        })
+    }
+}
+
+fn static_file(pattern: &PathPattern) -> bool {
+    let path = pattern.as_str();
+    let Some((_, extension)) = path.rsplit_once('.') else {
+        return false;
+    };
+    literal_path(path)
+        && matches!(
+            extension,
+            "js" | "mjs"
+                | "css"
+                | "woff"
+                | "woff2"
+                | "ttf"
+                | "ico"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "svg"
+                | "gif"
+        )
+}
+
+// Refer to the first declaration of a source by rule and position. The
+// validated table owns the strings, including the response field paths.
+type SourcePosition = (usize, usize);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MethodSources {
+    exact: BTreeMap<String, Vec<SourcePosition>>,
+    templates: BTreeMap<String, Vec<SourcePosition>>,
+}
+
+impl MethodSources {
+    // Each route's positions are already in declaration order. Only merge
+    // and sort when more than one route describes this response.
+    fn matching(&self, path: &str) -> Cow<'_, [SourcePosition]> {
+        let mut positions = Cow::Borrowed(self.exact.get(path).map_or(&[][..], Vec::as_slice));
+        for (template, slots) in &self.templates {
+            if paths_overlap(template, path) {
+                if positions.is_empty() {
+                    positions = Cow::Borrowed(slots);
+                } else {
+                    positions.to_mut().extend_from_slice(slots);
+                }
+            }
+        }
+        if let Cow::Owned(merged) = &mut positions {
+            merged.sort_unstable();
+        }
+        positions
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CompiledPolicy {
+    digest: [u8; 32],
+    scope: String,
+    sources: BTreeMap<String, MethodSources>,
+}
+
+impl CompiledPolicy {
+    fn index_sources(&mut self, policy: &Authorization) {
+        let mut seen = BTreeSet::new();
+        for (rule, operation) in policy.rules.iter().enumerate() {
+            for (position, slot) in operation.sources.iter().enumerate() {
+                if !seen.insert(slot) {
+                    continue;
+                }
+                let mut parts = slot.split(' ');
+                let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
+                    continue;
+                };
+                let routes = self.sources.entry(method.to_owned()).or_default();
+                let index = if path.contains('{') {
+                    &mut routes.templates
+                } else {
+                    &mut routes.exact
+                };
+                index
+                    .entry(path.to_owned())
+                    .or_default()
+                    .push((rule, position));
+            }
+        }
+    }
 }
 
 /// A validated site (docs/03 section 3.2). Deserializing re-validates.
@@ -211,12 +350,14 @@ pub struct SiteSpec {
     hosts: Vec<String>,
     origin: String,
     session: SessionCredential,
-    entries: Vec<PathPattern>,
+    entries: Entries,
     bypass: Vec<PathPattern>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     routes: Vec<Route>,
     #[serde(skip_serializing_if = "Option::is_none")]
     visitor_actions: Option<VisitorActions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authorization: Option<Authorization>,
     mode: Mode,
     on_jev_unavailable: OnJevUnavailable,
     #[serde(skip_serializing_if = "OnBodyOverLimit::is_default")]
@@ -225,6 +366,8 @@ pub struct SiteSpec {
     advanced: Advanced,
     #[serde(skip_serializing_if = "ObjectMap::is_empty")]
     objects: ObjectMap,
+    #[serde(skip)]
+    compiled: CompiledPolicy,
 }
 
 #[derive(Deserialize)]
@@ -248,6 +391,8 @@ struct SiteSpecDto {
     routes: Vec<RouteDto>,
     #[serde(default, deserialize_with = "actions::read_section")]
     visitor_actions: Option<Result<VisitorActions, ConfigError>>,
+    #[serde(default, deserialize_with = "read_authorization")]
+    authorization: Option<Result<Authorization, ConfigError>>,
     #[serde(default)]
     mode: Mode,
     #[serde(default)]
@@ -262,6 +407,20 @@ struct SiteSpecDto {
     // reported as `SITE_CONFIG_OBJECTS_INVALID` and not as a malformed site.
     #[serde(default)]
     objects: Option<serde_json::Value>,
+}
+
+// Keep duplicate fields visible to the typed reader. Only omission disables
+// authorization, and a positional array cannot stand in for the section.
+fn read_authorization<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Result<Authorization, ConfigError>>, D::Error> {
+    let raw = Box::<RawValue>::deserialize(d)?;
+    let section = if raw.get().starts_with('{') {
+        serde_json::from_str(raw.get()).map_err(|_| ConfigError::Authorization)
+    } else {
+        Err(ConfigError::Authorization)
+    };
+    Ok(Some(section))
 }
 
 impl TryFrom<SiteSpecDto> for SiteSpec {
@@ -286,14 +445,14 @@ impl TryFrom<SiteSpecDto> for SiteSpec {
         if !valid_token(credential) {
             return Err(ConfigError::Session);
         }
-        if dto.entries.is_empty() || dto.entries.len() > PATTERNS_MAX {
-            return Err(ConfigError::Entries);
-        }
+        let entries = Entries::parse(dto.entries).ok_or(ConfigError::Entries)?;
         if dto.bypass.len() > PATTERNS_MAX {
             return Err(ConfigError::Bypass);
         }
-        let entries = parse_patterns(&dto.entries).ok_or(ConfigError::Entries)?;
         let bypass = parse_patterns(&dto.bypass).ok_or(ConfigError::Bypass)?;
+        if matches!(entries, Entries::Methods(_)) && !bypass.iter().all(static_file) {
+            return Err(ConfigError::Bypass);
+        }
         let routes = parse_routes(&dto.routes)?;
         let advanced = match dto.advanced {
             None | Some(serde_json::Value::Null) => Advanced::default(),
@@ -328,7 +487,7 @@ impl TryFrom<SiteSpecDto> for SiteSpec {
             .iter()
             .map(|host| host.to_ascii_lowercase())
             .collect();
-        let site = Self {
+        let mut site = Self {
             name: dto.name,
             hosts,
             origin: dto.origin,
@@ -337,13 +496,17 @@ impl TryFrom<SiteSpecDto> for SiteSpec {
             bypass,
             routes,
             visitor_actions: dto.visitor_actions.transpose()?,
+            authorization: dto.authorization.transpose()?,
             mode: dto.mode,
             on_jev_unavailable: dto.on_jev_unavailable,
             on_body_over_limit: dto.on_body_over_limit,
             advanced,
             objects,
+            compiled: CompiledPolicy::default(),
         };
         site.validate_visitor_actions()?;
+        site.validate_authorization()?;
+        site.compile_policy();
         Ok(site)
     }
 }
@@ -430,50 +593,190 @@ impl SiteSpec {
         self.visitor_actions.as_ref()
     }
 
+    /// The site's validated authorization policy, when configured.
+    #[must_use]
+    pub fn authorization(&self) -> Option<&Authorization> {
+        self.authorization.as_ref()
+    }
+
+    fn validate_authorization(&self) -> Result<(), ConfigError> {
+        let Some(policy) = self.authorization() else {
+            return Ok(());
+        };
+        if !self.strict_entries() || !policy.validate() {
+            return Err(ConfigError::Authorization);
+        }
+        // A visitor may submit either POST without a business session. A
+        // continuation can tighten a public entry, but both POSTs must stay
+        // separate from operations that require a business identity.
+        if let Some(actions) = self.visitor_actions() {
+            for action in &actions.rules {
+                if policy.find("POST", action.target()).is_some()
+                    || action
+                        .continuation
+                        .as_ref()
+                        .is_some_and(|next| policy.find("POST", next.target()).is_some())
+                {
+                    return Err(ConfigError::Authorization);
+                }
+            }
+        }
+        for rule in &policy.rules {
+            let (method, path) = rule.key.split_once(' ').ok_or(ConfigError::Authorization)?;
+            if self.entries.overlapping(method, path).is_some()
+                || (matches!(method, "GET" | "HEAD")
+                    && self.bypass.iter().any(|p| paths_overlap(p.as_str(), path)))
+            {
+                return Err(ConfigError::Authorization);
+            }
+        }
+        Ok(())
+    }
+
     /// The same site with its object map replaced. The learning task writes its automatic
     /// pauses with it, and the result is stored as a new configuration version.
     #[must_use]
     pub fn with_objects(mut self, objects: ObjectMap) -> Self {
         self.objects = objects;
+        self.compile_policy();
         self
     }
 
-    /// Whether the site explicitly names this page, regardless of prefix ordering.
+    /// SHA-256 of the normalized site for cache keys and authorization versions.
     #[must_use]
-    pub fn is_exact_entry(&self, path: &str) -> bool {
-        self.entries
-            .iter()
-            .any(|pattern| !pattern.is_prefix() && pattern.matches(path))
+    pub fn policy_digest(&self) -> &[u8] {
+        &self.compiled.digest
     }
 
-    /// The entry pattern that covers `path`, as configured.
+    /// Strict sessions belong to one policy version. Legacy sessions keep the site name.
+    #[must_use]
+    pub fn policy_scope(&self) -> &str {
+        if self.strict_entries() {
+            &self.compiled.scope
+        } else {
+            self.name()
+        }
+    }
+
+    /// Unique `METHOD /template field` sources for this response, in declaration order.
+    #[must_use]
+    pub fn authorization_sources(&self, method: &str, path: &str) -> Vec<&str> {
+        let (Some(policy), Some(routes)) =
+            (self.authorization(), self.compiled.sources.get(method))
+        else {
+            return Vec::new();
+        };
+        if !literal_path(path) {
+            return Vec::new();
+        }
+        routes
+            .matching(path)
+            .iter()
+            .map(|&(rule, source)| policy.rules[rule].sources[source].as_str())
+            .collect()
+    }
+
+    fn compile_policy(&mut self) {
+        // Include the normalized site, in particular the identity slots in
+        // `objects`. Serde skips the compiled data.
+        self.compiled = CompiledPolicy::default();
+        let mut hash = Sha256::new();
+        if serde_json::to_writer(&mut hash, &self).is_err() {
+            // The current fields are JSON-safe and the hash writer is infallible.
+            // Keep policies distinct if a future type cannot be encoded.
+            hash.update(format!("\0{self:?}"));
+        }
+        let digest = hash.finalize();
+        if self.strict_entries() {
+            self.compiled.scope = format!("{}:{digest:x}", self.name());
+        }
+        self.compiled.digest = digest.into();
+        if let Some(policy) = &self.authorization {
+            self.compiled.index_sources(policy);
+        }
+    }
+
+    /// Whether every entry requires its explicitly configured HTTP method.
+    #[must_use]
+    pub fn strict_entries(&self) -> bool {
+        matches!(self.entries, Entries::Methods(_))
+    }
+
+    /// Whether the site explicitly names this GET page, regardless of ordering.
+    #[must_use]
+    pub fn is_exact_entry(&self, path: &str) -> bool {
+        match &self.entries {
+            Entries::Paths(paths) => paths.iter().any(|p| !p.is_prefix() && p.matches(path)),
+            Entries::Methods(keys) => {
+                !path.contains('{')
+                    && keys
+                        .iter()
+                        .any(|key| key.strip_prefix("GET ") == Some(path))
+            }
+        }
+    }
+
+    /// The configured entry, including the method and template on strict sites.
+    /// Path-only sites retain their original method-independent matching.
+    #[must_use]
+    pub fn matching_method_entry(&self, method: &str, path: &str) -> Option<&str> {
+        match &self.entries {
+            Entries::Paths(_) => self.matching_entry(path),
+            Entries::Methods(_) if literal_path(path) => self.entries.overlapping(method, path),
+            Entries::Methods(_) => None,
+        }
+    }
+
+    /// The method-independent entry for a legacy site. Use
+    /// [`Self::matching_method_entry`] for requests.
     #[must_use]
     pub fn matching_entry(&self, path: &str) -> Option<&str> {
-        self.entries
+        let Entries::Paths(paths) = &self.entries else {
+            return None;
+        };
+        paths
             .iter()
             .find(|pattern| pattern.matches(path))
             .map(PathPattern::as_str)
     }
 
-    /// The bypass pattern that covers `path`, as configured.
+    /// Strict sites can exempt only a GET or HEAD of an explicitly listed file.
+    #[must_use]
+    pub fn matching_method_bypass(&self, method: &str, path: &str) -> Option<&str> {
+        if !self.strict_entries() {
+            return self.matching_bypass(path);
+        }
+        if !matches!(method, "GET" | "HEAD") {
+            return None;
+        }
+        self.bypass
+            .iter()
+            .map(PathPattern::as_str)
+            .find(|p| *p == path)
+    }
+
+    /// The method-independent bypass for a legacy site.
     #[must_use]
     pub fn matching_bypass(&self, path: &str) -> Option<&str> {
+        if self.strict_entries() {
+            return None;
+        }
         self.bypass
             .iter()
             .find(|pattern| pattern.matches(path))
             .map(PathPattern::as_str)
     }
 
-    /// Whether `path` is registered as an entry.
+    /// Whether `path` is an entry for every method.
     #[must_use]
     pub fn is_entry(&self, path: &str) -> bool {
-        self.entries.iter().any(|pattern| pattern.matches(path))
+        self.matching_entry(path).is_some()
     }
 
-    /// Whether `path` skips judging (the gateway still writes a brief log row).
+    /// Whether `path` skips judging for every method.
     #[must_use]
     pub fn is_bypass(&self, path: &str) -> bool {
-        self.bypass.iter().any(|pattern| pattern.matches(path))
+        self.matching_bypass(path).is_some()
     }
 
     /// The routes that name interfaces from the request, in configured order.

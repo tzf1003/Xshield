@@ -11,6 +11,7 @@ import type {
   SiteSpec,
 } from "../api/types.ts";
 import { DEFAULT_LEARNING, storedLearning } from "./objects-validate.ts";
+import { orderedAuthorization } from "./authorization.ts";
 import { orderedActions } from "./visitor-actions.ts";
 import { shapeIssues } from "./site-validate.ts";
 
@@ -21,6 +22,7 @@ const TOP_KEYS = [
   "session",
   "routes",
   "entries",
+  "authorization",
   "bypass",
   "visitor_actions",
   "mode",
@@ -49,6 +51,7 @@ export function orderSpec(spec: SiteSpec): SiteSpec {
   out.session = spec.session;
   if (spec.routes && spec.routes.length > 0) out.routes = spec.routes;
   out.entries = spec.entries;
+  if (spec.authorization) out.authorization = orderedAuthorization(spec.authorization);
   if (spec.bypass && spec.bypass.length > 0) out.bypass = spec.bypass;
   if (spec.visitor_actions) out.visitor_actions = orderedActions(spec.visitor_actions);
   if (spec.mode) out.mode = spec.mode;

@@ -426,7 +426,7 @@ fn candidate_rows(
                 requests_24h: by_key.get(key).copied().unwrap_or(0),
                 suggested: units >= threshold,
                 sensitive: is_sensitive(template),
-                on_entry: spec.matching_entry(template).is_some(),
+                on_entry: on_entry(spec, key),
             })
         })
         .collect();
@@ -556,7 +556,7 @@ fn knows(map: &ObjectMap, key: &str) -> bool {
 /// Whether a function key's template falls on one of the site's entries.
 fn on_entry(spec: &SiteSpec, key: &str) -> bool {
     key.split_once(' ')
-        .is_some_and(|(_, template)| spec.matching_entry(template).is_some())
+        .is_some_and(|(method, template)| spec.matching_method_entry(method, template).is_some())
 }
 
 /// Whether a template holds one of [`SENSITIVE_WORDS`], in lower case.

@@ -17,6 +17,7 @@ import { hrefFor } from "../../app/href.ts";
 import { refusedBodyCondition } from "../../lib/filter-dsl.ts";
 import { fmtInt, pct } from "../../lib/format.ts";
 import { namesFromBody } from "../../lib/logical-path.ts";
+import { methodEntries, parseMethodKey, staticFile } from "../../lib/patterns.ts";
 import { PARAM_INFO, SUGGESTION_INFO } from "../../lib/vocab.ts";
 import { Card, Empty, ErrorBar, Loading } from "../../ui/Page.tsx";
 import { RequestLink } from "../../ui/RequestRef.tsx";
@@ -134,7 +135,25 @@ function SuggestionCard({
 }: CardProps) {
   // A body-named route offers no change: the card says why. Its refused requests stay one link away when the
   // request list can name them exactly (docs/06 6.4.9).
-  const options: SuggestionAction[] = bodyNamed ? [] : suggestion.actions;
+  const strict = methodEntries(working.entries);
+  const options: SuggestionAction[] = bodyNamed
+    ? []
+    : suggestion.actions.flatMap((option) => {
+        if (option.add_entry) {
+          if (!strict) return option.add_entry.startsWith("/") ? [option] : [];
+          const key = option.add_entry.startsWith("/")
+            ? `${suggestion.method} ${option.add_entry}`
+            : option.add_entry;
+          return parseMethodKey(key).ok ? [{ ...option, add_entry: key }] : [];
+        }
+        if (
+          strict &&
+          option.add_bypass &&
+          (!staticFile(option.add_bypass) || !["GET", "HEAD"].includes(suggestion.method ?? ""))
+        )
+          return [];
+        return [option];
+      });
   const selected = options[choice] ?? options[0];
   const note = bodyNamed ? null : costNote(suggestion, selected);
   const refused = bodyNamed ? refusedBodyCondition(suggestion.method, suggestion.path) : null;
@@ -151,6 +170,9 @@ function SuggestionCard({
         <span className="sugg-meta">{fmtInt(suggestion.count)} 次</span>
       </div>
       <div className="sugg-body">{bodyNamed ? BODY_NAMED_NOTE : suggestion.reason}</div>
+      {!bodyNamed && !options.length && suggestion.actions.length ? (
+        <div className="field-warn">建议与草稿的入口模式不兼容，请在配置中核对方法和路径。</div>
+      ) : null}
       {options.length > 1 ? (
         <div className="adv-choice" role="radiogroup" aria-label="改动的写法">
           {options.map((option, index) => (

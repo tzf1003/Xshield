@@ -22,6 +22,7 @@ export const CONFIG_GROUPS: ConfigGroupId[] = [
   "session",
   "routes",
   "entries",
+  "authorization",
   "bypass",
   "visitor_actions",
   "mode",
@@ -51,6 +52,7 @@ type Props = {
 };
 
 function focusIdFor(issue: FieldIssue): string {
+  if (issue.group === "authorization") return `authorization-${issue.field}`;
   if (issue.group === "visitor_actions") return `visitor-${issue.field}`;
   if (issue.field.startsWith("hosts")) return "site-field-hosts";
   if (issue.field === "name") return "site-field-name";
@@ -138,6 +140,8 @@ export function ConfigTab({
     if (id === "visitor_actions" && draft.visitor_actions)
       return draft.visitor_actions.mode === "preview" ? "预览" : "生效";
     if (id === "entries") return String(draft.entries.length);
+    if (id === "authorization" && draft.authorization)
+      return String(draft.authorization.rules.length);
     if (id === "bypass") return String((draft.bypass ?? []).length);
     if (id === "advanced") return customCount > 0 ? `已自定义 ${customCount} 项` : null;
     return null;
@@ -167,10 +171,12 @@ export function ConfigTab({
           <LazyYamlEditor spec={draft} onParsed={parsed} />
           {yamlProblem === null &&
             [...issues.errors, ...issues.warnings]
-              .filter((issue) => issue.group === "visitor_actions")
+              .filter((issue) =>
+                ["visitor_actions", "entries", "bypass", "authorization"].includes(issue.group),
+              )
               .map((issue) => (
                 <div
-                  key={issue.message}
+                  key={`${issue.field}-${issue.message}`}
                   className={issues.errors.includes(issue) ? "field-error" : "field-warn"}
                 >
                   {issue.message}

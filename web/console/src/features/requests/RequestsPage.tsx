@@ -124,7 +124,7 @@ export function RequestsPage() {
     [pages.data],
   );
 
-  const displayRows = useMemo(() => {
+  const loadedRows = useMemo(() => {
     const seen = new Set<string>();
     const out: RequestRow[] = [];
     for (const row of [...liveRows, ...pageRows]) {
@@ -134,13 +134,22 @@ export function RequestsPage() {
     }
     return out;
   }, [liveRows, pageRows]);
-  const capped = displayRows.length >= ROW_CAP;
+  // Older control planes may ignore an unfamiliar query parameter. Never label a wider export or
+  // count as a result of the narrower filter. Keep the paging and polling cursors on all raw rows.
+  const reason = plan.authorizationReason;
+  const displayRows = useMemo(
+    () => (reason ? loadedRows.filter((row) => row.authorization_reason === reason) : loadedRows),
+    [reason, loadedRows],
+  );
+  const localFilter = displayRows.length !== loadedRows.length;
+  const filteredCounts = localFilter || counts.isPlaceholderData ? undefined : counts.data;
+  const capped = loadedRows.length >= ROW_CAP;
 
   const newestMillis = useMemo(() => {
     let newest = 0;
-    for (const row of displayRows) newest = Math.max(newest, row.at_millis);
+    for (const row of loadedRows) newest = Math.max(newest, row.at_millis);
     return newest > 0 ? newest : null;
-  }, [displayRows]);
+  }, [loadedRows]);
 
   const onLiveRows = useCallback((rows: RequestRow[], overflowed: boolean) => {
     setOverflow(overflowed);
@@ -250,13 +259,19 @@ export function RequestsPage() {
     // An unknown interface is neither an entry nor bypassed (docs/06 6.4.3, design 4.2), so no rule
     // is offered for it.
     const unknownApi = row.api !== null && "unknown" in row.api;
-    if (!unknownApi && row.site !== null && row.decision_path === "no_session") {
+    if (
+      !unknownApi &&
+      row.site !== null &&
+      row.decision_path === "no_session" &&
+      !row.authorization_reason
+    ) {
       items.push({
         key: "entry",
         label: "登记为入口…",
         onSelect: () =>
           setQuick({
             kind: "entry",
+            method: row.method,
             site: row.site ?? "",
             path: row.logical_path,
             requestId: row.request_id,
@@ -265,6 +280,8 @@ export function RequestsPage() {
     }
     if (
       !unknownApi &&
+      !row.authorization_reason &&
+      row.decision_path !== "authorization_denied" &&
       row.site !== null &&
       (isStaticAsset(row.path) || row.decision_path === "body_not_inspectable")
     ) {
@@ -274,6 +291,7 @@ export function RequestsPage() {
         onSelect: () =>
           setQuick({
             kind: "bypass",
+            method: row.method,
             site: row.site ?? "",
             path: row.logical_path,
             requestId: row.request_id,
@@ -304,8 +322,8 @@ export function RequestsPage() {
       ? "所选时间范围内没有请求"
       : `最近 ${RANGE_LABEL[scope.range]}没有请求`;
 
-  const estimate = chipCount(chip, counts.data);
-  const hiddenUnknown = unknownSiteCount(counts.data);
+  const estimate = chipCount(chip, filteredCounts);
+  const hiddenUnknown = unknownSiteCount(filteredCounts);
 
   return (
     <>
@@ -333,7 +351,12 @@ export function RequestsPage() {
               <Button>列…</Button>
             </Popover>
             <Button onClick={() => setSearch({ batch: "1" })}>批量对照</Button>
-            <Button onClick={() => setExportOpen(true)}>导出</Button>
+            <Button
+              disabled={localFilter || (!!reason && (isPending || isError))}
+              onClick={() => setExportOpen(true)}
+            >
+              导出
+            </Button>
           </>
         }
       />
@@ -344,7 +367,7 @@ export function RequestsPage() {
         style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}
       >
         {CHIPS.map((item) => {
-          const count = chipCount(item.id, counts.data);
+          const count = chipCount(item.id, filteredCounts);
           return (
             <button
               type="button"
@@ -354,12 +377,16 @@ export function RequestsPage() {
               onClick={() => setChip(item.id)}
             >
               {item.label}
-              <span className="count">{count === null ? "…" : fmtInt(count)}</span>
+              <span className="count">
+                {localFilter ? "—" : count === null ? "…" : fmtInt(count)}
+              </span>
             </button>
           );
         })}
-        {counts.data && !counts.data.complete ? (
-          <span className="toolbar-note">按前 {fmtInt(counts.data.scanned ?? 0)} 条记录计算</span>
+        {filteredCounts && !filteredCounts.complete ? (
+          <span className="toolbar-note">
+            按前 {fmtInt(filteredCounts.scanned ?? 0)} 条记录计算
+          </span>
         ) : null}
         {!allOn && hiddenUnknown > 0 ? (
           <span className="toolbar-note">
@@ -388,6 +415,12 @@ export function RequestsPage() {
         liveDisabled={false}
       />
 
+      {localFilter ? (
+        <Notice tone="warn">
+          服务端返回了其他授权原因的记录。当前只在已加载的 {fmtInt(loadedRows.length)}{" "}
+          条中筛选，计数和导出暂不可用。
+        </Notice>
+      ) : null}
       {scope.range === "custom" ? (
         <Notice tone="info">
           时间窗 {hm(scope.since)}–{hm(scope.until)} ·{" "}
@@ -482,7 +515,9 @@ export function RequestsPage() {
                 </>
               ) : (
                 <>
-                  <div className="empty-title">没有符合条件的请求</div>
+                  <div className="empty-title">
+                    {localFilter ? "已加载的记录里没有符合条件的请求" : "没有符合条件的请求"}
+                  </div>
                   <div className="row" style={{ justifyContent: "center" }}>
                     {q.length > 0 ? (
                       <button
@@ -561,7 +596,7 @@ export function RequestsPage() {
 
       <BatchLookupDialog open={batchOpen} onClose={() => setSearch({ batch: undefined }, true)} />
       <ExportDialog
-        open={exportOpen}
+        open={exportOpen && !localFilter}
         onClose={() => setExportOpen(false)}
         query={plan.query}
         estimate={estimate}

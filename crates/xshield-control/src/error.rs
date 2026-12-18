@@ -199,6 +199,9 @@ impl From<ConfigError> for ApiError {
             ConfigError::VisitorActions(reason) => refused("SITE_CONFIG_VISITOR_ACTIONS_INVALID")
                 .in_field("visitor_actions")
                 .in_reason(reason),
+            ConfigError::Authorization => {
+                refused("SITE_CONFIG_AUTHORIZATION_INVALID").in_field("authorization")
+            }
             ConfigError::Advanced => refused("SITE_CONFIG_ADVANCED_INVALID").in_field("advanced"),
             ConfigError::Objects(issue) => {
                 let error = refused("SITE_CONFIG_OBJECTS_INVALID").in_field(issue.field());

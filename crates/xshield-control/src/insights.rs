@@ -643,7 +643,9 @@ fn entry_drafts(groups: &[PathGroup], spec: &SiteSpec) -> Vec<Draft> {
     for group in groups.iter().filter(|group| {
         group.decision_path == NO_SESSION
             && !is_static_path(&group.path)
-            && !spec.is_entry(&group.path)
+            && spec
+                .matching_method_entry(&group.method, &group.path)
+                .is_none()
     }) {
         paths
             .entry((group.method.clone(), group.path.clone()))
@@ -660,15 +662,20 @@ fn entry_drafts(groups: &[PathGroup], spec: &SiteSpec) -> Vec<Draft> {
             let parent = parent_dir(&path);
             let mut actions = vec![ActionBody::AddEntry {
                 label: MatchLabel::Exact,
-                add_entry: path.clone(),
+                add_entry: if spec.strict_entries() {
+                    format!("{method} {path}")
+                } else {
+                    path.clone()
+                },
                 matches: total.count,
             }];
             let mut reason =
                 "无会话的请求被拒绝。登记为入口后，这类请求改为按地址判定。".to_owned();
-            if let Some(family) = parents
-                .get(parent)
-                .filter(|family| !parent.is_empty() && family.paths.len() >= PREFIX_MIN_PATHS)
-            {
+            if let Some(family) = parents.get(parent).filter(|family| {
+                !spec.strict_entries()
+                    && !parent.is_empty()
+                    && family.paths.len() >= PREFIX_MIN_PATHS
+            }) {
                 actions.push(ActionBody::AddEntry {
                     label: MatchLabel::Prefix,
                     add_entry: format!("{parent}/*"),
@@ -702,7 +709,19 @@ fn bypass_drafts(groups: &[PathGroup], spec: &SiteSpec) -> Vec<Draft> {
     let candidates: Vec<&PathGroup> = groups
         .iter()
         .filter(|group| group.decision_path != BYPASS && group.decision_path != UNKNOWN_SITE)
-        .filter(|group| is_static_path(&group.path) && !spec.is_bypass(&group.path))
+        .filter(|group| {
+            is_static_path(&group.path)
+                && spec
+                    .matching_method_bypass(&group.method, &group.path)
+                    .is_none()
+        })
+        .filter(|group| {
+            !spec.strict_entries()
+                || matches!(group.method.as_str(), "GET" | "HEAD")
+                    && spec
+                        .authorization()
+                        .is_none_or(|p| p.find(&group.method, &group.path).is_none())
+        })
         .collect();
     let mut bundles: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for group in &candidates {
@@ -718,6 +737,7 @@ fn bypass_drafts(groups: &[PathGroup], spec: &SiteSpec) -> Vec<Draft> {
                 .is_some_and(|files| files.len() >= ROOT_BUNDLE_MIN_FILES)
         });
         let (pattern, prefix) = match (bundle, parent_dir(&group.path)) {
+            _ if spec.strict_entries() => (group.path.clone(), false),
             (Some(bundle), _) => (format!("{bundle}-*"), true),
             (None, "") => (group.path.clone(), false),
             (None, dir) => (format!("{dir}/*"), true),
@@ -1021,7 +1041,7 @@ fn route_path_eligible(spec: &SiteSpec, path: &str, requests: i64) -> bool {
     requests >= ROUTE_RULE_MIN_REQUESTS
         && !path.contains('*')
         && is_plain_path(path)
-        && !spec.is_bypass(path)
+        && spec.matching_method_bypass("GET", path).is_none()
         && !spec.routes().iter().any(|route| route.path().matches(path))
 }
 

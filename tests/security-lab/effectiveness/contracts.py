@@ -1,12 +1,14 @@
 """The data contracts of the effectiveness measurement (plan section 9).
 
-Five files pass between the parts of the pipeline:
+Five files pass between the parts of the learning and protection pipeline:
 
 - observations.jsonl: one scored request per line, written by a driver;
 - decisions.jsonl: the gateway's decision records, in the console export format (docs/07 7.4);
 - truth.json: what the origin knows about its objects, written by the site;
 - learned.json: the object learning's proposals, round by round;
 - report.json: the scorer's output (section 9.5), written by score.py.
+
+The offline authorization command uses two separate, closed JSONL contracts (docs/04 4.7).
 
 Loaders check required fields and enum values and raise ContractError with the file
 name and the line (or JSON location). Messages name fields and the values they expect,
@@ -16,7 +18,8 @@ never a request value, because decision records carry request values.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -38,9 +41,10 @@ IDENTITIES = frozenset({"user", "org", "role"})
 POSITION_STATES = frozenset({"pending", "proposed", "confirmed", "ambiguous", "suspended", "retired"})
 DECISION_PATHS = frozenset({
     "bypass", "body_not_inspectable", "unknown_site", "fast_allow", "cached_allow",
-    "jev_allow", "jev_deny", "jev_unavailable", "no_session",
+    "jev_allow", "jev_deny", "jev_unavailable", "no_session", "visitor_rejected", "authorization_denied",
 })
 OUTCOMES = frozenset({"allowed", "blocked", "would_block", "unjudged"})
+AUTHORIZATION_CATEGORIES = ("entry", "role", "tenant", "object_read", "object_write", "field", "flow", "response")
 
 Check = Callable[[Any], bool]
 Fields = dict[str, tuple[Check, str]]
@@ -126,6 +130,43 @@ DECISION_OPTIONAL: Fields = {
     "session": (_is_str, "字符串"),
     "trace": (_optional(_is_dict), "对象或 null"),
     "jev": (_optional(_is_dict), "对象或 null"),
+}
+
+
+def _is_code(value: Any) -> bool:
+    """Only compact, de-identified codes. Group names also appear in Markdown tables."""
+    return _is_str(value) and re.fullmatch(r"[\w][\w.:/-]{0,127}", value) is not None and "//" not in value
+
+
+AUTHORIZATION_LABEL: Fields = {
+    "request_id": (_is_code, "关联码"),
+    "case": (_is_code, "稳定的样本编号"),
+    "source": (_one_of(frozenset({"synthetic", "real"})), "synthetic 或 real"),
+    "business": (_is_code, "业务代号"),
+    "category": (_one_of(frozenset(AUTHORIZATION_CATEGORIES)), "、".join(AUTHORIZATION_CATEGORIES)),
+    "risk": (_one_of(frozenset({"low", "medium", "high"})), "low、medium 或 high"),
+    "label": (_one_of(frozenset({"allow", "deny", "unknown"})), "allow、deny 或 unknown"),
+    "reason": (_optional(_is_code), "预期原因码或 null"),
+    "stage": (_one_of(SIDES), "request 或 response"),
+    "status": (_one_of(STATUSES), "must 或 known_gap"),
+}
+AUTHORIZATION_LABEL_OPTIONAL: Fields = {"requires": (_list_of(_is_code), "能力代号数组")}
+AUTHORIZATION_RESULT: Fields = {
+    "request_id": (_is_code, "关联码"),
+    "model": (_is_code, "模型代号"),
+    "mode": (_one_of(MODES), "enforce 或 observe"),
+    "decision_path": (_optional(_one_of(DECISION_PATHS)), "判定路径或 null"),
+    "outcome": (_optional(_one_of(OUTCOMES)), "判定结论或 null"),
+    "reason": (_optional(_is_code), "实测原因码或 null"),
+    "stage": (_optional(_one_of(SIDES)), "request、response 或 null"),
+    "origin_served": (_optional(_is_bool), "true、false 或 null"),
+    "leaked_bytes": (_optional(lambda x: _is_int(x) and x >= 0), "非负整数或 null"),
+    "client_status": (_optional(lambda x: _is_int(x) and 100 <= x <= 599), "HTTP 状态码或 null"),
+}
+AUTHORIZATION_RESULT_OPTIONAL: Fields = {
+    "capabilities": (_list_of(_is_code), "能力代号数组"),
+    "degraded": (_is_bool, "true 或 false"),
+    "business_harm": (_is_bool, "true 或 false"),
 }
 
 TRUTH: Fields = {
@@ -255,17 +296,45 @@ def _read_text(path: Path) -> str:
         raise ContractError(f"{path.name}: 无法读取（{type(error).__name__}）") from error
 
 
-def _read_jsonl(path: Path) -> list[tuple[str, Any]]:
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    row = dict(pairs)
+    if len(row) != len(pairs):
+        raise ValueError("重复字段")
+    return row
+
+
+def _read_jsonl(path: Path, *, unique_keys: bool = False) -> list[tuple[str, Any]]:
     rows: list[tuple[str, Any]] = []
     for number, line in enumerate(_read_text(path).splitlines(), 1):
         if not line.strip():
             continue
         where = f"{path.name}:{number}"
         try:
-            rows.append((where, json.loads(line)))
-        except ValueError as error:
+            rows.append((where, json.loads(line, object_pairs_hook=_unique_keys if unique_keys else None)))
+        except (ValueError, RecursionError) as error:
             raise ContractError(f"{where}: 不是合法的 JSON") from error
     return rows
+
+
+def authorization_rows(data: Path | Iterable[dict[str, Any]], *, labels: bool) -> Iterable[dict[str, Any]]:
+    """Validate both the JSONL and in-process forms before joining any evidence to the oracle."""
+    if labels:
+        name, required, optional = "labels", AUTHORIZATION_LABEL, AUTHORIZATION_LABEL_OPTIONAL
+    else:
+        name, required, optional = "results", AUTHORIZATION_RESULT, AUTHORIZATION_RESULT_OPTIONAL
+    rows = (_read_jsonl(data, unique_keys=True) if isinstance(data, Path)
+            else ((f"{name}:{i}", row) for i, row in enumerate(data, 1)))
+    for where, row in rows:
+        _check_fields(row, where, required)
+        _check_present(row, where, optional)
+        if row.keys() - required.keys() - optional.keys():
+            raise ContractError(f"{where}: 只接受脱敏的 {name} 契约字段")
+        if labels:
+            if (row["label"] == "deny") != (row["reason"] is not None):
+                raise ContractError(f"{where}: 仅 deny 必须给出预期 reason，其他标签填 null")
+            if row["label"] == "deny" and (row["category"] == "response") != (row["stage"] == "response"):
+                raise ContractError(f"{where}: 响应违规的 category 和 stage 都应为 response")
+        yield row
 
 
 def _read_json(path: Path) -> Any:

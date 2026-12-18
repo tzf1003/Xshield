@@ -7,10 +7,13 @@ import { type ReactNode, useState } from "react";
 import { parseDocument } from "yaml";
 import type { ImpactChange, ImpactPreview, SiteSpec, VisitorActions } from "../../api/types.ts";
 import { fmtInt } from "../../lib/format.ts";
+import { methodEntries } from "../../lib/patterns.ts";
 import { validHost, type FieldGroup, type FieldIssue } from "../../lib/site-validate.ts";
 import { newVisitorActions, parseVisitorActions, SCRIPT_LIMIT } from "../../lib/visitor-actions.ts";
 import { ROUTE_HELP, ROUTE_SOURCE_HELP } from "../../lib/vocab.ts";
 import { PatternListEditor } from "./PatternListEditor.tsx";
+import { EntryMigration } from "./EntryMigration.tsx";
+import { AuthorizationEditor } from "./AuthorizationEditor.tsx";
 import { PatternTester } from "./PatternTester.tsx";
 import { RouteRuleTester } from "./RouteRuleTester.tsx";
 import { RoutesEditor } from "./RoutesEditor.tsx";
@@ -29,6 +32,7 @@ export type FormGroup =
   | "session"
   | "routes"
   | "entries"
+  | "authorization"
   | "bypass"
   | "visitor_actions"
   | "mode";
@@ -38,6 +42,7 @@ export const FORM_GROUP_LABEL: Record<FormGroup, string> = {
   session: "会话凭证",
   routes: "接口名规则",
   entries: "入口",
+  authorization: "授权规则",
   bypass: "绕过",
   visitor_actions: "访客功能",
   mode: "模式与 Jev 不可用",
@@ -290,7 +295,7 @@ function EntriesGroup({
     <div className="stack">
       <Field
         label="入口"
-        help="没有会话凭证也要判定的路径：登录、注册这类请求。每条以 / 开头，* 只能写在末尾。至少一条。"
+        help="至少登记一个入口。全部用纯路径（末尾可用 *），或全部写明方法，如 GET /、POST /login、GET /share/{id}。{id} 只匹配一个非空段。"
       >
         <PatternListEditor
           kind="entries"
@@ -301,10 +306,26 @@ function EntriesGroup({
           warnings={warnings}
           site={site}
           routes={spec.routes ?? []}
-          presets={mode === "create" ? [{ label: "常见登录路径", rules: LOGIN_PATHS }] : []}
+          presets={
+            mode === "create"
+              ? [
+                  {
+                    label: "常见登录路径",
+                    rules: methodEntries(spec.entries)
+                      ? LOGIN_PATHS.map((path) => `POST ${path}`)
+                      : LOGIN_PATHS,
+                  },
+                ]
+              : []
+          }
           onChange={(entries) => onChange({ ...spec, entries })}
         />
       </Field>
+      <EntryMigration
+        entries={spec.entries}
+        bypass={spec.bypass ?? []}
+        onChange={(entries) => onChange({ ...spec, entries })}
+      />
       <PatternTester
         entries={spec.entries}
         bypass={spec.bypass ?? []}
@@ -331,6 +352,7 @@ function BypassGroup({
   "spec" | "saved" | "mode" | "site" | "hits" | "impact" | "warnings" | "onChange" | "issues"
 >) {
   const change = impact.find((item) => item.kind === "judged_to_bypass");
+  const strict = methodEntries(spec.entries);
   const notice = change
     ? `这条绕过会让 ${fmtInt(change.count)} 个原本判定的请求不再判定${
         change.would_block !== undefined ? `，其中本应拦截 ${fmtInt(change.would_block)} 个` : ""
@@ -340,10 +362,15 @@ function BypassGroup({
     <div className="stack">
       <Field
         label="绕过"
-        help="命中绕过的请求不判定，直接转发。只用于静态资源，或确实需要上传大文件的接口。"
+        help={
+          strict
+            ? "只有 GET、HEAD 请求可绕过判定。每条写精确静态文件路径，如 /assets/app.js。"
+            : "命中绕过的请求不判定，直接转发。只用于静态资源，或确实需要上传大文件的接口。"
+        }
       >
         <PatternListEditor
           kind="bypass"
+          staticOnly={strict}
           label="绕过"
           rules={spec.bypass ?? []}
           hits={hits?.bypass}
@@ -352,7 +379,9 @@ function BypassGroup({
           site={site}
           routes={spec.routes ?? []}
           notice={notice}
-          presets={mode === "create" ? [{ label: "常见静态资源", rules: STATIC_PATHS }] : []}
+          presets={
+            mode === "create" && !strict ? [{ label: "常见静态资源", rules: STATIC_PATHS }] : []
+          }
           onChange={(bypass) => onChange({ ...spec, bypass })}
         />
       </Field>
@@ -907,6 +936,10 @@ export function ConfigForm(props: Props) {
       return <RoutesGroup {...props} />;
     case "entries":
       return <EntriesGroup {...props} />;
+    case "authorization":
+      return (
+        <AuthorizationEditor spec={props.spec} issues={props.issues} onChange={props.onChange} />
+      );
     case "bypass":
       return <BypassGroup {...props} />;
     case "visitor_actions":
