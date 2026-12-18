@@ -103,9 +103,15 @@ impl Permissions {
 }
 
 pub(super) fn rule<'a>(turn: &'a Turn<'_>) -> Option<&'a Rule> {
-    turn.spec
-        .authorization()?
-        .find(turn.request.method, turn.resolved.entry_path()?)
+    matching_rule(turn.spec, turn.request.method, turn.resolved)
+}
+
+pub(super) fn matching_rule<'a>(
+    site: &'a SiteSpec,
+    method: &str,
+    resolved: &Resolved,
+) -> Option<&'a Rule> {
+    site.authorization()?.find(method, resolved.entry_path()?)
 }
 
 fn deny(trace: &mut Trace, why: &str) -> Verdict {

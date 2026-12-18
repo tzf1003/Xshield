@@ -1156,9 +1156,10 @@ impl<J: JevPort> Judge<J> {
                 })
         });
         let unrecognized = credential_id.is_some() && session_id.is_none();
-        // The headers and cookies with a special character join the request values, except those
-        // this session already had allowed (docs/01 section 1.3).
-        let context = session_id.or_else(|| entry.map(|_| address));
+        // Protected operations never reuse header or cookie allows from ordinary requests.
+        let context = session_id
+            .or_else(|| entry.map(|_| address))
+            .filter(|_| authorization::matching_rule(site, request.method, resolved).is_none());
         self.add_header_values(&site_entry, context, site, request, &tuning, &mut extracted);
         // A header or a cookie value is no object position: the map places nothing at it.
         let prepared_values: Vec<PreparedValue<'_>> = extracted
@@ -2159,17 +2160,16 @@ impl<J: JevPort> Judge<J> {
         extracted: &mut ExtractedRequest,
     ) {
         let found = extract_headers(request.headers, site.session(), tuning.secret_words);
-        if found.is_empty() {
+        if context.is_none() || tuning.cache_ms == 0 || found.is_empty() {
+            extracted.values.extend(found);
             return;
         }
         let digests: Vec<Digest16> = found
             .iter()
             .map(|value| self.header_digest(value))
             .collect();
-        // With the allow cache off, an entry an earlier setting left in the session is not used.
         let allowed: Vec<bool> = {
             let mut guard = site_entry.lock();
-            let context = context.filter(|_| tuning.cache_ms > 0);
             match context.and_then(|id| guard.store.existing(id, request.now_ms)) {
                 Some(session) => digests
                     .iter()

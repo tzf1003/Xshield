@@ -59,6 +59,28 @@ async fn seeded() -> (FakeJev, Judge<FakeJev>, SiteSpec) {
 }
 
 #[tokio::test]
+async fn protected_operations_rejudge_headers_cached_by_ordinary_requests() {
+    let (fake, judge, site) = seeded().await;
+    let calls = fake.calls();
+    let headers = pairs(&[
+        ("cookie", "SID=blue; theme=\"dark\""),
+        ("user-agent", "a'1"),
+    ]);
+    let request = |id, path, now| RequestFacts {
+        headers: &headers,
+        ..req(id, path, now)
+    };
+    let first = judge.judge(&site, &request(B, "/home", 20)).await;
+    assert_eq!(first.record.decision_path, DecisionPath::JevAllow);
+    let cached = judge.judge(&site, &request(C, "/news", 30)).await;
+    assert_eq!(cached.record.decision_path, DecisionPath::FastAllow);
+    assert_eq!(fake.calls(), calls + 1);
+    let protected = judge.judge(&site, &request(D, "/orders/7101", 40)).await;
+    assert_eq!(protected.record.decision_path, DecisionPath::JevAllow);
+    assert_eq!(fake.calls(), calls + 2);
+}
+
+#[tokio::test]
 async fn unchanged_live_snapshot_refresh_preserves_concurrent_dispatch() {
     let (_, judge, site) = seeded().await;
     let open = req(B, "/orders/7101", 20);
