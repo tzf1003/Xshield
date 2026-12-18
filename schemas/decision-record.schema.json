@@ -90,6 +90,9 @@
           "required": ["judge_ms"],
           "properties": {
             "total_ms": {"type": ["integer", "null"], "minimum": 0},
+            "queue_us": {"type": "integer", "minimum": 0},
+            "inspection_us": {"type": "integer", "minimum": 0},
+            "buffered_bytes": {"type": "integer", "minimum": 0},
             "judge_ms": {"type": "integer", "minimum": 0},
             "origin_ms": {"type": ["integer", "null"], "minimum": 0}
           }

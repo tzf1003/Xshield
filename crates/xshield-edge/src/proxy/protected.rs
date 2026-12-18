@@ -9,12 +9,13 @@ use pingora::protocols::http::authority::validate_request_authority;
 use pingora::protocols::http::v1::client::HttpSession;
 use xshield_core::context::authorization::Rule;
 use xshield_core::context::{ObservationSummary, Observed, Skip};
+use xshield_judge::engine::is_logout_path;
 
 use super::{
     Bytes, DecisionPath, DecisionRecord, EdgeProxy, EdgeSite, Error, ErrorSource, ErrorType,
     JevPort, Mode, ORIGIN_READ_TIMEOUT, Outcome, ProxyHttp, RESPONSE_PARSE_MAX, RequestContext,
     RequestHeader, ResponseHeader, Result, Semaphore, Session, header_text, is_json_media,
-    media_kind, millis_since, now_ms, refuse, status_error, visitor,
+    issued_credential, media_kind, millis_since, now_ms, refuse, status_error, visitor,
 };
 
 // Shared by every site and worker. Reserve before dispatch so that a busy
@@ -210,6 +211,14 @@ struct Packet {
 }
 
 impl Packet {
+    fn record_usage(&self, ctx: &mut RequestContext, inspection: std::time::Instant) {
+        if let Some(record) = &mut ctx.record {
+            record.trace.timing.inspection_us =
+                u64::try_from(inspection.elapsed().as_micros()).ok();
+            record.trace.timing.buffered_bytes = Some(self.bytes.len());
+        }
+    }
+
     async fn inspect(
         &mut self,
         origin: &mut HttpSession,
@@ -267,6 +276,26 @@ async fn origin_read<T>(read: impl Future<Output = Result<T>>) -> Result<T> {
 }
 
 impl<J: JevPort + 'static> EdgeProxy<J> {
+    /// A rejected packet never reaches ordinary session learning. Only the
+    /// final origin status and logout route can invalidate the request session.
+    fn revoke_on_rejection(&self, ctx: &RequestContext, header: &ResponseHeader) {
+        let Some(site) = &ctx.site else {
+            return;
+        };
+        let status = header.status;
+        let logout = (status.is_success()
+            || status.is_redirection() && issued_credential(site.spec(), header).is_some())
+            && ctx
+                .resolved
+                .as_ref()
+                .is_some_and(|route| is_logout_path(route.logical_path()));
+        if status == StatusCode::UNAUTHORIZED || logout {
+            self.judging
+                .judge
+                .revoke_credential(site.spec(), ctx.credential.as_deref(), now_ms());
+        }
+    }
+
     pub(super) fn cancel_authorization(&self, ctx: &mut RequestContext) {
         // A snapshot source can have a reservation even without a rule trace.
         if !ctx.authorization_cancelled
@@ -292,15 +321,6 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
     ) -> Result<()> {
         let (mode, reason) = if let Some(mode) = self.changed_release(request, Some(site)) {
             (mode, "release_changed")
-        } else if record.outcome == Outcome::Allowed {
-            if self
-                .judging
-                .judge
-                .recheck_authorization(site.spec(), record, credential, now_ms())
-            {
-                return Ok(());
-            }
-            (site.spec().mode(), "revoked")
         } else if record.outcome == Outcome::Unjudged
             && record
                 .trace
@@ -309,6 +329,13 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
                 .is_some_and(|a| a.high_risk)
         {
             (site.spec().mode(), "model_unavailable")
+        } else if matches!(record.outcome, Outcome::Allowed | Outcome::Unjudged)
+            && !self
+                .judging
+                .judge
+                .recheck_authorization(site.spec(), record, credential, now_ms())
+        {
+            (site.spec().mode(), "revoked")
         } else {
             return Ok(());
         };
@@ -407,6 +434,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             }
         };
         ctx.origin_ms = ctx.origin_started.map(millis_since);
+        let inspection = std::time::Instant::now();
         let mut packet = Packet::default();
         let mut interrupted = None;
         let result = if ctx.response_slot.is_some()
@@ -423,8 +451,15 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         } else {
             Inspection::Uninspectable
         };
-        if result != Inspection::Allowed {
+        packet.record_usage(ctx, inspection);
+        if result != Inspection::Allowed
+            || ctx
+                .record
+                .as_ref()
+                .is_some_and(|r| r.outcome == Outcome::WouldBlock)
+        {
             self.cancel_authorization(ctx);
+            self.revoke_on_rejection(ctx, &header);
         }
         if result.record(ctx, mode) {
             return refuse(session, 403, &ctx.request_id, "forbidden").await;
@@ -487,6 +522,9 @@ mod tests {
     use crate::sites::SiteTable;
 
     const SUMMARY: &str = "GET /summary HTTP/1.1\r\nCookie: SID=blue\r\n";
+    const HOME: &str = "GET /home HTTP/1.1\r\nCookie: SID=blue\r\n";
+    const READ: &str = "GET /health?q=998244 HTTP/1.1\r\nCookie: SID=blue\r\n";
+    const UNAUTHORIZED: &str = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
     const JSON: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n";
 
     async fn downstream(request: &str) -> (Session, DuplexStream) {
@@ -510,13 +548,19 @@ mod tests {
 
     impl Gateway {
         async fn new(mode: &str) -> Self {
+            Self::with_unavailable(mode, "deny").await
+        }
+
+        async fn with_unavailable(mode: &str, on_unavailable: &str) -> Self {
             let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let spec = SiteSpec::from_value(&json!({
                 "name":"orders", "hosts":["orders.test"], "session":{"cookie":"SID"},
                 "origin":format!("http://{}", origin.local_addr().unwrap()), "mode":mode,
+                "on_jev_unavailable":on_unavailable,
                 "entries":["GET /home", "POST /login"], "bypass":["/app.js"],
                 "authorization":{"rules":[
                     {"key":"GET /summary", "action":"read", "deny_response_fields":["data.internal"]},
+                    {"key":"GET /logout", "action":"read", "deny_response_fields":["data.internal"]},
                     {"key":"GET /health", "action":"read"},
                     {"key":"POST /drafts", "action":"create", "deny_response_fields":["internal"],
                      "flow":{"name":"approve", "from":[], "to":"open", "capture":"id", "ttl_seconds":60}},
@@ -529,32 +573,52 @@ mod tests {
             let judge = Judge::new(ContextKey::new(vec![9; 32]), JevSlot::new());
             let (sink, records) = DecisionSink::channel(32);
             let proxy = EdgeProxy::new(sites, Arc::new(judge), sink, "local".into()).unwrap();
-            let (mut session, _client) =
-                downstream("GET /home HTTP/1.1\r\nCookie: SID=blue\r\n").await;
-            let mut ctx = proxy.new_ctx();
-            assert!(!proxy.request_filter(&mut session, &mut ctx).await.unwrap());
+            let gateway = Self {
+                proxy,
+                origin,
+                records,
+            };
+            let (mut session, _client, mut ctx) = gateway.start(HOME).await;
+            gateway.answer(&mut session, &mut ctx, b"{}").await;
+            assert!(ctx.learned.take().unwrap().await.unwrap().entry_passed);
+            gateway
+        }
+
+        async fn start(&self, request: &str) -> (Session, DuplexStream, RequestContext) {
+            let (mut session, client) = downstream(request).await;
+            let mut ctx = self.proxy.new_ctx();
+            assert!(
+                !self
+                    .proxy
+                    .request_filter(&mut session, &mut ctx)
+                    .await
+                    .unwrap()
+            );
+            let mut header = session.req_header().clone();
+            self.proxy
+                .upstream_request_filter(&mut session, &mut header, &mut ctx)
+                .await
+                .unwrap();
+            (session, client, ctx)
+        }
+
+        async fn answer(
+            &self,
+            session: &mut Session,
+            ctx: &mut RequestContext,
+            body: &'static [u8],
+        ) {
             let mut header = ResponseHeader::build(200, None).unwrap();
             header
                 .insert_header("Content-Type", "application/json")
                 .unwrap();
-            proxy
-                .response_filter(&mut session, &mut header, &mut ctx)
+            self.proxy
+                .response_filter(session, &mut header, ctx)
                 .await
                 .unwrap();
-            proxy
-                .response_body_filter(
-                    &mut session,
-                    &mut Some(Bytes::from_static(b"{}")),
-                    true,
-                    &mut ctx,
-                )
+            self.proxy
+                .response_body_filter(session, &mut Some(Bytes::from_static(body)), true, ctx)
                 .unwrap();
-            assert!(ctx.learned.take().unwrap().await.unwrap().entry_passed);
-            Self {
-                proxy,
-                origin,
-                records,
-            }
         }
 
         // Pause before the final fragment so even a leaked interim response is visible.
@@ -613,6 +677,18 @@ mod tests {
             client.read_to_string(&mut wire).await.unwrap();
             (wire, self.records.try_recv().unwrap())
         }
+
+        async fn check_session(&self, credential: &str) -> DecisionRecord {
+            let request = format!("GET /health HTTP/1.1\r\nCookie: SID={credential}\r\n");
+            let (mut session, _client) = downstream(&request).await;
+            let mut ctx = self.proxy.new_ctx();
+            self.proxy
+                .request_filter(&mut session, &mut ctx)
+                .await
+                .unwrap();
+            self.proxy.cancel_authorization(&mut ctx);
+            ctx.record.unwrap()
+        }
     }
 
     #[tokio::test]
@@ -637,6 +713,73 @@ mod tests {
         assert_eq!(auth.reason, "response_denied");
         assert!(row.trace.timing.origin_ms.is_some());
         assert!(row.trace.response.is_none());
+        assert_eq!(
+            gateway.check_session("blue").await.outcome,
+            Outcome::Allowed
+        );
+        assert_eq!(
+            gateway.check_session("red").await.decision_path,
+            DecisionPath::NoSession
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_responses_still_end_the_origin_session() {
+        let denied = r#"{"data":{"internal":true}}"#;
+        for mode in ["enforce", "observe"] {
+            for (path, status, body, inspection) in [
+                ("/summary", "401 Unauthorized", denied, "denied"),
+                ("/summary", "401 Unauthorized", "{", "uninspectable"),
+                ("/logout", "200 OK", denied, "denied"),
+                ("/logout", "302 Found", "", "uninspectable"),
+            ] {
+                let mut gateway = Gateway::new(mode).await;
+                let request = SUMMARY.replace("/summary", path);
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nSet-Cookie: SID=red\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let (wire, row) = gateway.exchange(&request, &reply, "").await;
+                assert_eq!(
+                    row.trace.authorization.unwrap().response.as_deref(),
+                    Some(inspection)
+                );
+                if mode == "enforce" {
+                    assert_eq!(row.status, Some(403));
+                    assert!(!wire.contains("internal"));
+                    assert!(row.trace.response.is_none());
+                } else {
+                    assert!(wire.starts_with(&format!("HTTP/1.1 {status}")));
+                    assert_eq!(row.outcome, Outcome::WouldBlock);
+                    assert_eq!(row.trace.response.unwrap().new_values, 0);
+                }
+                for credential in ["blue", "red"] {
+                    assert_eq!(
+                        gateway.check_session(credential).await.decision_path,
+                        DecisionPath::NoSession,
+                        "{mode} {path} {status} {inspection}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_entry_response_cannot_restore_a_revoked_session() {
+        let mut gateway = Gateway::new("enforce").await;
+        let (mut session, _client, mut ctx) = gateway.start(HOME).await;
+        gateway.exchange(SUMMARY, UNAUTHORIZED, "").await;
+        gateway
+            .answer(&mut session, &mut ctx, br#"{"id":8404}"#)
+            .await;
+        gateway.proxy.logging(&mut session, None, &mut ctx).await;
+        let evidence = gateway.records.try_recv().unwrap().trace.response.unwrap();
+        assert!(!evidence.entry_passed);
+        assert_eq!(evidence.new_values, 0);
+        assert_eq!(
+            gateway.check_session("blue").await.decision_path,
+            DecisionPath::NoSession
+        );
     }
 
     #[tokio::test]
@@ -750,25 +893,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn low_risk_unjudged_reads_require_a_live_reservation_until_dispatch() {
+        for mode in ["enforce", "observe"] {
+            let mut gateway = Gateway::with_unavailable(mode, "allow").await;
+            let (mut session, _client, mut ctx) = gateway.start(READ).await;
+            let record = ctx.record.as_ref().unwrap();
+            assert_eq!(record.outcome, Outcome::Unjudged);
+            assert_eq!(record.decision_path, DecisionPath::JevUnavailable);
+
+            // A concurrent response ends the session before Pingora retries.
+            gateway.exchange(SUMMARY, UNAUTHORIZED, "").await;
+            let mut header = session.req_header().clone();
+            let result = gateway
+                .proxy
+                .upstream_request_filter(&mut session, &mut header, &mut ctx)
+                .await;
+            let record = ctx.record.as_ref().unwrap();
+            assert_eq!(record.decision_path, DecisionPath::AuthorizationDenied);
+            assert_eq!(
+                record.trace.authorization.as_ref().unwrap().reason,
+                "revoked"
+            );
+            if mode == "enforce" {
+                assert_eq!(result.unwrap_err().etype(), &ErrorType::HTTPStatus(403));
+                assert_eq!(record.outcome, Outcome::Blocked);
+            } else {
+                result.unwrap();
+                assert_eq!(record.outcome, Outcome::WouldBlock);
+            }
+            gateway.proxy.logging(&mut session, None, &mut ctx).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_unjudged_reads_release_the_reservation_and_teach_nothing() {
+        let mut gateway = Gateway::with_unavailable("enforce", "allow").await;
+        let proxy = &gateway.proxy;
+        let (mut session, _client, mut ctx) = gateway.start(READ).await;
+        gateway
+            .answer(&mut session, &mut ctx, br#"{"id":8404}"#)
+            .await;
+        proxy.logging(&mut session, None, &mut ctx).await;
+        let record = gateway.records.try_recv().unwrap();
+        assert_eq!(record.outcome, Outcome::Unjudged);
+        assert!(ctx.authorization_cancelled);
+        assert!(!proxy.judging.judge.recheck_authorization(
+            ctx.site.as_ref().unwrap().spec(),
+            &record,
+            Some("blue"),
+            now_ms(),
+        ));
+        assert_eq!(record.trace.response.unwrap().new_values, 0);
+        assert_eq!(
+            gateway.check_session("blue").await.outcome,
+            Outcome::Allowed
+        );
+    }
+
+    #[tokio::test]
     async fn ordinary_forwarding_rechecks_the_credential_and_release_on_each_attempt() {
         for mode in ["enforce", "observe"] {
-            let gateway = Gateway::new(mode).await;
-            let proxy = &gateway.proxy;
-            for reload in [false, true] {
-                let (mut session, _client) =
-                    downstream("GET /health HTTP/1.1\r\nCookie: SID=blue\r\n").await;
-                let mut ctx = proxy.new_ctx();
-                assert!(!proxy.request_filter(&mut session, &mut ctx).await.unwrap());
+            for reload in [None, Some(1), Some(2)] {
+                let gateway = Gateway::new(mode).await;
+                let proxy = &gateway.proxy;
+                let (mut session, _client, mut ctx) = gateway
+                    .start("GET /health HTTP/1.1\r\nCookie: SID=blue\r\n")
+                    .await;
                 let mut header = session.req_header().clone();
-                proxy
-                    .upstream_request_filter(&mut session, &mut header, &mut ctx)
-                    .await
-                    .unwrap();
-                if reload {
+                if let Some(version) = reload {
                     let spec = ctx.site.as_ref().unwrap().spec().clone();
                     proxy
                         .sites
-                        .replace(vec![Arc::new(EdgeSite::new(spec, 2, 2).unwrap())]);
+                        .replace(vec![Arc::new(EdgeSite::new(spec, version, 1).unwrap())]);
                 } else {
                     ctx.credential = None;
                 }
@@ -780,7 +976,11 @@ mod tests {
                 let auth = record.trace.authorization.unwrap();
                 assert_eq!(
                     auth.reason,
-                    if reload { "release_changed" } else { "revoked" }
+                    if reload.is_some() {
+                        "release_changed"
+                    } else {
+                        "revoked"
+                    }
                 );
                 assert!(auth.response.is_none());
                 if mode == "enforce" {

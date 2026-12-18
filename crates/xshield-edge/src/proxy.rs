@@ -104,12 +104,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
 struct Learning {
     skip: bool,
     password: bool,
-}
-
-impl Learning {
-    fn new(skip: bool, password: bool) -> Self {
-        Self { skip, password }
-    }
+    bound: Option<Digest16>,
 }
 
 /// Per-request state.
@@ -133,6 +128,7 @@ pub struct RequestContext {
     authorization_cancelled: bool,
     /// Covers both the inspected packet and its copy in the ordered learner.
     response_slot: Option<SemaphorePermit<'static>>,
+    admission: Option<OwnedSemaphorePermit>,
     /// Digests of the request values sent as references/routes (or tokens of a
     /// truncated request) that were not verified, handed to the judge with this
     /// request's response only (see `Judgement::sent`).
@@ -476,6 +472,35 @@ fn request_credential<J: JevPort>(site: &SiteSpec, header: &RequestHeader) -> Op
     Judge::<J>::credential_from(site, cookies.as_deref(), from_header).map(str::to_owned)
 }
 
+impl RequestContext {
+    fn request_facts(
+        &self,
+        header: &RequestHeader,
+        visitor_cookie: Option<String>,
+        buffered: &Buffered,
+        route: &Resolved,
+    ) -> OwnedFacts {
+        OwnedFacts {
+            visitor_cookie,
+            origin: self.origin.clone(),
+            request_id: self.request_id.clone(),
+            method: header.method.as_str().to_owned(),
+            path: header.uri.path().to_owned(),
+            query: header.uri.query().map(str::to_owned),
+            content_type: header_text(&header.headers, "content-type").map(str::to_owned),
+            body: buffered.bytes.clone(),
+            credential: self.credential.clone(),
+            client: self.client.clone(),
+            now_ms: now_ms(),
+            route: route.clone(),
+            request_headers: request_header_names(header),
+            headers: request_headers(&header.headers),
+            method_overrides: method_overrides(&header.headers),
+            body_over_limit: buffered.over_limit,
+        }
+    }
+}
+
 impl<J: JevPort + 'static> EdgeProxy<J> {
     async fn evaluate(
         &self,
@@ -513,56 +538,39 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             return Ok(true);
         }
         let header = session.req_header();
-        let credential = request_credential::<J>(site.spec(), header);
+        ctx.credential = request_credential::<J>(spec, header);
+        let bodyless = body.is_empty() && !chunked && declared.unwrap_or_default() == 0;
         ctx.origin.eligible &= resolved.api().is_none()
             && resolved.logical_path() == header.uri.path()
             && !over_limit
-            && (header.method != http::Method::GET
-                || (body.is_empty() && !chunked && declared.unwrap_or_default() == 0));
-        let (judgement, visitor) = self
+            && (header.method != http::Method::GET || bodyless);
+        let facts = ctx.request_facts(header, visitor_cookie, &buffered, &resolved);
+        let (judgement, visitor, permit) = self
             .judging
-            .judge(
-                Arc::clone(site),
-                OwnedFacts {
-                    visitor_cookie,
-                    origin: ctx.origin.clone(),
-                    request_id: ctx.request_id.clone(),
-                    method: header.method.as_str().to_owned(),
-                    path: header.uri.path().to_owned(),
-                    query: header.uri.query().map(str::to_owned),
-                    content_type: header_text(&header.headers, "content-type").map(str::to_owned),
-                    body: body.clone(),
-                    credential: credential.clone(),
-                    client: ctx.client.clone(),
-                    now_ms: now_ms(),
-                    route: resolved.clone(),
-                    request_headers: request_header_names(header),
-                    headers: request_headers(&header.headers),
-                    method_overrides: method_overrides(&header.headers),
-                    body_over_limit: over_limit,
-                },
-            )
+            .judge(Arc::clone(site), facts)
             .await
-            .ok_or_else(|| Error::explain(ErrorType::InternalError, "judging stopped"))?;
+            .ok_or_else(|| Box::new(status_error(503, "judging unavailable")))?;
+        ctx.admission = Some(permit);
         ctx.forwarded = over_limit.then_some(0);
         ctx.visit.visitor = visitor;
         ctx.visit.collect = header.method == http::Method::GET
             && header.uri.query().is_none()
-            && body.is_empty()
-            && !chunked
-            && declared.unwrap_or_default() == 0
+            && bodyless
             && !over_limit
             && resolved.api().is_none()
-            && credential.is_none()
+            && ctx.credential.is_none()
             && judgement.record.outcome == Outcome::Allowed
             && !judgement.password
             && (visitor.is_some_and(Visitor::asset)
                 || (!bypass && spec.is_exact_entry(header.uri.path())));
-        ctx.credential = credential;
         ctx.sent = judgement.sent;
         ctx.typed = judgement.typed;
         ctx.echo = judgement.echo;
-        ctx.learning = Learning::new(judgement.skip_learning, judgement.password);
+        ctx.learning = Learning {
+            skip: judgement.skip_learning,
+            password: judgement.password,
+            bound: judgement.bound,
+        };
         ctx.bypass = bypass;
         ctx.resolved = Some(resolved);
         let mut record = judgement.record;
@@ -624,7 +632,10 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             && previous.spec().name() == current.spec().name()
             && previous.spec().origin() == current.spec().origin()
         {
-            if previous.version() == current.version() {
+            // A file rollback can restore the same version in a new session scope.
+            if previous.version() == current.version()
+                && previous.spec().policy_scope() == current.spec().policy_scope()
+            {
                 return None;
             }
             if previous.spec().mode() == Mode::Observe && current.spec().mode() == Mode::Observe {
@@ -950,6 +961,8 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         ctx.learned = Some(self.judging.observe(
             site,
             OwnedObservation {
+                _admission: ctx.admission.take(),
+                bound: ctx.learning.bound,
                 visit: ctx.visit,
                 request_id: ctx.request_id.clone(),
                 credential: ctx.credential.clone(),
@@ -998,6 +1011,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             status: 0,
             authorization_cancelled: false,
             response_slot: None,
+            admission: None,
             sent: Vec::new(),
             typed: Vec::new(),
             echo: Vec::new(),
@@ -1336,13 +1350,12 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
     }
 
     async fn logging(&self, session: &mut Session, error: Option<&Error>, ctx: &mut Self::CTX) {
-        // Failures before a complete response and observe-only denials must
-        // release the reservation even when the transport aborted mid-stream.
+        // Only a completed, allowed response can consume the reservation by learning.
         if ctx.learned.is_none()
             || ctx
                 .record
                 .as_ref()
-                .is_some_and(|r| r.outcome == Outcome::WouldBlock)
+                .is_some_and(|r| matches!(r.outcome, Outcome::WouldBlock | Outcome::Unjudged))
         {
             self.cancel_authorization(ctx);
         }

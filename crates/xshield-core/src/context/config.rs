@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use super::actions::{self, VisitorActions};
 use super::advanced::{Advanced, AdvancedDto};
 use super::authorization::{Authorization, literal_path, parse_key, paths_overlap};
-use super::objects::{ObjectMap, ObjectMapDto, ObjectsIssue, ObjectsPlace};
+use super::objects::{IdentityRole, ObjectMap, ObjectMapDto, ObjectsIssue, ObjectsPlace};
 use super::route::{self, ROUTES_MAX, RequestView, Resolved, Route, overlaps};
 
 const NAME_MAX: usize = 64;
@@ -310,12 +310,43 @@ impl MethodSources {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct CompiledPolicy {
+    site_digest: [u8; 32],
+    version: Option<i64>,
     digest: [u8; 32],
     scope: String,
     sources: BTreeMap<String, MethodSources>,
+    identities: BTreeMap<String, Vec<IdentityRole>>,
 }
 
 impl CompiledPolicy {
+    // Always start from the normalized site, even when rebinding a loaded spec.
+    fn bind_version(&mut self, name: &str, version: Option<i64>) {
+        self.version = version;
+        let digest = match version {
+            Some(version) => Sha256::new()
+                .chain_update(self.site_digest)
+                .chain_update(version.to_be_bytes())
+                .finalize(),
+            None => self.site_digest.into(),
+        };
+        self.scope = format!("{name}:{digest:x}");
+        self.digest = digest.into();
+    }
+
+    fn index_identities(&mut self, objects: &ObjectMap) {
+        for slot in objects.slots() {
+            if !slot.paused
+                && let Some(role) = slot.identity
+                && let Some((route, _)) = slot.key.rsplit_once(' ')
+            {
+                self.identities
+                    .entry(route.to_owned())
+                    .or_default()
+                    .push(role);
+            }
+        }
+    }
+
     fn index_sources(&mut self, policy: &Authorization) {
         let mut seen = BTreeSet::new();
         for (rule, operation) in policy.rules.iter().enumerate() {
@@ -642,7 +673,17 @@ impl SiteSpec {
         self
     }
 
-    /// SHA-256 of the normalized site for cache keys and authorization versions.
+    /// Bind strict sessions and cache keys to the loaded configuration version.
+    /// Restoring an earlier configuration still starts a new session scope.
+    #[must_use]
+    pub fn with_policy_version(mut self, version: i64) -> Self {
+        if self.strict_entries() {
+            self.compiled.bind_version(&self.name, Some(version));
+        }
+        self
+    }
+
+    /// SHA-256 over the normalized site, bound to its version on loaded strict sites.
     #[must_use]
     pub fn policy_digest(&self) -> &[u8] {
         &self.compiled.digest
@@ -656,6 +697,16 @@ impl SiteSpec {
         } else {
             self.name()
         }
+    }
+
+    /// Active identity slots for an exact `METHOD /template` key on a strict site,
+    /// in object map order.
+    #[must_use]
+    pub fn authorization_identities(&self, route: &str) -> &[IdentityRole] {
+        self.compiled
+            .identities
+            .get(route)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Unique `METHOD /template field` sources for this response, in declaration order.
@@ -679,6 +730,7 @@ impl SiteSpec {
     fn compile_policy(&mut self) {
         // Include the normalized site, in particular the identity slots in
         // `objects`. Serde skips the compiled data.
+        let version = self.compiled.version;
         self.compiled = CompiledPolicy::default();
         let mut hash = Sha256::new();
         if serde_json::to_writer(&mut hash, &self).is_err() {
@@ -686,11 +738,13 @@ impl SiteSpec {
             // Keep policies distinct if a future type cannot be encoded.
             hash.update(format!("\0{self:?}"));
         }
-        let digest = hash.finalize();
+        self.compiled.site_digest = hash.finalize().into();
         if self.strict_entries() {
-            self.compiled.scope = format!("{}:{digest:x}", self.name());
+            self.compiled.bind_version(&self.name, version);
+            self.compiled.index_identities(&self.objects);
+        } else {
+            self.compiled.digest = self.compiled.site_digest;
         }
-        self.compiled.digest = digest.into();
         if let Some(policy) = &self.authorization {
             self.compiled.index_sources(policy);
         }
@@ -725,6 +779,23 @@ impl SiteSpec {
             Entries::Methods(_) if literal_path(path) => self.entries.overlapping(method, path),
             Entries::Methods(_) => None,
         }
+    }
+
+    /// Whether a function template intersects an entry. For request paths use
+    /// [`Self::matching_method_entry`], which requires a literal path on strict sites.
+    #[must_use]
+    pub fn function_overlaps_entry(&self, method: &str, template: &str) -> bool {
+        if !self.strict_entries() {
+            return self.is_entry(template);
+        }
+        // A merged function's `{name}` spans one nonempty segment, just like
+        // `{id}` in the entry grammar.
+        let template = if template.contains("{name}") {
+            Cow::Owned(template.replace("{name}", "{id}"))
+        } else {
+            Cow::Borrowed(template)
+        };
+        self.entries.overlapping(method, &template).is_some()
     }
 
     /// The method-independent entry for a legacy site. Use

@@ -542,13 +542,22 @@ pub struct TraceRecent {
     pub at_millis: Option<u64>,
 }
 
-/// Durations of one request, in milliseconds.
+/// Durations of one request. Each field carries its unit in its name.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Timing {
     /// From the request headers arriving to the response being written.
     pub total_ms: Option<u32>,
     /// Time spent judging, Jev included.
     pub judge_ms: u32,
+    /// Admission, scheduling and waiting for earlier responses before judging.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_us: Option<u64>,
+    /// Time reading and inspecting a restricted response, after final headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection_us: Option<u64>,
+    /// Body bytes retained by the restricted response inspector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffered_bytes: Option<usize>,
     /// From the upstream request starting to its response headers arriving.
     pub origin_ms: Option<u32>,
 }

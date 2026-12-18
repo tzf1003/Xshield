@@ -1,12 +1,15 @@
 //! The Host to site table, and what each site's load reported (docs/07 section 7.7.3).
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use http::Uri;
 use serde::Serialize;
 use tokio::sync::Notify;
 use xshield_core::context::SiteSpec;
+
+static NEXT_POLICY: AtomicI64 = AtomicI64::new(1);
 
 /// The stable code for a site whose origin is not an http(s) authority.
 pub const ORIGIN_INVALID: &str = "SITE_CONFIG_ORIGIN_INVALID";
@@ -56,8 +59,12 @@ impl EdgeSite {
         }
         let host = uri.host().ok_or_else(|| fail("missing host"))?.to_owned();
         let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
+        // A file rollback has the original content hash. Give every newly
+        // installed policy a separate process-local session generation even
+        // if the same bytes are installed twice in one millisecond. Unchanged
+        // sites keep their existing Arc when the loader polls the source.
         Ok(Self {
-            spec,
+            spec: spec.with_policy_version(NEXT_POLICY.fetch_add(1, Ordering::Relaxed)),
             version,
             loaded_at_millis,
             address: (host, port),
@@ -252,6 +259,31 @@ mod tests {
         EdgeSite::new(spec, 7, 1_700)
             .map(Arc::new)
             .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn reloading_identical_strict_configuration_creates_a_fresh_scope() {
+        let install = |entry: &str, version| {
+            let spec = SiteSpec::from_value(&serde_json::json!({
+                "name":"orders", "hosts":["orders.test"], "origin":"http://o:1",
+                "session":{"cookie":"SID"}, "entries":[entry]
+            }))
+            .unwrap();
+            EdgeSite::new(spec, version, 1700).unwrap()
+        };
+        let original = install("GET /login", -7);
+        let next = install("GET /start", 8);
+        let restored = install("GET /login", -7);
+        assert_ne!(original.spec().policy_scope(), next.spec().policy_scope());
+        assert_ne!(
+            original.spec().policy_scope(),
+            restored.spec().policy_scope()
+        );
+        assert_eq!(original.version(), restored.version());
+        assert_eq!(
+            install("/login", 1).spec().policy_scope(),
+            install("/login", 2).spec().policy_scope()
+        );
     }
 
     #[test]

@@ -160,6 +160,8 @@ v3 的 109 个 `XSHIELD_*` 变量逐个的去留见 [05.3](05-v3-removal.md#53-�
 
 ## 3.4 判定日志
 
+`trace.timing.queue_us` 是取得并发名额、调度和等待先前学习完成的微秒数。受保护响应的 `inspection_us` 从收到最终响应头后计时，包含读取和检查正文；`buffered_bytes` 是检查器保留的正文字节数。未经过对应阶段时省略字段。
+
 `authorization_denied` 表示本地权限检查拒绝。列表可按判定路径过滤，`authorization_reason` 来自 `trace.authorization.reason`。详情显示配置的 `rule`、`action`、`high_risk`、`source`、`flow` 和可选 `response`。响应检查结果为 `allowed`、`denied` 或 `uninspectable`。`matched` 只表示已满足本地条件，最终动作看 `outcome`。日志只供审计，无法用来恢复权限。
 
 `visitor_rejected` 表示访客操作未通过本地范围检查。`trace.action` 保存配置模式、功能键、原因、来源请求 ID 及可选报告状态。只使用网关内存中的有效来源做判定。

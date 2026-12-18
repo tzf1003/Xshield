@@ -205,3 +205,195 @@ async fn flow_reserved_once_expires_and_closes_on_failed_transition() {
         403
     );
 }
+
+fn with_identity() -> SiteSpec {
+    let mut config = serde_json::to_value(policy()).unwrap();
+    config["objects"] = json!({
+        "classes":[{"id":"user","name":"user"},{"id":"role","name":"role"},{"id":"org","name":"org"}],
+        "slots":[
+            {"key":"GET /login id","class":"user","source":"admin","identity":"user"},
+            {"key":"GET /login role","class":"role","source":"admin","identity":"role"},
+            {"key":"GET /login org","class":"org","source":"admin","identity":"org"}
+        ]
+    });
+    config["authorization"]["rules"].as_array_mut().unwrap().extend([
+        json!({"key":"GET /admin","action":"export","role":"admin"}),
+        json!({"key":"GET /org/{id}","action":"read","tenant":"path[1]"}),
+        json!({"key":"GET /direct/{id}","action":"read","object":"path[1]","sources":["GET /login items[].id"]})
+    ]);
+    SiteSpec::from_value(&config).unwrap()
+}
+
+#[tokio::test]
+async fn late_identity_cannot_restore_a_role_or_replace_a_newer_subject() {
+    let fake = FakeJev::new();
+    let judge = judge(&fake);
+    let site = with_identity();
+    let admin = br#"{"id":101,"org":901,"role":"admin","items":[{"id":7001}]}"#;
+    let user = br#"{"id":102,"org":902,"role":"editor","items":[{"id":7002}]}"#;
+    respond(&judge, &site, &req(A, "/login", 1), admin, 200);
+    assert!(judge.judge(&site, &req(D, "/direct/7001", 3)).await.forward);
+    let earlier = req(B, "/login", 5);
+    let latest = req(C, "/login", 6);
+    let active = judge.judge(&site, &earlier).await;
+    assert!(active.forward && active.bound.is_some());
+    assert!(judge.judge(&site, &latest).await.forward);
+    respond(&judge, &site, &latest, user, 200);
+    let stale = Observation {
+        request_id: B,
+        path: "/login",
+        body: admin,
+        ..list_response("blue", 9)
+    };
+    judge.observe_bound(&site, &stale, None, false, active.bound);
+    assert!(!judge.judge(&site, &req(A, "/admin", 10)).await.forward);
+    assert!(!judge.judge(&site, &req(B, "/org/901", 11)).await.forward);
+    assert!(judge.judge(&site, &req(C, "/org/902", 12)).await.forward);
+    assert!(
+        !judge
+            .judge(&site, &req(D, "/direct/7001", 13))
+            .await
+            .forward
+    );
+    assert!(
+        judge
+            .judge(&site, &req(A, "/direct/7002", 14))
+            .await
+            .forward
+    );
+    judge.revoke_credential(&site, Some("blue"), 15);
+    judge.observe_bound(
+        &site,
+        &Observation {
+            now_ms: 16,
+            ..stale
+        },
+        None,
+        false,
+        active.bound,
+    );
+    assert_eq!(
+        judge
+            .judge(&site, &req(B, "/admin", 17))
+            .await
+            .refuse_status,
+        401
+    );
+}
+
+#[tokio::test]
+async fn late_role_promotion_cannot_overwrite_a_newer_identity_refresh() {
+    let fake = FakeJev::new();
+    let judge = judge(&fake);
+    let site = with_identity();
+    let user = br#"{"id":101,"org":901,"role":"editor"}"#;
+    respond(&judge, &site, &req(A, "/login", 1), user, 200);
+    let earlier = req(B, "/login", 5);
+    let latest = req(C, "/login", 6);
+    assert!(judge.judge(&site, &earlier).await.forward);
+    assert!(judge.judge(&site, &latest).await.forward);
+    respond(&judge, &site, &latest, user, 200);
+    respond(
+        &judge,
+        &site,
+        &req(B, "/login", 8),
+        br#"{"id":101,"org":901,"role":"admin"}"#,
+        200,
+    );
+    assert!(!judge.judge(&site, &req(D, "/admin", 10)).await.forward);
+}
+
+#[tokio::test]
+async fn ordinary_search_still_learns_ids_but_echoes_never_grant_permission() {
+    let (fake, judge, site) = seeded().await;
+    for (id, path, expected) in [(B, "/search", 1), (C, "/mine", 0)] {
+        let search = judge
+            .judge(
+                &site,
+                &RequestFacts {
+                    query: Some("q=20261113001"),
+                    ..req(id, path, 20)
+                },
+            )
+            .await;
+        assert!(search.forward);
+        let observed = judge.observe(
+            &site,
+            &Observation {
+                request_id: id,
+                ..answered(
+                    &search,
+                    path,
+                    br#"{"items":[{"id":"20261113001"}]}"#,
+                    "blue",
+                )
+            },
+        );
+        assert_eq!(observed.new_values, expected);
+    }
+    let calls = fake.calls();
+    assert!(
+        !judge
+            .judge(&site, &req(D, "/orders/20261113001", 3000))
+            .await
+            .forward
+    );
+    assert_eq!(fake.calls(), calls);
+}
+
+#[tokio::test]
+async fn same_response_can_replace_role_and_grant_a_fresh_explicit_snapshot() {
+    let fake = FakeJev::new();
+    let judge = judge(&fake);
+    let site = with_identity();
+    respond(
+        &judge,
+        &site,
+        &req(A, "/login", 1),
+        br#"{"id":101,"role":"admin","items":[{"id":7001}]}"#,
+        200,
+    );
+    let open = judge.judge(&site, &req(B, "/direct/7001", 3)).await;
+    assert!(open.forward);
+    let refresh = req(C, "/login", 4);
+    assert!(judge.judge(&site, &refresh).await.forward);
+    respond(
+        &judge,
+        &site,
+        &refresh,
+        br#"{"id":101,"role":"editor","items":[{"id":7002}]}"#,
+        200,
+    );
+    assert!(!judge.recheck_authorization(&site, &open.record, Some("blue"), 6));
+    assert!(!judge.judge(&site, &req(A, "/admin", 7)).await.forward);
+    assert!(!judge.judge(&site, &req(C, "/direct/7001", 8)).await.forward);
+    assert!(judge.judge(&site, &req(D, "/direct/7002", 9)).await.forward);
+}
+
+#[tokio::test]
+async fn model_receives_versioned_check_kinds_only_after_local_authorization() {
+    let (fake, judge, site) = seeded().await;
+    let update = RequestFacts {
+        method: "POST",
+        content_type: Some("application/json"),
+        body: br#"{"items":[{"id":7101,"title":"customer review"}]}"#,
+        ..req(B, "/orders", 20)
+    };
+    let decision = judge.judge(&site, &update).await;
+    assert!(decision.forward);
+    let body: serde_json::Value = serde_json::from_str(fake.sent().last().unwrap()).unwrap();
+    assert_eq!(
+        body["state"]["request"]["authorization"],
+        json!({
+            "v":1,"reason":"matched","action":"update","high_risk":true,
+            "verified":["session","object_source","write_fields"],"response_check_pending":false
+        })
+    );
+    assert!(!body.to_string().contains("blue"));
+    let calls = fake.calls();
+    let mut invalid = update;
+    invalid.body = br#"{"items":[{"id":7999,"title":"customer review"}]}"#;
+    invalid.request_id = C;
+    assert!(!judge.judge(&site, &invalid).await.forward);
+    assert_eq!(calls, fake.calls());
+}

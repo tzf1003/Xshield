@@ -357,7 +357,14 @@ fn path_changes(current: &SiteSpec, proposed: &SiteSpec, groups: &[PathGroup]) -
             };
             changes.changed.entry(kind).or_default().add(group);
             if kind == NO_SESSION_TO_ENTRY && !split {
-                *changes.entries.entry(group.path.clone()).or_insert(0) += group.count;
+                let key = if proposed.strict_entries() {
+                    proposed
+                        .matching_method_entry(&group.method, &group.path)
+                        .unwrap_or(&group.path)
+                } else {
+                    &group.path
+                };
+                *changes.entries.entry(key.to_owned()).or_insert(0) += group.count;
             }
             if kind == JUDGED_TO_BYPASS
                 && let Some(logical) = judged_path(proposed, &group.path)
@@ -736,6 +743,31 @@ mod tests {
         );
         assert_eq!(changes.entries.get("/api/records"), Some(&3));
         assert!(changes.bypass.is_empty());
+    }
+
+    #[test]
+    fn preview_attributes_new_entries_to_the_configured_method_template() {
+        let current = site(r#"["/login"]"#);
+        let proposed = SiteSpec::from_value(&serde_json::json!({
+            "name":"emr", "hosts":["emr.test"], "origin":"http://o:1", "session":{"cookie":"SID"},
+            "entries":["GET /login", "GET /share/{id}"]
+        }))
+        .unwrap();
+        let mut other = group("/share/71", false, "no_session", "blocked", 4);
+        other.method = "POST".to_owned();
+        let changes = path_changes(
+            &current,
+            &proposed,
+            &[
+                group("/share/71", false, "no_session", "blocked", 3),
+                group("/share/72", false, "no_session", "blocked", 2),
+                other,
+            ],
+        );
+        assert_eq!(
+            changes.entries,
+            BTreeMap::from([("GET /share/{id}".to_owned(), 5)])
+        );
     }
 
     #[test]

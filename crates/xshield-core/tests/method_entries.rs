@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use xshield_core::context::{ConfigError, SiteSpec};
+use xshield_core::context::{ConfigError, IdentityRole, SiteSpec};
 
 fn site(entries: &[&str]) -> Value {
     json!({
@@ -43,6 +43,9 @@ fn legacy_sites_keep_prefix_order_and_method_independent_matching() {
     let spec = SiteSpec::from_value(&input).unwrap();
     assert!(!spec.strict_entries());
     assert_eq!(spec.policy_scope(), spec.name());
+    assert_eq!(spec.clone().with_policy_version(7), spec);
+    assert!(spec.function_overlaps_entry("POST", "/share/{id}"));
+    assert!(!spec.function_overlaps_entry("GET", "/api/{name}/"));
     assert!(spec.authorization_sources("GET", "/share/index").is_empty());
     assert!(spec.is_exact_entry("/share/index"));
     assert!(!spec.is_entry("/api/Users"));
@@ -66,6 +69,36 @@ fn legacy_sites_keep_prefix_order_and_method_independent_matching() {
     assert_eq!(stored["bypass"], input["bypass"]);
     assert!(stored.get("authorization").is_none());
     assert_eq!(SiteSpec::from_value(&stored).unwrap(), spec);
+}
+
+#[test]
+fn function_templates_intersect_strict_entries_without_becoming_request_paths() {
+    let spec = SiteSpec::from_value(&site(&[
+        "GET /teams/{id}/reports",
+        "GET /users/7",
+        "POST /public/start",
+    ]))
+    .unwrap();
+    for (method, template) in [
+        ("GET", "/teams/{id}/reports"),
+        ("GET", "/teams/east/{id}"),
+        ("GET", "/users/{id}"),
+        ("POST", "/public/{name}"),
+    ] {
+        assert!(spec.function_overlaps_entry(method, template), "{template}");
+        assert_eq!(spec.matching_method_entry(method, template), None);
+    }
+    for (method, template) in [
+        ("POST", "/teams/{id}/reports"),
+        ("GET", "/teams/{id}/billing"),
+        ("GET", "/teams/{id}/reports/"),
+        ("GET", "/users/{id}/reports"),
+    ] {
+        assert!(
+            !spec.function_overlaps_entry(method, template),
+            "{template}"
+        );
+    }
 }
 
 #[test]
@@ -446,6 +479,78 @@ fn policy_hash_tracks_entries_session_authorization_and_replaced_identity_slots(
         serde_json::from_slice::<SiteSpec>(&stored).unwrap(),
         updated
     );
+}
+
+#[test]
+fn strict_policy_versions_isolate_rollbacks_and_survive_object_replacement() {
+    let base = SiteSpec::from_value(&site(&["POST /login"])).unwrap();
+    let first = base.clone().with_policy_version(1);
+    let mut changed = site(&["POST /login"]);
+    changed["objects"] = json!({"functions":[{"key":"GET /orders/{id}", "source":"admin"}]});
+    let second = SiteSpec::from_value(&changed)
+        .unwrap()
+        .with_policy_version(2);
+    let restored = second
+        .clone()
+        .with_objects(base.objects().clone())
+        .with_policy_version(3);
+    assert_ne!(first.policy_scope(), restored.policy_scope());
+    assert_ne!(first.policy_digest(), restored.policy_digest());
+    assert_eq!(restored, base.clone().with_policy_version(3));
+
+    let updated = first.clone().with_objects(second.objects().clone());
+    assert_ne!(updated.policy_scope(), first.policy_scope());
+    assert_ne!(updated.policy_scope(), second.policy_scope());
+    assert_eq!(updated, second.with_policy_version(1));
+    let stored = serde_json::to_vec(&restored).unwrap();
+    assert_eq!(stored, serde_json::to_vec(&base).unwrap());
+    assert_eq!(serde_json::from_slice::<SiteSpec>(&stored).unwrap(), base);
+}
+
+#[test]
+fn identity_lookup_groups_active_slots_by_exact_route_and_refreshes_with_objects() {
+    let mut input = site(&["POST /login"]);
+    input["objects"] = json!({
+        "classes":[{"id":"user", "name":"User"}],
+        "slots":[
+            {"key":"GET /teams/{id} user.org", "class":"user", "source":"admin", "identity":"org"},
+            {"key":"POST /teams/{id} role", "class":"user", "source":"admin", "identity":"role"},
+            {"key":"GET /teams/{id} role", "class":"user", "source":"admin", "identity":"role", "paused":true},
+            {"key":"GET /teams/{id} user.name", "class":"user", "source":"admin"},
+            {"key":"GET /teams/{id} user.id", "class":"user", "source":"admin", "identity":"user"}
+        ]
+    });
+    let spec = SiteSpec::from_value(&input).unwrap().with_policy_version(7);
+    let route = "GET /teams/{id}";
+    assert_eq!(
+        spec.authorization_identities(route),
+        [IdentityRole::Org, IdentityRole::User]
+    );
+    assert_eq!(
+        spec.authorization_identities("POST /teams/{id}"),
+        [IdentityRole::Role]
+    );
+    for other in [
+        "GET /teams/7",
+        "GET /teams",
+        "GET /teams/{id}/",
+        "POST /login",
+    ] {
+        assert!(spec.authorization_identities(other).is_empty(), "{other}");
+    }
+    let paused = spec
+        .objects()
+        .clone()
+        .with_paused(&[format!("{route} user.org")]);
+    let updated = spec.with_objects(paused);
+    assert_eq!(
+        updated.authorization_identities(route),
+        [IdentityRole::User]
+    );
+    let legacy = SiteSpec::from_value(&site(&["/login"]))
+        .unwrap()
+        .with_objects(updated.objects().clone());
+    assert!(legacy.authorization_identities(route).is_empty());
 }
 
 #[test]

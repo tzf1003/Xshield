@@ -388,3 +388,20 @@ rtk python3 tests/security-lab/authorization_bench.py --seconds 3 --release --ou
 `--seconds` 或 `--duration` 是每种负载三组合计的目标计时秒数。每组登录、预热后，按批轮换先后顺序，每组完成相同数量的完整轮次。模型调用预算含预热，每会话每分钟 600 次。触顶时三组同步结束该负载，JSON 标记 `stop=model_budget`。要跑满目标计时可加 `--wait-for-budget`，每次用完预算后另等一分钟，等待时间单列。
 
 `bench.json` 和 `bench.md` 列出各组实测秒数、计数、p50/p95/p99、每秒完成请求数及三组两两差值。分位数取排序后向上取整的秩，计时从发起短连接请求到收完响应。吞吐按各组请求数除以该组批次计时总和计算。登录、预热、等待模型预算及批后核验均排除。每批核对客户端状态和交付内容、源站回执、判定编号和路径、授权检查及 FakeJev 调用次数，任一不符即中止。读数描述本地单客户端串行开销，模型耗时来自固定替身。
+
+### 医疗、企业办公与多租户 SaaS 权限回归
+
+在仓库根目录运行。沿用上节的本机 Rust 工具链和依赖缓存，临时链接仅监听 `127.0.0.1` 的 edge。每个业务、每种模式分别启动合成源站、edge 和 FakeJev。第一条命令通过 `unittest discover` 运行该模块，第二条命令将证据写入指定目录。
+
+```sh
+rtk python3 -m unittest discover -s tests/security-lab -p 'test_business_authorization.py'
+rtk python3 tests/security-lab/test_business_authorization.py --out target/authorization/business
+```
+
+- 医疗对照医生分配清单与公开只读清单，逐项核对病历读取、备注修改、可写字段和导出。
+- 企业办公核对部门范围、审批单绑定、批准与退回分支、结算和步骤过期。切换用户后沿用同一会话凭证，核对旧文档、待审批步骤和新旧部门权限。
+- SaaS 同时核对租户和项目来源。共享项目仅可读取。批量更新分别把无权项目放在首位、中间和末位，与全员有权的批次对照。
+
+`CASES` 在发请求前声明业务真值。直连源站先核对合成业务响应。`labels.jsonl` 保存真值，`results.jsonl` 保存实测结果，两者通过 `request_id` 关联。`evidence.jsonl` 另含登录和清单等准备步骤，可核对源站回执、判定及客户端正文 SHA-256。拦截模式拒绝时检查客户端 403 和源站零收件，观察模式检查 `would_block` 与完整交付。
+
+`report.json` 保留独立评分器的覆盖和样本量门槛。同一业务案例在两种模式下只计一次。逐项回归通过时，样本量或类别覆盖不足仍会得到 `passed=false`。

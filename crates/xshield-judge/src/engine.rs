@@ -171,6 +171,9 @@ pub struct RequestFacts<'a> {
 /// What to do with the request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Judgement {
+    /// Runtime session that was active on dispatch. Returned to observation
+    /// only so a late response cannot recreate a retired session.
+    pub bound: Option<Digest16>,
     /// Forward to the origin.
     pub forward: bool,
     /// Status to answer with when not forwarding: 401, 403, or 429 when the call budget is spent.
@@ -1063,6 +1066,7 @@ impl<J: JevPort> Judge<J> {
             record.trace.bypass = Some(pattern.to_owned());
             record.trace.timing.judge_ms = elapsed_millis(started);
             return Judgement {
+                bound: None,
                 forward: true,
                 refuse_status: 0,
                 record,
@@ -1264,7 +1268,7 @@ impl<J: JevPort> Judge<J> {
         let partial = jev.as_ref().is_some_and(|row| row.left_out.is_some());
         let verdict = authorization::resolve(&mut record.trace, verdict, partial);
         let (decision_path, outcome, forward, refuse_status) = apply_policy(site, verdict);
-        if outcome != Outcome::Allowed {
+        if !forward || outcome == Outcome::WouldBlock {
             authorization::cancel(&turn);
         }
         let mut skip_learning =
@@ -1281,7 +1285,7 @@ impl<J: JevPort> Judge<J> {
                 skip_learning = true;
             }
         }
-        if forward && site.authorization().is_some() {
+        if forward && authorization::protected_source(&turn) {
             // A typed value may legitimately appear in an ordinary JSON id field.
             // Strict sources must never turn a client echo into a permission.
             echo.extend(turn.prepared_values.iter().map(|v| v.digest));
@@ -1330,6 +1334,7 @@ impl<J: JevPort> Judge<J> {
         }
         record.trace.timing.judge_ms = elapsed_millis(started);
         Judgement {
+            bound: session_id.filter(|_| forward && site.authorization().is_some()),
             forward,
             refuse_status,
             record,
@@ -1828,7 +1833,7 @@ impl<J: JevPort> Judge<J> {
             credential: turn.secret,
             secret_words: tuning.secret_words,
             function: turn.function.as_ref().and_then(FunctionView::state),
-            authorization: trace.authorization.clone(),
+            authorization: authorization::rule(turn),
         };
         let batched = match build_states(&input) {
             Ok(batched) if turn.visitor_operation() && batched.left_out > 0 => {
@@ -2243,6 +2248,18 @@ impl<J: JevPort> Judge<J> {
         visitor: Option<Visitor>,
         collect: bool,
     ) -> ObservationSummary {
+        self.observe_bound(site, observation, visitor, collect, None)
+    }
+
+    /// Associate an origin response with the in-memory session active at dispatch.
+    pub fn observe_bound(
+        &self,
+        site: &SiteSpec,
+        observation: &Observation<'_>,
+        visitor: Option<Visitor>,
+        collect: bool,
+        bound: Option<Digest16>,
+    ) -> ObservationSummary {
         let visitor = visitor.filter(|_| observation.credential.is_none());
         let bundle = visitor.is_some_and(Visitor::asset);
         let visitor_action = observation.credential.is_none()
@@ -2266,7 +2283,7 @@ impl<J: JevPort> Judge<J> {
             summary.after_would_block = observation.would_block;
             summary
         } else {
-            self.observe_context(site, observation, visitor)
+            self.observe_context(site, observation, visitor, bound)
         };
         if !(observation.would_block || site.strict_entries() && observation.skip_learning)
             && observation.status == 200
@@ -2324,6 +2341,7 @@ impl<J: JevPort> Judge<J> {
         site: &SiteSpec,
         observation: &Observation<'_>,
         visitor: Option<Visitor>,
+        bound: Option<Digest16>,
     ) -> ObservationSummary {
         let routed = routed_observation(observation);
         let resolved: &Resolved = &routed;
@@ -2361,7 +2379,7 @@ impl<J: JevPort> Judge<J> {
             && (observation.status == 401
                 || (success || issuing_redirect) && is_logout_path(resolved.logical_path()))
         {
-            self.revoke_session(site, observation);
+            self.revoke_credential(site, observation.credential, observation.now_ms);
             summary.skip = Some(Skip::Status);
             return summary;
         }
@@ -2590,7 +2608,20 @@ impl<J: JevPort> Judge<J> {
         // Which session the request's credential belongs to now (the lock may have been released
         // above, and global eviction may have taken it).
         let mut known = raw_id.and_then(|id| guard.store.owner_of(&id, observation.now_ms));
-        if site.strict_entries() && !entry && known.is_none() {
+        if (site.strict_entries() && !entry && known.is_none())
+            || (bound.is_some() && bound != known)
+        {
+            self.sync_store(before, &mut guard.store);
+            return summary;
+        }
+        if !updates.identity.is_empty()
+            && let Some(session) =
+                known.and_then(|key| guard.store.existing(key, observation.now_ms))
+            && !updates.current(session, request_id, observation.now_ms)
+        {
+            if let Some(rights) = &mut session.permissions {
+                rights.finish_failed(observation.request_id);
+            }
             self.sync_store(before, &mut guard.store);
             return summary;
         }
@@ -3050,7 +3081,8 @@ fn carries_password(extracted: &ExtractedRequest) -> bool {
 
 /// Whether `path` ends in a logout: its last non-empty segment, cut at the first dot and without
 /// `-` and `_`, is `logout`, `signout`, `logoff` or `signoff` in any case (docs/01 section 1.2).
-fn is_logout_path(path: &str) -> bool {
+#[must_use]
+pub fn is_logout_path(path: &str) -> bool {
     let Some(segment) = path.rsplit('/').find(|segment| !segment.is_empty()) else {
         return false;
     };

@@ -6,7 +6,7 @@
 
 ## 2.2 调用内容
 
-命中已确认操作且仍需送判时，`state.request.authorization` 仅附 `action`、`high_risk` 与 `reason`。该对象表达前置校验的结果，省略对象明文、角色及来源列表。普通 `request.values` 等仍按下文的脱敏规则处理，部署前需检查业务数据边界。旧站点沿用原有问题和状态格式。
+命中已确认操作且仍需送判时，`state.request.authorization` 携带 `v: 1`、`action`、`high_risk` 与 `reason`。`verified` 只列出已通过的条件类型，如 `session`、`role`、`tenant`、`object_source`、`write_fields` 和 `flow`。`response_check_pending` 表示尚待检查响应。上述字段省略对象明文、角色名称及来源列表。普通 `request.values` 等仍按下文的脱敏规则处理，部署前需检查业务数据边界。旧站点沿用原有问题和状态格式。
 
 一次调用发送 `state`（上下文）和两个 Choice 问题。`state` 由网关组装：
 

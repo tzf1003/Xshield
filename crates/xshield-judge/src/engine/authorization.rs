@@ -50,6 +50,33 @@ pub(crate) struct Permissions {
     flows: HashMap<String, Flow>,
     pending: HashMap<u128, Reservation>,
     latest: HashMap<String, u128>,
+    latest_identity: [u128; 3],
+}
+
+fn index(role: IdentityRole) -> usize {
+    match role {
+        IdentityRole::User => 0,
+        IdentityRole::Org => 1,
+        IdentityRole::Role => 2,
+    }
+}
+
+fn identities(site: &SiteSpec, method: &str, path: &str) -> Vec<IdentityRole> {
+    if site.objects().slots().is_empty() {
+        return Vec::new();
+    }
+    site.authorization_identities(&format!("{method} {}", route_template(path)))
+        .to_vec()
+}
+
+/// Only a response used for authorization needs the stricter echo filter.
+pub(super) fn protected_source(turn: &Turn<'_>) -> bool {
+    let method = turn.request.method;
+    let path = turn.resolved.logical_path();
+    turn.spec.authorization().is_some()
+        && (!turn.spec.authorization_sources(method, path).is_empty()
+            || rule(turn).is_some_and(|r| r.flow.as_ref().is_some_and(|s| s.capture.is_some()))
+            || !identities(turn.spec, method, path).is_empty())
 }
 
 impl Permissions {
@@ -86,7 +113,7 @@ fn deny(trace: &mut Trace, why: &str) -> Verdict {
         .authorization
         .get_or_insert_with(TraceAuthorization::default);
     why.clone_into(&mut result.reason);
-    result.high_risk = true;
+    result.high_risk |= result.rule.is_none();
     Verdict::Unsafe(DecisionPath::AuthorizationDenied)
 }
 
@@ -336,10 +363,14 @@ pub(super) fn reserve(
     let slots = turn
         .spec
         .authorization_sources(request.method, turn.resolved.logical_path());
-    if policy.is_none() && slots.is_empty() {
+    let identity = identities(turn.spec, request.method, turn.resolved.logical_path());
+    if policy.is_none() && slots.is_empty() && identity.is_empty() {
         return Ok(());
     }
-    if turn.spec.objects().declares_user_identity() && session.identity().user_digest().is_none() {
+    if (policy.is_some() || identity.is_empty())
+        && turn.spec.objects().declares_user_identity()
+        && session.identity().user_digest().is_none()
+    {
         return Err(deny(trace, "user_missing"));
     }
     if let Some(rule) = policy {
@@ -392,6 +423,9 @@ pub(super) fn reserve(
     for slot in slots {
         rights.latest.insert(slot.to_owned(), id);
     }
+    for role in identity {
+        rights.latest_identity[index(role)] = id;
+    }
     rights.pending.insert(id, lease);
     Ok(())
 }
@@ -429,6 +463,19 @@ pub(super) struct Updates {
 }
 
 impl Updates {
+    /// Reject obsolete identity observations before B1 can switch the session
+    /// or the response can contribute a credential alias or a grant.
+    pub(super) fn current(&self, session: &SessionContext, id: u128, now: u64) -> bool {
+        self.identity.is_empty()
+            || session.permissions.as_ref().is_some_and(|rights| {
+                rights.valid(id, now)
+                    && self
+                        .identity
+                        .iter()
+                        .all(|&role| rights.latest_identity[index(role)] == id)
+            })
+    }
+
     pub(super) fn prepare(
         site: &SiteSpec,
         obs: &Observation<'_>,
@@ -441,14 +488,7 @@ impl Updates {
             return next;
         };
         let path = route.logical_path();
-        let prefix = format!("{} {} ", obs.method, route_template(path));
-        next.identity = site
-            .objects()
-            .slots()
-            .iter()
-            .filter(|s| s.key.starts_with(&prefix))
-            .filter_map(|s| site.objects().identity_of(&s.key))
-            .collect();
+        next.identity = identities(site, obs.method, path);
         let capture = policy
             .find(obs.method, path)
             .and_then(|rule| rule.flow.as_ref()?.capture.as_deref());
@@ -501,7 +541,7 @@ impl Updates {
         }
         let now = obs.now_ms;
         let id = request_number(obs.request_id);
-        if changed || !known {
+        if !known {
             session.permissions = None;
         }
         let rights = session.permissions.get_or_insert_with(|| {
@@ -515,10 +555,21 @@ impl Updates {
         }
         let valid = rights.valid(id, now);
         let lease = rights.pending.remove(&id);
+        if changed {
+            // A validated identity refresh can itself contain the new subject's
+            // snapshot. Discard every prior grant, step and pending request,
+            // keeping only the ordering evidence for this response's sources.
+            rights.grants.clear();
+            rights.flows.clear();
+            rights.pending.clear();
+            rights.latest.retain(|_, seen| *seen == id);
+            rights.latest_identity = [0; 3];
+        }
         if !(200..300).contains(&obs.status) || obs.status == 206 || known && !valid {
             return;
         }
-        if let Some(held) = lease
+        if !changed
+            && let Some(held) = lease
             && let Some(step) = held.step
             && !step.to.is_empty()
             && (step.capture.is_none() || self.captured.is_some())
@@ -624,14 +675,16 @@ impl<J: JevPort> Judge<J> {
             })
     }
 
-    pub(super) fn revoke_session(&self, site: &SiteSpec, obs: &Observation<'_>) {
-        let Some(credential) = obs.credential else {
+    /// An origin authentication failure invalidates every alias even when the
+    /// response body cannot be delivered or learned.
+    pub fn revoke_credential(&self, site: &SiteSpec, credential: Option<&str>, now_ms: u64) {
+        let Some(credential) = credential else {
             return;
         };
         let key = self.session_key(site.policy_scope(), credential);
         let entry = self.site(site.name());
         let mut guard = entry.lock();
-        if let Some(id) = guard.store.owner_of(&key, obs.now_ms) {
+        if let Some(id) = guard.store.owner_of(&key, now_ms) {
             let before = guard.store.len();
             guard.store.remove_session(&id);
             self.sync_store(before, &mut guard.store);

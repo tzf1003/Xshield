@@ -284,6 +284,9 @@ export interface TraceSession {
 
 export interface TraceTiming {
   total_ms: number | null;
+  queue_us?: number;
+  inspection_us?: number;
+  buffered_bytes?: number;
   judge_ms: number | null;
   origin_ms: number | null;
 }

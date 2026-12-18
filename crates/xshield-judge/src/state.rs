@@ -144,8 +144,8 @@ pub struct StateInput<'a> {
     pub secret_words: &'a [String],
     /// What the site's function table says about the request, when it decides it.
     pub function: Option<StateFunction>,
-    /// Locally established facts, limited to operation, risk and result.
-    pub authorization: Option<xshield_core::context::trace::TraceAuthorization>,
+    /// Verified operation. Render only the kinds of checks, never the identifiers or role names.
+    pub authorization: Option<&'a xshield_core::context::authorization::Rule>,
 }
 
 /// Whether a field name or a location names a secret: a built-in word or one
@@ -370,9 +370,22 @@ fn render(
     if let Some(function) = input.function {
         request["function"] = function_json(function);
     }
-    if let Some(evidence) = &input.authorization {
+    if let Some(rule) = input.authorization {
+        let mut verified = vec!["session"];
+        for (present, fact) in [
+            (rule.role.is_some(), "role"),
+            (rule.tenant.is_some(), "tenant"),
+            (rule.object.is_some(), "object_source"),
+            (!rule.write_fields.is_empty(), "write_fields"),
+            (rule.flow.is_some(), "flow"),
+        ] {
+            if present {
+                verified.push(fact);
+            }
+        }
         request["authorization"] = json!({
-            "action": evidence.action, "high_risk": evidence.high_risk, "reason": evidence.reason,
+            "v": 1, "action": rule.action, "high_risk": rule.high_risk(), "reason": "matched",
+            "verified": verified, "response_check_pending": !rule.deny_response_fields.is_empty(),
         });
     }
     let state = json!({

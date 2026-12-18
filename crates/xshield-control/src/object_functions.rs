@@ -556,7 +556,7 @@ fn knows(map: &ObjectMap, key: &str) -> bool {
 /// Whether a function key's template falls on one of the site's entries.
 fn on_entry(spec: &SiteSpec, key: &str) -> bool {
     key.split_once(' ')
-        .is_some_and(|(method, template)| spec.matching_method_entry(method, template).is_some())
+        .is_some_and(|(method, template)| spec.function_overlaps_entry(method, template))
 }
 
 /// Whether a template holds one of [`SENSITIVE_WORDS`], in lower case.
@@ -1024,6 +1024,40 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["error"], "FUNCTION_ON_ENTRY");
         assert_eq!(body["field"], "admin[0]");
+    }
+
+    #[tokio::test]
+    async fn admin_confirmations_reject_overlapping_entry_templates_for_the_same_method() {
+        let known = "GET /teams/{id}/reports";
+        let candidate = "GET /teams/east/{name}";
+        let separate = "POST /teams/{id}/reports";
+        let spec = site(
+            &["GET /teams/{id}/reports"],
+            &json!({"functions": [{"key": known, "source": "admin"}]}),
+        );
+        let window = evidence_window(&[(candidate, 0, 1, 0)]);
+        let candidates = candidate_keys(spec.objects(), Some(&window));
+        let rows = candidate_rows(&spec, Some(&window), &candidates, &BTreeMap::new(), 5);
+        let proposals = [known, candidate, separate]
+            .map(|key| (key.to_owned(), Reliability::High))
+            .into();
+        for key in [known, candidate] {
+            let changes = FunctionChanges {
+                admin: vec![
+                    confirmation(separate, Reliability::High),
+                    confirmation(key, Reliability::High),
+                ],
+                ..FunctionChanges::default()
+            };
+            let error = changed_table(&spec, &changes, &candidates, &proposals)
+                .expect_err("the second confirmation overlaps the GET entry");
+            let (status, body) = refused(error).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{key}");
+            assert_eq!(body["error"], "FUNCTION_ON_ENTRY");
+            assert_eq!(body["field"], "admin[1]");
+        }
+        assert!(function_rows(&spec, Some(&window))[0].on_entry);
+        assert!(rows[0].on_entry);
     }
 
     #[tokio::test]
