@@ -129,13 +129,14 @@ GET /api/patients ──响应里出现 id=7──┐
 | `bypass` | 命中 `bypass`，直接转发（新增） | `allowed` | 简记录 |
 | `no_session` | 没有会话凭证且不是入口 | `blocked` / `would_block` | 判定记录 |
 | `visitor_rejected` | 访客功能的结构、权限或完整性检查失败 | `blocked` / `would_block` | 判定记录 |
+| `authorization_denied` | 站点授权检查未通过。可能发生在请求检查、转发前复核或源站响应检查阶段 | `blocked` / `would_block` | 判定记录，有 Jev 交换时一并保留 |
 | `fast_allow` | 全部请求值已核验 | `allowed` | 判定记录 |
 | `cached_allow` | 缓存时长内同一请求已由 Jev 放行 | `allowed` | 判定记录 |
 | `jev_allow` | Jev 通过 | `allowed` | Jev 记录 |
 | `jev_deny` | Jev 判越权或攻击 | `blocked` / `would_block` | Jev 记录 |
 | `jev_unavailable` | Jev 超时、出错、限额用尽、state 过大或答 UNKNOWN | `blocked` / `would_block` / `unjudged` | Jev 记录（限额用尽和 state 过大时没有 `state`，也没有调用） |
 
-`jev_unavailable` 的拒绝不全由 `on_jev_unavailable` 决定：调用限额用完时回 429，`refused` 为 `rate_limited`；state 裁剪后仍超过 8 KiB 时回 403。两者都不论 `on_jev_unavailable`，观察模式下只记“本应拦截”并照常转发。其余失败按 `on_jev_unavailable`：`deny` 回 403，`allow` 记为 `unjudged` 并转发（7.5.4 列出每个失败码的处理）。
+`jev_unavailable` 的拒绝不全由 `on_jev_unavailable` 决定。调用限额用完时回 429，`refused` 为 `rate_limited`。state 裁剪后仍超过 8 KiB 时回 403。观察模式下只记“本应拦截”并照常转发。普通请求的其余失败按 `on_jev_unavailable` 处理，`deny` 回 403，`allow` 记为 `unjudged` 并转发（见 7.5.4）。高风险授权操作需要本次判定依据，模型不可用时即使选择了 `allow` 也可能走 `authorization_denied`，原因是 `model_unavailable`。
 
 `404` 与模式无关，观察模式下也拒绝（现有行为，[01.7](01-request-flow.md#17-网关对请求和响应的处理边界)）。源站不可达等转发错误不是新的判定路径：记录照常写，`status` 为网关返回的 502/504，`trace.upstream_error` 写原因。
 
@@ -169,6 +170,19 @@ GET /api/patients ──响应里出现 id=7──┐
 | `jev` | object \| null | 见 [7.5](#75-jev-调用上下文的保存) |
 
 ### 7.4.3 trace 结构
+
+方法入口命中时，`trace.entry` 保留完整配置键，如 `GET /share/{id}`。可选的 `trace.authorization` 记录站点授权检查。必填的 `reason` 为原因码，`high_risk` 为布尔值。可选字符串 `rule`、`action`、`flow` 分别是规则键、操作和流程名。`source` 指向本次核验使用的可信响应位置，如 `GET /mine data[].id`，只记录位置，不含对象值。`response` 记录授权响应检查结果，取 `allowed`、`denied` 或 `uninspectable`。顶层 `trace.response` 仍描述响应学习情况。
+
+| 检查 | `authorization.reason` |
+|---|---|
+| 满足授权条件 | `matched` |
+| 请求方法和路径 | `method_conflict`、`path_ambiguous`、`method_denied` |
+| 身份、角色、租户和对象 | `user_missing`、`role_denied`、`tenant_denied`、`object_denied` |
+| 写入与流程 | `write_field_denied`、`flow_missing`、`flow_busy`、`flow_binding` |
+| 证据、复核与容量 | `incomplete`、`model_unavailable`、`revoked`、`release_changed`、`capacity` |
+| 源站响应 | `response_denied`、`response_uninspectable` |
+
+控制台分别读取授权原因、判定路径和最终结论。`matched` 后仍可能由 Jev 拒绝，`user_missing` 也可随 `no_session` 出现。观察模式下请求已被判为本应拦截时，后续响应检查保留首次拒绝原因，另写 `authorization.response`。响应阶段拒绝意味着请求已到达源站，详情保留源站耗时。遇到未知原因时显示原码，旧记录缺少授权字段时沿用原有解释。
 
 访客关联使用两个可选字段。`trace.visitor` 为访客键的脱敏标签，`trace.asset_source` 为向此访客声明当前静态依赖的请求 ID。原有 `session` 保留给业务凭证，匿名入口的 `context` 仍为 `address`，表示 Jev 按地址限流。旧记录没有这两个字段，静态依赖按 `fast_allow` 或站点已有的 `bypass` 记录。
 
@@ -729,7 +743,7 @@ CREATE TABLE jev_prompts (
 
 ### 7.9.3 请求列表
 
-`GET /api/requests` 查询参数：`site`、`since_millis`、`until_millis`、`scope`、`outcome`（逗号分隔多选）、`decision_path`（多选）、`method`、`status`（`404` 或 `4xx`）、`path`（精确；以 `*` 结尾为前缀）、`session`、`client`、`request_id`、`jev_access`、`jev_attack`、`jev_failure`、`max_confidence`、`min_ms`、`site_version`、`entry`（`true`/`false`，读 `trace.entry`，没有索引，靠时间窗和其他条件缩小范围）、`cursor`、`limit`。
+`GET /api/requests` 支持 `site`、`since_millis`、`until_millis`、`scope`、`outcome`（逗号分隔多选）、`decision_path`（多选）、`authorization_reason`（单值）、`method`、`status`（`404` 或 `4xx`）、`path`（精确匹配，末尾 `*` 表示前缀）、`session`、`client`、`request_id`、`jev_access`、`jev_attack`、`jev_failure`、`max_confidence`、`min_ms`、`site_version`、`entry`（`true`/`false`，读 `trace.entry`，没有索引，靠时间窗和其他条件缩小范围）、`cursor`、`limit`。
 
 `scope`：`judged`（缺省）不含 `bypass` 和 `unknown_site`（[7.4.1](#741-每个请求一条)）；`all` 含全部。`decision_path` 明确列出这两类之一时按列出的返回，不受 `scope` 限制。控制台按请求 ID、会话标签、精确路径查找时发 `scope=all`，避免第四轮试跑那种“查不到”（[06.4.3](06-console-ui.md#643-请求追溯)）。
 
@@ -752,7 +766,9 @@ CREATE TABLE jev_prompts (
 }
 ```
 
-列表行不含 `trace` 和 `jev` 全文，只从列读取。
+列表行省略 `trace` 和 `jev` 全文。数据库通过 `trace #>> '{authorization,reason}' AS authorization_reason` 提取原因，缺失时响应省略该字段。列表、计数和导出共用 `authorization_reason` 精确筛选，取 1–32 个小写英文字母或下划线。控制台将 `auth:object_denied` 映射为 `authorization_reason=object_denied`，可与 `decision:authorization_denied` 或 `outcome:blocked` 组合。若旧控制面返回了其他原因的行，控制台只在已加载的记录中筛选并标明范围，停用该筛选下的快捷计数和导出。
+
+方法入口站点的授权效果复用列表接口。时间窗按分钟更新，取本站最近 24 小时最新的 500 条 `judged` 记录，覆盖窗口内各配置版本。先选出含 `authorization_reason` 或 `decision_path=authorization_denied` 的行，再按所选原因过滤，按 `outcome` 分开统计 `blocked` 和 `would_block`。有 `next_cursor` 时标明截断。对 `total_ms` 和 `jev.ms` 分别取非负有限值，保留 0，显示各自的有效样本量。将耗时升序排列，p50、p95、p99 分别取第 `ceil(n × p)` 项，序号从 1 起。授权请求的实际拦截数量不能直接用来计算漏拦率或误拦率，后者需要独立权限标签（见 7.9.9）。
 
 **实时模式**用同一个接口：每 2 秒带上其余筛选条件，`since_millis = 已收到的最新 at_millis − 60000`、`limit=200`，客户端按 `request_id` 去重后插到顶部。回看 60 秒是因为记录在响应结束后才写入（慢响应、Jev 调用、批量写入、多个网关实例各自成批提交），且 `id` 的提交顺序不可靠（[7.8.3](#783-查询模式)）；比 60 秒更晚写入的记录刷新列表后可见。返回满 200 行且最旧一行仍在回看范围内时，界面提示“新请求太多，实时模式只显示最新 200 条，请增加筛选条件”。
 
@@ -839,9 +855,19 @@ CREATE TABLE jev_prompts (
 - 导出：`GET /api/requests/export?format=jsonl|csv&…`。JSONL 每行一条完整记录，格式与网关文件模式的标准输出相同，已有的离线分析脚本可以直接用；CSV 只含列表列，单元格以 `=`、`+`、`-`、`@`、制表符或回车开头时前置 `'`，防止表格软件执行公式。
 - 导入：`POST /api/import`，请求体为 JSON 行（`application/x-ndjson`，最大 100 MiB），逐行解析为 `DecisionRecord`，`edge` 记为 `import`，同一 `request_id` 与时间已存在的跳过。v4 当前格式（没有 `trace`）的行也接受，`trace` 记为 `{"v":0}`，界面标“旧格式记录”。`at_millis` 超出保留窗口（早于 `now − 7 天`，或晚于 `now + 7 天`）的行没有分区可写，不入库，单独计入 `out_of_range`，不算出错。返回导入、跳过、超出保留窗口、出错的行数和前 20 个错误行号。行按每 1000 行一批读取，每批查重、写入后即释放，内存里不会同时存放整个文件解析出的行。每条写入语句单独提交，导入不在一个事务里：中途失败时已写入的行保留，重新导入同一文件会跳过它们，可以直接重试。用途：把 Windows 文件模式试跑的 `decisions.jsonl` 放进控制台看。
 
+**离线授权评分**。总览与站点授权效果共用 `AuthorizationReportDialog`，在浏览器内读取 [4.7 独立权限真值评估](04-deployment-testing.md#47-独立权限真值评估) 生成的 `report.json`，上限 8 MiB。导入只读取汇总报告，不调用日志导入接口，不写入浏览器存储，关闭对话框即清空。报告范围由评分器输入确定，独立于顶栏站点、时间和在线样本。
+
+`authorization-report.ts` 校验 `mode=authorization`，`source` 为 `synthetic`、`real` 或空标签集的 `null`。`counts`、`coverage`、`missing_categories` 给出样本量、各类别覆盖与缺项。`metrics` 和 `groups`（`business`、`risk`、`model`）的每项包含 `num`、`den`、`value` 和 Wilson 95% 区间 `ci95`。分母为零时比例与区间均为 `null`。导入时检查分子分母、比例与区间的一致性。`gates` 展示评分器给出的名称、实测值、门槛及逐项结果，`passed` 必须与全部门禁的 `ok` 一致。切换分组只改变分项指标，门禁始终对应整批样本。
+
+**独立业务标签**。`AuthorizationLabels` 的手填表单与 UTF-8 JSONL 导入共用 `authorization-labels.ts` 的校验，单文件上限 8 MiB。字段与 [4.7](04-deployment-testing.md#47-独立权限真值评估) 的 `AUTHORIZATION_LABEL` 契约一致。必填 `request_id`、`case`、`business`、`source`、`category`、`risk`、`label`、`reason`、`stage`、`status`，可选 `requires` 代号数组。只有 `deny` 填原因码，其余写 `null`。拒绝标签的响应类别与响应阶段必须同时成立或同时不成立。仅接收约定字段，逐行检查代号、枚举和重复键。
+
+同一批次只接受一种样本来源。按 `request_id` 合并相同行，同一 `case` 的各次请求只允许请求编号不同。整批校验通过才更新列表，失败只提示行号和问题。导出通过浏览器生成 `labels.jsonl`，每行一个标签对象，关闭对话框清空内存。标签独立于线上记录、策略编辑与模型学习。界面不从判定结果推导业务真值，实际评分由离线命令完成。
+
+**双报告对照**。当前版和基线各自通过同一报告校验。分组按维度与组名取并集，门禁按唯一名称对齐并标出新增和移除。缺失的组单独标记，不能用总体比例补齐。来源一致且非空、两侧都有有效比例时计算 `100 × (当前比例 − 基线比例)`，保留三位小数。分项区间、样本计数和门禁结果各自取自原报告。两份报告只在本地对照，不合并样本。
+
 ### 7.9.10 影响预估
 
-`POST /api/sites/{name}/preview`，请求体 `{"spec": {…}}`。控制面读取该站点最近 24 小时的记录，按 `(method, path, 有无会话, 原判定路径)` 分组（最多 5000 组），用新旧两份配置的 `PathPattern` 重新判断每组会走的分支，返回变化：
+`POST /api/sites/{name}/preview` 的请求体为 `{"spec": {…}}`。控制面读取该站点最近 24 小时的记录，按 `(method, path, 有无会话, 原判定路径)` 分组（最多 5000 组），分别用新旧配置的入口格式、请求方法和逻辑路径重新匹配。`patterns.entries` 统计由无会话变为命中入口的请求，控制台按完整规则键读取计数。只有请求路径汇总而缺少对应规则键时，编辑器显示“—”。历史记录无法重放完整的会话授权依据、流程状态和响应检查，控制台在保存和回滚前列出授权差异并提示这一限制。
 
 ```json
 {
@@ -869,8 +895,8 @@ CREATE TABLE jev_prompts (
 
 | `kind` | 含义 | 怎么算 |
 |---|---|---|
-| `no_session_to_entry` / `entry_to_no_session` | 无会话请求改为按入口判定 / 反之 | 按路径重新匹配入口 |
-| `judged_to_bypass` / `bypass_to_judged` | 不再判定 / 开始判定 | 按路径重新匹配绕过 |
+| `no_session_to_entry` / `entry_to_no_session` | 无会话请求改为按入口判定 / 反之 | 纯路径入口按路径匹配，方法入口同时匹配请求方法 |
+| `judged_to_bypass` / `bypass_to_judged` | 不再判定 / 开始判定 | 方法入口站点只对 GET、HEAD 匹配精确静态文件，其他站点按路径匹配 |
 | `would_block_to_blocked` / `blocked_to_would_block` | 观察切拦截 / 反之 | 按模式 |
 | `jev_timeout` | 改超时后：耗时超过新超时、会变成超时的调用数；或原来超时、调大后可能不再超时的调用数 | `jev_ms` 列与 `jev_failure = JEV_TIMEOUT` |
 | `call_limit` | 改上限后：会触发上限的调用数和涉及的会话、地址数；或原来触发上限、调大后能调用的次数 | Jev 记录按 `(session, 分钟)` 计数，加上 `JEV_CALL_LIMIT` 行 |
@@ -910,6 +936,26 @@ CREATE TABLE jev_prompts (
 - `hosts` 中有其他站点已占用的主机名：409 `SITE_HOST_TAKEN`，`field` 指出哪一项。现状是网关按站点名顺序先到先得、落选站点只写 stderr，控制面在保存时就拒绝。
 - 请求体最大 64 KiB；`note` 最长 500 字符。
 - `SiteSpec::from_json` 的错误码（`SITE_CONFIG_*`，含新增的 `SITE_CONFIG_ADVANCED_INVALID`）原样返回；错误信息不回显配置值（现有约定）。界面另做逐项的本地校验，指出具体哪一行（[06.4.9](06-console-ui.md#649-站点详情)）。对象表的错误还带 `field`（如 `objects.slots[3]`，从 0 数）和 `reason`：`class_unknown`（位置指向未声明的类别）、`duplicate_key`（类别或位置重复；功能的键忽略模板大小写后重复）、`key_invalid`（位置或功能的键格式不对或过长）、`too_many`（超过 64 个类别、2,048 个位置或 2,048 条功能）、`class_id_invalid`（类别 id 格式不对）、`judgement_conflict`（一个条目同时带 `tier` 和 `accepts_public`）、`reliability_without_judgement`（`reliability` 没有 `tier` 或 `accepts_public` 与之同在；功能条目的 `reliability` 没有 `tier` 同在也是它）、`function_tier_unsupported`（功能的 `tier` 不是 `admin`，见 7.9.18）；其余对象表错误只带 `field`。
+
+**方法入口与授权规则**。`entries` 需有 1–64 项。纯路径保留 `PathPattern` 的精确匹配与末尾 `*` 前缀匹配。方法入口要求每项为大写方法、一个空格和绝对路径，整组格式一致，方法键不得重复。方法支持 `GET`、`HEAD`、`POST`、`PUT`、`PATCH`、`DELETE`、`OPTIONS`。路径最多 256 字节，区分大小写和末尾斜杠。字面段只含 ASCII 字母、数字和 `-._~`，禁止 `//`、`.` 或 `..` 段、百分号编码及通配符。最多用一段独立的 `{id}` 匹配一个非空段，如 `GET /share/{id}`。方法入口站点的 `bypass` 仍填写路径，仅限 GET、HEAD 的精确静态文件。
+
+`authorization` 可省略，仅适用于方法入口站点。`authorization.rules` 需有 1–256 项。`authorization`、规则、流程均为具名对象，拒绝未知字段和显式 `null`。校验失败返回 `SITE_CONFIG_AUTHORIZATION_INVALID`。字段约束与 `xshield-core` 的 `context/authorization.rs` 和 `context/config.rs` 对应。
+
+| 规则字段 | 约束 |
+|---|---|
+| `key`、`action` | 必填。`key` 使用方法入口的语法。同一方法的匹配范围须与其他规则、公开入口、访客 POST 及后继、适用的静态绕过互斥，模板交集也算重叠。`action` 取 `read`、`create`、`update`、`delete`、`export`、`approve` 或 `grant` |
+| `role`、`tenant` | 可选。角色匹配 `[a-z0-9_.:-]{1,32}`。租户指向单个请求位置，与会话的机构核对 |
+| `object`、`sources` | 对象请求位置与非空可信响应来源列表成对配置。每个对象值都需要本会话的来源依据。来源最多 32 个，每项由方法键和响应 JSON 路径组成，如 `GET /mine data[].id`，整项最多 256 字节 |
+| `write_fields`、`deny_response_fields` | 可选，各最多 64 项。前者限定请求 JSON 允许写入的叶子路径，后者禁止响应中出现指定字段。均从 JSON 根开始写，如 `items[].name`，省略 `body.` 前缀 |
+| `flow` | 可选。必填 `name` 和整数 `ttl_seconds`（1–3600 秒），另可设 `from`、`to`、`bind`、`capture` |
+
+请求位置支持 `path[n]`（从 0 数非空段，索引须存在且无前导零）、`query.org`、`body.orderId`。只有 `object` 可指向正文数组，如 `body.items[].id`。JSON 路径最多 128 字节、16 层，成员名使用 ASCII 字母、数字、`_` 和 `-`，用 `.` 分隔，每个 `[]` 计一层。来源、字段和前置状态列表各自去重校验。
+
+同名流程最多 32 步，名称和状态名匹配 `[A-Za-z0-9_-]{1,64}`。`from` 最多列 32 个可接受的前置状态。起点可省略 `from`，终点可省略 `to`，规范化后分别输出 `[]` 和 `""`。终点必须有前置状态，不能设置 `capture`。每个状态都要有产生和使用它的步骤，流程必须无环。`bind` 指向单个请求位置，`capture` 指向单个响应字段。服务端还检查绑定的传递。起点可用请求值建立绑定，响应捕获可产生新绑定，其余步骤沿用已有绑定。后续步骤使用 `bind` 时，每条前置路径都必须能提供绑定值。
+
+**候选与保存**。控制台复用当前草稿的 `objects.functions` 和 `objects.slots`，保留原方法与路径。功能表的管理档给出 `admin` 角色建议，操作由管理员选择。按请求位置的类别列出同类响应位置，排除暂停、身份、公共来源和请求位置。来源默认都未选中。管理员核对并确认后才将规则或追加的来源写入草稿。入口迁移也需单独确认，原绕过规则保留供核对。正式保存仍走站点校验和版本检查。
+
+表单与 YAML 共用草稿，规范化时省略空的可选列表，删除最后一条规则时移除 `authorization`。差异按 `key` 说明增删、操作变更和修改过的字段。三方合并把 `authorization` 作为整体处理，避免拼接不同版本的流程。入口格式改变时也整组选取 `entries`，格式保持一致时沿用逐项合并。
 
 ### 7.9.13 状态灯与配置生效
 
@@ -1473,6 +1519,7 @@ web/console/src/
 
 ### 7.10.8 测试
 
+- `web/console/tests/authorization.test.ts` 覆盖入口匹配与重叠、请求位置和来源、流程图、配置往返与冲突、候选筛选、授权追溯、分位数和报告校验。`authorization.spec.ts` 通过模拟控制面验证迁移确认、表单与 YAML 保存、候选确认、原因筛选、响应拒绝详情和离线评分导入。`sites-routes.spec.ts` 按完整顺序检查配置分组。网关实测和授权评分按 [4.7](04-deployment-testing.md#47-独立权限真值评估) 单独执行。
 - 单元（`node --test`）：`filter-dsl.ts` 解析与序列化往返；`explain.ts` 覆盖各判定路径（`web/console/tests/explain.test.ts` 11 个用例）；`JEV_TIMEOUT`、`JEV_CALL_LIMIT` 的说明有单元测试（`web/console/tests/explain-align.test.ts` 的 :138、:150 行，用例从 :92 行起）；其余失败码（如 `JEV_TRANSPORT`、`JEV_STATE_TOO_LARGE`，单元测试里没有）的说明规划中补单元测试；`patterns.ts`、`site-validate.ts` 的边界用例（路径规则、Host、源站地址、凭证名、`advanced` 范围与词规则）见 `web/console/tests/site-boundaries.test.ts`：Host 带端口或含 `..`、源站地址带路径或端口越界、路径含 `\\`、超过 256 字节；路径长度按 UTF-8 字节算（`TextEncoder`），不是 `String.length`，中文、emoji 跨过 256 字节的用例已有；Rust 只拒绝空格和 ASCII 控制字符，不拒绝全角空格等其他空白。与 Rust 的 `valid_host`、`valid_origin`、`valid_token`、`PathPattern::parse` 共用同一组用例属于规划中（`crates/xshield-core/src/context/config.rs` 的测试里还没有这些边界用例）；config.rs 里含 `;` 路径参数的用例（如 `/static/;x/../api/patients`）还没有对应的 TS 用例，规划中补上。`yaml.ts` 在 YAML/JSON 转成配置对象后先检查字段类型（Host、入口、绕过是文本列表，名称、源站、模式是文本，`session`、`advanced` 是键值），缺少必填字段、写了键却留空（`hosts:`、`bypass:` 读出来是 null，不能当成空列表）、`hosts: a.example.com`（单个文本）、列表里夹数字或嵌套列表都要变成指出字段的报错（能定位时带行号），只有 `advanced` 和它下面的参数可以留空，`validateSpec` 对任何类型的输入都不抛异常，也不会把类型不对的值当成合法；这些由 `web/console/tests/site-config.test.ts` 覆盖（类型与空值的用例表在 :148 行起，`advanced` 留空见 :214 行，`validateSpec` 见 :228 行，嵌套列表的 JSON 用例见 :237 行），数字 Host 和 `mode:` 写了键却留空的用例规划中补上；`web/console/src/app/scope.ts` 的 `keepScope` 把当前范围带到不含 `site` 的地址、已含 `site` 的地址不改，缺省的 `site` 读成全部站点；`align.ts` 处理裁剪（`seen_as` 比 `sources` 短仍对得上）、次序互换（对不上）、数组值和对不上时的 `aligned: false`（7.5.2）；实时模式的合并去重（按 `request_id`，回看窗口内重复行不重复插入；规划中：`merge` 是 `web/console/src/features/requests/RequestsPage.tsx` 的私有函数，还没有单元测试，实时模式也没有端到端用例）；YAML↔JSON 往返；CSV 防公式注入。
 - 端到端（Playwright，`page.route` 返回固定数据，不需要后端）：登录；⌘K 输入请求 ID 打开详情；筛选本应拦截并用 j/k、Enter 浏览；Jev 视图的健康卡、直方图与表格、筛选芯片和条件行、点行打开请求（`jev.spec.ts`）；从无会话记录“登记为入口”、看影响预估、保存、等到“已生效”；新增快速放行、改回 Jev 的影响预估（`sites-save-impact.spec.ts`）；改 Jev 超时的影响预估规划中；版本差异与回滚；观察切拦截；粘贴 TSV 批量对照。axe 检查由 `web/console/tests/helpers/axe.ts` 提供；reduced-motion、sites-judgements、sites-objects、table-layout、visitor-actions 几组 spec 还没有 axe 检查（规划中）；其余页面的 axe 检查并非都覆盖明暗两种主题。
 - 契约：Rust 侧对 `DecisionRecord`、API 响应做 serde 往返测试，样例 JSON 与前端端到端测试使用同一批文件（放在 `web/console/tests/fixtures/`）。

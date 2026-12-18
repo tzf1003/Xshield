@@ -50,6 +50,7 @@ const DECISION_PATHS: &[&str] = &[
     "jev_unavailable",
     "no_session",
     "visitor_rejected",
+    "authorization_denied",
     "body_not_inspectable",
     "bypass",
     "unknown_site",
@@ -205,6 +206,12 @@ fn min_ms_param(params: &Params) -> ApiResult<Option<i32>> {
 fn filter_from(params: &Params, now: i64) -> ApiResult<RequestFilter> {
     let window = params.window(now)?;
     let decision_paths = params.list("decision_path", DECISION_PATHS)?;
+    let authorization_reason = bounded_text(params, "authorization_reason", 32)?;
+    if authorization_reason.as_deref().is_some_and(|value| {
+        value.is_empty() || !value.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    }) {
+        return Err(ApiError::invalid_filter("authorization_reason"));
+    }
     let scope_all = match params.text("scope") {
         None | Some("judged") => false,
         Some("all") => true,
@@ -219,6 +226,7 @@ fn filter_from(params: &Params, now: i64) -> ApiResult<RequestFilter> {
         until_millis: window.until_millis,
         outcomes: params.list("outcome", OUTCOMES)?,
         decision_paths,
+        authorization_reason,
         include_unjudged: scope_all || names_hidden,
         method: method_param(params)?,
         status: status_param(params)?,
@@ -274,6 +282,9 @@ pub struct RequestRow {
     pub status: Option<i16>,
     /// The deciding step, as stored.
     pub decision_path: String,
+    /// Local authorization result, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization_reason: Option<String>,
     /// What the gateway did.
     pub outcome: String,
     /// Session label; empty when the request had no session.
@@ -320,6 +331,7 @@ impl From<&RequestSummary> for RequestRow {
             query: row.query.clone(),
             status: row.status,
             decision_path: row.decision_path.clone(),
+            authorization_reason: row.authorization_reason.clone(),
             outcome: row.outcome.clone(),
             session: row.session.clone(),
             context: row.context.clone(),
@@ -1187,6 +1199,27 @@ mod tests {
             .await
             .expect("second batch");
         assert_eq!((tally.imported, tally.skipped), (3, 1));
+    }
+
+    #[test]
+    fn filter_accepts_an_exact_authorization_reason() {
+        let filter = |v: &str| {
+            filter_from(
+                &Params::from(BTreeMap::from([(
+                    "authorization_reason".into(),
+                    v.to_owned(),
+                )])),
+                1_800_000_000_000,
+            )
+        };
+        assert_eq!(
+            filter("object_denied")
+                .unwrap()
+                .authorization_reason
+                .as_deref(),
+            Some("object_denied")
+        );
+        assert!(filter("unrecognized format").is_err());
     }
 
     #[test]

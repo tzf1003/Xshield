@@ -426,8 +426,8 @@ impl SiteSpec {
                 != 1
             || next.selection.as_ref().is_some_and(|s| {
                 !local_path(&s.list)
-                    || !self.is_entry(&s.list)
-                    || self.is_bypass(&s.list)
+                    || self.matching_method_entry("GET", &s.list).is_none()
+                    || self.matching_method_bypass("GET", &s.list).is_some()
                     || self.names_interface(&s.list)
                     || self
                         .objects()
@@ -465,8 +465,8 @@ impl SiteSpec {
             }
         };
         credential_clash
-            || self.is_entry(REPORT_PATH)
-            || self.is_bypass(REPORT_PATH)
+            || self.matching_method_entry("GET", REPORT_PATH).is_some()
+            || self.matching_method_bypass("GET", REPORT_PATH).is_some()
             || self.names_interface(REPORT_PATH)
             || self.objects().knows_function("OPTIONS", REPORT_PATH)
             || self.routes().iter().flat_map(Route::name_from).flatten().any(|source| {
@@ -512,10 +512,10 @@ impl SiteSpec {
         let target = rule.target();
         if !local_path(target)
             || !self.is_exact_entry(entry)
-            || self.is_bypass(entry)
+            || self.matching_method_bypass("GET", entry).is_some()
             || self.names_interface(entry)
-            || (!child && self.is_entry(target))
-            || self.is_bypass(target)
+            || (!child && self.matching_method_entry("POST", target).is_some())
+            || self.matching_method_bypass("POST", target).is_some()
             || self.names_interface(target)
             || rule
                 .from

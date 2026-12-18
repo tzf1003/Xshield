@@ -2,11 +2,11 @@
 
 ## 2.1 定位
 
-v3 已经实现了 Jev 的接入（`xshield-worker` 的 `model_eval`，经 Vercel AI Gateway 调用 `typesafe-ai/jev`），但它只是一个**离线一次性命令行工具**：操作员准备一份已批准、已脱敏的 JSON 文件，跑一次评估，产出证据，结果不连接网关的放行路径。线上请求里看不到 Jev，原因就在这里。
-
-v4 把 Jev 放进请求路径：网关在 [01.4](01-request-flow.md#14-判定步骤) 第 6 步同步调用 Jev，结果直接决定放行还是拦截。供应商接入沿用 v3 已验证的部分：固定 HTTPS 目标、拒绝重定向、密钥只从环境变量读取（默认 `AI_GATEWAY_API_KEY`；`XSHIELD_JEV_ROUTE=direct` 时使用 `XSHIELD_JEV_API_KEY` 直连 TypeSafe）、响应结构严格校验。实现在 `crates/xshield-judge`，该 crate 不依赖 v3 的 worker。
+网关通过 `JevPort` 对本地规则未能完整判定的请求同步询问模型。明确违反权限的请求在本地终止。Jev 用于本地对照和已有录制回放，自动化验收使用 FakeJev。部署自研模型时选择 `custom` 和本地服务地址，保持 `model`、`state`、`questions` 与 `answers.access`、`answers.attack` 协议。模型超时按本站风险策略处理。切换模型后应逐批复核本地命中率、实际调用比率和端到端延迟，分别记录模型推理和响应缓冲的耗时。
 
 ## 2.2 调用内容
+
+命中已确认操作且仍需送判时，`state.request.authorization` 携带 `v: 1`、`action`、`high_risk` 与 `reason`。`verified` 只列出已通过的条件类型，如 `session`、`role`、`tenant`、`object_source`、`write_fields` 和 `flow`。`response_check_pending` 表示尚待检查响应。上述字段省略对象明文、角色名称及来源列表。普通 `request.values` 等仍按下文的脱敏规则处理，部署前需检查业务数据边界。旧站点沿用原有问题和状态格式。
 
 一次调用发送 `state`（上下文）和两个 Choice 问题。`state` 由网关组装：
 

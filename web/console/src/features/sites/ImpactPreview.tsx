@@ -146,15 +146,28 @@ function ChangeRow({ change }: { change: ImpactChange }) {
   );
 }
 
-export function ImpactView({ preview }: { preview: ImpactPreview }) {
+export function ImpactView({
+  preview,
+  authorizationChanged = false,
+}: {
+  preview: ImpactPreview;
+  authorizationChanged?: boolean;
+}) {
   return (
     <div className="impact" aria-live="polite">
       <div className="small muted">
         影响（最近 {fmtInt(preview.window_hours)} 小时，{fmtInt(preview.rows)} 条记录
         {preview.complete ? "" : `；按前 ${fmtInt(preview.rows)} 条记录计算`}）
       </div>
+      {authorizationChanged ? (
+        <div className="field-warn">
+          历史记录无法重放授权依据。请核对规则差异，保存后在站点概览查看授权效果。
+        </div>
+      ) : null}
       {preview.changes.length === 0 ? (
-        <div className="small">没有会改变判定的请求。</div>
+        authorizationChanged ? null : (
+          <div className="small">没有会改变判定的请求。</div>
+        )
       ) : (
         preview.changes.map((change) => <ChangeRow key={change.kind} change={change} />)
       )}

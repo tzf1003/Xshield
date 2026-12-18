@@ -5,6 +5,7 @@
 mod actions;
 pub mod advanced;
 pub mod agent;
+pub mod authorization;
 pub mod config;
 pub mod learning;
 pub mod log;

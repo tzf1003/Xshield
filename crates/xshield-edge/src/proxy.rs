@@ -1,6 +1,8 @@
 //! The Pingora `ProxyHttp` implementation: judge before forwarding, observe
 //! after the origin answers, log when the exchange ends (docs/01 section 1.4).
 
+mod protected;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -10,7 +12,7 @@ use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::prelude::{HttpPeer, ProxyHttp, Session};
 use pingora::proxy::FailToProxy;
 use pingora::{Error, ErrorSource, ErrorType, Result};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, oneshot};
 use xshield_core::context::{
     Body, DecisionPath, DecisionRecord, Mode, ObservationSummary, OnBodyOverLimit, Outcome,
     RequestView, Resolved, SessionCredential, SiteSpec, Skip, header_names,
@@ -102,12 +104,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
 struct Learning {
     skip: bool,
     password: bool,
-}
-
-impl Learning {
-    fn new(skip: bool, password: bool) -> Self {
-        Self { skip, password }
-    }
+    bound: Option<Digest16>,
 }
 
 /// Per-request state.
@@ -128,7 +125,10 @@ pub struct RequestContext {
     content_type: Option<String>,
     issued: Option<String>,
     status: u16,
-    observed: bool,
+    authorization_cancelled: bool,
+    /// Covers both the inspected packet and its copy in the ordered learner.
+    response_slot: Option<SemaphorePermit<'static>>,
+    admission: Option<OwnedSemaphorePermit>,
     /// Digests of the request values sent as references/routes (or tokens of a
     /// truncated request) that were not verified, handed to the judge with this
     /// request's response only (see `Judgement::sent`).
@@ -152,7 +152,7 @@ pub struct RequestContext {
     continued: bool,
     /// Body bytes that passed the edge, counted only for a body that was over the read limit.
     forwarded: Option<u64>,
-    /// What the response taught the judge, once learned; it lands in the row at `logging`.
+    /// Set once when the observation is submitted, consumed at `logging`.
     learned: Option<oneshot::Receiver<ObservationSummary>>,
 }
 
@@ -294,6 +294,26 @@ fn resolve_request(spec: &SiteSpec, header: &RequestHeader, body: Option<&[u8]>)
     })
 }
 
+fn bypassed(spec: &SiteSpec, session: &mut Session, route: &Resolved) -> bool {
+    let request = session.req_header();
+    let Some(path) = route.entry_path() else {
+        return false;
+    };
+    spec.matching_method_bypass(request.method.as_str(), path)
+        .is_some()
+        && (!spec.strict_entries()
+            || (route.api().is_none()
+                && path == request.uri.path()
+                && request.uri.query().is_none()
+                && !METHOD_OVERRIDE_HEADERS
+                    .iter()
+                    .any(|name| request.headers.contains_key(*name))
+                && !request.headers.contains_key("transfer-encoding")
+                && (!request.headers.contains_key("content-length")
+                    || declared_body_framing(&request.headers).0 == Some(0))
+                && session.as_downstream_mut().is_body_empty()))
+}
+
 /// The names of the request's headers: lower case, never their values.
 fn request_header_names(header: &RequestHeader) -> Vec<String> {
     header_names(header.headers.keys().map(http::HeaderName::as_str))
@@ -371,6 +391,22 @@ fn observable_type(content_type: &str) -> bool {
     is_json_media(&kind) || kind.starts_with("text/html")
 }
 
+/// Visitor pages, dependencies and flow documents need a single media type
+/// and a complete, unencoded representation within their own size limit.
+fn visitor_document(headers: &http::HeaderMap, sized: Option<usize>, limit: usize) -> bool {
+    !headers.contains_key("content-encoding")
+        && !headers.contains_key("content-range")
+        && headers.get_all("content-type").iter().count() == 1
+        && headers
+            .get_all("transfer-encoding")
+            .iter()
+            .all(|v| v.as_bytes().eq_ignore_ascii_case(b"chunked"))
+        && (!headers.contains_key("content-length")
+            || (headers.get_all("content-length").iter().count() == 1
+                && !headers.contains_key("transfer-encoding")
+                && sized.is_some_and(|n| (1..=limit).contains(&n))))
+}
+
 /// The reason an upstream failure is logged under (docs/07 section 7.4.3).
 fn upstream_error_label(error: &Error) -> &'static str {
     match error.etype() {
@@ -436,12 +472,41 @@ fn request_credential<J: JevPort>(site: &SiteSpec, header: &RequestHeader) -> Op
     Judge::<J>::credential_from(site, cookies.as_deref(), from_header).map(str::to_owned)
 }
 
+impl RequestContext {
+    fn request_facts(
+        &self,
+        header: &RequestHeader,
+        visitor_cookie: Option<String>,
+        buffered: &Buffered,
+        route: &Resolved,
+    ) -> OwnedFacts {
+        OwnedFacts {
+            visitor_cookie,
+            origin: self.origin.clone(),
+            request_id: self.request_id.clone(),
+            method: header.method.as_str().to_owned(),
+            path: header.uri.path().to_owned(),
+            query: header.uri.query().map(str::to_owned),
+            content_type: header_text(&header.headers, "content-type").map(str::to_owned),
+            body: buffered.bytes.clone(),
+            credential: self.credential.clone(),
+            client: self.client.clone(),
+            now_ms: now_ms(),
+            route: route.clone(),
+            request_headers: request_header_names(header),
+            headers: request_headers(&header.headers),
+            method_overrides: method_overrides(&header.headers),
+            body_over_limit: buffered.over_limit,
+        }
+    }
+}
+
 impl<J: JevPort + 'static> EdgeProxy<J> {
     async fn evaluate(
         &self,
         session: &mut Session,
         ctx: &mut RequestContext,
-        site: Arc<EdgeSite>,
+        site: &Arc<EdgeSite>,
         visitor_cookie: Option<String>,
         report: Report,
     ) -> Result<bool> {
@@ -458,7 +523,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         if spec.on_body_over_limit() == OnBodyOverLimit::Reject
             && !chunked
             && declared.is_some_and(|length| length > REQUEST_BODY_MAX)
-            && !unread.entry_path().is_some_and(|path| spec.is_bypass(path))
+            && !bypassed(spec, session, &unread)
         {
             self.refuse_over_limit(session, ctx, spec, unread, 0)
                 .await?;
@@ -473,56 +538,39 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             return Ok(true);
         }
         let header = session.req_header();
-        let credential = request_credential::<J>(site.spec(), header);
+        ctx.credential = request_credential::<J>(spec, header);
+        let bodyless = body.is_empty() && !chunked && declared.unwrap_or_default() == 0;
         ctx.origin.eligible &= resolved.api().is_none()
             && resolved.logical_path() == header.uri.path()
             && !over_limit
-            && (header.method != http::Method::GET
-                || (body.is_empty() && !chunked && declared.unwrap_or_default() == 0));
-        let (judgement, visitor) = self
+            && (header.method != http::Method::GET || bodyless);
+        let facts = ctx.request_facts(header, visitor_cookie, &buffered, &resolved);
+        let (judgement, visitor, permit) = self
             .judging
-            .judge(
-                Arc::clone(&site),
-                OwnedFacts {
-                    visitor_cookie,
-                    origin: ctx.origin.clone(),
-                    request_id: ctx.request_id.clone(),
-                    method: header.method.as_str().to_owned(),
-                    path: header.uri.path().to_owned(),
-                    query: header.uri.query().map(str::to_owned),
-                    content_type: header_text(&header.headers, "content-type").map(str::to_owned),
-                    body: body.clone(),
-                    credential: credential.clone(),
-                    client: ctx.client.clone(),
-                    now_ms: now_ms(),
-                    route: resolved.clone(),
-                    request_headers: request_header_names(header),
-                    headers: request_headers(&header.headers),
-                    method_overrides: method_overrides(&header.headers),
-                    body_over_limit: over_limit,
-                },
-            )
+            .judge(Arc::clone(site), facts)
             .await
-            .ok_or_else(|| Error::explain(ErrorType::InternalError, "judging stopped"))?;
+            .ok_or_else(|| Box::new(status_error(503, "judging unavailable")))?;
+        ctx.admission = Some(permit);
         ctx.forwarded = over_limit.then_some(0);
         ctx.visit.visitor = visitor;
         ctx.visit.collect = header.method == http::Method::GET
             && header.uri.query().is_none()
-            && body.is_empty()
-            && !chunked
-            && declared.unwrap_or_default() == 0
+            && bodyless
             && !over_limit
             && resolved.api().is_none()
-            && credential.is_none()
+            && ctx.credential.is_none()
             && judgement.record.outcome == Outcome::Allowed
             && !judgement.password
             && (visitor.is_some_and(Visitor::asset)
                 || (!bypass && spec.is_exact_entry(header.uri.path())));
-        ctx.credential = credential;
         ctx.sent = judgement.sent;
         ctx.typed = judgement.typed;
         ctx.echo = judgement.echo;
-        ctx.learning = Learning::new(judgement.skip_learning, judgement.password);
+        ctx.learning = Learning {
+            skip: judgement.skip_learning,
+            password: judgement.password,
+            bound: judgement.bound,
+        };
         ctx.bypass = bypass;
         ctx.resolved = Some(resolved);
         let mut record = judgement.record;
@@ -562,30 +610,39 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         else {
             return false;
         };
-        let current = request_host(header)
-            .and_then(|host| self.sites.find(&host))
-            .filter(|site| Some(site.spec().name()) == record.site.as_deref());
-        if current
-            .as_ref()
-            .is_some_and(|site| Some(site.version()) == record.site_version)
-        {
+        let Some(mode) = self.changed_release(header, ctx.site.as_deref()) else {
             return false;
-        }
+        };
         "release_changed".clone_into(&mut action.reason);
         record.decision_path = DecisionPath::NoSession;
-        // A reload within the same observing site must not interrupt delivery. A changed
-        // destination or an enforcing policy cannot use the previous release's decision.
-        if let (Some(previous), Some(current)) = (&ctx.site, current)
-            && previous.spec().mode() == Mode::Observe
-            && current.spec().mode() == Mode::Observe
-            && current.spec().origin() == previous.spec().origin()
-        {
+        if mode == Mode::Observe {
             record.outcome = Outcome::WouldBlock;
             return false;
         }
         record.outcome = Outcome::Blocked;
         record.trace.refused = Some("unauthenticated".to_owned());
         true
+    }
+
+    // Only a reload within the same observing site and destination may
+    // continue delivery using the previous release's decision.
+    fn changed_release(&self, header: &RequestHeader, previous: Option<&EdgeSite>) -> Option<Mode> {
+        let current = request_host(header).and_then(|host| self.sites.find(&host));
+        if let (Some(previous), Some(current)) = (previous, current)
+            && previous.spec().name() == current.spec().name()
+            && previous.spec().origin() == current.spec().origin()
+        {
+            // A file rollback can restore the same version in a new session scope.
+            if previous.version() == current.version()
+                && previous.spec().policy_scope() == current.spec().policy_scope()
+            {
+                return None;
+            }
+            if previous.spec().mode() == Mode::Observe && current.spec().mode() == Mode::Observe {
+                return Some(Mode::Observe);
+            }
+        }
+        Some(Mode::Enforce)
     }
 
     /// Reads the request body to judge it, up to [`REQUEST_BODY_MAX`] bytes (docs/01 section 1.4).
@@ -694,9 +751,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             ),
             None => unread,
         };
-        let bypass = resolved
-            .entry_path()
-            .is_some_and(|path| spec.is_bypass(path));
+        let bypass = bypassed(spec, session, &resolved);
         let buffered = match read_first {
             Some(read) => read,
             None if bypass => {
@@ -778,6 +833,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         &self,
         site: &EdgeSite,
         ctx: &mut RequestContext,
+        method: &http::Method,
         response: &mut ResponseHeader,
         tls: bool,
     ) -> Result<()> {
@@ -804,11 +860,13 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         } else if ctx.visit.visitor.is_none()
             && ctx.credential.is_none()
             && !ctx.bypass
+            && (!site.spec().strict_entries() || method == http::Method::GET)
             && ctx
                 .resolved
                 .as_ref()
                 .and_then(Resolved::entry_path)
-                .is_some_and(|path| site.spec().is_entry(path))
+                .and_then(|path| site.spec().matching_method_entry(method.as_str(), path))
+                .is_some()
             && ctx.status < 300
         {
             let (visitor, cookie) = self.judging.judge.issue_visitor(
@@ -854,22 +912,13 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
                 .record
                 .as_ref()
                 .is_some_and(|r| r.outcome == Outcome::Allowed && !r.trace.partly_judged)
-            && response.headers.get_all("content-type").iter().count() == 1
             && header_text(&response.headers, "content-type")
                 .is_some_and(|mime| visitor::utf8_media(mime, "application/json"))
-            && !response.headers.contains_key("content-encoding")
-            && !response.headers.contains_key("content-range")
-            && response
-                .headers
-                .get_all("transfer-encoding")
-                .iter()
-                .all(|v| v.as_bytes().eq_ignore_ascii_case(b"chunked"))
-            && (!response.headers.contains_key("content-length")
-                || (response.headers.get_all("content-length").iter().count() == 1
-                    && !response.headers.contains_key("transfer-encoding")
-                    && header_text(&response.headers, "content-length")
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .is_some_and(|size| (1..=65536).contains(&size))));
+            && visitor_document(
+                &response.headers,
+                header_text(&response.headers, "content-length").and_then(|s| s.parse().ok()),
+                65536,
+            );
         if root
             && ctx.visit.flow
             && ctx.learning.password
@@ -890,10 +939,9 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
     /// Hands the finished response to the judge's learner (docs/01 section 1.4
     /// step 8), once per request. The summary reaches the row in `logging`.
     fn observe(&self, session: &Session, ctx: &mut RequestContext) {
-        if ctx.observed {
+        if ctx.learned.is_some() {
             return;
         }
-        ctx.observed = true;
         let Some(site) = ctx.site.clone() else {
             return;
         };
@@ -913,6 +961,8 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         ctx.learned = Some(self.judging.observe(
             site,
             OwnedObservation {
+                _admission: ctx.admission.take(),
+                bound: ctx.learning.bound,
                 visit: ctx.visit,
                 request_id: ctx.request_id.clone(),
                 credential: ctx.credential.clone(),
@@ -959,7 +1009,9 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             content_type: None,
             issued: None,
             status: 0,
-            observed: false,
+            authorization_cancelled: false,
+            response_slot: None,
+            admission: None,
             sent: Vec::new(),
             typed: Vec::new(),
             echo: Vec::new(),
@@ -1019,8 +1071,25 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         }
         let visitor_cookie = visitor::from_request(session, spec.session())?;
 
-        self.evaluate(session, ctx, site, visitor_cookie, report)
-            .await
+        if self
+            .evaluate(session, ctx, &site, visitor_cookie, report)
+            .await?
+        {
+            return Ok(true);
+        }
+        // Match the resolved path before redaction. Only a route with response
+        // restrictions needs a different transport from Pingora's proxy loop.
+        if let Some(policy) = spec.authorization()
+            && let Some(route) = &ctx.resolved
+            && let Some(rule) =
+                policy.find(session.req_header().method.as_str(), route.logical_path())
+            && !rule.deny_response_fields.is_empty()
+        {
+            self.forward_protected(session, ctx, spec.mode(), rule)
+                .await?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     async fn upstream_peer(
@@ -1051,31 +1120,46 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         ctx: &mut Self::CTX,
     ) -> Result<()> {
         // DNS resolution, connection setup and retries can span a reload or a visitor change.
-        if ctx
+        let action = ctx
             .record
             .as_ref()
             .and_then(|r| r.trace.action.as_ref())
-            .is_some_and(|action| action.mode == xshield_core::context::ActionMode::Active)
-        {
+            .is_some_and(|a| a.mode == xshield_core::context::ActionMode::Active);
+        let authorization = ctx
+            .record
+            .as_ref()
+            .is_some_and(|r| r.trace.authorization.is_some());
+        if action || authorization {
+            let site = ctx.site.clone().ok_or_else(|| {
+                Error::explain(ErrorType::InternalError, "request without a site")
+            })?;
             self.judging
-                .learned_pending_responses()
+                .learned_pending_responses(site.spec().name())
                 .await
                 .ok_or_else(|| Error::explain(ErrorType::InternalError, "learning stopped"))?;
             if self.stale_action(session.req_header(), ctx) {
                 return Err(Box::new(status_error(401, "visitor site version changed")));
             }
-            let site = ctx.site.as_ref().ok_or_else(|| {
-                Error::explain(ErrorType::InternalError, "request without a site")
-            })?;
-            if let Some(record) = ctx.record.as_mut()
-                && !self.judging.judge.recheck_forwarding(
-                    site.spec(),
-                    ctx.visit.visitor,
-                    record,
-                    now_ms(),
-                )
-            {
-                return Err(Box::new(status_error(401, "visitor evidence expired")));
+            if let Some(record) = ctx.record.as_mut() {
+                if action
+                    && !self.judging.judge.recheck_forwarding(
+                        site.spec(),
+                        ctx.visit.visitor,
+                        record,
+                        now_ms(),
+                    )
+                {
+                    return Err(Box::new(status_error(401, "visitor evidence expired")));
+                }
+                if authorization {
+                    self.recheck_authorization(
+                        session.req_header(),
+                        &site,
+                        record,
+                        ctx.credential.as_deref(),
+                    )?;
+                    ctx.learning.skip |= record.outcome == Outcome::WouldBlock;
+                }
             }
         }
         ctx.origin_started = Some(Instant::now());
@@ -1126,16 +1210,32 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         ctx: &mut Self::CTX,
     ) -> Result<()> {
         response.insert_header("X-Xshield-Request-Id", &ctx.request_id)?;
-        ctx.origin_ms = ctx.origin_started.map(millis_since);
+        if ctx.origin_ms.is_none() || (100..200).contains(&ctx.status) {
+            ctx.origin_ms = ctx.origin_started.map(millis_since);
+        }
         let Some(site) = ctx.site.as_ref() else {
             return Ok(());
         };
         ctx.status = response.status.as_u16();
+        if response.status.is_informational()
+            && response.status != http::StatusCode::SWITCHING_PROTOCOLS
+        {
+            return Ok(());
+        }
+        // An observed authorization refusal must not issue a visitor, publish a
+        // successor or capture a second copy of an uninspectable response.
+        if ctx.record.as_ref().is_some_and(|record| {
+            record.trace.authorization.is_some() && record.outcome == Outcome::WouldBlock
+        }) {
+            ctx.visit.collect = false;
+            ctx.visit.flow = false;
+            return Ok(());
+        }
         ctx.issued = issued_credential(site.spec(), response);
         let site = Arc::clone(site);
         let tls = session.digest().is_some_and(|d| d.ssl_digest.is_some());
         self.flow_response(&site, ctx, session.req_header(), response);
-        self.visitor_response(&site, ctx, response, tls)?;
+        self.visitor_response(&site, ctx, &session.req_header().method, response, tls)?;
         let content_type = header_text(&response.headers, "content-type").map(str::to_owned);
         let sized = header_text(&response.headers, "content-length")
             .and_then(|value| value.trim().parse::<usize>().ok());
@@ -1162,18 +1262,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             && (200..300).contains(&ctx.status);
         ctx.visit.collect &= ctx.status == 200
             && ctx.visit.visitor.is_some()
-            && !response.headers.contains_key("content-encoding")
-            && !response.headers.contains_key("content-range")
-            && response
-                .headers
-                .get_all("transfer-encoding")
-                .iter()
-                .all(|v| v.as_bytes().eq_ignore_ascii_case(b"chunked"))
-            && response.headers.get_all("content-type").iter().count() == 1
-            && (!response.headers.contains_key("content-length")
-                || (response.headers.get_all("content-length").iter().count() == 1
-                    && !response.headers.contains_key("transfer-encoding")
-                    && sized.is_some_and(|n| (1..=limit).contains(&n))))
+            && visitor_document(&response.headers, sized, limit)
             && content_type.as_deref().is_some_and(|mime| {
                 if asset {
                     ["text/javascript", "application/javascript", "text/css"]
@@ -1261,8 +1350,17 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
     }
 
     async fn logging(&self, session: &mut Session, error: Option<&Error>, ctx: &mut Self::CTX) {
+        // Only a completed, allowed response can consume the reservation by learning.
+        if ctx.learned.is_none()
+            || ctx
+                .record
+                .as_ref()
+                .is_some_and(|r| matches!(r.outcome, Outcome::WouldBlock | Outcome::Unjudged))
+        {
+            self.cancel_authorization(ctx);
+        }
         // Interrupted 200s still invalidate a previously confirmed release.
-        if !ctx.observed
+        if ctx.learned.is_none()
             && ctx.status == 200
             && ctx.visit.visitor.is_some()
             && ctx
@@ -1350,10 +1448,15 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             (ErrorSource::Downstream, _) => 400,
             (ErrorSource::Internal | ErrorSource::Unset, _) => 500,
         };
-        if code > 0 {
+        if code > 0
+            && session
+                .response_written()
+                .is_none_or(|r| r.status.is_informational())
+        {
             let reason = match code {
                 400 => "bad_request",
                 401 => "unauthenticated",
+                403 => "forbidden",
                 408 => "request_timeout",
                 500 => "internal_error",
                 502 => "bad_gateway",

@@ -435,6 +435,7 @@ function listParam(params: URLSearchParams, key: string): string[] {
  * names one of those decision paths; the counts endpoint always counts them (7.9.3).
  */
 function matchRows(params: URLSearchParams, includeHidden: boolean): RequestRow[] {
+  const reason = params.get("authorization_reason");
   const decisions = listParam(params, "decision_path");
   const outcomes = listParam(params, "outcome");
   const showHidden =
@@ -463,6 +464,7 @@ function matchRows(params: URLSearchParams, includeHidden: boolean): RequestRow[
   const minMs = numberParam(params, "min_ms");
 
   return ALL_ROWS.filter((row) => {
+    if (reason !== null && row.authorization_reason !== reason) return false;
     if (!showHidden && HIDDEN_PATHS.has(row.decision_path)) return false;
     if (site !== null && row.site !== site) return false;
     if (row.at_millis < since || row.at_millis > until) return false;
@@ -990,9 +992,18 @@ function validateSpec(spec: SiteSpec): ValidateResult {
   if (spec.entries.length === 0 || spec.entries.length > 64) {
     return { valid: false, error: "SITE_CONFIG_ENTRIES_INVALID", field: "entries" };
   }
-  const badEntry = spec.entries.findIndex((entry) => !entry.startsWith("/") || entry.includes("?"));
+  const methods = !spec.entries[0]?.startsWith("/");
+  const badEntry = spec.entries.findIndex(
+    (entry) =>
+      entry.includes("?") ||
+      (methods
+        ? !/^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS) \//.test(entry)
+        : !entry.startsWith("/")),
+  );
   if (badEntry >= 0)
     return { valid: false, error: "SITE_CONFIG_ENTRIES_INVALID", field: `entries[${badEntry}]` };
+  if (spec.authorization && (!methods || !spec.authorization.rules.length))
+    return { valid: false, error: "SITE_CONFIG_AUTHORIZATION_INVALID", field: "authorization" };
   const timeout = spec.advanced?.jev_timeout_ms;
   if (timeout !== undefined && (timeout < 100 || timeout > 30_000)) {
     return {

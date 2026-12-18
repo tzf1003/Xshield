@@ -29,6 +29,19 @@ export function Pipeline({ detail }: { detail: RequestDetail }) {
         <Notice tone="info">旧格式记录没有判定依据，这里只有站点和执行。</Notice>
       ) : null}
       {water ? <Timing water={water} /> : null}
+      {trace.timing?.queue_us !== undefined || trace.timing?.inspection_us !== undefined ? (
+        <div className="small rd-wf-legend">
+          {trace.timing.queue_us !== undefined ? (
+            <span>判定前等待 {trace.timing.queue_us} μs</span>
+          ) : null}
+          {trace.timing.inspection_us !== undefined ? (
+            <span>
+              响应读取与检查 {trace.timing.inspection_us} μs · 缓冲{" "}
+              {trace.timing.buffered_bytes ?? 0} B
+            </span>
+          ) : null}
+        </div>
+      ) : null}
       <ol className="steps rd-steps" aria-label="判定步骤">
         {steps.map((step) => (
           <StepRow key={step.id} step={step} outcome={summary.outcome} />

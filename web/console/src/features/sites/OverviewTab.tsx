@@ -5,7 +5,9 @@
 import { useInsights } from "../../api/queries.ts";
 import type { SiteDetail } from "../../api/types.ts";
 import { fmtInt } from "../../lib/format.ts";
+import { methodEntries } from "../../lib/patterns.ts";
 import { Card, ErrorBar, Loading, Tile } from "../../ui/Page.tsx";
+import { AuthorizationEffects } from "./AuthorizationEffects.tsx";
 import { ReadinessList } from "./Readiness.tsx";
 
 type Props = {
@@ -54,6 +56,10 @@ export function OverviewTab({ site, now, onInsights }: Props) {
           }
         />
       </div>
+
+      {methodEntries(site.spec.entries) ? (
+        <AuthorizationEffects key={site.name} site={site.name} />
+      ) : null}
 
       <div className="grid-main-side">
         <div className="stack">

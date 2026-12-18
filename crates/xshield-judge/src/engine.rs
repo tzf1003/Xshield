@@ -1,6 +1,7 @@
 //! The decision flow of docs/01 section 1.4, and the row that describes each
 //! decision (docs/07 sections 7.4 and 7.5).
 
+pub(crate) mod authorization;
 pub(crate) mod flow;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -170,6 +171,9 @@ pub struct RequestFacts<'a> {
 /// What to do with the request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Judgement {
+    /// Runtime session that was active on dispatch. Returned to observation
+    /// only so a late response cannot recreate a retired session.
+    pub bound: Option<Digest16>,
     /// Forward to the origin.
     pub forward: bool,
     /// Status to answer with when not forwarding: 401, 403, or 429 when the call budget is spent.
@@ -436,6 +440,23 @@ struct PreparedValue<'a> {
     request_object: Option<&'a str>,
     access: Option<PublicAccess>,
     unplaced: bool,
+}
+
+impl PreparedValue<'_> {
+    fn verified(
+        &self,
+        policy: Option<&xshield_core::context::authorization::Rule>,
+        value: &RequestValue,
+        judged: tiers::Judged,
+    ) -> bool {
+        !value.inert
+            && !self.unplaced
+            && !is_header_at(&value.at)
+            && (judged.verified
+                || (judged.attempt.is_none()
+                    && self.access.is_none()
+                    && authorization::verified(policy, &value.at, &value.value)))
+    }
 }
 
 /// One request as the judge works on it: the facts, the entry it matched, the
@@ -1031,12 +1052,21 @@ impl<J: JevPort> Judge<J> {
         // interface name). An unknown interface has no such path: it is never an
         // entry and never bypassed.
         let logical = resolved.entry_path();
-        if let Some(pattern) = logical.and_then(|path| site.matching_bypass(path)) {
+        if let Some(pattern) =
+            logical.and_then(|path| site.matching_method_bypass(request.method, path))
+            && (!site.strict_entries()
+                || (resolved.api().is_none()
+                    && resolved.logical_path() == request.path
+                    && request.method_overrides.is_empty()
+                    && request.body.is_empty()
+                    && request.query.is_none()))
+        {
             record.decision_path = DecisionPath::Bypass;
             record.outcome = Outcome::Allowed;
             record.trace.bypass = Some(pattern.to_owned());
             record.trace.timing.judge_ms = elapsed_millis(started);
             return Judgement {
+                bound: None,
                 forward: true,
                 refuse_status: 0,
                 record,
@@ -1047,14 +1077,15 @@ impl<J: JevPort> Judge<J> {
                 password: false,
             };
         }
-        let entry = logical.and_then(|path| site.matching_entry(path));
+        let entry = logical.and_then(|path| site.matching_method_entry(request.method, path));
         let address =
             visitor.map_or_else(|| self.address_key(site.name(), request.client), |v| v.id);
         let origin = self.origin_key(request.client);
         let credential = request
             .credential
             .filter(|credential| !credential.is_empty());
-        let credential_id = credential.map(|credential| self.session_key(site.name(), credential));
+        let scope = site.policy_scope();
+        let credential_id = credential.map(|credential| self.session_key(scope, credential));
         let credential_token_digest = credential.map(|credential| {
             self.key
                 .mac("value", credential_token(site, credential).as_bytes())
@@ -1096,16 +1127,15 @@ impl<J: JevPort> Judge<J> {
             if resolved.is_none()
                 && guard
                     .store
-                    .has_claimable_login(site.name(), &token, request.now_ms)
+                    .has_claimable_login(scope, &token, request.now_ms)
             {
                 guard = self.ensure_room_for(&site_entry, guard, 1, request.now_ms);
             }
             let before = guard.store.len();
             if resolved.is_none() {
-                unbound =
-                    guard
-                        .store
-                        .start_from_login(site.name(), id, origin, token, request.now_ms);
+                unbound = guard
+                    .store
+                    .start_from_login(scope, id, origin, token, request.now_ms);
                 session_id = guard.store.contains(&id, request.now_ms).then_some(id);
             }
             if let Some(session) =
@@ -1126,9 +1156,10 @@ impl<J: JevPort> Judge<J> {
                 })
         });
         let unrecognized = credential_id.is_some() && session_id.is_none();
-        // The headers and cookies with a special character join the request values, except those
-        // this session already had allowed (docs/01 section 1.3).
-        let context = session_id.or_else(|| entry.map(|_| address));
+        // Protected operations never reuse header or cookie allows from ordinary requests.
+        let context = session_id
+            .or_else(|| entry.map(|_| address))
+            .filter(|_| authorization::matching_rule(site, request.method, resolved).is_none());
         self.add_header_values(&site_entry, context, site, request, &tuning, &mut extracted);
         // A header or a cookie value is no object position: the map places nothing at it.
         let prepared_values: Vec<PreparedValue<'_>> = extracted
@@ -1154,7 +1185,7 @@ impl<J: JevPort> Judge<J> {
             request,
             resolved,
             &extracted.values,
-            tuning.objects,
+            site.policy_digest(),
             admin,
             org,
         );
@@ -1235,8 +1266,14 @@ impl<J: JevPort> Judge<J> {
                 }
             }
         };
+        let partial = jev.as_ref().is_some_and(|row| row.left_out.is_some());
+        let verdict = authorization::resolve(&mut record.trace, verdict, partial);
         let (decision_path, outcome, forward, refuse_status) = apply_policy(site, verdict);
-        let mut skip_learning = record.trace.action.is_some();
+        if !forward || outcome == Outcome::WouldBlock {
+            authorization::cancel(&turn);
+        }
+        let mut skip_learning =
+            record.trace.action.is_some() || (site.strict_entries() && outcome != Outcome::Allowed);
         if forward && extracted.truncated {
             // Values the extraction did not reach are echoed like any other, so
             // every token of the request is noted instead. When they do not fit,
@@ -1249,7 +1286,12 @@ impl<J: JevPort> Judge<J> {
                 skip_learning = true;
             }
         }
-        record.trace.partly_judged = jev.as_ref().is_some_and(|row| row.left_out.is_some());
+        if forward && authorization::protected_source(&turn) {
+            // A typed value may legitimately appear in an ordinary JSON id field.
+            // Strict sources must never turn a client echo into a permission.
+            echo.extend(turn.prepared_values.iter().map(|v| v.digest));
+        }
+        record.trace.partly_judged = partial;
         record.decision_path = decision_path;
         record.outcome = outcome;
         record.jev = jev;
@@ -1293,6 +1335,7 @@ impl<J: JevPort> Judge<J> {
         }
         record.trace.timing.judge_ms = elapsed_millis(started);
         Judgement {
+            bound: session_id.filter(|_| forward && site.authorization().is_some()),
             forward,
             refuse_status,
             record,
@@ -1317,6 +1360,9 @@ impl<J: JevPort> Judge<J> {
         echo: &mut Vec<Digest16>,
     ) -> Plan {
         let request = turn.request;
+        if let Some(verdict) = authorization::preflight(turn, &mut record.trace) {
+            return Plan::Done(verdict);
+        }
         // Only an exact dependency of this visitor can pass outside entries.
         // Requests with additional input or business policy stay protected.
         if turn.visitor.is_some_and(Visitor::asset)
@@ -1355,7 +1401,7 @@ impl<J: JevPort> Judge<J> {
         // start of `judge`. An evicted non-entry request is refused rather than restoring an empty
         // session; an evicted entry request falls back to its address context.
         let mut effective_session = turn.session_id;
-        let (session, limit_keys): (&SessionContext, Vec<Digest16>) = match turn.session_id {
+        let (session, limit_keys): (&mut SessionContext, Vec<Digest16>) = match turn.session_id {
             Some(id) => {
                 if let Some(existing) = guard.store.existing(id, request.now_ms) {
                     // A call counts under the credential the request carries. A session that was
@@ -1399,7 +1445,14 @@ impl<J: JevPort> Judge<J> {
                 vec![address_limit_key],
             ),
         };
-        let planned = Self::finish_plan(turn, session, &mut record.trace, sent, typed, echo);
+        let planned = authorization::reserve(
+            &self.key,
+            turn,
+            effective_session,
+            session,
+            &mut record.trace,
+        )
+        .and_then(|()| Self::finish_plan(turn, session, &mut record.trace, sent, typed, echo));
         self.sync_store(before, &mut guard.store);
         match planned {
             Ok(values) => Plan::Ask {
@@ -1568,6 +1621,7 @@ impl<J: JevPort> Judge<J> {
         // A request with unread values is never settled by an earlier allow either:
         // the key covers only the values that were read.
         if tuning.cache_ms > 0
+            && trace.authorization.is_none()
             && !unknown
             && !attempted
             && !unplaceable
@@ -1600,6 +1654,7 @@ impl<J: JevPort> Judge<J> {
         let mut values = Vec::new();
         let mut shown = Vec::with_capacity(turn.extracted.values.len());
         let admin = session.identity().is_admin();
+        let policy = authorization::rule(turn);
         for (value, prepared) in turn.extracted.values.iter().zip(turn.prepared_values) {
             let used = Used {
                 value: &value.value,
@@ -1640,7 +1695,7 @@ impl<J: JevPort> Judge<J> {
             );
             // A value no position governs is neither verified nor an attempt: the map cannot say
             // where it sits, so Jev decides it, and the trace labels it unplaced.
-            let verified = !value.inert && !unplaced && !header && judged.verified;
+            let verified = prepared.verified(policy, value, judged);
             // An attempt goes to Jev marked as one; the gateway never allows it on its own.
             let attempt = judged.attempt.filter(|_| !value.inert && !unplaced);
             if !verified {
@@ -1779,6 +1834,7 @@ impl<J: JevPort> Judge<J> {
             credential: turn.secret,
             secret_words: tuning.secret_words,
             function: turn.function.as_ref().and_then(FunctionView::state),
+            authorization: authorization::rule(turn),
         };
         let batched = match build_states(&input) {
             Ok(batched) if turn.visitor_operation() && batched.left_out > 0 => {
@@ -1974,7 +2030,11 @@ impl<J: JevPort> Judge<J> {
         let tuning = turn.tuning;
         // An attempt is never remembered: a model that did not answer DENY for it must not settle the next one.
         let attempt = turn.function.as_ref().is_some_and(|view| view.attempt);
-        if tuning.cache_ms == 0 || turn.resolved.is_unknown() || turn.extracted.truncated || attempt
+        if tuning.cache_ms == 0
+            || turn.resolved.is_unknown()
+            || turn.extracted.truncated
+            || attempt
+            || authorization::rule(turn).is_some()
         {
             return;
         }
@@ -2100,17 +2160,16 @@ impl<J: JevPort> Judge<J> {
         extracted: &mut ExtractedRequest,
     ) {
         let found = extract_headers(request.headers, site.session(), tuning.secret_words);
-        if found.is_empty() {
+        if context.is_none() || tuning.cache_ms == 0 || found.is_empty() {
+            extracted.values.extend(found);
             return;
         }
         let digests: Vec<Digest16> = found
             .iter()
             .map(|value| self.header_digest(value))
             .collect();
-        // With the allow cache off, an entry an earlier setting left in the session is not used.
         let allowed: Vec<bool> = {
             let mut guard = site_entry.lock();
-            let context = context.filter(|_| tuning.cache_ms > 0);
             match context.and_then(|id| guard.store.existing(id, request.now_ms)) {
                 Some(session) => digests
                     .iter()
@@ -2142,7 +2201,7 @@ impl<J: JevPort> Judge<J> {
         request: &RequestFacts<'_>,
         resolved: &Resolved,
         values: &[crate::values::RequestValue],
-        objects: &ObjectMap,
+        policy: &[u8],
         admin: bool,
         org: Option<Digest16>,
     ) -> Digest16 {
@@ -2164,10 +2223,7 @@ impl<J: JevPort> Judge<J> {
             u8::from(admin),
             parts.join("\0")
         );
-        let map = serde_json::to_string(objects).unwrap_or_default();
-        let map = self.key.mac("objects", map.as_bytes());
-        self.key
-            .mac("cache", &[map.as_slice(), text.as_bytes()].concat())
+        self.key.mac("cache", &[policy, text.as_bytes()].concat())
     }
 
     /// Remembers what the origin returned (docs/01 section 1.4 step 8) and
@@ -2192,6 +2248,18 @@ impl<J: JevPort> Judge<J> {
         visitor: Option<Visitor>,
         collect: bool,
     ) -> ObservationSummary {
+        self.observe_bound(site, observation, visitor, collect, None)
+    }
+
+    /// Associate an origin response with the in-memory session active at dispatch.
+    pub fn observe_bound(
+        &self,
+        site: &SiteSpec,
+        observation: &Observation<'_>,
+        visitor: Option<Visitor>,
+        collect: bool,
+        bound: Option<Digest16>,
+    ) -> ObservationSummary {
         let visitor = visitor.filter(|_| observation.credential.is_none());
         let bundle = visitor.is_some_and(Visitor::asset);
         let visitor_action = observation.credential.is_none()
@@ -2215,9 +2283,9 @@ impl<J: JevPort> Judge<J> {
             summary.after_would_block = observation.would_block;
             summary
         } else {
-            self.observe_context(site, observation, visitor)
+            self.observe_context(site, observation, visitor, bound)
         };
-        if !observation.would_block
+        if !(observation.would_block || site.strict_entries() && observation.skip_learning)
             && observation.status == 200
             && let Some(v) = visitor
         {
@@ -2273,6 +2341,7 @@ impl<J: JevPort> Judge<J> {
         site: &SiteSpec,
         observation: &Observation<'_>,
         visitor: Option<Visitor>,
+        bound: Option<Digest16>,
     ) -> ObservationSummary {
         let routed = routed_observation(observation);
         let resolved: &Resolved = &routed;
@@ -2287,25 +2356,53 @@ impl<J: JevPort> Judge<J> {
         let issued = observation
             .issued_credential
             .filter(|credential| !credential.is_empty());
-        let issued_id = issued.map(|credential| self.session_key(site.name(), credential));
+        let scope = site.policy_scope();
+        let issued_id = issued.map(|credential| self.session_key(scope, credential));
         summary.issued_session = issued_id.as_ref().map(label);
-        if logical.is_some_and(|path| site.is_bypass(path)) {
+        if logical.is_some_and(|path| {
+            site.matching_method_bypass(observation.method, path)
+                .is_some()
+        }) {
             summary.skip = Some(Skip::Bypass);
             return summary;
         }
         let site_entry = self.site(site.name());
         let success = (200..300).contains(&observation.status);
         let origin = self.origin_key(observation.client);
-        let entry = logical.is_some_and(|path| site.is_entry(path));
+        let entry = logical.is_some_and(|path| {
+            site.matching_method_entry(observation.method, path)
+                .is_some()
+        });
         let issuing_redirect = (300..400).contains(&observation.status) && issued.is_some();
+        if site.strict_entries()
+            && !observation.would_block
+            && (observation.status == 401
+                || (success || issuing_redirect) && is_logout_path(resolved.logical_path()))
+        {
+            self.revoke_credential(site, observation.credential, observation.now_ms);
+            summary.skip = Some(Skip::Status);
+            return summary;
+        }
         if !success {
             summary.skip = Some(Skip::Status);
         }
         if !(success || issuing_redirect) {
+            self.cancel_authorization(
+                site,
+                observation.credential,
+                observation.request_id,
+                observation.now_ms,
+            );
             return summary;
         }
         // A request the gateway would refuse teaches its response nothing (docs/07 section 7.4.6).
-        if observation.would_block {
+        if observation.would_block || (site.strict_entries() && observation.skip_learning) {
+            self.cancel_authorization(
+                site,
+                observation.credential,
+                observation.request_id,
+                observation.now_ms,
+            );
             // A redirect that issues a credential is not a 2xx, so its status reason stays. Nothing here
             // recognizes a credential (docs/07 section 7.4.6).
             summary.skip = summary.skip.or(Some(Skip::WouldBlock));
@@ -2349,7 +2446,15 @@ impl<J: JevPort> Judge<J> {
         // built from the raw path could no longer be scrubbed of it.
         let shown_request = format!("{} {shown_path}", observation.method);
         let request_id = request_number(observation.request_id);
-        let claims = identity_claims(site.objects(), &request, &values);
+        let mut claims = identity_claims(site.objects(), &request, &values);
+        if site.authorization().is_some()
+            && !claims.is_empty()
+            && (observation.status == 206
+                || summary.observed != Observed::Json
+                || !xshield_core::context::authorization::Rule::valid_document(observation.body))
+        {
+            claims.clear();
+        }
         let prepared_claims = SessionIdentity::prepare_claims(&self.key, &claims);
         // The organisation this response declares, if it does: a list it shows belongs to that
         // organisation even though the session takes the identity only after the values (docs/07
@@ -2371,7 +2476,7 @@ impl<J: JevPort> Judge<J> {
         let active_credential = request_credential.filter(|_| success);
         // The session key of the request's credential, whatever the status: a redirect that reissues
         // a credential continues the session too (docs/01 section 1.2).
-        let raw_id = request_credential.map(|credential| self.session_key(site.name(), credential));
+        let raw_id = request_credential.map(|credential| self.session_key(scope, credential));
         let credential_id = active_credential.and(raw_id);
         let credential_token_digest = active_credential.filter(|_| entry).map(|credential| {
             self.key
@@ -2441,6 +2546,8 @@ impl<J: JevPort> Judge<J> {
             } else {
                 None
             };
+        let updates =
+            authorization::Updates::prepare(site, observation, resolved, &values, &value_digests);
         let declared_user = prepared_claims
             .iter()
             .any(|claim| claim.role == IdentityRole::User);
@@ -2501,6 +2608,23 @@ impl<J: JevPort> Judge<J> {
         // Which session the request's credential belongs to now (the lock may have been released
         // above, and global eviction may have taken it).
         let mut known = raw_id.and_then(|id| guard.store.owner_of(&id, observation.now_ms));
+        if (site.strict_entries() && !entry && known.is_none())
+            || (bound.is_some() && bound != known)
+        {
+            self.sync_store(before, &mut guard.store);
+            return summary;
+        }
+        if !updates.identity.is_empty()
+            && let Some(session) =
+                known.and_then(|key| guard.store.existing(key, observation.now_ms))
+            && !updates.current(session, request_id, observation.now_ms)
+        {
+            if let Some(rights) = &mut session.permissions {
+                rights.finish_failed(observation.request_id);
+            }
+            self.sync_store(before, &mut guard.store);
+            return summary;
+        }
         let mut fresh = None;
         // B1: a 2xx response that declares another user than the session's ends that session, with
         // every credential of it. The response is then judged for a credential no session holds.
@@ -2561,7 +2685,7 @@ impl<J: JevPort> Judge<J> {
         {
             guard
                 .store
-                .start_session(site.name(), id, origin, token, observation.now_ms);
+                .start_session(scope, id, origin, token, observation.now_ms);
         }
         // Only a credential that has a live session, one the origin answered earlier or one just recognized,
         // learns from this response (docs/01 section 1.2). Any other is judged as no credential.
@@ -2581,14 +2705,9 @@ impl<J: JevPort> Judge<J> {
             && let Some((held, long, identity)) = held_login
         {
             summary.pending_values = Some(held.len() + long.len());
-            guard.store.hold_login(
-                site.name(),
-                request_id,
-                observation.now_ms,
-                held,
-                long,
-                identity,
-            );
+            guard
+                .store
+                .hold_login(scope, request_id, observation.now_ms, held, long, identity);
         }
         // The new-value count is the one of the first context the response
         // reaches: the address (a sign-up page) or the session.
@@ -2616,10 +2735,19 @@ impl<J: JevPort> Judge<J> {
             }
         }
         let mut exposure_users: Vec<Option<Digest16>> = Vec::with_capacity(2);
-        for id in [seeded_id, issued_learn].into_iter().flatten() {
+        for id in [seeded_id, issued_learn.filter(|id| Some(*id) != seeded_id)]
+            .into_iter()
+            .flatten()
+        {
             let session = guard.store.session(id, origin, observation.now_ms);
             let added = session.remember_digests(&source, &values, &value_digests);
-            session.declare_identity_prepared(&prepared_claims);
+            let changed = if site.authorization().is_some() {
+                session.refresh_identity(&prepared_claims, &updates.identity)
+            } else {
+                session.declare_identity_prepared(&prepared_claims);
+                false
+            };
+            updates.publish(session, site, observation, changed, known == Some(id));
             exposure_users.push(session.identity().user_digest());
             if new_values.is_none() {
                 new_values = Some(added);
@@ -2953,7 +3081,8 @@ fn carries_password(extracted: &ExtractedRequest) -> bool {
 
 /// Whether `path` ends in a logout: its last non-empty segment, cut at the first dot and without
 /// `-` and `_`, is `logout`, `signout`, `logoff` or `signoff` in any case (docs/01 section 1.2).
-fn is_logout_path(path: &str) -> bool {
+#[must_use]
+pub fn is_logout_path(path: &str) -> bool {
     let Some(segment) = path.rsplit('/').find(|segment| !segment.is_empty()) else {
         return false;
     };
@@ -3383,6 +3512,7 @@ fn apply_policy(site: &SiteSpec, verdict: Verdict) -> (DecisionPath, Outcome, bo
 
 #[cfg(test)]
 mod tests {
+    mod authorization_tests;
     mod visitor_actions;
     use super::*;
     use crate::jev::JevFailure;
@@ -3829,8 +3959,8 @@ mod tests {
         let request = get("/api/rpc", Some("id=7"), Some("alice"), 1_000);
         // Two interfaces at one URL path, taking the same values, never share an allow.
         assert_ne!(
-            judge.cache_key(&request, &login, &[], site.objects(), false, None),
-            judge.cache_key(&request, &other, &[], site.objects(), false, None)
+            judge.cache_key(&request, &login, &[], site.policy_digest(), false, None),
+            judge.cache_key(&request, &other, &[], site.policy_digest(), false, None)
         );
     }
 
@@ -9051,7 +9181,7 @@ mod tests {
         let login = resolved(&site, "/api/patients/7", None);
         let request = get("/api/patients/7", None, Some("alice"), 1_000);
         let key = |org: Option<Digest16>| {
-            judge.cache_key(&request, &login, &[], site.objects(), false, org)
+            judge.cache_key(&request, &login, &[], site.policy_digest(), false, org)
         };
         let o1 = Some(judge.key.mac("identity.org", b"o1"));
         let o2 = Some(judge.key.mac("identity.org", b"o2"));

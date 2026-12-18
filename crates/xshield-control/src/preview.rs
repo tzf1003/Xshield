@@ -74,12 +74,12 @@ enum Route {
     Judged,
 }
 
-fn route(spec: &SiteSpec, path: &str, has_session: bool) -> Route {
-    if spec.is_bypass(path) {
+fn route(spec: &SiteSpec, method: &str, path: &str, has_session: bool) -> Route {
+    if spec.matching_method_bypass(method, path).is_some() {
         Route::Bypass
     } else if has_session {
         Route::Judged
-    } else if spec.is_entry(path) {
+    } else if spec.matching_method_entry(method, path).is_some() {
         Route::Entry
     } else {
         Route::NoSession
@@ -120,9 +120,9 @@ fn judged_path(spec: &SiteSpec, path: &str) -> Option<String> {
 }
 
 /// The route a group takes under `spec`, judged by its logical path.
-fn logical_route(spec: &SiteSpec, path: &str, has_session: bool) -> Route {
+fn logical_route(spec: &SiteSpec, method: &str, path: &str, has_session: bool) -> Route {
     match judged_path(spec, path) {
-        Some(logical) => route(spec, &logical, has_session),
+        Some(logical) => route(spec, method, &logical, has_session),
         None if has_session => Route::Judged,
         None => Route::NoSession,
     }
@@ -340,23 +340,35 @@ fn path_changes(current: &SiteSpec, proposed: &SiteSpec, groups: &[PathGroup]) -
                 changes.cached_split.add(group);
             }
         }
-        let before = logical_route(current, &group.path, group.has_session);
-        let after = logical_route(proposed, &group.path, group.has_session);
+        let before = logical_route(current, &group.method, &group.path, group.has_session);
+        let after = logical_route(proposed, &group.method, &group.path, group.has_session);
         if let Some(kind) = route_change(before, after) {
             // The entry is still registered at this path, so the interface name is
             // what made its requests miss it.
-            let kind = if split && kind == ENTRY_TO_NO_SESSION && proposed.is_entry(&group.path) {
+            let kind = if split
+                && kind == ENTRY_TO_NO_SESSION
+                && proposed
+                    .matching_method_entry(&group.method, &group.path)
+                    .is_some()
+            {
                 ENTRY_UNREACHABLE
             } else {
                 kind
             };
             changes.changed.entry(kind).or_default().add(group);
             if kind == NO_SESSION_TO_ENTRY && !split {
-                *changes.entries.entry(group.path.clone()).or_insert(0) += group.count;
+                let key = if proposed.strict_entries() {
+                    proposed
+                        .matching_method_entry(&group.method, &group.path)
+                        .unwrap_or(&group.path)
+                } else {
+                    &group.path
+                };
+                *changes.entries.entry(key.to_owned()).or_insert(0) += group.count;
             }
             if kind == JUDGED_TO_BYPASS
                 && let Some(logical) = judged_path(proposed, &group.path)
-                && let Some(pattern) = proposed.matching_bypass(&logical)
+                && let Some(pattern) = proposed.matching_method_bypass(&group.method, &logical)
             {
                 *changes.bypass.entry(pattern.to_owned()).or_insert(0) += group.count;
             }
@@ -688,11 +700,11 @@ mod tests {
     #[test]
     fn routes_follow_the_gateway_order() {
         let spec = site(r#"["/login"]"#);
-        assert_eq!(route(&spec, "/assets/app.js", false), Route::Bypass);
-        assert_eq!(route(&spec, "/assets/app.js", true), Route::Bypass);
-        assert_eq!(route(&spec, "/login", false), Route::Entry);
-        assert_eq!(route(&spec, "/api/records", false), Route::NoSession);
-        assert_eq!(route(&spec, "/api/records", true), Route::Judged);
+        assert_eq!(route(&spec, "GET", "/assets/app.js", false), Route::Bypass);
+        assert_eq!(route(&spec, "GET", "/assets/app.js", true), Route::Bypass);
+        assert_eq!(route(&spec, "GET", "/login", false), Route::Entry);
+        assert_eq!(route(&spec, "GET", "/api/records", false), Route::NoSession);
+        assert_eq!(route(&spec, "GET", "/api/records", true), Route::Judged);
     }
 
     #[test]
@@ -731,6 +743,31 @@ mod tests {
         );
         assert_eq!(changes.entries.get("/api/records"), Some(&3));
         assert!(changes.bypass.is_empty());
+    }
+
+    #[test]
+    fn preview_attributes_new_entries_to_the_configured_method_template() {
+        let current = site(r#"["/login"]"#);
+        let proposed = SiteSpec::from_value(&serde_json::json!({
+            "name":"emr", "hosts":["emr.test"], "origin":"http://o:1", "session":{"cookie":"SID"},
+            "entries":["GET /login", "GET /share/{id}"]
+        }))
+        .unwrap();
+        let mut other = group("/share/71", false, "no_session", "blocked", 4);
+        other.method = "POST".to_owned();
+        let changes = path_changes(
+            &current,
+            &proposed,
+            &[
+                group("/share/71", false, "no_session", "blocked", 3),
+                group("/share/72", false, "no_session", "blocked", 2),
+                other,
+            ],
+        );
+        assert_eq!(
+            changes.entries,
+            BTreeMap::from([("GET /share/{id}".to_owned(), 5)])
+        );
     }
 
     #[test]

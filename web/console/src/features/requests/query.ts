@@ -48,6 +48,7 @@ export const CONDITION_MENU: ReadonlyArray<{ term: string; label: string }> = [
   { term: "decision:jev_unavailable", label: "判定：Jev 不可用" },
   { term: "decision:no_session", label: "判定：无业务会话" },
   { term: "decision:visitor_rejected", label: "判定：访客功能拒绝" },
+  { term: "decision:authorization_denied", label: "判定 · 授权拒绝" },
   { term: "api:unknown", label: "接口名：未知接口" },
   { term: "access:DENY", label: "Jev 访问：越权" },
   { term: "attack:ATTACK", label: "Jev 内容：攻击" },
@@ -77,6 +78,7 @@ export function linkedCondition(link: {
 
 export type ListPlan = {
   query: string;
+  authorizationReason?: string;
   errors: FilterError[];
   impossible: boolean;
   /** True when the list includes bypass and unknown-site rows (the switch, or a lookup). */
@@ -119,7 +121,13 @@ export function planList(input: { q: string; chip: ChipId; all: boolean; scope: 
     until_millis: scope.until,
     scope: includesAll ? "all" : undefined,
   };
-  return { query: qs(params), errors: parsed.errors, impossible, includesAll };
+  return {
+    query: qs(params),
+    errors: parsed.errors,
+    impossible,
+    includesAll,
+    authorizationReason: merged.authorization_reason,
+  };
 }
 
 /** The counts behind the chips: the filter text and window without the chip, counting every row. */

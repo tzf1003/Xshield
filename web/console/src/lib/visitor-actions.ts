@@ -269,12 +269,13 @@ export function validateVisitorActions(
     const named = (path: string) =>
       logicalPath(routes, { path, query: null, headers: [], content_type: null, body: null })
         .api !== null;
-    const match = (path: string) => judgePath(path, spec.entries, spec.bypass ?? []);
+    const match = (path: string, method = "GET") =>
+      judgePath(path, spec.entries, spec.bypass ?? [], method);
     const page = match(entry);
     if (
       !exactPath(entry) ||
       page.kind !== "entry" ||
-      !spec.entries.includes(entry) ||
+      !(spec.entries.includes(entry) || spec.entries.includes(`GET ${entry}`)) ||
       named(entry)
     ) {
       error("entry", "页面须登记为精确入口，且不能命中绕过或接口名规则");
@@ -290,18 +291,22 @@ export function validateVisitorActions(
       const path = next.key.slice(5);
       const list = next.selection?.list;
       if (
-        match(path).kind === "bypass" ||
+        match(path, "POST").kind === "bypass" ||
         named(path) ||
         governingFunction(spec.objects?.functions ?? [], path)?.tier === "admin"
       )
         error("key", `${next.key} 与绕过、接口名或管理档冲突`);
       if (list && (match(list).kind !== "entry" || named(list)))
         error("key", `${list} 须登记为列表入口`);
-      if (next.mode === "active" && actions.mode === "active" && match(path).kind === "entry")
+      if (
+        next.mode === "active" &&
+        actions.mode === "active" &&
+        match(path, "POST").kind === "entry"
+      )
         warnings.push(issue("mode", `${next.key} 将收紧现有匿名入口，缺少创建依据时拒绝。`));
     }
     const label = rule.key === CHAT_KEY ? "聊天接口" : "访客接口";
-    if (match(target).kind !== "needs_session" || named(target))
+    if (match(target, "POST").kind !== "needs_session" || named(target))
       error("key", `${rule.key} 与入口、绕过或接口名规则冲突`);
     if (
       spec.session.header?.toLowerCase() === "x-xshield-action" ||

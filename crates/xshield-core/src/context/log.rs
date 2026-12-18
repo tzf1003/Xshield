@@ -40,6 +40,8 @@ pub enum DecisionPath {
     NoSession,
     /// A visitor operation failed a local scope or completeness check.
     VisitorRejected,
+    /// An explicit authorization requirement was not satisfied.
+    AuthorizationDenied,
 }
 
 /// What the gateway did with the request.

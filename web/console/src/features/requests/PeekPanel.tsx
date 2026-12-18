@@ -73,7 +73,9 @@ export function PeekPanel({ requestId, onClose, onOpen }: Props) {
         <DecisionTag path={summary.decision_path} />
         <JevCell jev={summary.jev} />
       </div>
-      <div className="explain">{explanation}</div>
+      <div className="explain">
+        <SafeText text={explanation} />
+      </div>
       <dl className="kv">
         <dt>时间</dt>
         <dd className="tnum">{fmtLocalDateTime(summary.at_millis)}</dd>

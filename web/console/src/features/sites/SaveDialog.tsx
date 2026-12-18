@@ -8,6 +8,7 @@ import { ApiError } from "../../api/client.ts";
 import { usePreview, useSaveSite, useSite, useValidate, useVersions } from "../../api/queries.ts";
 import type { SiteDetail, SiteSpec } from "../../api/types.ts";
 import { canonical, semanticChanges, yamlDiff } from "../../lib/diff.ts";
+import { authorizationChanges } from "../../lib/authorization.ts";
 import { type FieldIssue, validateSpec } from "../../lib/site-validate.ts";
 import { ErrorBar, Loading } from "../../ui/Page.tsx";
 import { DiffView } from "./DiffView.tsx";
@@ -274,7 +275,12 @@ export function SaveDialog({
           ) : preview.isError ? (
             <ErrorBar error={preview.error} onRetry={() => void preview.refetch()} />
           ) : preview.data ? (
-            <ImpactView preview={preview.data} />
+            <ImpactView
+              preview={preview.data}
+              authorizationChanged={
+                authorizationChanges(current.authorization, working.authorization).length > 0
+              }
+            />
           ) : null
         ) : null}
         {localOk && enforce && fastAllow ? (

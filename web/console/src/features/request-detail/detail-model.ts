@@ -41,7 +41,7 @@ import {
   unknownTitle,
 } from "../../lib/api-name.ts";
 import { actionText, reportText, sessionText, unrecognized } from "../../lib/visitor-trace.ts";
-import { topOf } from "../../lib/explain.ts";
+import { authorizationText, responseRefused, topOf } from "../../lib/explain.ts";
 import { lostReasons } from "../../lib/health.ts";
 import { clip, fmtBytes, fmtElapsed, fmtInt, FUNCTION_KEY_MAX, pct } from "../../lib/format.ts";
 import {
@@ -597,6 +597,7 @@ function modeOf(outcome: Outcome, path: DecisionPath): string | null {
     (path === "jev_deny" ||
       path === "no_session" ||
       path === "visitor_rejected" ||
+      path === "authorization_denied" ||
       path === "jev_unavailable")
   ) {
     return "拦截模式";
@@ -606,19 +607,23 @@ function modeOf(outcome: Outcome, path: DecisionPath): string | null {
 
 function executionStep(summary: RequestRow, trace: Trace): PipelineStep {
   const status = summary.status;
+  const responseDenied =
+    summary.decision_path === "authorization_denied" && responseRefused(trace.authorization);
   let reason: string;
   switch (summary.outcome) {
     case "allowed":
       reason = `放行 → 转发给源站${status !== null ? `，返回 ${status}` : ""}`;
       break;
     case "would_block":
-      reason = "本应拦截（观察模式）→ 照常转发";
+      reason = responseDenied
+        ? "本应拦截响应（观察模式）→ 照常交付"
+        : "本应拦截（观察模式）→ 照常转发";
       break;
     case "unjudged":
       reason = "未经判定 → 转发给源站";
       break;
     case "blocked":
-      reason = `拦截 → 返回 ${status ?? "—"}`;
+      reason = `${responseDenied ? "拦截源站响应" : "拦截"} → 返回 ${status ?? "—"}`;
       break;
   }
   if (trace.upstream_error) reason += `，源站${UPSTREAM_LABEL[trace.upstream_error]}`;
@@ -627,7 +632,7 @@ function executionStep(summary: RequestRow, trace: Trace): PipelineStep {
     name: "执行",
     done: true,
     reason,
-    ms: summary.outcome === "blocked" ? null : (trace.timing?.origin_ms ?? null),
+    ms: summary.outcome === "blocked" && !responseDenied ? null : (trace.timing?.origin_ms ?? null),
     decisive: false,
     links: [],
     notes: [],
@@ -825,7 +830,31 @@ export function pipelineSteps(
       notes: action?.report ? [reportText(action.report)] : [],
     });
   }
+  const auth = trace.authorization;
+  const denied = path === "authorization_denied";
+  const authorizationStep = () => {
+    add({
+      id: "authorization",
+      name: "站点授权",
+      done: true,
+      decisive: denied,
+      warn: denied || (auth !== undefined && auth.reason !== "matched"),
+      reason: auth ? authorizationText(auth) : "站点授权检查未通过",
+      notes: auth
+        ? [
+            `原因码 ${auth.reason} · 高风险${auth.high_risk ? "是" : "否"}`,
+            ...(auth.source ? [`可信来源 ${auth.source}`] : []),
+            ...(auth.flow ? [`流程 ${auth.flow}`] : []),
+          ]
+        : [],
+    });
+  };
+  if (auth && !denied) authorizationStep();
   if ((path === "no_session" && !rechecked) || path === "visitor_rejected") return finish();
+  if (denied && jev === null) {
+    authorizationStep();
+    return finish();
+  }
 
   const values = trace.values ?? [];
   const names = apiValueLocations(summary.api);
@@ -860,11 +889,13 @@ export function pipelineSteps(
     id: "fast",
     name: "快速放行",
     done: false,
-    reason: active
-      ? "访客操作每次都需送判"
-      : counts.unverified > 0
-        ? `不满足：${counts.unverified} 未核验`
-        : "不满足：没有需核验的值",
+    reason: auth?.high_risk
+      ? "高风险操作需重新判定"
+      : active
+        ? "访客操作每次都需送判"
+        : counts.unverified > 0
+          ? `不满足：${counts.unverified} 未核验`
+          : "不满足：没有需核验的值",
   });
 
   if (path === "cached_allow") {
@@ -891,7 +922,11 @@ export function pipelineSteps(
     id: "cache",
     name: "缓存",
     done: false,
-    reason: active ? "访客操作不复用放行缓存" : "没有可复用的放行",
+    reason: auth?.high_risk
+      ? "高风险操作需核对本次授权依据"
+      : active
+        ? "访客操作不复用放行缓存"
+        : "没有可复用的放行",
   });
 
   const jevDecides = path === "jev_allow" || path === "jev_deny" || path === "jev_unavailable";
@@ -933,6 +968,7 @@ export function pipelineSteps(
       links: [{ kind: "jev", text: "查看 Jev 上下文" }],
     });
   }
+  if (denied) authorizationStep();
   if (rechecked) {
     add({
       id: "recheck",

@@ -9,6 +9,7 @@ import type {
   JevRecord,
   Outcome,
   Trace,
+  TraceAuthorization,
   TraceSource,
   TraceValue,
 } from "../api/types.ts";
@@ -20,9 +21,10 @@ import {
   unknownTitle,
 } from "./api-name.ts";
 import { clip, FUNCTION_KEY_MAX } from "./format.ts";
+import { AUTH_ACTIONS, isAction } from "./authorization.ts";
 import { shortRequestId } from "./ids.ts";
 import { actionText, noSessionReason } from "./visitor-trace.ts";
-import { FUNCTION_VIEW } from "./vocab.ts";
+import { authorizationReason, authorizationResponse, FUNCTION_VIEW } from "./vocab.ts";
 
 export type ExplainInput = {
   decision_path: DecisionPath;
@@ -120,6 +122,26 @@ function functionLineOf(trace: Trace): string {
   return `${attempt}${unknown}`;
 }
 
+export function authorizationText(auth: TraceAuthorization): string {
+  const action = isAction(auth.action) ? AUTH_ACTIONS[auth.action] : auth.action;
+  const target = [auth.rule, action, auth.high_risk ? "高风险" : null].filter(Boolean).join(" · ");
+  const response =
+    auth.response &&
+    !(auth.response === "uninspectable" && auth.reason === "response_uninspectable")
+      ? authorizationResponse(auth.response)
+      : null;
+  return [target, authorizationReason(auth.reason), response].filter(Boolean).join(" · ");
+}
+
+export function responseRefused(auth: TraceAuthorization | undefined): boolean {
+  return (
+    auth?.reason === "response_denied" ||
+    auth?.reason === "response_uninspectable" ||
+    auth?.response === "denied" ||
+    auth?.response === "uninspectable"
+  );
+}
+
 function reasonOf(input: ExplainInput): string {
   const { trace, jev } = input;
   switch (input.decision_path) {
@@ -133,6 +155,13 @@ function reasonOf(input: ExplainInput): string {
       return noSessionReason(trace, jev);
     case "visitor_rejected":
       return "网关在调用 Jev 前拒绝了访客操作。";
+    case "authorization_denied":
+      if (responseRefused(trace.authorization)) {
+        return input.outcome === "blocked"
+          ? "请求已到达源站，网关拦截了源站响应。"
+          : "网关在收到源站响应后判定应拦截。";
+      }
+      return "站点授权检查未通过。";
     case "fast_allow": {
       if (trace.asset_source && !trace.entry) return "命中访客页面的静态依赖，未调用 Jev。";
       const checked = checkedValues(input);
@@ -227,7 +256,10 @@ export function explainRecord(input: ExplainInput): string {
     input.trace.action && input.decision_path !== "no_session"
       ? actionText(input.trace.action)
       : "";
-  return [unknownLine, visitorLine, functionLine, reason, action, upstream]
+  const authLine = input.trace.authorization
+    ? `站点授权 · ${authorizationText(input.trace.authorization)}。`
+    : "";
+  return [unknownLine, visitorLine, functionLine, authLine, reason, action, upstream]
     .filter((part) => part.length > 0)
     .join("");
 }

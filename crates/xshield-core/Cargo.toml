@@ -12,6 +12,8 @@ workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+# Hash the site policy once per revision for the judge (MIT OR Apache-2.0).
+sha2.workspace = true
 subtle.workspace = true
 # Clears the API key text when it is dropped (model.rs `ApiKey`).
 zeroize.workspace = true

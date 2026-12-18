@@ -7,6 +7,7 @@
     measure_effectiveness.py score --observations FILE --decisions FILE
                              [--truth FILE] [--learned FILE] [--baseline FILE] [--known-gaps FILE]
                              [--training FILE] [--out DIR]
+    measure_effectiveness.py authorization --labels FILE --results FILE [--out DIR]
 
 Without a subcommand the command is `lab`. `lab` (effectiveness.lab) runs the training, learning and
 protection segments; `--mode full` adds the full mode of batch 7 (full.py), which needs PostgreSQL and the ideal model.
@@ -45,7 +46,7 @@ from .score import score
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_OUT = ROOT / "target" / "effectiveness" / "latest"
 KNOWN_GAPS_PATH = ROOT / "tests" / "security-lab" / "effectiveness-known-gaps.json"
-SUBCOMMANDS = ("lab", "site", "score")
+SUBCOMMANDS = ("lab", "site", "score", "authorization")
 PASSWORD_ENV = "XSHIELD_CONSOLE_PASSWORD"
 PASSWORD_FLAGS = frozenset({"--password", "--pass", "--passwd", "--pwd"})
 
@@ -55,7 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="scripts/measure_effectiveness.py",
         description="防护有效性度量。不带子命令时等同于 lab。",
     )
-    commands = parser.add_subparsers(dest="command", metavar="{lab,site,score}")
+    commands = parser.add_subparsers(dest="command")
 
     lab = commands.add_parser("lab", help="靶场：训练段、学习段和防护段；--mode full 为完整模式（需要 PostgreSQL）")
     lab.add_argument("--mode", choices=("quick", "full"), default="quick",
@@ -94,6 +95,11 @@ def build_parser() -> argparse.ArgumentParser:
     score_parser.add_argument("--training", type=Path,
                               help="训练段的判定记录（lab 输出目录里的 decisions-train.jsonl）；不给就按全部判定记录算原因标签")
     score_parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+
+    authorization = commands.add_parser("authorization", help="离线评估独立权限标签与网关、源站和客户端实测结果")
+    authorization.add_argument("--labels", type=Path, required=True, help="脱敏的独立业务权限标签 JSONL")
+    authorization.add_argument("--results", type=Path, required=True, help="按 request_id 关联的脱敏实测结果 JSONL")
+    authorization.add_argument("--out", type=Path, default=DEFAULT_OUT / "authorization")
     return parser
 
 

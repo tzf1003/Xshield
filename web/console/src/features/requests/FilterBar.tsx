@@ -6,6 +6,7 @@
 import { Button, Dropdown, Switch } from "antd";
 import { useEffect, useMemo, useState } from "react";
 import { type FilterError, parseFilter } from "../../lib/filter-dsl.ts";
+import { AUTHORIZATION_REASONS } from "../../lib/vocab.ts";
 import { CONDITION_MENU } from "./query.ts";
 
 type Props = {
@@ -44,15 +45,33 @@ export function FilterBar({
   };
 
   const menu = {
-    items: CONDITION_MENU.map((condition) => ({
-      key: condition.term,
-      label: condition.label,
-      onClick: () => {
-        const next = [draft.trim(), condition.term].filter((part) => part.length > 0).join(" ");
-        setDraft(next);
-        commit(next);
+    items: [
+      ...CONDITION_MENU.map((condition) => ({
+        key: condition.term,
+        label: condition.label,
+        onClick: () => {
+          const next = [draft.trim(), condition.term].filter((part) => part.length > 0).join(" ");
+          setDraft(next);
+          commit(next);
+        },
+      })),
+      {
+        key: "auth",
+        label: "授权原因",
+        children: Object.entries(AUTHORIZATION_REASONS).map(([code, label]) => ({
+          key: `auth:${code}`,
+          label,
+          onClick: () => {
+            const next = [
+              ...draft.split(/\s+/).filter((term) => term && !term.startsWith("auth:")),
+              `auth:${code}`,
+            ].join(" ");
+            setDraft(next);
+            commit(next);
+          },
+        })),
       },
-    })),
+    ],
   };
 
   return (

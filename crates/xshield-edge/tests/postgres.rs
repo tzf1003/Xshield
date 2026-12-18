@@ -140,6 +140,7 @@ fn judged(request_id: &str, at_millis: u64) -> DecisionRecord {
                 total_ms: Some(12),
                 judge_ms: 9,
                 origin_ms: None,
+                ..Timing::default()
             },
             ..Trace::new()
         },
@@ -181,6 +182,7 @@ fn bypass(request_id: &str, at_millis: u64) -> DecisionRecord {
                 total_ms: Some(6),
                 judge_ms: 0,
                 origin_ms: Some(5),
+                ..Timing::default()
             },
             ..Trace::new()
         },

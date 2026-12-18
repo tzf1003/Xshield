@@ -8,7 +8,7 @@ import { useInsights, useRequestCounts } from "../../api/queries.ts";
 import type { RequestDetail, Trace, TraceSource } from "../../api/types.ts";
 import { keepScope, useNowBucket } from "../../app/scope.ts";
 import { classMismatch } from "../../lib/api-name.ts";
-import { serializeFilter } from "../../lib/filter-dsl.ts";
+import { isAuthorizationReason, serializeFilter } from "../../lib/filter-dsl.ts";
 import { fmtInt } from "../../lib/format.ts";
 import { isRequestId, isSessionLabel, isSiteName } from "../../lib/ids.ts";
 import { isStaticAsset } from "../../lib/quick-rules.ts";
@@ -139,6 +139,26 @@ export function RelatedRail({ detail, requestId, onOperation }: Props) {
           ))}
           {declareHref !== null ? <HrefLink href={declareHref}>把这个字段归类…</HrefLink> : null}
           {ruleHref !== null ? <HrefLink href={ruleHref}>为这条路径写接口名规则…</HrefLink> : null}
+          {site && (trace.authorization || summary.decision_path === "authorization_denied") ? (
+            <Link
+              to="/sites/$name"
+              params={{ name: site }}
+              search={{ tab: "config", group: "authorization" }}
+            >
+              查看站点授权规则
+            </Link>
+          ) : null}
+          {site && trace.authorization && isAuthorizationReason(trace.authorization.reason) ? (
+            <Link
+              to="/requests"
+              search={{
+                site,
+                q: serializeFilter({ authorization_reason: trace.authorization.reason }),
+              }}
+            >
+              查看同一授权原因的请求
+            </Link>
+          ) : null}
           {site && trace.action ? (
             <Link
               to="/sites/$name"
@@ -332,17 +352,27 @@ function operationsOf(detail: RequestDetail, requestId: string, site: string): O
     !unknownApi &&
     summary.session === "" &&
     !trace.action &&
+    !trace.authorization &&
+    summary.decision_path !== "authorization_denied" &&
     !trace.asset_source &&
     summary.decision_path !== "visitor_rejected"
   ) {
     operations.push({
       key: "entry",
       label: "登记为入口…",
-      target: { kind: "entry", site, path: summary.logical_path, requestId },
+      target: {
+        kind: "entry",
+        site,
+        method: summary.method,
+        path: summary.logical_path,
+        requestId,
+      },
     });
   }
   if (
     !unknownApi &&
+    !trace.authorization &&
+    summary.decision_path !== "authorization_denied" &&
     (summary.status === 413 ||
       summary.decision_path === "body_not_inspectable" ||
       isStaticAsset(summary.path))
@@ -350,7 +380,13 @@ function operationsOf(detail: RequestDetail, requestId: string, site: string): O
     operations.push({
       key: "bypass",
       label: "加入绕过…",
-      target: { kind: "bypass", site, path: summary.logical_path, requestId },
+      target: {
+        kind: "bypass",
+        site,
+        method: summary.method,
+        path: summary.logical_path,
+        requestId,
+      },
     });
   }
   if (jev?.failure === "JEV_TIMEOUT") {

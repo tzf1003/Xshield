@@ -307,6 +307,17 @@
   min-width: 0;
 }
 
+.authorization-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: 10px 16px;
+  align-items: start;
+}
+
+.authorization-fields textarea {
+  resize: vertical;
+}
+
 /* Status banners: after a save or a rollback, and the creation hint. */
 .banner {
   display: flex;

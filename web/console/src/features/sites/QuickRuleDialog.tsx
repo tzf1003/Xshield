@@ -9,6 +9,7 @@ import { ApiError } from "../../api/client.ts";
 import { useEvidence, usePreview, useSaveSite, useSite } from "../../api/queries.ts";
 import type { SiteSpec } from "../../api/types.ts";
 import { entryCandidates, bypassCandidates } from "../../lib/quick-rules.ts";
+import { methodEntries, staticFile } from "../../lib/patterns.ts";
 import { fmtInt } from "../../lib/format.ts";
 import { shortRequestId } from "../../lib/ids.ts";
 import { errorText, IMPACT_INFO, PARAM_INFO } from "../../lib/vocab.ts";
@@ -19,8 +20,13 @@ import { ErrorBar, Loading } from "../../ui/Page.tsx";
 import "./sites.css";
 
 export type QuickTarget =
-  | { kind: "entry"; site: string; path: string; requestId: string | null }
-  | { kind: "bypass"; site: string; path: string; requestId: string | null }
+  | {
+      kind: "entry" | "bypass";
+      site: string;
+      path: string;
+      method: string;
+      requestId: string | null;
+    }
   | { kind: "timeout"; site: string; requestId: string | null }
   | { kind: "call_limit"; site: string; requestId: string | null }
   | { kind: "secret"; site: string; field: string; requestId: string | null };
@@ -69,8 +75,13 @@ function QuickRuleBody({ target, onClose }: { target: QuickTarget; onClose: () =
   const [savedVersion, setSavedVersion] = useState<number | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
 
+  const strict = methodEntries(site.data?.spec.entries ?? []);
   const choices = useMemo(() => {
     if (target.kind === "entry") {
+      if (strict)
+        return [
+          { label: "方法和精确路径", value: `${target.method} ${target.path}`, note: undefined },
+        ];
       return entryCandidates(target.path).map((candidate) => ({
         label: candidate.label,
         value: candidate.rule,
@@ -78,6 +89,7 @@ function QuickRuleBody({ target, onClose }: { target: QuickTarget; onClose: () =
       }));
     }
     if (target.kind === "bypass") {
+      if (strict) return [{ label: "精确静态文件", value: target.path, note: "仅 GET 和 HEAD" }];
       return bypassCandidates(target.path).map((candidate) => ({
         label: candidate.label,
         value: candidate.rule,
@@ -85,7 +97,7 @@ function QuickRuleBody({ target, onClose }: { target: QuickTarget; onClose: () =
       }));
     }
     return [];
-  }, [target]);
+  }, [target, strict]);
 
   const suggestion = useMemo(() => {
     const jev = evidence.data?.jev;
@@ -145,6 +157,18 @@ function QuickRuleBody({ target, onClose }: { target: QuickTarget; onClose: () =
   }, [site.data, target, choices, selected, numeric, suggestion]);
 
   const issues = draft ? validateSpec(draft) : { errors: [], warnings: [] };
+  if (
+    strict &&
+    target.kind === "bypass" &&
+    staticFile(target.path) &&
+    !["GET", "HEAD"].includes(target.method)
+  ) {
+    issues.errors.push({
+      group: "bypass",
+      field: "bypass",
+      message: "该站点只允许 GET 和 HEAD 请求绕过判定",
+    });
+  }
   const preview = usePreview(target.site, issues.errors.length === 0 ? draft : null);
   // After a save the site is polled each second until the gateway has loaded
   // the version, for 30 s at most (docs/07 7.10.4).
@@ -360,7 +384,10 @@ function QuickRuleBody({ target, onClose }: { target: QuickTarget; onClose: () =
                     to="/requests"
                     search={{
                       site: target.site,
-                      q: `path:${change || target.path}`,
+                      q:
+                        strict && target.kind === "entry"
+                          ? `method:${target.method} path:${target.path}`
+                          : `path:${change || target.path}`,
                       range: "custom",
                       since: savedAt,
                       until: savedAt + RETENTION_MS,

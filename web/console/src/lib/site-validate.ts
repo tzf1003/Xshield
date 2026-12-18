@@ -3,8 +3,16 @@
 // still shown when a save is refused. Messages here never echo more than the field name.
 
 import type { Advanced, RouteRule, SiteSpec } from "../api/types.ts";
+import { parseAuthorization, validateAuthorization } from "./authorization.ts";
 import { ruleFor, splitSource } from "./logical-path.ts";
-import { type ParsedPattern, parsePattern } from "./patterns.ts";
+import {
+  entryProblem,
+  methodEntries,
+  type ParsedPattern,
+  parseEntry,
+  parsePattern,
+  staticFile,
+} from "./patterns.ts";
 import { parseVisitorActions, validateVisitorActions } from "./visitor-actions.ts";
 import { isSiteName } from "./ids.ts";
 
@@ -13,6 +21,7 @@ export type FieldGroup =
   | "session"
   | "routes"
   | "entries"
+  | "authorization"
   | "bypass"
   | "visitor_actions"
   | "mode"
@@ -227,6 +236,8 @@ export function shapeIssues(input: unknown): FieldIssue[] {
     }
   }
   issues.push(...routeShapeIssues(input.routes));
+  const authorization = parseAuthorization(input.authorization);
+  if (!authorization.ok) add("authorization", "authorization", authorization.message);
   const actions = parseVisitorActions(input.visitor_actions);
   if (!actions.ok) add("visitor_actions", "visitor_actions", actions.message);
   const advanced = input.advanced;
@@ -297,7 +308,18 @@ export function validateSpec(input: unknown): { errors: FieldIssue[]; warnings: 
   }
   errors.push(...validateRules("entries", spec.entries, 1));
   errors.push(...validateRules("bypass", spec.bypass ?? [], 0));
+  if (methodEntries(spec.entries)) {
+    spec.bypass?.forEach((path, i) => {
+      if (!staticFile(path))
+        errors.push({
+          group: "bypass",
+          field: `bypass[${i}]`,
+          message: "方法入口仅支持精确静态文件绕过，如 /assets/app.js",
+        });
+    });
+  }
   errors.push(...validateRoutes(spec.routes ?? []));
+  errors.push(...validateAuthorization(spec));
   validateVisitorActions(spec, errors, warnings);
   warnings.push(...unreachableRules(spec));
   for (const raw of spec.entries) {
@@ -343,8 +365,12 @@ function validateRules(
   if (rules.length > 64) {
     issues.push({ group, field: group, message: "最多 64 条" });
   }
+  if (group === "entries") {
+    const message = entryProblem(rules);
+    if (message) issues.push({ group, field: group, message });
+  }
   rules.forEach((raw, index) => {
-    const parsed = parsePattern(raw);
+    const parsed = group === "entries" ? parseEntry(raw) : parsePattern(raw);
     if (!parsed.ok) {
       issues.push({ group, field: `${group}[${index}]`, message: parsed.reason });
     }
@@ -496,8 +522,9 @@ function unreachableRules(spec: SiteSpec): FieldIssue[] {
   ];
   for (const [group, rules] of lists) {
     rules.forEach((raw, index) => {
-      const parsed = parsePattern(raw);
-      if (!parsed.ok || parsed.value.prefix || ruleFor(routes, raw) === null) return;
+      const parsed = group === "entries" ? parseEntry(raw) : parsePattern(raw);
+      if (!parsed.ok || parsed.value.prefix || ruleFor(routes, parsed.value.literal) === null)
+        return;
       const message =
         group === "entries"
           ? "入口不再命中：这条路径有接口名规则，请求按逻辑路径判定，要改写为逻辑路径才能命中"

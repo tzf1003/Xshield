@@ -48,6 +48,7 @@ export const DECISION_INFO: Record<DecisionPath, { name: string; icon: string; d
   },
   no_session: { name: "无会话", icon: "⊘", desc: "缺少已认可的业务会话，且未满足匿名访问条件" },
   visitor_rejected: { name: "访客功能拒绝", icon: "⊘", desc: "网关在调用 Jev 前拒绝了访客操作" },
+  authorization_denied: { name: "授权拒绝", icon: "⊘", desc: "站点授权检查未通过，实际处理见结论" },
   body_not_inspectable: {
     name: "请求体不可判定",
     icon: "⊟",
@@ -55,6 +56,47 @@ export const DECISION_INFO: Record<DecisionPath, { name: string; icon: string; d
   },
   unknown_site: { name: "未知站点", icon: "⊗", desc: "Host 不属于任何站点，返回 404" },
 };
+
+export const AUTHORIZATION_REASONS = {
+  matched: "授权条件已满足",
+  method_conflict: "请求方法存在冲突",
+  path_ambiguous: "无法唯一确定请求路径",
+  method_denied: "该接口未授权此请求方法",
+  user_missing: "缺少已确认的用户身份",
+  role_denied: "会话角色不符合要求",
+  tenant_denied: "租户与会话机构不匹配",
+  object_denied: "对象缺少可信来源依据",
+  write_field_denied: "写入内容不符合允许字段范围",
+  flow_missing: "缺少有效的前置流程状态",
+  flow_busy: "同一流程已有请求正在处理",
+  flow_binding: "流程绑定对象不匹配",
+  incomplete: "判定依据不完整",
+  model_unavailable: "高风险操作缺少有效的模型结论",
+  revoked: "授权依据已失效",
+  capacity: "授权状态容量已满",
+  response_denied: "响应未通过授权检查",
+  response_uninspectable: "响应无法完整检查",
+  release_changed: "站点配置已变更，需重新判定",
+};
+
+export function authorizationReason(code: string): string {
+  return Object.hasOwn(AUTHORIZATION_REASONS, code)
+    ? AUTHORIZATION_REASONS[code as keyof typeof AUTHORIZATION_REASONS]
+    : code;
+}
+
+export function authorizationResponse(code: string): string {
+  switch (code) {
+    case "allowed":
+      return "响应检查通过";
+    case "denied":
+      return "响应含有禁止返回的字段";
+    case "uninspectable":
+      return "无法完整检查响应";
+    default:
+      return `响应检查结果 ${code}`;
+  }
+}
 
 export const OUTCOME_INFO: Record<
   Outcome,
@@ -65,7 +107,7 @@ export const OUTCOME_INFO: Record<
     name: "拦截",
     icon: "■",
     tone: "blocked",
-    desc: "网关返回 401 / 403 / 404 / 413 / 429，没有转发",
+    desc: "网关拒绝了请求或拦截了源站响应，具体阶段见判定过程",
   },
   would_block: {
     name: "本应拦截",
@@ -288,8 +330,9 @@ export const ERROR_TEXT: Record<string, string> = {
   SITE_CONFIG_HOSTS_INVALID: "Host 不能为空，最多 16 个，每个必须是有效的主机名",
   SITE_CONFIG_ORIGIN_INVALID: "源站地址必须是 http://主机[:端口] 或 https://主机[:端口]，不带路径",
   SITE_CONFIG_SESSION_INVALID: "会话凭证需要一个有效的 Cookie 名或请求头名",
-  SITE_CONFIG_ENTRIES_INVALID: "入口至少一条、最多 64 条；每条以 / 开头，* 只能在末尾",
-  SITE_CONFIG_BYPASS_INVALID: "绕过最多 64 条，规则格式同入口",
+  SITE_CONFIG_ENTRIES_INVALID: "入口需有 1 至 64 条，统一使用纯路径或 HTTP 方法加路径",
+  SITE_CONFIG_BYPASS_INVALID: "绕过最多 64 条，路径以 / 开头，* 只能在末尾",
+  SITE_CONFIG_AUTHORIZATION_INVALID: "请核对方法入口、授权规则的请求位置、可信来源和流程设置",
   SITE_CONFIG_VISITOR_ACTIONS_INVALID:
     "访客功能配置有误，请核对精确入口、版本摘要、请求结构及功能和对象限制",
   SITE_CONFIG_ADVANCED_INVALID: "高级判定参数有误，请检查各项的取值范围",

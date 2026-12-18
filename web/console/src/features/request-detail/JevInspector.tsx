@@ -249,6 +249,8 @@ function noCallReason(
       return noSessionReason(trace, null);
     case "visitor_rejected":
       return "访客操作未通过网关的本地检查，判定过程列出了具体原因。";
+    case "authorization_denied":
+      return "这条记录没有 Jev 调用详情。请在判定过程中查看站点授权依据和处理结果。";
     case "bypass":
       return "绕过：命中绕过规则，不判定，直接转发。";
     case "body_not_inspectable":

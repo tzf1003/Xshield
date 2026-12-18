@@ -26,7 +26,10 @@ import "./sites.css";
 const STEPS: ReadonlyArray<{ title: string; groups: readonly FormGroup[] }> = [
   { title: "基本信息", groups: ["basics"] },
   { title: "会话凭证", groups: ["session"] },
-  { title: "接口名、入口与绕过", groups: ["routes", "entries", "bypass", "visitor_actions"] },
+  {
+    title: "接口名、入口与绕过",
+    groups: ["routes", "entries", "authorization", "bypass", "visitor_actions"],
+  },
   { title: "确认", groups: ["mode"] },
 ];
 

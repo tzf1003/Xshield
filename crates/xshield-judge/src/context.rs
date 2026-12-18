@@ -587,6 +587,7 @@ pub struct SessionContext {
     last_ms: u64,
     pub(crate) assets: HashMap<Digest16, u128>,
     pub(crate) flows: crate::engine::flow::Flows,
+    pub(crate) permissions: Option<Box<crate::engine::authorization::Permissions>>,
     pub(crate) pages: crate::actions::Pages,
     seen: HashMap<Digest16, Seen>,
     order: VecDeque<Digest16>,
@@ -628,6 +629,7 @@ impl SessionContext {
             last_ms: now_ms,
             assets: HashMap::new(),
             flows: crate::engine::flow::Flows::default(),
+            permissions: None,
             pages: crate::actions::Pages::default(),
             seen: HashMap::new(),
             order: VecDeque::new(),
@@ -666,6 +668,29 @@ impl SessionContext {
     #[must_use]
     pub fn identity(&self) -> &SessionIdentity {
         &self.identity
+    }
+
+    /// A configured identity endpoint replaces each declared claim, including
+    /// an absent or ambiguous value. Legacy sites keep incremental updates.
+    pub(crate) fn refresh_identity(
+        &mut self,
+        claims: &[PreparedClaim],
+        replace: &[IdentityRole],
+    ) -> bool {
+        let old = self.identity.clone();
+        for kind in replace {
+            match kind {
+                IdentityRole::User => self.identity.user = None,
+                IdentityRole::Role => self.identity.role = None,
+                IdentityRole::Org => self.identity.org = None,
+            }
+        }
+        self.declare_identity_prepared(claims);
+        self.identity != old
+    }
+
+    pub(crate) fn role(&self) -> Option<&str> {
+        self.identity.role.as_deref()
     }
 
     /// Records what a successful response declares about the session (W1). `claims` are its

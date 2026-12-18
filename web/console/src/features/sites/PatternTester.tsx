@@ -28,7 +28,7 @@ export function PatternTester({ entries, bypass, routes, savedEntries, savedBypa
         className="native-input mono"
         rows={2}
         value={text}
-        placeholder="输入一个路径，看它命中哪条规则，例如 /rest/admin/application-configuration"
+        placeholder="输入路径或 HTTP 请求，例如 GET /share/42"
         onChange={(event) => setText(event.target.value)}
       />
       <div className="small" role="status" aria-live="polite">
