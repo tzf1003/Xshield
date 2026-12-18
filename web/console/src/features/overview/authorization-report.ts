@@ -120,6 +120,7 @@ function isReport(value: unknown): value is AuthorizationReport {
     Array.isArray(gates) &&
     gates.length > 0 &&
     gates.every(gate) &&
+    new Set(gates.map((item) => item.name)).size === gates.length &&
     value.passed === gates.every((item) => item.ok) &&
     isRecord(coverage) &&
     Object.keys(CATEGORIES).every((name) => Object.hasOwn(coverage, name)) &&
@@ -143,4 +144,23 @@ export function parseAuthorizationReport(text: string): AuthorizationReport | nu
   } catch {
     return null;
   }
+}
+
+export function reportGroups(current: AuthorizationReport, baseline: AuthorizationReport | null) {
+  return (Object.keys(DIMENSIONS) as (keyof typeof DIMENSIONS)[]).flatMap((dimension) => {
+    const now = current.groups[dimension];
+    const before = baseline?.groups[dimension];
+    const names = new Set([...Object.keys(now), ...Object.keys(before ?? {})]);
+    return Array.from(names, (name) => ({
+      label: `${DIMENSIONS[dimension]} · ${name}`,
+      current: Object.hasOwn(now, name) ? now[name] : undefined,
+      baseline: before && Object.hasOwn(before, name) ? before[name] : undefined,
+    }));
+  });
+}
+
+export function percentagePointChange(current: number | null, baseline: number | null) {
+  if (current === null || baseline === null) return "—";
+  const delta = Number(((current - baseline) * 100).toFixed(3));
+  return `${delta > 0 ? "+" : ""}${delta.toFixed(3)} 个百分点`;
 }

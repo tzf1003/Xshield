@@ -859,6 +859,12 @@ CREATE TABLE jev_prompts (
 
 `authorization-report.ts` 校验 `mode=authorization`，`source` 为 `synthetic`、`real` 或空标签集的 `null`。`counts`、`coverage`、`missing_categories` 给出样本量、各类别覆盖与缺项。`metrics` 和 `groups`（`business`、`risk`、`model`）的每项包含 `num`、`den`、`value` 和 Wilson 95% 区间 `ci95`。分母为零时比例与区间均为 `null`。导入时检查分子分母、比例与区间的一致性。`gates` 展示评分器给出的名称、实测值、门槛及逐项结果，`passed` 必须与全部门禁的 `ok` 一致。切换分组只改变分项指标，门禁始终对应整批样本。
 
+**独立业务标签**。`AuthorizationLabels` 的手填表单与 UTF-8 JSONL 导入共用 `authorization-labels.ts` 的校验，单文件上限 8 MiB。字段与 [4.7](04-deployment-testing.md#47-独立权限真值评估) 的 `AUTHORIZATION_LABEL` 契约一致。必填 `request_id`、`case`、`business`、`source`、`category`、`risk`、`label`、`reason`、`stage`、`status`，可选 `requires` 代号数组。只有 `deny` 填原因码，其余写 `null`。拒绝标签的响应类别与响应阶段必须同时成立或同时不成立。仅接收约定字段，逐行检查代号、枚举和重复键。
+
+同一批次只接受一种样本来源。按 `request_id` 合并相同行，同一 `case` 的各次请求只允许请求编号不同。整批校验通过才更新列表，失败只提示行号和问题。导出通过浏览器生成 `labels.jsonl`，每行一个标签对象，关闭对话框清空内存。标签独立于线上记录、策略编辑与模型学习。界面不从判定结果推导业务真值，实际评分由离线命令完成。
+
+**双报告对照**。当前版和基线各自通过同一报告校验。分组按维度与组名取并集，门禁按唯一名称对齐并标出新增和移除。缺失的组单独标记，不能用总体比例补齐。来源一致且非空、两侧都有有效比例时计算 `100 × (当前比例 − 基线比例)`，保留三位小数。分项区间、样本计数和门禁结果各自取自原报告。两份报告只在本地对照，不合并样本。
+
 ### 7.9.10 影响预估
 
 `POST /api/sites/{name}/preview` 的请求体为 `{"spec": {…}}`。控制面读取该站点最近 24 小时的记录，按 `(method, path, 有无会话, 原判定路径)` 分组（最多 5000 组），分别用新旧配置的入口格式、请求方法和逻辑路径重新匹配。`patterns.entries` 统计由无会话变为命中入口的请求，控制台按完整规则键读取计数。只有请求路径汇总而缺少对应规则键时，编辑器显示“—”。历史记录无法重放完整的会话授权依据、流程状态和响应检查，控制台在保存和回滚前列出授权差异并提示这一限制。

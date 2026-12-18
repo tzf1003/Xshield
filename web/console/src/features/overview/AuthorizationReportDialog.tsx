@@ -2,12 +2,15 @@ import { Modal } from "antd";
 import { useState } from "react";
 import { fmtInt } from "../../lib/format.ts";
 import { SafeText } from "../../ui/SafeText.tsx";
+import { AuthorizationLabels } from "./AuthorizationLabels.tsx";
+import { LABEL_CHOICES } from "./authorization-labels.ts";
 import {
   type AuthorizationReport,
   CATEGORIES,
-  DIMENSIONS,
   METRICS,
   parseAuthorizationReport,
+  percentagePointChange,
+  reportGroups,
   SAMPLE_COUNTS,
 } from "./authorization-report.ts";
 
@@ -21,39 +24,54 @@ function category(key: string) {
   return Object.hasOwn(CATEGORIES, key) ? CATEGORIES[key as keyof typeof CATEGORIES] : key;
 }
 
-function ReportView({ report }: { report: AuthorizationReport }) {
+function ReportView({
+  report,
+  baseline,
+}: {
+  report: AuthorizationReport;
+  baseline: AuthorizationReport | null;
+}) {
   const [group, setGroup] = useState("");
-  const choices = (Object.keys(DIMENSIONS) as (keyof typeof DIMENSIONS)[]).flatMap((dimension) =>
-    Object.entries(report.groups[dimension]).map(([name, metrics]) => ({
-      label: `${DIMENSIONS[dimension]} · ${name}`,
-      metrics,
-    })),
-  );
-  const metrics = choices.find((option) => option.label === group)?.metrics ?? report.metrics;
+  const choices = reportGroups(report, baseline);
+  const selected = choices.find((option) => option.label === group);
+  const metrics = selected ? selected.current : report.metrics;
+  const prior = selected ? selected.baseline : baseline?.metrics;
+  const comparable = report.source !== null && report.source === baseline?.source;
+  const priorGates = new Map(baseline?.gates.map((gate) => [gate.name, gate]));
+  const currentGates = new Map(report.gates.map((gate) => [gate.name, gate]));
   const failed = report.gates.filter((gate) => !gate.ok).length;
-  const source =
-    report.source === "real"
-      ? "脱敏真实样本"
-      : report.source === "synthetic"
-        ? "合成样本"
-        : "空标签集";
+  const source = report.source ? LABEL_CHOICES.source[report.source] : "空标签集";
   return (
     <div className="stack">
       <div className="row between">
         <strong>
+          {baseline && "当前 · "}
           {source} · {fmtInt(report.counts.cases)} 个独立样本
         </strong>
         <span className={failed ? "field-warn" : ""}>
           报告门禁{failed ? `未通过（${failed} 项未达标）` : "通过"}
         </span>
       </div>
+      {baseline && (
+        <div className="stack-tight">
+          <strong>
+            基线 · {baseline.source ? LABEL_CHOICES.source[baseline.source] : "空标签集"} ·{" "}
+            {fmtInt(baseline.counts.cases)} 个独立样本 · 门禁{baseline.passed ? "通过" : "未通过"}
+          </strong>
+          <div className={comparable ? "small muted" : "field-warn"}>
+            {comparable
+              ? "差值为当前减基线。请核对两版样本与评分口径，汇总报告无法确认样本是否相同。"
+              : "样本来源不同或标签集为空，仅并列展示。"}
+          </div>
+        </div>
+      )}
       <div className="stack-tight">
         <label className="row small">
           评分分组
           <select
             aria-label="评分分组"
             className="native-input"
-            value={group}
+            value={selected?.label ?? ""}
             onChange={(event) => setGroup(event.target.value)}
           >
             <option value="">全部样本</option>
@@ -72,19 +90,52 @@ function ReportView({ report }: { report: AuthorizationReport }) {
                 <th>分子 / 分母</th>
                 <th>比例</th>
                 <th>Wilson 95% 置信区间</th>
+                {baseline && (
+                  <>
+                    <th>基线比例 · 分子 / 分母 · 95% 区间</th>
+                    <th>差值</th>
+                  </>
+                )}
               </tr>
             </thead>
             <tbody>
               {(Object.keys(METRICS) as (keyof typeof METRICS)[]).map((key) => {
-                const item = metrics[key];
+                const item = metrics?.[key];
+                const old = prior?.[key];
                 return (
                   <tr key={key}>
                     <th scope="row">{METRICS[key]}</th>
-                    <td>
-                      {fmtInt(item.num)} / {fmtInt(item.den)}
-                    </td>
-                    <td>{percent(item.value)}</td>
-                    <td>{item.ci95 ? item.ci95.map(percent).join(" – ") : "—"}</td>
+                    {item ? (
+                      <>
+                        <td>
+                          {fmtInt(item.num)} / {fmtInt(item.den)}
+                        </td>
+                        <td>{percent(item.value)}</td>
+                        <td>{item.ci95 ? item.ci95.map(percent).join(" – ") : "—"}</td>
+                      </>
+                    ) : (
+                      <td colSpan={3}>当前无此分组</td>
+                    )}
+                    {baseline && (
+                      <>
+                        <td>
+                          {old ? (
+                            <>
+                              {percent(old.value)} · {fmtInt(old.num)} / {fmtInt(old.den)}
+                              <br />
+                              {old.ci95 ? old.ci95.map(percent).join(" – ") : "—"}
+                            </>
+                          ) : (
+                            "基线无此分组"
+                          )}
+                        </td>
+                        <td>
+                          {comparable && old && item
+                            ? percentagePointChange(item.value, old.value)
+                            : "—"}
+                        </td>
+                      </>
+                    )}
                   </tr>
                 );
               })}
@@ -107,21 +158,59 @@ function ReportView({ report }: { report: AuthorizationReport }) {
                 <th>实测</th>
                 <th>要求</th>
                 <th>结果</th>
+                {baseline && (
+                  <>
+                    <th>基线实测 · 要求</th>
+                    <th>门禁变化</th>
+                  </>
+                )}
               </tr>
             </thead>
             <tbody>
-              {report.gates.map((gate) => (
-                <tr key={gate.name}>
-                  <th scope="row">
-                    <SafeText text={gate.name} />
-                  </th>
-                  <td>{gate.limit.includes("%") ? percent(gate.value) : fmtInt(gate.value)}</td>
-                  <td>
-                    <SafeText text={gate.limit} />
-                  </td>
-                  <td className={gate.ok ? "" : "field-warn"}>{gate.ok ? "通过" : "未通过"}</td>
-                </tr>
-              ))}
+              {Array.from(new Set([...currentGates.keys(), ...priorGates.keys()]), (name) => {
+                const gate = currentGates.get(name);
+                const old = priorGates.get(name);
+                return (
+                  <tr key={name}>
+                    <th scope="row">
+                      <SafeText text={name} />
+                    </th>
+                    {gate ? (
+                      <>
+                        <td>
+                          {gate.limit.includes("%") ? percent(gate.value) : fmtInt(gate.value)}
+                        </td>
+                        <td>
+                          <SafeText text={gate.limit} />
+                        </td>
+                        <td className={gate.ok ? "" : "field-warn"}>
+                          {gate.ok ? "通过" : "未通过"}
+                        </td>
+                      </>
+                    ) : (
+                      <td colSpan={3}>当前无此项</td>
+                    )}
+                    {baseline && (
+                      <>
+                        <td>
+                          {old ? (
+                            <>
+                              {old.limit.includes("%") ? percent(old.value) : fmtInt(old.value)} ·{" "}
+                              <SafeText text={old.limit} />
+                            </>
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                        <td>
+                          {old ? (old.ok ? "通过" : "未通过") : "新增"} →{" "}
+                          {gate ? (gate.ok ? "通过" : "未通过") : "移除"}
+                        </td>
+                      </>
+                    )}
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -173,6 +262,7 @@ function ReportView({ report }: { report: AuthorizationReport }) {
           {(Object.keys(SAMPLE_COUNTS) as (keyof typeof SAMPLE_COUNTS)[]).map((key) => (
             <li key={key}>
               {SAMPLE_COUNTS[key]} · {fmtInt(report.counts[key])}
+              {baseline && `（基线 ${fmtInt(baseline.counts[key])}）`}
             </li>
           ))}
         </ul>
@@ -181,8 +271,13 @@ function ReportView({ report }: { report: AuthorizationReport }) {
   );
 }
 
-function ReportFile() {
-  const [report, setReport] = useState<AuthorizationReport | null>(null);
+function ReportInput({
+  title,
+  setReport,
+}: {
+  title: string;
+  setReport: (value: AuthorizationReport | null) => void;
+}) {
   const [error, setError] = useState("");
   const [reading, setReading] = useState(false);
   const load = async (file: File) => {
@@ -205,12 +300,8 @@ function ReportFile() {
   };
   return (
     <div className="stack">
-      <div className="small muted">
-        选择权限评估命令导出的
-        report.json。文件仅在本地读取，关闭后清除。报告独立于线上站点和时间范围。
-      </div>
       <label className="row">
-        选择评分报告
+        {title}
         <input
           type="file"
           accept=".json,application/json"
@@ -230,7 +321,38 @@ function ReportFile() {
           {error}
         </div>
       ) : null}
-      {report ? <ReportView report={report} /> : null}
+    </div>
+  );
+}
+
+function ReportFile() {
+  const [report, setReport] = useState<AuthorizationReport | null>(null);
+  const [baseline, setBaseline] = useState<AuthorizationReport | null>(null);
+  const [baselineInput, setBaselineInput] = useState(0);
+  return (
+    <div className="stack">
+      <div className="small muted">
+        选择权限评估命令导出的
+        report.json。文件仅在本地读取，关闭后清除。报告独立于线上站点和时间范围。
+      </div>
+      <AuthorizationLabels maxBytes={MAX_BYTES} />
+      <ReportInput title="选择评分报告" setReport={setReport} />
+      <div className="row between">
+        <ReportInput key={baselineInput} title="选择基线报告（可选）" setReport={setBaseline} />
+        {baseline && (
+          <button
+            type="button"
+            className="linkbtn"
+            onClick={() => {
+              setBaseline(null);
+              setBaselineInput(baselineInput + 1);
+            }}
+          >
+            移除基线
+          </button>
+        )}
+      </div>
+      {report && <ReportView report={report} baseline={baseline} />}
     </div>
   );
 }
