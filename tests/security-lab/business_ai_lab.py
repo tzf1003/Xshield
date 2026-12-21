@@ -120,7 +120,7 @@ def request_targets(route: str, payload: dict | None) -> list[int]:
     payload = payload or {}
     if "items" in payload:
         return [item["id"] for item in payload["items"]]
-    for key in ("id", "loanId"):
+    for key in ("id", "loanId", "invoiceNumber"):
         if key in payload:
             return [payload[key]]
     return [int(v) for v in route.split("?")[0].split("/") if v.isdigit()]
@@ -177,10 +177,11 @@ class Sources:
                 rows = data["rooms" if self.app == "rooms" else "data"]
             if "poll=" not in case.route:
                 for row in rows:
-                    self.sources[desk][row.get("id", row.get("loanId"))] = (reply.request_id, self.app[:-1])
+                    number = row.get("id", row.get("loanId", row.get("invoiceNumber")))
+                    self.sources[desk][number] = (reply.request_id, self.app[:-1])
             # Persist only synthetic list fields. This lets a reviewer check
             # each source link against the actual response, including omissions.
-            fields = {"id", "loanId", "canView", "canEdit", "canApprove", "editable", "revoked"}
+            fields = {"id", "loanId", "invoiceNumber", "canView", "canEdit", "canApprove", "editable", "revoked"}
             return [{**{k: v for k, v in row.items() if k in fields and type(v) in (bool, int)},
                      **({"permissions": {"edit": row["permissions"]["edit"]}}
                         if type(row.get("permissions", {}).get("edit")) is bool else {})} for row in rows]
@@ -394,6 +395,7 @@ def collect(case: Case, scenario: Scenario, ledger: Sources, reply: labkit.Reply
 def run_scenario(scenario, binary, folder, files, *, fail_fast):
     cookies = {}
     documents_by_tab = {}
+    invoice_source = None
     ledger = Sources(scenario.app)
     manifest = {"app": scenario.app, "mode": scenario.mode, "profile": scenario.profile, "requests": 0,
                 "first_match_ms": None, "first_match_request": None, "failed": []}
@@ -512,6 +514,19 @@ def run_scenario(scenario, binary, folder, files, *, fail_fast):
                 elif case.route != "POST /login":
                     result["evidence_ok"] &= obs["headerBytes"] > 0 and result["hook"] in ("valid", "conflict")
                     result["evidence_ok"] &= obs["document"] == documents_by_tab[case.tab]
+                if scenario.app == "invoices":
+                    # The button follows the last rendered response. Sources.resolve
+                    # separately requires the gateway and model to cite the list.
+                    if case.ids:
+                        result["evidence_ok"] &= result["hook"] == "valid" and obs.get("items") == [
+                            {"object": str(case.ids[0]), "action": case.action,
+                             "source": invoice_source, "state": "enabled"}]
+                    if case.route == "GET /invoices":
+                        result["evidence_ok"] &= reply.json() == {"data": [{"invoiceNumber": 311}]}
+                        invoice_source = rid
+                    elif case.name == "detail":
+                        result["evidence_ok"] &= reply.json() == {"invoiceNumber": 311, "title": "Draft"}
+                        invoice_source = rid
             if result["matches_origin"] and result["outcome"] == "allowed":
                 rows = ledger.accept(case, reply)
                 if rows:

@@ -262,7 +262,8 @@ def scenarios(suite: str, seed: int) -> list[Scenario]:
     if suite == "smoke":
         return [Scenario("orders", "default", smoke("orders"))]
     if suite == "browser":
-        return [Scenario("orders", "browser", browser_cases())]
+        return [Scenario("orders", "browser", browser_cases()),
+                Scenario("invoices", "browser", invoice_detail())]
     if suite == "rollout":
         return [Scenario("orders", "rollout", rollout())]
     if suite == "concurrent":
@@ -290,6 +291,18 @@ def scenarios(suite: str, seed: int) -> list[Scenario]:
         Scenario("orders", "quota", (login(), listing(), replace(save("quota", 1001), category="quota",
                  reason="limited", status=429, phase="fault", suite_id="V18"))),
     ]
+
+
+def invoice_detail() -> tuple[Case, ...]:
+    return (
+        login(), Case("page", "GET /", action="entry", category="page", phase="setup", suite_id="V04"),
+        listing("invoices", suite_id="V04"),
+        Case("detail", "GET /invoices/311", action="view", ids=(311,), origins=("unknown",),
+             pages=("enabled",), category="page", hook="normal", suite_id="V04"),
+        Case("save", "POST /save", {"invoiceNumber": 311, "action": "edit", "title": "Final"},
+             action="edit", ids=(311,), origins=("unknown",), pages=("enabled",),
+             category="page", hook="normal", suite_id="V04"),
+    )
 
 
 def browser_cases() -> tuple[Case, ...]:

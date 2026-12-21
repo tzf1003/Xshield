@@ -310,3 +310,48 @@ fn field_restrictions_have_their_own_response_order() {
     lab.response(5, "/orders/11", r#"{"id":11,"editableFields":[]}"#);
     assert_eq!(lab.edit(7, 11).targets[0].origin, "allow");
 }
+
+#[test]
+fn detail_control_uses_the_original_list_deadline_and_document() {
+    let mut lab = Lab::new();
+    lab.fetch(1, "/", "<html></html>");
+    lab.fetch(2, "/", "<html></html>");
+    lab.fetch(3, "/invoices", r#"[{"invoiceNumber":311,"canView":true}]"#);
+    let opened = PageReport {
+        v: 1,
+        page: rid(1),
+        seq: 1,
+        prefetch: false,
+        items: vec![],
+    };
+    lab.now += MINUTE - 10;
+    let detail = lab.request(4, "GET", "/invoices/311", "", Some(&opened));
+    assert_eq!(detail.action, "view");
+    assert_eq!(detail.targets[0].source, Some(rid(3)));
+    lab.response(
+        4,
+        "/invoices/311",
+        r#"{"invoiceNumber":311,"title":"Draft"}"#,
+    );
+    let edit = |lab: &mut Lab, n, page, seq| {
+        lab.request(
+            n,
+            "PATCH",
+            "/invoices/311",
+            "{}",
+            Some(&report(page, seq, 4, "311", "enabled")),
+        )
+    };
+    let other = edit(&mut lab, 5, 2, 1);
+    assert_eq!(other.hook, "mismatch");
+    assert_eq!(other.targets[0].page, "missing");
+    let save = edit(&mut lab, 6, 1, 2);
+    assert_eq!(save.hook, "valid");
+    assert_eq!(save.targets[0].origin, "unknown");
+    assert_eq!(save.targets[0].page, "enabled");
+    assert_eq!(save.targets[0].source, Some(rid(3)));
+    lab.now += 10;
+    let expired = edit(&mut lab, 7, 1, 3);
+    assert_eq!(expired.targets[0].origin, "expired");
+    assert_eq!(expired.targets[0].page, "missing");
+}

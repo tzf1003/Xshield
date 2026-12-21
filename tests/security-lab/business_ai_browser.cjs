@@ -46,6 +46,7 @@ async function main() {
         tabs.set(tab, next);
       }
       const page = tabs.get(tab);
+      const invoice = path.startsWith('/invoices/') || data?.invoiceNumber;
       let response;
       if (path === '/login') {
         response = await context.request.post(base + path, {data, maxRedirects: 0});
@@ -53,6 +54,30 @@ async function main() {
         response = await context.request.get(base + path, {maxRedirects: 0});
       } else if (path === '/') {
         response = await page.goto(base + path);
+      } else if (invoice) {
+        const pending = page.waitForResponse(r => r.url() === base + path && r.request().method() === method);
+        if (method === 'GET') {
+          await page.evaluate(() => {
+            const [{invoiceNumber}] = window.firstRows;
+            const card = document.createElement('article');
+            card.dataset.id = invoiceNumber;
+            const control = document.createElement('button');
+            control.textContent = 'View';
+            control.onclick = async () => {
+              const detail = await (await fetch('/invoices/' + invoiceNumber)).json();
+              if (detail.invoiceNumber !== invoiceNumber || !detail.title) throw Error('unexpected invoice');
+              card.prepend(detail.title);
+              control.textContent = 'Edit';
+              control.onclick = () => fetch('/save', {method:'POST', headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({invoiceNumber:detail.invoiceNumber, action:'edit', title:'Final'})})
+                .then(reply => reply.text());
+            };
+            card.append(control);
+            document.querySelector('main').replaceChildren(card);
+          });
+        }
+        await page.getByRole('button', {name:method === 'GET' ? 'View' : 'Edit'}).click();
+        response = await pending;
       } else {
         if (display) {
           await page.evaluate(view => {
@@ -103,6 +128,10 @@ async function main() {
         body:(await response.body()).toString('base64'), headerBytes, controlCount, tab,
         sequence:sequences.get(documentId) || 0, document:documentId,
         assets:assets.splice(0), errors:errors.splice(0)};
+      if (invoice) {
+        const wire = response.request().headers()['x-xshield-page'];
+        info.items = wire ? JSON.parse(decodeURIComponent(wire)).items : [];
+      }
       process.stdout.write(JSON.stringify(info) + '\n');
     }
   } finally {

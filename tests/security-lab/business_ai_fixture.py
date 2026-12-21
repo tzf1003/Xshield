@@ -52,6 +52,8 @@ def render(app: str, number: int, editor: bool) -> dict:
 
 
 def listing(app: str, query: dict, documents: tuple[Document, ...], *, model: bool = False) -> dict:
+    if app == "invoices":
+        return {"data": [{"invoiceNumber": 311}]}
     if documents:
         rows = []
         for d in documents:
@@ -172,6 +174,8 @@ class Handler(BaseHTTPRequestHandler):
             mime = "text/css"
         elif path == f"/{server.app}":
             document = listing(server.app, query, server.portfolios.get(desk, ()), model=server.model)
+        elif server.app == "invoices" and path == "/invoices/311":
+            document = {"invoiceNumber": 311, "title": "Draft"}
         elif path == "/summary":
             document = {"data": {"title": "summary"}}
             if "detail" in query:

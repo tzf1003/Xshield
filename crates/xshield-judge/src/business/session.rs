@@ -311,14 +311,17 @@ impl Object {
         }
     }
 
-    fn report(&mut self, item: &Item, ui: Ui) -> &'static str {
+    fn report(&mut self, item: &Item, ui: Ui, detail: bool) -> &'static str {
         let Some(mut right) = self.proof(Some(item.action), ui.at).right else {
             return "mismatch";
         };
-        if self.latest.request == item.source && !right.prohibited() {
+        // A detail may explain where this document rendered a control. It
+        // never supplies a grant, changes its source, or advances its expiry.
+        let latest = detail || self.latest.request == item.source;
+        if latest && !right.prohibited() {
             // New UI-only evidence can use only a newly obtained object. It cannot
             // renew the earlier operation's TTL by reporting the same control.
-            if right.source.request != item.source
+            if right.source.request != self.latest.request
                 && (right.permission.is_none()
                     || !right.source.live(ui.at)
                     || self.staged.contains_key(&item.action))
@@ -333,17 +336,19 @@ impl Object {
         }
         // A newer ordinary page can report a disabled control while the
         // previous independent origin grant is still in force.
-        let supplied = if self.latest.request == item.source && !self.latest.prefetch {
+        let supplied = if latest && !self.latest.prefetch {
             self.latest
         } else {
             right.source
         };
-        if supplied.request != item.source || supplied.document.is_some_and(|id| id != ui.document)
+        if !detail
+            && (supplied.request != item.source
+                || supplied.document.is_some_and(|id| id != ui.document))
         {
             return "mismatch";
         }
         if !supplied.live(ui.at)
-            || supplied.request < ui.document
+            || item.source < ui.document
             || item.source < self.latest.request && !right.prohibited()
         {
             return "late";
@@ -379,6 +384,9 @@ struct Document {
     seq: u32,
     expires: u64,
     forms: Option<forms::Page>,
+    // Only a view already bound to an independent row can link the most
+    // recent detail response to this document. Indexed by exact collection.
+    details: HashMap<Target, u128>,
 }
 
 #[derive(Debug)]
@@ -398,7 +406,7 @@ struct Lease {
 impl Lease {
     /// Resolve a repeated identifier using only the original request's
     /// unambiguous binding. Never attach a grant through this path.
-    fn restriction_target(&self, response: Target) -> Option<Target> {
+    fn bound_row(&self, response: Target) -> Option<(Target, Proof)> {
         let mut candidates =
             self.checks.iter().filter(|(target, proof)| {
                 target.id == response.id
@@ -411,10 +419,13 @@ impl Lease {
                     )
             });
         let (_, proof) = candidates.next()?;
-        candidates.next().is_none().then_some(Target {
-            id: response.id,
-            kind: proof.kind,
-        })
+        candidates.next().is_none().then_some((
+            Target {
+                id: response.id,
+                kind: proof.kind,
+            },
+            *proof,
+        ))
     }
 }
 
@@ -714,14 +725,23 @@ impl Evidence {
                 status = "mismatch";
                 continue;
             };
-            let mut matches = rows.iter_mut().filter(|row| {
-                (row.latest.request == item.source && !row.latest.mixed)
+            let mut matches = rows.iter_mut().filter_map(|row| {
+                let target = Target {
+                    id: item.id,
+                    kind: row.kind,
+                };
+                let detail = row.latest.request < item.source
+                    && !row.latest.mixed
+                    && !row.latest.prefetch
+                    && page.details.get(&target) == Some(&item.source);
+                let direct = (row.latest.request == item.source && !row.latest.mixed)
                     || row
                         .rights
                         .get(&item.action)
-                        .is_some_and(|r| r.source.request == item.source && !r.source.mixed)
+                        .is_some_and(|r| r.source.request == item.source && !r.source.mixed);
+                (detail || direct).then_some((row, detail))
             });
-            let Some(row) = matches.next() else {
+            let Some((row, detail)) = matches.next() else {
                 status = "mismatch";
                 continue;
             };
@@ -738,6 +758,7 @@ impl Evidence {
                     at: now,
                     control: item.state,
                 },
+                detail,
             );
             if result != "valid" {
                 status = result;
@@ -751,6 +772,7 @@ impl Evidence {
             seq: 0,
             expires,
             forms: None,
+            details: HashMap::new(),
         });
         if self.documents.len() > DOCUMENTS
             && let Some((old, _)) = self.documents.pop_first()
@@ -842,14 +864,31 @@ impl Evidence {
                 mixed: obs.mixed_ids.contains(&row.target.id),
                 ..source
             };
-            let target = if echo {
-                lease
-                    .as_ref()
-                    .and_then(|l| l.restriction_target(row.target))
-                    .unwrap_or(row.target)
-            } else {
-                row.target
-            };
+            let mut target = row.target;
+            if echo
+                && let Some(lease) = &lease
+                && let Some((bound, proof)) = lease.bound_row(target)
+            {
+                target = bound;
+                let page = if obs.body == Body::Html {
+                    Some(obs.id)
+                } else {
+                    lease.document
+                };
+                if lease.action == Some(Action::View)
+                    && !restrict
+                    && !source.mixed
+                    && !source.prefetch
+                    && proof.right.is_some_and(|r| {
+                        !r.prohibited() && !r.source.prefetch && r.source.live(obs.now)
+                    })
+                    && let Some(doc) = page.and_then(|id| self.documents.get_mut(&id))
+                    && (doc.details.len() < OBJECTS || doc.details.contains_key(&target))
+                {
+                    let detail = doc.details.entry(target).or_default();
+                    *detail = (*detail).max(obs.id);
+                }
+            }
             let scope = target.kind.and_then(|hint| obs.scopes.get(&hint).copied());
             self.store(target, scope, row, source, restrict || echo);
         }
