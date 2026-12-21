@@ -545,3 +545,40 @@ fn menu_actions_bind_to_their_row_and_only_the_named_operation() {
     let title = lab.request(6, "PATCH", "/drafts/7", "{}", None);
     assert_ne!(title.targets[0].origin, "allow");
 }
+
+#[test]
+fn positive_action_collections_bind_per_row_and_respect_a_disabled_control() {
+    let mut lab = Lab::new();
+    lab.fetch(
+        1,
+        "/orders",
+        r#"[
+            {"id":11,"availableActions":["view","edit"]},
+            {"id":12,"available_actions":["view"],"unavailableActions":["edit"]},
+            {"id":13,"permittedOperations":[{"name":"edit","enabled":false}]},
+            {"id":14,"enabled_buttons":["edit"],"canEdit":false},
+            {"id":15,"previousActions":["edit"],"history":["edit"]}
+        ]"#,
+    );
+    let view = lab.request(2, "GET", "/orders/12", "", None);
+    assert_eq!(view.targets[0].origin, "allow");
+    for (i, (number, expected)) in [
+        (11, "allow"),
+        (12, "unknown"),
+        (13, "deny"),
+        (14, "deny"),
+        (15, "unknown"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input = lab.request(
+            i as u128 + 3,
+            "PATCH",
+            &format!("/orders/{number}"),
+            "{}",
+            None,
+        );
+        assert_eq!(input.targets[0].origin, expected);
+    }
+}

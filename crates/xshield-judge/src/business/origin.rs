@@ -465,11 +465,23 @@ fn write_fields(row: &Object) -> Option<&Value> {
         .or_else(|| row.get("permissions")?.get("edit")?.get("fields"))
 }
 
+const AVAILABILITY: [&str; 4] = ["enabled", "allowed", "available", "permitted"];
+
 fn controls(name: &str) -> bool {
+    let field = compact(name);
+    // A positive qualifier has to name the whole operation collection.
+    // Unavailable actions and activity histories do not convey permission.
+    if AVAILABILITY.iter().any(|prefix| {
+        matches!(
+            field.strip_prefix(prefix),
+            Some("actions" | "operations" | "buttons" | "controls")
+        )
+    }) {
+        return true;
+    }
     matches!(
-        compact(name).as_str(),
+        field.as_str(),
         "actions"
-            | "allowedactions"
             | "permissions"
             | "links"
             | "operations"
@@ -614,7 +626,7 @@ fn control_values(out: &mut Actions, value: &Value, id: &str) {
                     if href.is_some_and(|url| !html::compatible(url, id)) {
                         continue;
                     }
-                    let flag = ["enabled", "allowed", "available", "permitted"]
+                    let flag = AVAILABILITY
                         .iter()
                         .filter_map(|name| data.get(name).and_then(Value::as_bool))
                         .chain(item.as_bool())
