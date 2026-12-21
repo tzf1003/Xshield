@@ -2,7 +2,9 @@
 // change, with its count, the three biggest paths and an example request, and the warnings listed apart. The new kinds
 // of design 6 read as sentences with their numbers; the notes beside them say where the history can only estimate.
 
-import type { ImpactChange, ImpactPreview } from "../../api/types.ts";
+import type { ImpactChange, ImpactPreview, SiteSpec } from "../../api/types.ts";
+import { authorizationChanges } from "../../lib/authorization.ts";
+import { businessDefaults } from "../../lib/business-ai.ts";
 import { fmtInt } from "../../lib/format.ts";
 import { IMPACT_INFO, IMPACT_NOTE, OBJECT_KIND_LABEL, WARNING_TEXT } from "../../lib/vocab.ts";
 import { RequestLink } from "../../ui/RequestRef.tsx";
@@ -148,11 +150,26 @@ function ChangeRow({ change }: { change: ImpactChange }) {
 
 export function ImpactView({
   preview,
-  authorizationChanged = false,
+  current,
+  proposed,
 }: {
   preview: ImpactPreview;
-  authorizationChanged?: boolean;
+  current: SiteSpec;
+  proposed: SiteSpec;
 }) {
+  const authorizationChanged =
+    authorizationChanges(current.authorization, proposed.authorization).length > 0;
+  // The preview can be cached while a different version of the site is loaded.
+  const warnings = new Set(preview.warnings);
+  const before = current.business_ai && businessDefaults(current.business_ai);
+  const after = proposed.business_ai && businessDefaults(proposed.business_ai);
+  if (
+    before?.evidence_ttl_minutes !== after?.evidence_ttl_minutes ||
+    before?.on_unknown !== after?.on_unknown ||
+    (current.on_jev_unavailable ?? "deny") !== (proposed.on_jev_unavailable ?? "deny")
+  ) {
+    warnings.add("BUSINESS_AI_CHANGED");
+  }
   return (
     <div className="impact" aria-live="polite">
       <div className="small muted">
@@ -165,13 +182,13 @@ export function ImpactView({
         </div>
       ) : null}
       {preview.changes.length === 0 ? (
-        authorizationChanged ? null : (
-          <div className="small">没有会改变判定的请求。</div>
+        authorizationChanged || warnings.size > 0 ? null : (
+          <div className="small">已分析的记录中未发现可量化的判定变化。</div>
         )
       ) : (
         preview.changes.map((change) => <ChangeRow key={change.kind} change={change} />)
       )}
-      {preview.warnings.map((warning) => (
+      {[...warnings].map((warning) => (
         <div key={warning} className="field-warn">
           ▲ {WARNING_TEXT[warning] ?? warning}
         </div>

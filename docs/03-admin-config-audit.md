@@ -2,7 +2,7 @@
 
 ## 3.1 单管理员
 
-系统只有一个管理员角色。管理员登录控制台后可以新建和修改站点、切换观察和拦截模式、查看判定日志，改动保存后立即生效，不需要第二人审批，也没有分级角色。
+系统只有一个管理员角色。管理员登录控制台后可以新建和修改站点、切换观察和拦截模式、查看判定日志。保存后由网关自动加载，以站点页显示的生效版本为准。
 
 管理员口令在部署时通过环境变量 `XSHIELD_ADMIN_PASSWORD_HASH` 设置（口令哈希，不是明文）。v3 的 OIDC 登录、多角色、step-up 认证、管理 API Key 都删除；以后确实需要接企业登录时再加回。
 
@@ -10,7 +10,7 @@
 
 ## 3.2 站点配置
 
-一个站点的全部配置：
+以下示例沿用路径入口。新建站点也可选择[四项接入](#323-逐次判定)。
 
 ```yaml
 name: emr
@@ -41,16 +41,17 @@ advanced:                      # 可选：站点级判定参数，省略的项�
 | `origin` | 是 | 源站地址 |
 | `session` | 是 | 会话凭证所在的 Cookie 名或请求头名，二选一 |
 | `entries` | 是 | 统一使用方法加逻辑路径，或沿用所有条目只写路径的旧格式 |
+| `business_ai` | 否 | 启用[逐次判定](#323-逐次判定)，要求按方法登记入口。省略时沿用原判定方式 |
 | `authorization` | 否 | 使用严格入口时，可为指定操作配置来源、身份、可写字段、受限响应及流程 |
 | `bypass` | 否 | 静态资源等无需判定的路径，默认空。访客已取得来源的静态依赖可自动加载，详见 [01.2](01-request-flow.md#12-会话与上下文) |
 | `visitor_actions` | 否 | 访客功能关系。`mode` 为 `preview` 或 `active`，作用于整个列表。`diagnostics` 默认关闭。支持 1 至 32 条精确 POST 规则，最多 4 个入口。 |
 | `mode` | 否 | 默认 `observe` |
-| `on_jev_unavailable` | 否 | 默认 `deny`；设为 `allow` 时，Jev 超时、出错或答不上来的请求未经判定放行，在判定日志里单独标注。超出调用限额的请求始终拒绝（429），不受此项影响 |
+| `on_jev_unavailable` | 否 | Jev 服务故障策略，默认 `deny`，可选 `allow`。旧站点也用它处理 `UNKNOWN`。高风险授权规则及调用硬限额优先 |
 | `on_body_over_limit` | 否 | 默认 `allow`：请求体超过 1 MiB 时只判定前 1 MiB，其余原样转发，记录标 `body_over_limit`（[01 §1.7](01-request-flow.md#17-网关对请求和响应的处理边界)）；设为 `reject` 时，超过 1 MiB 的请求回 413，不判定、不转发，不论观察还是拦截模式，记录为 `body_not_inspectable`。声明的 `Content-Length` 超过 1 MiB 且没有 `Transfer-Encoding` 的请求，请求头到达后即回 413，不读请求体。命中 `bypass` 的路径不读请求体，不受影响；但路由要从请求体取名的请求（`routes` 的 `name_from` 取自 `body.*`）不免于此规则。适合不接受“1 MiB 之后不判定”这一缺口的站点 |
 | `advanced` | 否 | 站点级判定参数：`jev_timeout_ms`、`session_calls_per_minute`、`address_calls_per_minute`、`allow_cache_minutes`、`secret_fields`、`synonyms`、`field_kinds`。每项都可省略，省略时取代码默认值，判定行为不变。取值范围、作用和调整的代价见 [07.6](07-console-architecture.md#76-站点级判定参数advanced) |
 | `objects` | 否 | 对象表：`classes`（对象类别，`id`、`name`、可选 `description`）和 `slots`（已确认的位置，`key` 形如 `GET /doctor/{id} path[1]`（路径须为规范拼写，见 [07.4.7](07-console-architecture.md#747-档位在判定中的使用)），`class`，`source` 为 `admin`、`rule` 或 `agent`；响应位置可选 `identity`，取 `user`、`org` 或 `role`，声明它携带本会话的用户、机构或角色，见 [07.9.15](07-console-architecture.md#7915-对象表的身份位置w1)；可选的 `tier`、`accepts_public`、`reliability`，以及为真时暂停位置的 `paused`（判断保留但不被使用），见 [07.9.16](07-console-architecture.md#7916-对象表的档位与可靠性w3)；超过 64 个值的大机构弃权、分页要求与手工声明 `tier: "org"` 的做法见 [07.9.16 运维小节](07-console-architecture.md#大机构弃权与分页的运维做法)）。省略时为空，判定与之前相同。`functions`（功能表，可选）是 `objects` 下的另一个列表：每项的 `key` 形如 `POST /api/admin/export`（方法大写、一个空格、以 `/` 开头的规范路由模板，占位符有两个：`{id}` 覆盖一个值，即不是纯路由词的段，`{name}` 覆盖任意一段），`source` 为 `admin`、`rule` 或 `agent`，可选的 `tier` 只接受 `admin`（省略表示对所有会话开放），可选的 `reliability` 只能与 `tier` 同在，见 [07.9.18](07-console-architecture.md#7918-功能表)。判定使用它：管理档条目让非管理员会话访问它的请求送 Jev 判定。`objects` 下还有开关 `ask_unknown_functions`（布尔，默认 `false`，与 `functions` 并列）：为真时，功能表里没有的功能也送非管理员会话的请求去 Jev 判定，要求功能表非空。功能表与开关的作用和校验见 [07.9.18](07-console-architecture.md#7918-功能表)。`objects.small_bodies`（字符串列表，可选）是学习任务写入的平时正文较小的路由模板，`auto_learn` 关闭时不生效，控制台不编辑，保存时原样保留，只能由学习设置里的“清除正文大小学习”清掉，见 [02](02-jev.md) 2.4。学习提议只在学习状态里，确认后才写入这里。`learning` 段省略即默认（学习开启，自动收紧关闭，20 次使用、5 个会话，代理关闭）；与默认全部相同时不写入。`learning.over_budget_bodies` 默认为 `observe`，只在 `refuse` 时写入：平时正文较小的路由超出 Jev 批数预算时，拦截模式返回 403，观察模式只记 `WouldBlock` 并照常转发（[02](02-jev.md) 2.4）。`agent.enabled` 为真时，控制面只在配置了学习代理模型时提问，没有模型时位置照常等待，不会出错 |
 
-Jev 超时、调用限额、放行缓存时长、追加脱敏字段、同义词可以按站点在 `advanced` 里覆盖（管理员 2026-11-01 决定，原因见 [07.1.3](07-console-architecture.md#713-新增项必要性审查)）。上下文容量、会话过期时间、请求体和响应的解析上限、`state` 大小等其余参数仍是代码默认值，不出现在配置里；控制台只读展示网关的实际值。
+Jev 超时、调用限额、追加脱敏字段、同义词可按站点在 `advanced` 里覆盖。放行缓存时长仅对沿用原判定方式的站点有效。上下文容量、会话空闲期限、请求体和响应的解析上限、`state` 大小仍取代码默认值。
 
 站点配置保存在 PostgreSQL，每次修改产生一个新版本（版本号、修改后的全文、变更类型、可选备注），控制台可以查看任意两个版本的差异并回滚，判定日志记下判定时生效的版本，见 [07.8.1](07-console-architecture.md#781-表)。
 
@@ -124,6 +125,29 @@ authorization:
 
 迁移时保存原配置版本，先升级控制面和所有网关，按方法列出入口，再分批确认规则。检查观察记录、独立标签和业务回执后改为 `enforce`。启用或修改严格策略后，用户需要再次经入口建立上下文。回滚时先还原原配置，确认各网关已加载，再切回旧二进制。授权策略随站点版本保存，判定结果沿用 JSON 日志列。
 
+### 3.2.3 逐次判定
+
+在「站点 → 新建站点 → 四项接入」填写域名、源站地址、业务会话所在的 Cookie 或请求头名称、基础入口。向导根据域名生成站点名并处理重名，默认先观察。以下是保存后的[示例配置](../web/console/tests/fixtures/business-site.json)。
+
+```yaml
+name: orders-example-test
+hosts: [orders.example.test]
+origin: https://origin.example.test
+session: {cookie: SID}
+entries: ["GET /", "POST /login"]
+bypass: []
+mode: observe
+business_ai: {evidence_ttl_minutes: 480, on_unknown: deny}
+on_jev_unavailable: deny
+```
+
+- **入口和公开文件**。逐条写明方法，分享入口可写 `GET /share/{id}`。根路径的 `GET /{id}`、`HEAD /{id}` 过宽，保存时会被拒绝。`bypass` 只填逐个确认公开的文件路径。仅无查询、无正文、无方法覆盖的 GET/HEAD 可命中。访客依赖另按[精确来源](01-request-flow.md#12-会话与上下文)核对。需登录的下载和业务数据应保留判定。
+- **操作依据**。`business_ai: {}` 即按上述默认值启用。有效期为 1–1440 分钟，按会话、对象和操作分别计算。轮询和重复页面报告不续期。退出、身份切换、明确撤权、会话过期或配置换版可使依据提前失效。有效期只限制已有依据的使用时间，源站静默撤权仍可能有延迟。
+- **判定与例外**。入口、已见对象和重复请求均逐次询问 Jev，保留已有授权规则。拦截模式下，网关能确定的拒绝先执行，再异步分析。`UNKNOWN` 取 `business_ai.on_unknown`，超时、服务错误或无效答复取顶层 `on_jev_unavailable`。两项均默认 `deny`，设为 `allow` 的例外放行记为 `unjudged`。例外不能推翻明确拒绝、高风险授权约束或硬限额。详见[逐次判定流程](01-request-flow.md#18-逐次判定流程)。
+- **页面观察**。保留 `/_xshield/visitor-v1.js`、`X-Xshield-Page` 和 `X-Xshield-Action` 给网关。页面可为本会话源站已返回的对象补充操作信息。缺报与按钮禁用分别记录。来源匹配不能证明用户实际点击，源站仍需执行权限检查。
+
+**迁移与回退**。先保存原镜像和配置版本，升级控制面及所有网关。在站点配置勾选「使用 Jev 逐次判定业务请求」，改用方法入口，复核公开文件和两项例外策略，再按[上线步骤](04-deployment-testing.md#42-上线步骤)观察。回退时恢复原站点版本，逐台确认配置已加载，再按需恢复旧程序。手工移除整个 `business_ai` 字段可关闭逐次判定，其他配置仍保持当前值。切换后重新经入口建立会话依据。历史日志和迟到的分析保留原请求归属，不能恢复权限。
+
 ## 3.3 部署级环境变量
 
 v4 代码读取的环境变量只有这些（TLS 多证书、PROXY 协议、运维监听等 v3 部署项不再提供，见 [05.3](05-v3-removal.md#53-环境变量去留)）：
@@ -160,16 +184,20 @@ v3 的 109 个 `XSHIELD_*` 变量逐个的去留见 [05.3](05-v3-removal.md#53-�
 
 ## 3.4 判定日志
 
+逐次判定在请求详情查看 `trace.business_ai`。先看主记录的 `outcome`、状态码和 `policy`，再看 `mode`（同步 `sync`、后台分析 `async`、公开资源 `static`）、`hook`、目标及来源请求。`targets_omitted` 表示审计展示省略的目标数，`partial` 表示送判不完整。`reason_source` 区分网关、模型报告和推断。只有选择答复时，推断说明不能当作模型原话。
+
+后台分析通过原请求编号和时间更新状态，文件模式另写补充行。`queued` 仅表示排队，`attempts` 含分批和重试，`completed` 包含 `UNKNOWN`。排查丢失时核对 `dropped`、`failed`、仍在排队或执行中的请求及网关心跳。后续分析不改变主决定，也不会重发业务请求。
+
 `trace.timing.queue_us` 是取得并发名额、调度和等待先前学习完成的微秒数。受保护响应的 `inspection_us` 从收到最终响应头后计时，包含读取和检查正文；`buffered_bytes` 是检查器保留的正文字节数。未经过对应阶段时省略字段。
 
 `authorization_denied` 表示本地权限检查拒绝。列表可按判定路径过滤，`authorization_reason` 来自 `trace.authorization.reason`。详情显示配置的 `rule`、`action`、`high_risk`、`source`、`flow` 和可选 `response`。响应检查结果为 `allowed`、`denied` 或 `uninspectable`。`matched` 只表示已满足本地条件，最终动作看 `outcome`。日志只供审计，无法用来恢复权限。
 
 `visitor_rejected` 表示访客操作未通过本地范围检查。`trace.action` 保存配置模式、功能键、原因、来源请求 ID 及可选报告状态。只使用网关内存中的有效来源做判定。
 
-网关处理的每个请求都在 PostgreSQL 写一行，包括命中 `bypass` 的请求和未知站点（404）的请求（这两类只写简记录；请求体超限的 413 也写简记录，只在站点设了 `on_body_over_limit: reject` 时出现，旧版本对所有站点都写过）：
+数据库模式按请求写一条主记录。未知站点（404）、绕过和请求体超限拒绝（413）可写简记录。逐次判定站点的 413 还可能带有基于有限信息的后台分析。常用字段如下。
 
 - 时间、站点和配置版本、请求 ID、会话标签（不是凭证）、方法、路径、脱敏后的查询串、状态码、耗时；
-- 判定路径：绕过 / 快速放行 / 缓存放行 / Jev 通过 / Jev 拒绝 / Jev 不可用后按配置处理 / 超出调用限额后拒绝（429）/ 无会话拒绝 / 未知站点（旧记录另有请求体不可判定）；
+- 判定路径包括绕过、会话或权限拒绝、Jev 通过、拒绝与异常处理。快速放行和缓存放行仅适用于原判定方式。技术拒绝另查 `trace.refused`，如请求体超限（413）、调用限额用尽（429）、判定排队超时或关闭（503）；
 - 结论：放行、拦截、观察模式下的“本应拦截”，或 Jev 不可用时按配置放行的“未经判定”；
 - 判定依据：每个请求值是否见过、是否已核验、从哪个请求的响应学到（来源请求 ID）；
 - 调用了 Jev 时，附带发送的 `state`（已脱敏）、指令版本、原始响应、两个问题的完整概率、耗时、超时和失败码。

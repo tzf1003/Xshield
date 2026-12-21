@@ -12,6 +12,7 @@ import type {
 } from "../api/types.ts";
 import { DEFAULT_LEARNING, storedLearning } from "./objects-validate.ts";
 import { orderedAuthorization } from "./authorization.ts";
+import { businessDefaults } from "./business-ai.ts";
 import { orderedActions } from "./visitor-actions.ts";
 import { shapeIssues } from "./site-validate.ts";
 
@@ -25,6 +26,7 @@ const TOP_KEYS = [
   "authorization",
   "bypass",
   "visitor_actions",
+  "business_ai",
   "mode",
   "on_jev_unavailable",
   "on_body_over_limit",
@@ -54,6 +56,7 @@ export function orderSpec(spec: SiteSpec): SiteSpec {
   if (spec.authorization) out.authorization = orderedAuthorization(spec.authorization);
   if (spec.bypass && spec.bypass.length > 0) out.bypass = spec.bypass;
   if (spec.visitor_actions) out.visitor_actions = orderedActions(spec.visitor_actions);
+  if (spec.business_ai) out.business_ai = businessDefaults(spec.business_ai);
   if (spec.mode) out.mode = spec.mode;
   if (spec.on_jev_unavailable) out.on_jev_unavailable = spec.on_jev_unavailable;
   if (spec.on_body_over_limit) out.on_body_over_limit = spec.on_body_over_limit;

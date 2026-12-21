@@ -531,6 +531,16 @@ pub fn is_json_media(kind: &str) -> bool {
     kind == "application/json" || (kind.starts_with("application/") && kind.ends_with("+json"))
 }
 
+/// A row-level observation needs an unambiguous tree. Check duplicate keys,
+/// field boundaries, nesting and size before a map can collapse any members.
+/// The ordinary value stream keeps its separate, loss-tolerant semantics.
+pub(crate) fn business_document(body: &[u8]) -> Option<Value> {
+    if !xshield_core::context::authorization::Rule::valid_document(body) {
+        return None;
+    }
+    serde_json::from_slice(body).ok()
+}
+
 /// The most the readings of one body may add to the request values, as a multiple of the body's size
 /// (docs/01 section 1.3), and the least that bound ever is, so a small body read under many names is not
 /// cut. Both are code defaults, not settings.

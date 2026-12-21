@@ -10,23 +10,23 @@
 use std::collections::{BTreeMap, HashSet};
 
 use sqlx::{AssertSqlSafe, PgPool, Postgres, QueryBuilder, Row, postgres::PgRow};
-use xshield_core::context::Api;
+use xshield_core::context::{Api, trace::TraceBusinessAi};
 
 use crate::decision_stats::SCAN_LIMIT;
 
 /// Predicate for rows where Jev was actually called: a round trip happened,
 /// including calls that timed out. Calls refused by the per-minute limit or
-/// by the state size limit never reached Jev. The literal `jev IS NOT NULL`
+/// by the state size limit or missing configuration never reached Jev. The literal `jev IS NOT NULL`
 /// lets the partial index `decision_log_jev_idx` be used.
 pub const JEV_CALLED_SQL: &str = "jev IS NOT NULL AND jev_ms IS NOT NULL AND (jev_failure IS NULL \
-     OR jev_failure NOT IN ('JEV_CALL_LIMIT', 'JEV_STATE_TOO_LARGE'))";
+     OR jev_failure NOT IN ('JEV_CALL_LIMIT', 'JEV_STATE_TOO_LARGE', 'JEV_NOT_CONFIGURED'))";
 
 /// Predicate for rows that asked Jev for a decision: the calls of [`JEV_CALLED_SQL`]
 /// plus the calls the per-minute limit refused. A refused call is demand that the
 /// limit turned away, so the per-minute demand measurements count it.
 pub const JEV_DEMAND_SQL: &str = "((jev IS NOT NULL AND jev_failure = 'JEV_CALL_LIMIT') \
      OR (jev IS NOT NULL AND jev_ms IS NOT NULL AND (jev_failure IS NULL \
-     OR jev_failure NOT IN ('JEV_CALL_LIMIT', 'JEV_STATE_TOO_LARGE'))))";
+     OR jev_failure NOT IN ('JEV_CALL_LIMIT', 'JEV_STATE_TOO_LARGE', 'JEV_NOT_CONFIGURED'))))";
 
 /// How far either side of the time a request id encodes [`get_detail`] searches.
 /// The row is written when the response ends, so it can come well after the
@@ -37,13 +37,17 @@ const DETAIL_WINDOW_MILLIS: i64 = 60_000;
 pub(crate) const SUMMARY_COLUMNS: &str = "id, at_millis, request_id, site, site_version, edge, host, \
      client, session, context, method, path, COALESCE(logical_path, path) AS logical_path, api, \
      query, status, decision_path, outcome, total_ms, jev_ms, jev_access, jev_attack, \
-     jev_confidence, jev_failure, trace #>> '{authorization,reason}' AS authorization_reason, (jev IS NOT NULL) AS has_jev";
+     jev_confidence, jev_failure, trace #>> '{authorization,reason}' AS authorization_reason, \
+     trace #>> '{business_ai,mode}' AS business_ai_mode, trace #>> '{business_ai,status}' AS business_ai_status, \
+     (jev IS NOT NULL) AS has_jev";
 
 /// Columns of a full row: the list columns, the header names, the trace and the Jev document.
 pub(crate) const DETAIL_COLUMNS: &str = "id, at_millis, request_id, site, site_version, edge, host, \
      client, session, context, method, path, COALESCE(logical_path, path) AS logical_path, api, \
      query, status, decision_path, outcome, total_ms, jev_ms, jev_access, jev_attack, \
-     jev_confidence, jev_failure, trace #>> '{authorization,reason}' AS authorization_reason, (jev IS NOT NULL) AS has_jev, request_headers, trace, jev";
+     jev_confidence, jev_failure, trace #>> '{authorization,reason}' AS authorization_reason, \
+     trace #>> '{business_ai,mode}' AS business_ai_mode, trace #>> '{business_ai,status}' AS business_ai_status, \
+     (jev IS NOT NULL) AS has_jev, request_headers, trace, jev";
 
 /// Failure of a decision log storage operation.
 #[derive(Debug)]
@@ -76,6 +80,76 @@ impl From<sqlx::Error> for DecisionLogStoreError {
     fn from(value: sqlx::Error) -> Self {
         Self::Database(value)
     }
+}
+
+/// Append progress to an existing decision without changing its verdict,
+/// evidence or Jev columns. False means that the decision has not arrived yet:
+/// the writer can retry after flushing its pending batch. Duplicate and stale
+/// events are acknowledged, including after the first terminal event.
+///
+/// # Errors
+/// Returns an error on a database failure or an unreadable audit document.
+pub async fn merge_business_ai(
+    pool: &PgPool,
+    at_millis: i64,
+    request_id: &str,
+    update: &TraceBusinessAi,
+) -> Result<bool, DecisionLogStoreError> {
+    merge_analysis(pool, at_millis, request_id, update, false).await
+}
+
+/// As [`merge_business_ai`], restricted to rows written by a file import.
+///
+/// # Errors
+/// Returns an error on a database failure or an unreadable audit document.
+pub async fn merge_imported_business_ai(
+    pool: &PgPool,
+    at_millis: i64,
+    request_id: &str,
+    update: &TraceBusinessAi,
+) -> Result<bool, DecisionLogStoreError> {
+    merge_analysis(pool, at_millis, request_id, update, true).await
+}
+
+async fn merge_analysis(
+    pool: &PgPool,
+    at_millis: i64,
+    request_id: &str,
+    update: &TraceBusinessAi,
+    imported: bool,
+) -> Result<bool, DecisionLogStoreError> {
+    // Lock the original row so concurrent progress and completion have the
+    // same ordering as two calls to the in-memory merge. Limit the write to
+    // this one JSON key, retaining even trace fields added by a newer gateway.
+    let mut transaction = pool.begin().await?;
+    let row = sqlx::query(
+        "SELECT id, trace -> 'business_ai' AS analysis
+         FROM decision_log WHERE at_millis = $1 AND request_id = $2
+           AND (NOT $3 OR edge = 'import')
+         ORDER BY id LIMIT 1 FOR UPDATE",
+    )
+    .bind(at_millis)
+    .bind(request_id)
+    .bind(imported)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    if let Some(row) = &row
+        && let Some(sqlx::types::Json(mut audit)) =
+            row.try_get::<Option<sqlx::types::Json<TraceBusinessAi>>, _>("analysis")?
+        && audit.merge_analysis(update)
+    {
+        sqlx::query(
+            "UPDATE decision_log SET trace = jsonb_set(trace, '{business_ai}', $3, false)
+             WHERE at_millis = $1 AND id = $2",
+        )
+        .bind(at_millis)
+        .bind(row.try_get::<i64, _>("id")?)
+        .bind(sqlx::types::Json(audit))
+        .execute(&mut *transaction)
+        .await?;
+    }
+    transaction.commit().await?;
+    Ok(row.is_some())
 }
 
 /// A decision log row without its trace and Jev document, as lists show it.
@@ -118,6 +192,10 @@ pub struct RequestSummary {
     pub decision_path: String,
     /// Result of the configured permission checks, when present.
     pub authorization_reason: Option<String>,
+    /// Business judgement mode, absent on legacy sites.
+    pub business_ai_mode: Option<String>,
+    /// Progress of the model task, independent of the main outcome.
+    pub business_ai_status: Option<String>,
     /// What the gateway did (`allowed`, `blocked`, `would_block`, `unjudged`).
     pub outcome: String,
     /// Total handling time in milliseconds.
@@ -438,6 +516,8 @@ pub(crate) fn summary_from_row(row: &PgRow) -> Result<RequestSummary, sqlx::Erro
         status: row.try_get("status")?,
         decision_path: row.try_get("decision_path")?,
         authorization_reason: row.try_get("authorization_reason")?,
+        business_ai_mode: row.try_get("business_ai_mode")?,
+        business_ai_status: row.try_get("business_ai_status")?,
         outcome: row.try_get("outcome")?,
         total_ms: row.try_get("total_ms")?,
         jev_ms: row.try_get("jev_ms")?,
@@ -1016,6 +1096,86 @@ mod tests {
         PgPool::connect(&url).await.expect("connect")
     }
 
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL database (XSHIELD_TEST_DATABASE_URL)"]
+    async fn business_ai_late_answer_updates_one_row_and_preserves_the_refusal() {
+        use xshield_core::context::Conclusion;
+
+        let pool = connect_test_pool().await;
+        let day = NaiveDate::from_ymd_opt(2099, 8, 16).unwrap();
+        ensure_partition(&pool, day).await.unwrap();
+        let (time, _) = day_bounds_millis(day).unwrap();
+        let id = format!("req_{time:012x}000000000000000000ab");
+        let queued = TraceBusinessAi {
+            mode: "async".into(),
+            status: "queued".into(),
+            policy: "expired_session".into(),
+            ..TraceBusinessAi::default()
+        };
+        let started = TraceBusinessAi {
+            status: "started".into(),
+            attempts: 1,
+            queue_ms: Some(2),
+            ..queued.clone()
+        };
+        let answer = TraceBusinessAi {
+            status: "completed".into(),
+            model: Some(Conclusion::Allow),
+            attempts: 2,
+            model_ms: Some(12),
+            policy: "model".into(),
+            ..started.clone()
+        };
+        sqlx::query("DELETE FROM decision_log WHERE at_millis = $1 AND request_id = $2")
+            .bind(time)
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!merge_business_ai(&pool, time, &id, &answer).await.unwrap());
+        sqlx::query(
+            "INSERT INTO decision_log (at_millis, request_id, site, edge, host, client, method, path,
+                decision_path, outcome, status, trace)
+             VALUES ($1,$2,'business-store','edge-test','host','client','GET','/',
+                'no_session','blocked',401,$3)",
+        )
+        .bind(time).bind(&id)
+        .bind(json!({"v":1, "business_ai":queued, "refused":"unauthenticated","extra":17}))
+        .execute(&pool).await.unwrap();
+        assert!(
+            !merge_imported_business_ai(&pool, time, &id, &answer)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !merge_business_ai(&pool, time + 1, &id, &answer)
+                .await
+                .unwrap()
+        );
+        let (a, b) = tokio::join!(
+            merge_business_ai(&pool, time, &id, &answer),
+            merge_business_ai(&pool, time, &id, &started),
+        );
+        assert!(a.unwrap() && b.unwrap());
+        assert!(merge_business_ai(&pool, time, &id, &answer).await.unwrap());
+        let detail = get_detail(&pool, &id, time).await.unwrap().unwrap();
+        assert_eq!(detail.summary.status, Some(401));
+        assert_eq!(detail.summary.outcome, "blocked");
+        assert_eq!(detail.summary.decision_path, "no_session");
+        assert_eq!(
+            detail.summary.business_ai_status.as_deref(),
+            Some("completed")
+        );
+        assert!(detail.jev.is_none() && detail.summary.jev_ms.is_none());
+        assert_eq!(detail.trace["refused"], "unauthenticated");
+        assert_eq!(detail.trace["extra"], 17);
+        assert_eq!(detail.trace["business_ai"]["policy"], "expired_session");
+        assert_eq!(detail.trace["business_ai"]["model"], "allow");
+        assert_eq!(detail.trace["business_ai"]["attempts"], 2);
+        let rows = find_summaries(&pool, &[id], time, time).await.unwrap();
+        assert_eq!(rows, [detail.summary]);
+    }
+
     /// Creates the partition of `day`, fills it with rows in which the session
     /// label, the outcome and the Jev call are each rare, and analyzes it. Returns
     /// the first and the last millisecond of the day, both inclusive. A plan probe
@@ -1297,8 +1457,8 @@ mod tests {
         ensure_partition(&pool, day).await.expect("partition");
         let (start, _end) = day_bounds_millis(day).expect("bounds");
         // (request id, offset in ms, Jev failure, Jev round trip in ms). Three calls
-        // reached Jev, two were refused by the per-minute limit, and one was refused
-        // for its state size, which never asks Jev at all.
+        // reached Jev, two were refused by the per-minute limit, and two were never
+        // sent because of state size and missing configuration.
         let rows = [
             ("req_call_1", 1_000_i64, None, Some(40_i64)),
             ("req_call_2", 2_000, None, Some(45)),
@@ -1306,6 +1466,12 @@ mod tests {
             ("req_refused_1", 4_000, Some("JEV_CALL_LIMIT"), None),
             ("req_refused_2", 5_000, Some("JEV_CALL_LIMIT"), None),
             ("req_too_large", 6_000, Some("JEV_STATE_TOO_LARGE"), None),
+            (
+                "req_not_configured",
+                7_000,
+                Some("JEV_NOT_CONFIGURED"),
+                Some(0),
+            ),
         ];
         for (request_id, offset, failure, jev_ms) in rows {
             sqlx::query(

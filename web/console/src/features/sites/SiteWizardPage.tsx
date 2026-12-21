@@ -5,18 +5,21 @@
 // entries to the site page's save dialog.
 
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import { type ReactNode, Suspense, useEffect, useState } from "react";
-import { useSaveSite, useSite, useValidate } from "../../api/queries.ts";
+import { type ReactNode, Suspense, useEffect, useMemo, useState } from "react";
+import { ApiError } from "../../api/client.ts";
+import { useSaveSite, useSite, useSites, useValidate } from "../../api/queries.ts";
 import type { SiteSpec } from "../../api/types.ts";
 import { useSetSearch } from "../../app/scope.ts";
+import { businessDefaults } from "../../lib/business-ai.ts";
 import { validateSpec } from "../../lib/site-validate.ts";
 import { OBJECT_TEXT } from "../../lib/vocab.ts";
 import { specToYaml } from "../../lib/yaml.ts";
 import { Card, Kv, Loading, PageHead } from "../../ui/Page.tsx";
-import { ConfigForm, type FormGroup } from "./ConfigForm.tsx";
+import { BusinessSetupForm, ConfigForm, type FormGroup } from "./ConfigForm.tsx";
 import { useDebounced } from "./hooks.ts";
 import { WizardObjectsStep } from "./objects/WizardObjectsStep.tsx";
-import { emptySpec, sameJson } from "./spec-model.ts";
+import { usePublicFileReview } from "./PublicFiles.tsx";
+import { emptySpec, generatedSiteName, sameJson } from "./spec-model.ts";
 import { requestProblem, serverProblem } from "./site-messages.ts";
 import { clearCopy, readCopy, writeCreated, writeDraft } from "./site-storage.ts";
 import { LazyYamlEditor } from "./yaml-lazy.ts";
@@ -53,10 +56,31 @@ export function SiteWizardPage() {
   // A configuration copied from a site ("复制为新站点") starts the wizard; the copy is used once. A new site starts
   // in observe, so the copy's mode is set back to observe here: enforce is not carried over. A pasted YAML keeps the
   // mode it names.
-  const [spec, setSpec] = useState<SiteSpec>(() => ({
+  const [standard, setSpec] = useState<SiteSpec>(() => ({
     ...(readCopy() ?? emptySpec()),
     mode: "observe",
   }));
+  const [quick, setQuick] = useState(false);
+  const businessSetup = quick && !pasting && step === 1;
+  const [draft, setDraft] = useState<SiteSpec>(() => ({
+    ...emptySpec(),
+    business_ai: businessDefaults(),
+  }));
+  const [entryText, setEntryText] = useState("");
+  const [collisions, setCollisions] = useState<string[]>([]);
+  const sites = useSites(businessSetup);
+  const spec = useMemo(() => {
+    if (!businessSetup) return standard;
+    const names = sites.data?.sites.map((site) => site.name) ?? [];
+    return {
+      ...draft,
+      name: generatedSiteName(draft.hosts[0] ?? "", [...names, ...collisions]),
+      entries: entryText
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean),
+    };
+  }, [businessSetup, standard, draft, entryText, sites.data, collisions]);
   const [yamlBroken, setYamlBroken] = useState(false);
   // The object map's start is offered once the site exists: the new site can open on it (console design 1.1).
   const [openObjects, setOpenObjects] = useState(true);
@@ -90,7 +114,13 @@ export function SiteWizardPage() {
   const remoteFailed = validate.isError && sameJson(validate.variables, spec);
   const remoteProblem =
     remote && !remote.valid ? serverProblem(remote.error, remote.field, spec, remote.reason) : null;
-  const canCreate = localOk && !yamlBroken && remote?.valid === true && !create.isPending;
+  const files = usePublicFileReview(spec);
+  const canCreate =
+    localOk &&
+    files.ready &&
+    (businessSetup ? !sites.isPending : !yamlBroken) &&
+    remote?.valid === true &&
+    !create.isPending;
   // A step's own errors keep "下一步" disabled; the other steps' errors are shown in the check card.
   const stepErrors = issues.errors.filter((issue) =>
     (active?.groups ?? []).some((group) => group === issue.group),
@@ -112,11 +142,18 @@ export function SiteWizardPage() {
       {
         onSuccess: (site) => {
           writeCreated(site.name, site.version, site.mode);
-          if (openObjects) {
+          if (!spec.business_ai && openObjects) {
             void navigate({ to: "/sites/new", search: { step: OBJECT_STEP, site: site.name } });
             return;
           }
           void navigate({ to: "/sites/$name", params: { name: site.name }, search: {} });
+        },
+        onError: (error) => {
+          // The list may have changed since the name was generated. Revalidate
+          // the new name and leave the submitted draft visible for review.
+          if (businessSetup && error instanceof ApiError && error.code === "SITE_EXISTS") {
+            setCollisions((known) => [...known, spec.name]);
+          }
         },
       },
     );
@@ -153,6 +190,18 @@ export function SiteWizardPage() {
           onConfirm={confirmObjects}
         />
       );
+  } else if (businessSetup) {
+    content = (
+      <Card title="四项接入">
+        <BusinessSetupForm
+          spec={spec}
+          onChange={setDraft}
+          issues={issues.errors}
+          entryText={entryText}
+          onEntryText={setEntryText}
+        />
+      </Card>
+    );
   } else if (pasting) {
     content = (
       <Card title="粘贴 YAML 或 JSON">
@@ -205,7 +254,8 @@ export function SiteWizardPage() {
         {step === LAST_STEP ? (
           <div className="notice soft">高级判定参数全部使用默认值，创建后可调整。</div>
         ) : null}
-        {step === LAST_STEP ? (
+        {step === LAST_STEP && localOk && files.prompt}
+        {step === LAST_STEP && !spec.business_ai ? (
           <div className="stack-tight">
             <div className="field-label">{OBJECT_TEXT.wizard.title}</div>
             <div className="small muted">{OBJECT_TEXT.wizard.text}</div>
@@ -228,34 +278,72 @@ export function SiteWizardPage() {
       <PageHead
         title="新建站点"
         crumbs={<Link to="/sites">站点</Link>}
-        sub="按四步填写：基本信息、会话凭证、入口与绕过、确认。创建后可以在第五步确认对象表起点（可跳过）；高级判定参数创建后再调。"
+        sub={
+          businessSetup
+            ? "填写域名、源站地址、会话凭证位置和基础入口。Jev 结合源站响应与页面操作逐次分析。明确违规时网关先做决定，随后安排后台分析。"
+            : "按步骤填写站点信息，或粘贴已有配置。创建后可调整高级判定参数。"
+        }
       />
 
       <div className="wizard-layout">
         <div className="stack">
-          <ol className="wizard-steps" aria-label="接入步骤">
-            {titles.map((title, index) => {
-              const number = index + 1;
-              const isObjectStep = number === OBJECT_STEP;
-              // The form steps are done once the site exists, so they read as done and do not go back.
-              const done = onObjectStep && !isObjectStep;
-              const locked = isObjectStep ? search.site === undefined : onObjectStep;
-              return (
-                <li key={title}>
-                  <button
-                    type="button"
-                    className="wizard-step"
-                    aria-current={!pasting && number === step ? "step" : undefined}
-                    disabled={locked}
-                    onClick={() => goTo(number)}
-                  >
-                    <span aria-hidden="true">{done ? "✓ " : `${number} `}</span>
-                    {title}
-                  </button>
-                </li>
-              );
-            })}
-          </ol>
+          {step === 1 && !pasting ? (
+            <fieldset
+              className="row"
+              aria-label="接入方式"
+              style={{ border: 0, margin: 0, padding: 0 }}
+            >
+              <button
+                type="button"
+                className={businessSetup ? "btn-primary" : "btn"}
+                aria-pressed={businessSetup}
+                disabled={create.isPending}
+                onClick={() => {
+                  setQuick(true);
+                  create.reset();
+                }}
+              >
+                四项接入 · Jev 逐次判定
+              </button>
+              <button
+                type="button"
+                className={businessSetup ? "btn" : "btn-primary"}
+                aria-pressed={!businessSetup}
+                disabled={create.isPending}
+                onClick={() => {
+                  setQuick(false);
+                  create.reset();
+                }}
+              >
+                分步配置
+              </button>
+            </fieldset>
+          ) : null}
+          {businessSetup ? null : (
+            <ol className="wizard-steps" aria-label="接入步骤">
+              {titles.map((title, index) => {
+                const number = index + 1;
+                const isObjectStep = number === OBJECT_STEP;
+                // The form steps are done once the site exists, so they read as done and do not go back.
+                const done = onObjectStep && !isObjectStep;
+                const locked = isObjectStep ? search.site === undefined : onObjectStep;
+                return (
+                  <li key={title}>
+                    <button
+                      type="button"
+                      className="wizard-step"
+                      aria-current={!pasting && number === step ? "step" : undefined}
+                      disabled={locked}
+                      onClick={() => goTo(number)}
+                    >
+                      <span aria-hidden="true">{done ? "✓ " : `${number} `}</span>
+                      {title}
+                    </button>
+                  </li>
+                );
+              })}
+            </ol>
+          )}
 
           {content}
 
@@ -269,7 +357,7 @@ export function SiteWizardPage() {
                   上一步
                 </button>
               ) : null}
-              {pasting ? null : step < LAST_STEP ? (
+              {pasting ? null : !businessSetup && step < LAST_STEP ? (
                 <button
                   type="button"
                   className="btn-primary"
@@ -311,17 +399,19 @@ export function SiteWizardPage() {
 
               <Card title="检查">
                 <div className="stack-tight">
-                  {issues.errors.map((item) => (
-                    <div key={`${item.field}-${item.message}`} className="field-error">
-                      {item.message}
-                    </div>
-                  ))}
+                  {issues.errors
+                    .filter((item) => !businessSetup || item.field !== "name")
+                    .map((item) => (
+                      <div key={`${item.field}-${item.message}`} className="field-error">
+                        {item.message}
+                      </div>
+                    ))}
                   {issues.warnings.map((item) => (
                     <div key={`${item.field}-${item.message}`} className="field-warn">
                       ▲ {item.message}
                     </div>
                   ))}
-                  {yamlBroken ? (
+                  {!businessSetup && yamlBroken ? (
                     <div className="field-error">YAML 有错误，修好后才能创建站点。</div>
                   ) : null}
                   <div aria-live="polite" className="small">
@@ -343,7 +433,11 @@ export function SiteWizardPage() {
                   </div>
                   {create.isError ? (
                     <div className="errbar" role="alert">
-                      {requestProblem(create.error, spec)}
+                      {businessSetup &&
+                      create.error instanceof ApiError &&
+                      create.error.code === "SITE_EXISTS"
+                        ? `站点名已被占用，已重新生成 ${spec.name}。请核对后再创建。`
+                        : requestProblem(create.error, spec)}
                     </div>
                   ) : null}
                 </div>

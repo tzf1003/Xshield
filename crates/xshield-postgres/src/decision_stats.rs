@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sqlx::{AssertSqlSafe, PgPool, Postgres, QueryBuilder, Row};
+use xshield_core::context::log::BusinessAiStats;
 
 use crate::decision_log_store::{
     JEV_CALLED_SQL, JEV_DEMAND_SQL, RequestSummary, SUMMARY_COLUMNS, summary_from_row,
@@ -105,6 +106,106 @@ pub async fn summary(pool: &PgPool, scope: &Scope) -> Result<Summary, sqlx::Erro
         jev_timeouts: row.try_get("jev_timeouts")?,
         jev_p95_ms: row.try_get("jev_p95_ms")?,
     })
+}
+
+/// Counts distinct business requests in the same bounded window as [`summary`].
+/// Keep this separate from Jev service metrics and comparisons with the previous
+/// window: those count the original decisions, including legacy sites.
+///
+/// # Errors
+/// Returns [`sqlx::Error`] when the query fails.
+pub async fn business_ai_summary(
+    pool: &PgPool,
+    scope: &Scope,
+) -> Result<Option<BusinessAiStats>, sqlx::Error> {
+    let mut query = QueryBuilder::<Postgres>::new(
+        "WITH window_rows AS (
+            SELECT id, request_id, outcome, trace -> 'business_ai' AS audit
+            FROM decision_log",
+    );
+    push_scope(&mut query, scope);
+    query
+        .push(" ORDER BY at_millis DESC, id DESC LIMIT ")
+        .push_bind(SCAN_LIMIT);
+    // The earliest decision owns the outcome. Retried writes must not turn
+    // retries or a later, contradictory event into additional requests.
+    // Check JSON numbers without casting arbitrary stored values to integers.
+    // A parsed denial may decide the request while other batches are missing.
+    query.push(
+        "), requests AS (
+            SELECT DISTINCT ON (request_id) outcome, audit ->> 'mode' AS mode,
+                audit ->> 'status' AS status, audit ->> 'model' AS model,
+                audit -> 'partial' IS DISTINCT FROM 'false'::jsonb AS reported_partial,
+                CASE WHEN (audit -> 'attempts')::text ~ '^[1-9][0-9]{0,9}$'
+                       AND audit -> 'attempts' <= '4294967295'::jsonb
+                     THEN audit -> 'attempts' END AS attempts,
+                audit -> 'batches' AS batches,
+                audit -> 'started_batches' AS started, audit -> 'finished_batches' AS finished
+            FROM window_rows
+            WHERE audit -> 'version' = '1'::jsonb
+            ORDER BY request_id, id
+        ), coverage AS (
+            SELECT *, mode IS DISTINCT FROM 'static' AS business,
+                (mode IN ('sync', 'async') AND status IN ('started', 'completed', 'failed', 'dropped')
+                    AND attempts IS NOT NULL) IS TRUE AS attempted,
+                reported_partial OR (mode IN ('sync', 'async', 'static')) IS NOT TRUE
+                    OR (status IN ('completed', 'failed') AND (
+                        batches::text ~ '^[1-9][0-9]{0,9}$' AND batches <= attempts
+                        AND started = batches AND finished = batches
+                    ) IS NOT TRUE) AS partial
+            FROM requests
+        ), facts AS (
+            SELECT *,
+                attempted AND status = 'completed' AND model IN ('allow', 'deny', 'unknown') AS answered,
+                attempted AND status = 'completed' AND model IN ('allow', 'deny')
+                    AND NOT partial AS conclusive
+            FROM coverage
+        )
+        SELECT count(*) FILTER (WHERE business) AS requests,
+            count(*) FILTER (WHERE mode = 'static') AS static_requests,
+            count(*) FILTER (WHERE business AND attempted) AS attempted,
+            count(*) FILTER (WHERE business AND NOT attempted) AS unsent,
+            count(*) FILTER (WHERE business AND answered) AS completed,
+            count(*) FILTER (WHERE mode = 'sync' AND answered) AS pre_decision_completed,
+            count(*) FILTER (WHERE business AND conclusive) AS conclusive,
+            count(*) FILTER (WHERE mode = 'sync' AND conclusive) AS pre_decision,
+            count(*) FILTER (WHERE mode = 'async' AND answered) AS late,
+            count(*) FILTER (WHERE business AND answered AND model = 'unknown') AS unknown,
+            count(*) FILTER (WHERE business AND partial) AS partial,
+            count(*) FILTER (WHERE business AND status = 'failed') AS failed,
+            count(*) FILTER (WHERE business AND status = 'dropped') AS dropped,
+            count(*) FILTER (WHERE business AND status = 'queued') AS queued,
+            count(*) FILTER (WHERE business AND status = 'started') AS started,
+            count(*) FILTER (WHERE business AND outcome = 'allowed') AS allowed,
+            count(*) FILTER (WHERE business AND outcome = 'blocked') AS blocked,
+            count(*) FILTER (WHERE business AND outcome = 'would_block') AS would_block,
+            count(*) FILTER (WHERE business AND outcome = 'unjudged') AS unjudged
+        FROM facts HAVING count(*) > 0",
+    );
+    let Some(row) = query.build().fetch_optional(pool).await? else {
+        return Ok(None);
+    };
+    Ok(Some(BusinessAiStats {
+        requests: row.try_get("requests")?,
+        static_requests: row.try_get("static_requests")?,
+        attempted: row.try_get("attempted")?,
+        unsent: row.try_get("unsent")?,
+        completed: row.try_get("completed")?,
+        pre_decision_completed: row.try_get("pre_decision_completed")?,
+        conclusive: row.try_get("conclusive")?,
+        pre_decision: row.try_get("pre_decision")?,
+        late: row.try_get("late")?,
+        unknown: row.try_get("unknown")?,
+        partial: row.try_get("partial")?,
+        failed: row.try_get("failed")?,
+        dropped: row.try_get("dropped")?,
+        queued: row.try_get("queued")?,
+        started: row.try_get("started")?,
+        allowed: row.try_get("allowed")?,
+        blocked: row.try_get("blocked")?,
+        would_block: row.try_get("would_block")?,
+        unjudged: row.try_get("unjudged")?,
+    }))
 }
 
 /// How many slices the overview's mini trend cuts its window into (docs/07 section 7.9.2).
@@ -1270,6 +1371,168 @@ mod tests {
     async fn connect_test_pool() -> PgPool {
         let url = std::env::var("XSHIELD_TEST_DATABASE_URL").expect("XSHIELD_TEST_DATABASE_URL");
         PgPool::connect(&url).await.expect("connect")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL database (XSHIELD_TEST_DATABASE_URL)"]
+    async fn business_ai_stored_denials_require_every_batch_for_a_conclusion() {
+        use serde_json::{Value, json};
+
+        let pool = connect_test_pool().await;
+        let day = NaiveDate::from_ymd_opt(2098, 3, 18).unwrap();
+        ensure_partition(&pool, day).await.unwrap();
+        let (time, _) = day_bounds_millis(day).unwrap();
+        let scope = Scope {
+            site: Some("business-denials".into()),
+            since_millis: time,
+            until_millis: time,
+        };
+        sqlx::query("DELETE FROM decision_log WHERE site = 'business-denials' AND at_millis = $1")
+            .bind(time)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Direct inserts exercise historical data independently of import validation.
+        let insert = |id, audit: Value| {
+            sqlx::query(
+                "INSERT INTO decision_log (at_millis, request_id, site, edge, host, client,
+                    method, path, decision_path, outcome, trace)
+                 VALUES ($1,$2,'business-denials','test','host','client','GET','/',
+                    'jev_deny','blocked',$3)",
+            )
+            .bind(time)
+            .bind(id)
+            .bind(json!({"business_ai":audit}))
+            .execute(&pool)
+        };
+        let full = json!({
+            "version":1,"mode":"sync","status":"completed","model":"deny","partial":false,
+            "attempts":3,"batches":2,"started_batches":2,"finished_batches":2
+        });
+        let mut failed_batch = full.clone();
+        failed_batch["finished_batches"] = json!(1);
+        insert("failed-batch", failed_batch.clone()).await.unwrap();
+        failed_batch["mode"] = json!("async");
+        insert("late-failed-batch", failed_batch).await.unwrap();
+        let stats = business_ai_summary(&pool, &scope).await.unwrap().unwrap();
+        assert_eq!(
+            (stats.completed, stats.pre_decision_completed, stats.late),
+            (2, 1, 1)
+        );
+        assert_eq!(
+            (stats.partial, stats.conclusive, stats.pre_decision),
+            (2, 0, 0)
+        );
+
+        for field in [
+            "mode",
+            "partial",
+            "started_batches",
+            "finished_batches",
+            "batches",
+        ] {
+            let mut missing = full.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            insert(field, missing).await.unwrap();
+        }
+        for (id, field, value) in [
+            ("string", "finished_batches", json!("2")),
+            ("extra", "finished_batches", json!(3)),
+            ("few-calls", "attempts", json!(1)),
+            ("fraction", "attempts", json!(3.5)),
+            ("huge", "attempts", json!(4_294_967_296_u64)),
+            ("ill-typed", "attempts", json!([])),
+            ("partial-input", "partial", json!(true)),
+        ] {
+            let mut malformed = full.clone();
+            malformed[field] = value;
+            insert(id, malformed).await.unwrap();
+        }
+        insert("complete", full).await.unwrap();
+        let stats = business_ai_summary(&pool, &scope).await.unwrap().unwrap();
+        assert_eq!(stats.blocked, stats.requests);
+        assert_eq!((stats.conclusive, stats.pre_decision), (1, 1));
+        assert_eq!(stats.partial, stats.requests - 1);
+        assert_eq!(stats.unsent, 4);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL database (XSHIELD_TEST_DATABASE_URL)"]
+    async fn business_ai_counts_unique_requests_and_separates_unanswered_from_unknown() {
+        let pool = connect_test_pool().await;
+        let day = NaiveDate::from_ymd_opt(2098, 3, 17).unwrap();
+        ensure_partition(&pool, day).await.unwrap();
+        let (time, _) = day_bounds_millis(day).unwrap();
+        let mut scope = Scope {
+            site: Some("business-stats".into()),
+            since_millis: time,
+            until_millis: time + 100,
+        };
+        sqlx::query("DELETE FROM decision_log WHERE site = 'business-stats' AND at_millis = $1")
+            .bind(time)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(business_ai_summary(&pool, &scope).await.unwrap().is_none());
+        // The second copy of 'retry' simulates a repeated log write, 'legacy'
+        // carries no business trace. A dropped request did not reach the model.
+        sqlx::query(
+            "INSERT INTO decision_log (at_millis, request_id, site, edge, host, client, method,
+                path, decision_path, outcome, trace)
+             SELECT $1, rid, 'business-stats', 'test', 'host', 'client', 'GET', '/',
+                CASE WHEN mode = 'static' THEN 'bypass' ELSE 'no_session' END, outcome,
+                CASE WHEN mode IS NULL THEN '{}'::jsonb ELSE jsonb_build_object(
+                    'business_ai', jsonb_build_object('version',1,'mode',mode,'status',status,
+                        'attempts',attempts,'batches',batches,'started_batches',started,
+                        'finished_batches',finished,'model',model,'partial',partial)) END
+             FROM (VALUES
+                ('retry',  'sync',   'completed', 3, 2, 2, 2, 'allow',   false, 'allowed'),
+                ('retry',  'sync',   'completed', 3, 2, 2, 2, 'allow',   false, 'allowed'),
+                ('deny',   'sync',   'completed', 1, 1, 1, 1, 'deny',    false, 'would_block'),
+                ('late',   'async',  'completed', 1, 1, 1, 1, 'allow',   false, 'blocked'),
+                ('unknown','sync',   'completed', 1, 1, 1, 1, 'unknown', false, 'unjudged'),
+                ('part',   'sync',   'completed', 1, 1, 1, 1, 'allow',   true,  'blocked'),
+                ('timeout','sync',   'failed',    2, 1, 1, 0, NULL,      false, 'blocked'),
+                ('drop',   'async',  'dropped',   0, 1, 0, 0, NULL,      true,  'blocked'),
+                ('waiting','async',  'queued',    0, 1, 0, 0, NULL,      false, 'blocked'),
+                ('running','async',  'started',   1, 1, 1, 0, NULL,      false, 'blocked'),
+                ('asset',  'static', 'skipped',   0, 0, 0, 0, NULL,      false, 'allowed'),
+                ('legacy', NULL,     NULL,        0, 0, 0, 0, NULL,      false, 'allowed')
+             ) AS v(rid,mode,status,attempts,batches,started,finished,model,partial,outcome)",
+        )
+        .bind(time)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let stats = business_ai_summary(&pool, &scope).await.unwrap().unwrap();
+        assert_eq!(
+            stats,
+            BusinessAiStats {
+                requests: 9,
+                static_requests: 1,
+                attempted: 7,
+                unsent: 2,
+                completed: 5,
+                pre_decision_completed: 4,
+                conclusive: 3,
+                pre_decision: 2,
+                late: 1,
+                unknown: 1,
+                partial: 3,
+                failed: 1,
+                dropped: 1,
+                queued: 1,
+                started: 1,
+                allowed: 1,
+                blocked: 6,
+                would_block: 1,
+                unjudged: 1,
+            }
+        );
+        let original = summary(&pool, &scope).await.unwrap();
+        assert_eq!((original.judged, original.jev_calls), (11, 0));
+        scope.since_millis += 1;
+        assert!(business_ai_summary(&pool, &scope).await.unwrap().is_none());
     }
 
     /// Writes one decision row of [`TEST_SITE`].

@@ -217,6 +217,16 @@ function VisitorSources({ trace, sources }: Pick<RequestDetail, "trace" | "sourc
 /** Every distinct source request the values came from, each with its method, path and decision path. */
 function SourcesCard({ trace, sources }: { trace: Trace; sources: RequestDetail["sources"] }) {
   const distinct = new Map<string, TraceSource>();
+  for (const { source: id } of trace.business_ai?.targets ?? []) {
+    if (!id || !isRequestId(id)) continue;
+    const summary = sources[id];
+    distinct.set(id, {
+      request_id: id,
+      field: "业务目标",
+      request: summary ? `${summary.method} ${summary.path}` : id,
+      at_millis: summary?.at_millis ?? null,
+    });
+  }
   for (const value of trace.values ?? []) {
     for (const source of value.sources) {
       const key = source.request_id ?? `text:${source.request}`;
@@ -225,7 +235,7 @@ function SourcesCard({ trace, sources }: { trace: Trace; sources: RequestDetail[
   }
   const list = [...distinct];
   return (
-    <Card title="值的来源">
+    <Card title={trace.business_ai ? "目标与请求值的来源" : "值的来源"}>
       {list.length === 0 ? (
         <div className="small dim">这次请求的值没有来源。</div>
       ) : (

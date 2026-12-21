@@ -62,7 +62,9 @@ test("switching an enforcing site back to observe needs no confirmation", async 
 
   await untilModalSettled(page, "把 emr 切回观察模式");
   const dialog = page.getByRole("dialog", { name: "把 emr 切回观察模式" });
-  await expect(dialog).toContainText("切回观察后不再拦截任何请求，只记录本应拦截。");
+  await expect(dialog).toContainText(
+    "请求体超限且站点配置为拒绝时仍返回 413，无法进入判定队列时仍返回 503。",
+  );
   await expect(dialog.getByRole("checkbox")).toHaveCount(0);
   await dialog.getByRole("button", { name: "切回观察模式（生成 v14）" }).click();
 
@@ -118,7 +120,7 @@ for (const theme of ["light", "dark"] satisfies Theme[]) {
     await page.getByRole("button", { name: "切回观察模式…" }).click();
 
     await expect(page.getByRole("dialog", { name: "把 emr 切回观察模式" })).toContainText(
-      "切回观察后不再拦截任何请求",
+      "请求体超限且站点配置为拒绝时仍返回 413",
     );
     await expectDialogNoAxeViolations(page);
   });

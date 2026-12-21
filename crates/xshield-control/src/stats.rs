@@ -12,6 +12,7 @@ use axum::{
     extract::{Query, State},
 };
 use serde::{Deserialize, Serialize};
+use xshield_core::context::log::BusinessAiStats;
 use xshield_postgres::decision_stats::{self, Bucket, Scope, Spark, Summary};
 
 use crate::{
@@ -66,6 +67,9 @@ pub struct SummaryBody {
     pub jev_calls: i64,
     pub jev_timeouts: i64,
     pub jev_p95_ms: Option<i64>,
+    /// Request-deduplicated business analysis for the current window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub business_ai: Option<BusinessAiStats>,
     /// The figures of the window before; null when that window is not retained.
     pub previous: Option<FiguresBody>,
     pub spark: SparkBody,
@@ -121,12 +125,11 @@ pub async fn summary(
         Some(earlier) => Some(decision_stats::summary(&state.pool, &earlier).await?),
         None => None,
     };
-    Ok(Json(summary_body(
-        window,
-        &totals,
-        trend,
-        previous.as_ref(),
-    )))
+    let mut body = summary_body(window, &totals, trend, previous.as_ref());
+    if totals.scanned > 0 {
+        body.business_ai = decision_stats::business_ai_summary(&state.pool, &scope).await?;
+    }
+    Ok(Json(body))
 }
 
 /// The `GET /api/stats/timeseries` response. `scanned` accompanies `complete: false` only.
@@ -192,6 +195,7 @@ fn summary_body(
         jev_calls: totals.jev_calls,
         jev_timeouts: totals.jev_timeouts,
         jev_p95_ms: whole_ms(totals.jev_p95_ms),
+        business_ai: None,
         previous: previous.map(previous_body),
         spark: spark_body(trend),
         complete: totals.complete,

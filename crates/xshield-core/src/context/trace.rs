@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::business::{BusinessInput, TargetEvidence};
+use super::log::Conclusion;
 use super::objects::{Reliability, Tier};
 
 /// Largest serialized trace; [`Trace::fit`] trims anything bigger.
@@ -31,6 +33,341 @@ pub const FINGERPRINTS_PER_SLOT_MAX: usize = 8;
 /// Most values taken from one response. A response with more shows the first ones only, so the fingerprints
 /// of its positions are the smallest of a part of each list.
 pub const RESPONSE_VALUES_MAX: usize = 2_000;
+
+/// Bound the audit sample independently of the evidence supplied to the model.
+pub const BUSINESS_TARGETS_MAX: usize = 16;
+/// Space for the final status, counts, failure code, timing and verdict when
+/// a queued analysis finishes after the main trace was fitted and stored.
+const ANALYSIS_RESERVE: usize = 384;
+
+/// Request-scoped business judgement. The decision and HTTP outcome stay on
+/// the enclosing record, including when a background analysis finishes later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TraceBusinessAi {
+    /// Version of this audit document, independent of the page protocol.
+    pub version: u8,
+    /// `sync`, `async` (post-decision analysis) or `static` (public resource).
+    pub mode: String,
+    /// Canonical operation candidate.
+    pub action: String,
+    /// Scoped digests and evidence states from the original snapshot.
+    pub targets: Vec<TargetEvidence>,
+    /// Targets omitted from the audit sample, independent of model coverage.
+    pub targets_omitted: usize,
+    /// Correlation result of the page observation.
+    pub hook: String,
+    /// Some input could not be inspected or sent to the model.
+    pub partial: bool,
+    /// `queued`, `started`, `completed`, `failed`, `dropped` or `skipped`.
+    pub status: String,
+    /// Actual calls started, including retries and batches. Enqueueing costs zero.
+    pub attempts: u32,
+    /// Number of planned batches, including those never dispatched.
+    pub batches: u32,
+    /// Distinct planned batches that made at least one actual call.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub started_batches: u32,
+    /// Distinct batches with a successfully parsed reply, including UNKNOWN.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub finished_batches: u32,
+    /// A usable answer, including an explicit UNKNOWN.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<Conclusion>,
+    /// Stable error code only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    /// Origin of the decision explanation: gateway, reported or inferred.
+    pub reason_source: String,
+    /// Provider explanation, limited to the protocol's fixed reason vocabulary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The answer included the optional business references extension.
+    pub references_supported: bool,
+    /// References were present and checked against the supplied evidence.
+    pub references_complete: bool,
+    /// Policy applied by the gateway at decision time.
+    pub policy: String,
+    /// Wait in the analysis queue, in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_ms: Option<u32>,
+    /// Time spent waiting for the model, in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_ms: Option<u32>,
+}
+
+impl Default for TraceBusinessAi {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            mode: "sync".into(),
+            action: "unknown".into(),
+            targets: Vec::new(),
+            targets_omitted: 0,
+            hook: "missing".into(),
+            partial: false,
+            status: "skipped".into(),
+            attempts: 0,
+            batches: 0,
+            started_batches: 0,
+            finished_batches: 0,
+            model: None,
+            failure: None,
+            reason_source: "gateway".into(),
+            reason: None,
+            references_supported: false,
+            references_complete: false,
+            policy: "none".into(),
+            queue_ms: None,
+            model_ms: None,
+        }
+    }
+}
+
+impl TraceBusinessAi {
+    /// Freeze the minimum evidence for this request. Only a validated model
+    /// input may supply objects. The raw page report stays out of the trace.
+    #[must_use]
+    pub fn from_input(input: &BusinessInput, mode: &str) -> Self {
+        let mut audit = Self {
+            mode: mode.into(),
+            action: input.action.clone(),
+            targets: input
+                .targets
+                .iter()
+                .take(BUSINESS_TARGETS_MAX)
+                .cloned()
+                .collect(),
+            targets_omitted: input.targets.len().saturating_sub(BUSINESS_TARGETS_MAX),
+            hook: input.hook.clone(),
+            partial: input.incomplete,
+            ..Self::default()
+        };
+        audit.sanitize();
+        audit
+    }
+
+    /// Enforce the same boundary on emitted traces and imported JSON lines.
+    pub fn sanitize(&mut self) {
+        if !matches!(self.mode.as_str(), "sync" | "async" | "static") {
+            self.mode = "sync".into();
+        }
+        if !matches!(
+            self.status.as_str(),
+            "queued" | "started" | "completed" | "failed" | "dropped" | "skipped"
+        ) {
+            self.status = "failed".into();
+        }
+        let count = self.targets.len();
+        self.targets.truncate(BUSINESS_TARGETS_MAX);
+        self.targets.retain(valid_target);
+        self.targets_omitted = self
+            .targets_omitted
+            .saturating_add(count - self.targets.len());
+        if !matches!(
+            self.action.as_str(),
+            "view"
+                | "edit"
+                | "delete"
+                | "approve"
+                | "export"
+                | "create"
+                | "list"
+                | "entry"
+                | "grant"
+                | "declared"
+                | "unknown"
+        ) {
+            self.action = "unknown".into();
+        }
+        if !matches!(
+            self.hook.as_str(),
+            "missing"
+                | "valid"
+                | "invalid"
+                | "duplicate"
+                | "late"
+                | "mismatch"
+                | "conflict"
+                | "ambiguous"
+                | "prefetch"
+        ) {
+            self.hook = "invalid".into();
+        }
+        if !matches!(
+            self.reason_source.as_str(),
+            "gateway" | "reported" | "inferred"
+        ) {
+            self.reason_source = "gateway".into();
+        }
+        if !matches!(
+            self.policy.as_str(),
+            "none"
+                | "model"
+                | "static"
+                | "unknown_allow"
+                | "unknown_deny"
+                | "unavailable_allow"
+                | "unavailable_deny"
+                | "gateway_deny"
+                | "expired_session"
+                | "limited"
+                | "stale_evidence"
+                | "missing_evidence"
+                | "partial_deny"
+                | "release_changed"
+                | "high_risk_deny"
+                | "response_denied"
+                | "body_not_inspectable"
+        ) {
+            self.policy = "none".into();
+        }
+        self.reason = self.reason.take().filter(|code| is_business_reason(code));
+        if self.reason_source == "reported" && self.reason.is_none() {
+            self.reason_source = "inferred".into();
+        }
+        self.references_complete &= self.references_supported;
+        self.failure = self.failure.take().filter(|code| is_business_failure(code));
+    }
+
+    /// File events have a required snapshot and decisions have an optional
+    /// one. Both may be serialized before the main trace has been fitted.
+    pub(super) fn serialize_sanitized<'a, S: serde::Serializer>(
+        audit: impl Into<Option<&'a Self>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let Some(audit) = audit.into() else {
+            return serializer.serialize_none();
+        };
+        let mut safe = audit.clone();
+        safe.sanitize();
+        safe.serialize(serializer)
+    }
+
+    /// A progress event describes a dispatch, a usable answer, or a gap.
+    #[must_use]
+    pub fn is_analysis_update(&self) -> bool {
+        self.version == 1
+            && self.mode == "async"
+            && match self.status.as_str() {
+                "started" => self.attempts > 0,
+                "completed" => self.attempts > 0 && self.model.is_some(),
+                "failed" | "dropped" => true,
+                _ => false,
+            }
+    }
+
+    /// Apply a cumulative, post-decision snapshot. Returns true only for a
+    /// state advance. Earlier progress, duplicate delivery and terminal replays
+    /// leave the original evidence, decision policy and first result intact.
+    pub fn merge_analysis(&mut self, update: &Self) -> bool {
+        if self.version != 1
+            || self.mode != "async"
+            || !update.is_analysis_update()
+            || !matches!(self.status.as_str(), "queued" | "started")
+            || update.attempts < self.attempts
+            || (update.status == "started"
+                && update.attempts == self.attempts
+                && update.started_batches <= self.started_batches
+                && update.finished_batches <= self.finished_batches)
+        {
+            return false;
+        }
+        self.status.clone_from(&update.status);
+        self.attempts = update.attempts;
+        self.batches = self.batches.max(update.batches);
+        self.started_batches = self.started_batches.max(update.started_batches);
+        self.finished_batches = self.finished_batches.max(update.finished_batches);
+        self.partial |= update.partial;
+        self.queue_ms = update.queue_ms.or(self.queue_ms);
+        self.model_ms = update.model_ms.or(self.model_ms);
+        if self.status == "completed" {
+            self.model = update.model;
+            self.reason = update
+                .reason
+                .as_ref()
+                .filter(|code| is_business_reason(code))
+                .cloned();
+            self.references_supported = update.references_supported;
+            self.references_complete = update.references_supported && update.references_complete;
+        }
+        self.failure = update
+            .failure
+            .as_ref()
+            .filter(|code| is_business_failure(code))
+            .cloned();
+        true
+    }
+}
+
+/// Reason codes shared with the optional Jev business response extension.
+#[must_use]
+pub fn is_business_reason(code: &str) -> bool {
+    matches!(
+        code,
+        "entry"
+            | "list"
+            | "create"
+            | "origin_allow"
+            | "page_enabled"
+            | "origin_deny"
+            | "revoked"
+            | "expired"
+            | "absent"
+            | "prefetch"
+            | "missing_action"
+            | "conflict"
+            | "incomplete"
+            | "unknown_action"
+            | "privilege"
+            | "mixed_allow"
+    )
+}
+
+fn valid_target(target: &TargetEvidence) -> bool {
+    let digest = target.object.strip_prefix("obj_").unwrap_or(&target.object);
+    matches!(digest.len(), 16 | 32 | 64)
+        && is_lower_hex(digest)
+        && target.source.as_deref().is_none_or(|source| {
+            source
+                .strip_prefix("req_")
+                .is_some_and(|id| id.len() == 32 && is_lower_hex(id))
+        })
+        && matches!(
+            target.origin.as_str(),
+            "allow" | "deny" | "unknown" | "absent" | "prefetch" | "expired" | "revoked"
+        )
+        && matches!(
+            target.page.as_str(),
+            "enabled" | "disabled" | "hidden" | "unknown" | "missing"
+        )
+}
+
+fn is_lower_hex(text: &str) -> bool {
+    text.bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn is_business_failure(code: &str) -> bool {
+    matches!(
+        code,
+        "JEV_CALL_LIMIT"
+            | "JEV_HTTP_ERROR"
+            | "JEV_NOT_CONFIGURED"
+            | "JEV_RATE_LIMITED"
+            | "JEV_RESPONSE_INVALID"
+            | "JEV_RESPONSE_TOO_LARGE"
+            | "JEV_STATE_TOO_LARGE"
+            | "JEV_TIMEOUT"
+            | "JEV_TRANSPORT"
+            | "JEV_UNKNOWN"
+            | "JEV_NOT_SENT"
+            | "JEV_QUEUE_FULL"
+            | "JEV_QUEUE_TIMEOUT"
+            | "JEV_QUEUE_CLOSED"
+            | "JEV_CHANGED"
+    )
+}
 
 /// Server evidence for the configured visitor operation. Browser diagnostics
 /// are appended by the edge after the decision.
@@ -119,6 +456,12 @@ pub struct Trace {
     /// Local policy evidence, independent of the model verdict.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authorization: Option<TraceAuthorization>,
+    /// Present for sites using request-scoped business analysis.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "TraceBusinessAi::serialize_sanitized"
+    )]
+    pub business_ai: Option<TraceBusinessAi>,
     /// The entry pattern that covers the path, verbatim.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
@@ -126,7 +469,8 @@ pub struct Trace {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bypass: Option<String>,
     /// The refusal the gateway answered itself: `unauthenticated`,
-    /// `forbidden`, `rate_limited`, `unknown_site` or `body_not_inspectable`
+    /// `forbidden`, `rate_limited`, `judging_unavailable` (503 before admission),
+    /// `unknown_site` or `body_not_inspectable`
     /// (a body over the limit on a site with `on_body_over_limit: reject`, and
     /// rows written by older gateways that refused large bodies).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -202,6 +546,9 @@ impl Trace {
     /// What remains is small. Sets `trimmed` when anything was removed, and
     /// `values_truncated` when values were cleared.
     pub fn fit(&mut self) {
+        if let Some(audit) = &mut self.business_ai {
+            audit.sanitize();
+        }
         if self.encoded_len() <= TRACE_BYTES_MAX {
             return;
         }
@@ -260,7 +607,14 @@ impl Trace {
     }
 
     fn encoded_len(&self) -> usize {
-        serde_json::to_vec(self).map_or(usize::MAX, |bytes| bytes.len())
+        let reserve = if self.business_ai.as_ref().is_some_and(|audit| {
+            audit.mode == "async" && matches!(audit.status.as_str(), "queued" | "started")
+        }) {
+            ANALYSIS_RESERVE
+        } else {
+            0
+        };
+        serde_json::to_vec(self).map_or(usize::MAX, |bytes| bytes.len().saturating_add(reserve))
     }
 }
 
@@ -743,14 +1097,201 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_zero(value: &u64) -> bool {
-    *value == 0
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pending_analysis() -> TraceBusinessAi {
+        TraceBusinessAi {
+            mode: "async".into(),
+            status: "queued".into(),
+            policy: "gateway_deny".into(),
+            ..TraceBusinessAi::default()
+        }
+    }
+
+    #[test]
+    fn business_ai_audit_samples_only_digest_targets_and_tracks_input_gaps_independently() {
+        let target = TargetEvidence {
+            object: "obj_0123456789abcdef".into(),
+            source: Some(format!("req_{:032x}", 1)),
+            origin: "allow".into(),
+            page: "disabled".into(),
+            conflict: true,
+        };
+        let mut input = BusinessInput {
+            action: "edit".into(),
+            fields: vec!["synthetic_field".into()],
+            targets: vec![target; BUSINESS_TARGETS_MAX + 2],
+            hook: "conflict".into(),
+            ..BusinessInput::default()
+        };
+        input.targets[0].object = "synthetic_object".into();
+        input.targets[1].source = Some("synthetic_source".into());
+        input.targets[2].page = "synthetic_page".into();
+        let mut audit = TraceBusinessAi::from_input(&input, "sync");
+        assert_eq!(audit.targets.len(), BUSINESS_TARGETS_MAX - 3);
+        assert_eq!(audit.targets_omitted, 5);
+        assert!(audit.targets[0].conflict);
+        assert!(!audit.partial);
+        audit.reason = Some("synthetic_reason".into());
+        audit.reason_source = "reported".into();
+        audit.references_complete = true;
+        audit.failure = Some("synthetic_failure".into());
+        audit.policy = "synthetic_policy".into();
+        let mut trace = Trace::new();
+        assert!(
+            !serde_json::to_string(&trace)
+                .unwrap()
+                .contains("business_ai")
+        );
+        trace.business_ai = Some(audit);
+        assert!(!serde_json::to_string(&trace).unwrap().contains("synthetic"));
+        trace.fit();
+        let json = serde_json::to_string(&trace).unwrap();
+        assert!(!json.contains("synthetic"));
+        assert_eq!(serde_json::from_str::<Trace>(&json).unwrap(), trace);
+        let audit = trace.business_ai.unwrap();
+        assert!(!audit.references_complete);
+        assert_eq!(audit.reason_source, "inferred");
+        assert_eq!(audit.targets_omitted, 5);
+    }
+
+    #[test]
+    fn business_ai_legacy_calls_do_not_imply_distinct_or_finished_batches() {
+        let old = serde_json::json!({
+            "v": 1,
+            "business_ai": {
+                "mode": "sync", "status": "completed", "attempts": 3, "batches": 2,
+                "model": "unknown"
+            }
+        });
+        let trace: Trace = serde_json::from_value(old).unwrap();
+        let audit = trace.business_ai.as_ref().unwrap();
+        assert_eq!((audit.attempts, audit.batches), (3, 2));
+        assert_eq!((audit.started_batches, audit.finished_batches), (0, 0));
+        let doc = serde_json::to_value(trace).unwrap();
+        let audit = &doc["business_ai"];
+        assert!(audit.get("started_batches").is_none());
+        assert!(audit.get("finished_batches").is_none());
+        assert_eq!(audit["model"], "unknown");
+    }
+
+    #[test]
+    fn business_ai_batch_progress_can_advance_without_another_attempt() {
+        let mut audit = TraceBusinessAi {
+            batches: 4,
+            ..pending_analysis()
+        };
+        let mut update = TraceBusinessAi {
+            status: "started".into(),
+            attempts: 3,
+            started_batches: 2,
+            ..audit.clone()
+        };
+        assert!(audit.merge_analysis(&update));
+        update.finished_batches = 1;
+        assert!(audit.merge_analysis(&update));
+        assert!(!audit.merge_analysis(&update));
+        let event = crate::context::log::BusinessAiEvent {
+            at_millis: 0,
+            request_id: format!("req_{:032x}", 2),
+            business_ai: update,
+        };
+        let doc = serde_json::to_value(&event).unwrap();
+        assert_eq!(doc["business_ai"]["started_batches"], 2);
+        assert_eq!(doc["business_ai"]["finished_batches"], 1);
+        assert!(doc["business_ai"].get("retries").is_none());
+        assert!(doc["business_ai"].get("unsent").is_none());
+        let mut terminal = pending_analysis();
+        terminal.status = "failed".into();
+        terminal.attempts = 4;
+        terminal.partial = true;
+        terminal.failure = Some("JEV_TIMEOUT".into());
+        assert!(audit.merge_analysis(&terminal));
+        assert!(!audit.merge_analysis(&event.business_ai));
+        assert_eq!((audit.attempts, audit.batches), (4, 4));
+        assert_eq!((audit.started_batches, audit.finished_batches), (2, 1));
+        assert_eq!(audit.policy, "gateway_deny");
+        assert!(audit.partial);
+    }
+
+    #[test]
+    fn business_ai_completion_is_idempotent_and_keeps_the_original_policy() {
+        let pending = pending_analysis();
+        let started = TraceBusinessAi {
+            status: "started".into(),
+            attempts: 1,
+            started_batches: 1,
+            queue_ms: Some(4),
+            ..pending.clone()
+        };
+        let mut completed = TraceBusinessAi {
+            status: "completed".into(),
+            attempts: 3,
+            batches: 2,
+            started_batches: 2,
+            finished_batches: 2,
+            policy: "model".into(),
+            model: Some(Conclusion::Allow),
+            model_ms: Some(7),
+            reason: Some("origin_allow".into()),
+            references_supported: true,
+            references_complete: true,
+            ..started.clone()
+        };
+        let mut one = pending.clone();
+        assert!(one.merge_analysis(&started));
+        assert!(one.merge_analysis(&completed));
+        let mut two = pending;
+        assert!(two.merge_analysis(&completed));
+        assert!(!two.merge_analysis(&started));
+        assert!(!two.merge_analysis(&completed));
+        completed.model = Some(Conclusion::Deny);
+        assert!(!two.merge_analysis(&completed));
+        assert_eq!(one, two);
+        assert_eq!((one.started_batches, one.finished_batches), (2, 2));
+        assert_eq!(one.policy, "gateway_deny");
+        assert_eq!(one.reason_source, "gateway");
+        assert_eq!(one.model, Some(Conclusion::Allow));
+        assert_eq!(one.reason.as_deref(), Some("origin_allow"));
+        assert!(one.references_supported && one.references_complete);
+        assert_eq!((one.queue_ms, one.model_ms), (Some(4), Some(7)));
+        assert!(!TraceBusinessAi::default().merge_analysis(&completed));
+    }
+
+    #[test]
+    fn business_ai_async_file_and_database_updates_discard_unrecognized_text() {
+        let mut audit = pending_analysis();
+        let mut update = TraceBusinessAi {
+            status: "completed".into(),
+            model: Some(Conclusion::Unknown),
+            reason: Some("synthetic_note".into()),
+            failure: Some("synthetic_text".into()),
+            references_complete: true,
+            ..audit.clone()
+        };
+        assert!(!audit.merge_analysis(&update));
+        update.attempts = 1;
+        assert!(audit.merge_analysis(&update));
+        assert_eq!(audit.reason, None);
+        assert_eq!(audit.failure, None);
+        assert!(!audit.references_complete);
+        let event = crate::context::log::BusinessAiEvent {
+            at_millis: 0,
+            request_id: format!("req_{:032x}", 1),
+            business_ai: update,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(!json.contains("synthetic"));
+        let line: crate::context::log::BusinessAiEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(line.business_ai, audit);
+        assert!(serde_json::from_str::<crate::context::DecisionRecord>(&json).is_err());
+    }
 
     fn value(at: &str, text: &str, inert: bool, sources: usize) -> TraceValue {
         TraceValue {
@@ -788,6 +1329,34 @@ mod tests {
 
     fn encoded(trace: &Trace) -> usize {
         serde_json::to_vec(trace).unwrap().len()
+    }
+
+    #[test]
+    fn a_fitted_pending_trace_leaves_room_for_the_final_analysis() {
+        let mut trace = Trace::new();
+        trace.business_ai = Some(pending_analysis());
+        trace.values.push(value("query.item", "", true, 0));
+        let space = TRACE_BYTES_MAX - encoded(&trace);
+        trace.values[0].value = "a".repeat(space);
+        assert_eq!(encoded(&trace), TRACE_BYTES_MAX);
+        trace.fit();
+        assert!(trace.trimmed);
+        let update = TraceBusinessAi {
+            status: "completed".into(),
+            attempts: u32::MAX,
+            batches: u32::MAX,
+            started_batches: u32::MAX,
+            finished_batches: u32::MAX,
+            model: Some(Conclusion::Unknown),
+            reason: Some("missing_action".into()),
+            references_supported: true,
+            references_complete: true,
+            queue_ms: Some(u32::MAX),
+            model_ms: Some(u32::MAX),
+            ..pending_analysis()
+        };
+        assert!(trace.business_ai.as_mut().unwrap().merge_analysis(&update));
+        assert!(encoded(&trace) <= TRACE_BYTES_MAX);
     }
 
     #[test]

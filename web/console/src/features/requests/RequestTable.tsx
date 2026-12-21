@@ -1,7 +1,7 @@
 // The request list as a grid (docs/06 6.4.3). Clicking a row selects it and opens the preview; a
 // double click or Enter opens the record. Hovering for 150 ms fetches the record in advance.
 
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Dropdown } from "antd";
 import { type MouseEvent as ReactMouseEvent, type RefObject, useRef } from "react";
@@ -11,11 +11,13 @@ import type { ApiInfo, RequestRow } from "../../api/types.ts";
 import { apiTitle, unknownTitle } from "../../lib/api-name.ts";
 import { fmtClock, fmtLocalDateTime, fmtMs, fmtUtc, pct } from "../../lib/format.ts";
 import { CONFIDENCE_LINE } from "../jev/jev-model.ts";
-import { API_LABEL, authorizationReason, FAILURE_INFO } from "../../lib/vocab.ts";
+import { API_LABEL, authorizationReason } from "../../lib/vocab.ts";
 import type { JevSummary } from "../../api/types.ts";
-import { DecisionTag, OutcomeTag } from "../../ui/Badges.tsx";
+import { OutcomeTag } from "../../ui/Badges.tsx";
+import { AuditDecisionTag } from "../request-detail/BusinessAudit.tsx";
 import { CopyButton, RequestLink } from "../../ui/RequestRef.tsx";
 import { SafeText } from "../../ui/SafeText.tsx";
+import { analysisLabel, failureText } from "../request-detail/business-ai.ts";
 import "./requests.css";
 
 export type ExtraColumn = "session" | "client" | "host" | "version";
@@ -173,6 +175,17 @@ export function RequestTable({
                       {row.query ? <span className="query">{`?${row.query}`}</span> : null}
                     </span>
                   </span>
+                  {row.business_ai_mode && row.business_ai_status && (
+                    <div className="small muted path">
+                      {row.business_ai_mode === "async" &&
+                      (row.business_ai_status === "queued" ||
+                        row.business_ai_status === "started") ? (
+                        <PendingAnalysis id={row.request_id} status={row.business_ai_status} />
+                      ) : (
+                        analysisLabel(row.business_ai_mode, row.business_ai_status)
+                      )}
+                    </div>
+                  )}
                   {row.authorization_reason ? (
                     <div className="small muted path" title={row.authorization_reason}>
                       <SafeText text={authorizationReason(row.authorization_reason)} />
@@ -194,7 +207,7 @@ export function RequestTable({
                 </td>
                 <td className="tnum num rq-c-status">{row.status ?? "—"}</td>
                 <td className="keep">
-                  <DecisionTag path={row.decision_path} />
+                  <AuditDecisionTag row={row} />
                 </td>
                 <td className="keep">
                   <OutcomeTag outcome={row.outcome} />
@@ -251,6 +264,18 @@ export function RequestTable({
   );
 }
 
+/** Follow progress already fetched by the preview or detail. A list of
+ * pending tasks must never start one request per row. */
+function PendingAnalysis({ id, status }: { id: string; status: "queued" | "started" }) {
+  const { data } = useQuery({
+    queryKey: keys.detail(id),
+    queryFn: () => api.requestDetail(id),
+    enabled: false,
+    select: (detail) => detail.trace.business_ai?.status,
+  });
+  return analysisLabel("async", data && data !== "queued" ? data : status);
+}
+
 /**
  * The Jev answer of a row (docs/06 6.4.3): the direction and its confidence, 低 when the confidence is
  * under 70%, or the short name of the failure. The confidence is the smaller of the two top
@@ -259,7 +284,7 @@ export function RequestTable({
 function JevColumn({ jev }: { jev: JevSummary | null }) {
   if (jev === null) return <span className="dim">—</span>;
   if (jev.failure !== null) {
-    const failure = FAILURE_INFO[jev.failure];
+    const failure = failureText(jev.failure);
     return (
       <span className="jev-cell fail" title={failure.desc}>
         {failure.short}

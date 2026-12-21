@@ -6,7 +6,7 @@ import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router"
 import { Tabs } from "antd";
 import { useEffect, useState } from "react";
 import { ApiError } from "../../api/client.ts";
-import { useRequestDetail, useStatus } from "../../api/queries.ts";
+import { useStatus } from "../../api/queries.ts";
 import type { RequestDetail } from "../../api/types.ts";
 import { keepScope, useNowBucket, useSetSearch } from "../../app/scope.ts";
 import { type KeyHandler, isTypingTarget, useKeys } from "../../app/keys.ts";
@@ -27,6 +27,8 @@ import { DetailHead, neighborSearch } from "./DetailHead.tsx";
 import { logGaps, missingReason } from "./detail-model.ts";
 import { JevInspector } from "./JevInspector.tsx";
 import { Pipeline } from "./Pipeline.tsx";
+import { BusinessAudit } from "./BusinessAudit.tsx";
+import { useAuditedRequest } from "./useAuditedRequest.ts";
 import { RawPanel } from "./RawPanel.tsx";
 import { RelatedRail } from "./RelatedRail.tsx";
 import { SessionTab } from "./SessionPanel.tsx";
@@ -45,7 +47,7 @@ export function RequestDetailPage() {
   const { requestId } = useParams({ from: "/requests/$requestId" });
   const search = useSearch({ from: "/requests/$requestId" });
   const valid = isRequestId(requestId);
-  const detail = useRequestDetail(valid ? requestId : null);
+  const detail = useAuditedRequest(valid ? requestId : null);
 
   if (!valid) return <NotFound requestId={requestId} />;
   if (detail.isPending) return <Loading height={160} />;
@@ -118,7 +120,12 @@ function DetailView({
 
   const items = DETAIL_TABS.map((key) => ({
     key,
-    label: key === "jev" && jev === null ? `${TAB_LABELS.jev}（未调用）` : TAB_LABELS[key],
+    label:
+      key === "jev" && jev === null
+        ? detail.trace.business_ai?.mode === "async"
+          ? "Jev 事后分析"
+          : `${TAB_LABELS.jev}（未调用）`
+        : TAB_LABELS[key],
     children:
       key === tab ? (
         <TabPanel
@@ -165,10 +172,20 @@ function TabPanel({
 }) {
   switch (tab) {
     case "pipeline":
-      return <Pipeline detail={detail} />;
+      return detail.trace.business_ai ? (
+        <div className="stack">
+          <BusinessAudit detail={detail} />
+          <Pipeline detail={detail} />
+        </div>
+      ) : (
+        <Pipeline detail={detail} />
+      );
     case "values":
       return <ValuesTable detail={detail} hl={hl} />;
     case "jev":
+      if (detail.trace.business_ai && detail.jev === null) {
+        return <BusinessAudit detail={detail} />;
+      }
       return <JevInspector detail={detail} requestId={requestId} view={view} doc={doc} hl={hl} />;
     case "session":
       return <SessionTab detail={detail} requestId={requestId} />;

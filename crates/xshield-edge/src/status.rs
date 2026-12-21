@@ -121,7 +121,11 @@ pub async fn run<J: JevPort + 'static>(
             () = changed.notified() => {}
         }
         if !registered {
-            match register_prompt(&pool, judge.prompt()).await {
+            let prompts = async {
+                register_prompt(&pool, judge.prompt()).await?;
+                register_prompt(&pool, judge.business_prompt()).await
+            };
+            match prompts.await {
                 Ok(()) => registered = true,
                 Err(error) => eprintln!("xshield-edge: prompt registration failed: {error}"),
             }

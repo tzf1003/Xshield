@@ -169,6 +169,45 @@ AUTHORIZATION_RESULT_OPTIONAL: Fields = {
     "business_harm": (_is_bool, "true 或 false"),
 }
 
+# C7 is a separate closed contract. A policy verdict and an independent
+# permission label may disagree, even when the four receipts agree perfectly.
+_CODE = (_is_code, "脱敏代号")
+_CODES = (_list_of(_is_code), "脱敏代号数组")
+_FLAG = (_optional(_is_bool), "布尔值或 null")
+_COUNT = (_optional(lambda x: _is_int(x) and x >= 0), "非负整数或 null")
+BUSINESS_LABEL: Fields = {
+    **{key: AUTHORIZATION_LABEL[key] for key in ("request_id", "case", "source", "business", "risk", "status", "stage")},
+    "path_label": AUTHORIZATION_LABEL["label"],
+    "permission_label": AUTHORIZATION_LABEL["label"],
+    "category": _CODE,
+    "phase": (_one_of(frozenset({"cold", "warm", "setup", "static", "legacy", "fault", "entry"})), "场景阶段"),
+    "action": _CODE, "targets": _CODES,
+    "reason": AUTHORIZATION_LABEL["reason"],
+    "expected_status": (lambda x: _is_int(x) and 100 <= x <= 599, "预期拦截模式状态码"),
+}
+BUSINESS_LABEL_OPTIONAL: Fields = {
+    "origins": _CODES, "pages": _CODES,
+    "hook_label": (_one_of(frozenset({"normal", "anomaly", "unknown"})), "页面独立标签"),
+}
+BUSINESS_RESULT: Fields = {
+    **AUTHORIZATION_RESULT,
+    "gateway_status": AUTHORIZATION_RESULT["client_status"],
+    "matches_origin": _FLAG,
+    "action": (_optional(_is_code), "操作代号或 null"),
+    "targets": (_optional(_list_of(_is_code)), "目标代号数组或 null"),
+    "origins": _CODES, "pages": _CODES,
+    "hook": (_optional(_is_code), "页面状态或 null"),
+    "evidence_ok": _FLAG,
+    "policy": (_optional(_is_code), "网关策略或 null"),
+    "calls": _COUNT, "attempts": _COUNT, "batches": _COUNT,
+    "analysis": (_optional(_one_of(frozenset({"sync", "async", "static"}))), "分析方式或 null"),
+    "model_status": (_optional(_one_of(frozenset({"skipped", "queued", "started", "completed", "failed", "dropped"}))),
+                     "模型状态或 null"),
+    "verdict": (_optional(AUTHORIZATION_LABEL["label"][0]), "模型结论或 null"),
+    "partial": _FLAG,
+    "exception": _FLAG,
+}
+
 TRUTH: Fields = {
     "site": (_is_str, "字符串"),
     "seed": (_is_int, "整数"),
@@ -316,12 +355,8 @@ def _read_jsonl(path: Path, *, unique_keys: bool = False) -> list[tuple[str, Any
     return rows
 
 
-def authorization_rows(data: Path | Iterable[dict[str, Any]], *, labels: bool) -> Iterable[dict[str, Any]]:
-    """Validate both the JSONL and in-process forms before joining any evidence to the oracle."""
-    if labels:
-        name, required, optional = "labels", AUTHORIZATION_LABEL, AUTHORIZATION_LABEL_OPTIONAL
-    else:
-        name, required, optional = "results", AUTHORIZATION_RESULT, AUTHORIZATION_RESULT_OPTIONAL
+def _closed_rows(data: Path | Iterable[dict[str, Any]], name: str, required: Fields,
+                 optional: Fields) -> Iterable[tuple[str, dict[str, Any]]]:
     rows = (_read_jsonl(data, unique_keys=True) if isinstance(data, Path)
             else ((f"{name}:{i}", row) for i, row in enumerate(data, 1)))
     for where, row in rows:
@@ -329,11 +364,36 @@ def authorization_rows(data: Path | Iterable[dict[str, Any]], *, labels: bool) -
         _check_present(row, where, optional)
         if row.keys() - required.keys() - optional.keys():
             raise ContractError(f"{where}: 只接受脱敏的 {name} 契约字段")
+        yield where, row
+
+
+def authorization_rows(data: Path | Iterable[dict[str, Any]], *, labels: bool) -> Iterable[dict[str, Any]]:
+    """Validate both the JSONL and in-process forms before joining any evidence to the oracle."""
+    schema = (("labels", AUTHORIZATION_LABEL, AUTHORIZATION_LABEL_OPTIONAL) if labels else
+              ("results", AUTHORIZATION_RESULT, AUTHORIZATION_RESULT_OPTIONAL))
+    for where, row in _closed_rows(data, *schema):
         if labels:
             if (row["label"] == "deny") != (row["reason"] is not None):
                 raise ContractError(f"{where}: 仅 deny 必须给出预期 reason，其他标签填 null")
             if row["label"] == "deny" and (row["category"] == "response") != (row["stage"] == "response"):
                 raise ContractError(f"{where}: 响应违规的 category 和 stage 都应为 response")
+        yield row
+
+
+def business_rows(data: Path | Iterable[dict[str, Any]], *, labels: bool) -> Iterable[dict[str, Any]]:
+    schema = (("labels", BUSINESS_LABEL, BUSINESS_LABEL_OPTIONAL) if labels else
+              ("results", BUSINESS_RESULT, {}))
+    for where, row in _closed_rows(data, *schema):
+        if labels:
+            if row["phase"] in ("cold", "warm", "entry"):
+                deny = row["path_label"] == "deny"
+                if deny != (row["reason"] is not None) or deny != (row["expected_status"] in (401, 403)):
+                    raise ContractError(f"{where}: 路径标签、拒绝原因与预期状态码不一致")
+                if not deny and not 200 <= row["expected_status"] < 300:
+                    raise ContractError(f"{where}: 正常业务应有成功的预期状态码")
+            for field in ("origins", "pages"):
+                if field in row and len(row[field]) != len(row["targets"]):
+                    raise ContractError(f"{where}: {field} 须逐项对应目标")
         yield row
 
 

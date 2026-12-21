@@ -42,6 +42,7 @@ import {
 } from "../../lib/api-name.ts";
 import { actionText, reportText, sessionText, unrecognized } from "../../lib/visitor-trace.ts";
 import { authorizationText, responseRefused, topOf } from "../../lib/explain.ts";
+import { answerText, failureText, judgingUnavailableText, policyText } from "./business-ai.ts";
 import { lostReasons } from "../../lib/health.ts";
 import { clip, fmtBytes, fmtElapsed, fmtInt, FUNCTION_KEY_MAX, pct } from "../../lib/format.ts";
 import {
@@ -54,7 +55,6 @@ import {
 import {
   ACCESS_LABEL,
   ATTACK_LABEL,
-  FAILURE_INFO,
   FUNCTION_VIEW,
   SKIP_LABEL,
   UPSTREAM_LABEL,
@@ -738,13 +738,24 @@ export function pipelineSteps(
   };
   const finish = (): PipelineStep[] => {
     steps.push(executionStep(summary, trace));
+    const audit = trace.business_ai;
+    if (audit?.mode === "async") {
+      add({
+        id: "analysis",
+        name: "事后分析",
+        done: audit.attempts > 0,
+        reason: answerText(audit),
+        warn: audit.status === "dropped" || audit.status === "failed",
+        links: [{ kind: "jev", text: "查看事后分析" }],
+      });
+    }
     const learned = learningStep(summary, trace);
     if (learned) steps.push(learned);
     return steps;
   };
   const path = summary.decision_path;
 
-  const mode = modeOf(summary.outcome, path);
+  const mode = trace.refused === "judging_unavailable" ? null : modeOf(summary.outcome, path);
   const version = summary.site_version !== null ? ` · 配置 v${summary.site_version}` : "";
   add({
     id: "site",
@@ -771,14 +782,27 @@ export function pipelineSteps(
   }
   add({ id: "bypass", name: "绕过", done: true, reason: "未命中" });
 
+  if (trace.refused === "judging_unavailable") {
+    add({
+      id: "admission",
+      name: "判定队列",
+      done: true,
+      decisive: true,
+      warn: true,
+      reason: `${judgingUnavailableText(trace.business_ai)}，未发起模型调用`,
+    });
+    return finish();
+  }
+
   if (path === "body_not_inspectable") {
     add({
       id: "body",
       name: "请求体",
       done: true,
       decisive: true,
-      reason:
-        "请求体超过 1 MiB，站点设为超限即拒绝（旧版本的记录：超过 48 KiB 或没有 Content-Length）",
+      reason: trace.business_ai
+        ? "请求体超过 1 MiB，站点设为超限即拒绝"
+        : "请求体超过 1 MiB，站点设为超限即拒绝（旧版本的记录：超过 48 KiB 或没有 Content-Length）",
     });
     return finish();
   }
@@ -839,7 +863,11 @@ export function pipelineSteps(
       done: true,
       decisive: denied,
       warn: denied || (auth !== undefined && auth.reason !== "matched"),
-      reason: auth ? authorizationText(auth) : "站点授权检查未通过",
+      reason: auth
+        ? authorizationText(auth)
+        : trace.business_ai
+          ? policyText(trace.business_ai)
+          : "站点授权检查未通过",
       notes: auth
         ? [
             `原因码 ${auth.reason} · 高风险${auth.high_risk ? "是" : "否"}`,
@@ -868,6 +896,22 @@ export function pipelineSteps(
         ? "请求里没有可拆出的值"
         : `${counts.total} 个：${counts.inert} 个惰性，${counts.sent} 个需核验${counts.unverified > 0 ? `，${counts.unverified} 个未核验` : ""}`,
   });
+
+  const audit = trace.business_ai;
+  if (audit?.mode === "sync" && !rechecked) {
+    add({
+      id: "jev",
+      name: "Jev",
+      done: audit.attempts > 0,
+      decisive: !denied,
+      reason: `${answerText(audit)} · ${policyText(audit)}`,
+      ms: audit.model_ms ?? null,
+      warn: audit.status !== "completed" || audit.model === "unknown" || audit.partial,
+      links: jev ? [{ kind: "jev", text: "查看 Jev 上下文" }] : [],
+    });
+    if (denied) authorizationStep();
+    return finish();
+  }
 
   if (path === "fast_allow") {
     const checked = values.filter((value) => !value.inert && !isNameValue(value, names));
@@ -944,10 +988,10 @@ export function pipelineSteps(
       name: "Jev",
       done: false,
       decisive: jevDecides,
-      reason: `没有发出调用：${FAILURE_INFO[jev.failure].short}`,
+      reason: `没有发出调用：${failureText(jev.failure).short}`,
     });
   } else if (jev.failure !== null) {
-    const info = FAILURE_INFO[jev.failure];
+    const info = failureText(jev.failure);
     add({
       id: "jev",
       name: "Jev",

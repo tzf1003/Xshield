@@ -3,6 +3,7 @@
 
 import type { RouteRule, SiteSpec } from "../api/types.ts";
 import { authorizationChanges } from "./authorization.ts";
+import { businessSummary } from "./business-ai.ts";
 import { declarationChanges, objectChanges } from "./objects-validate.ts";
 import { ACTION_MODE, orderedActions } from "./visitor-actions.ts";
 import { orderSpec, specToYaml } from "./yaml.ts";
@@ -163,9 +164,13 @@ export function semanticChanges(before: SiteSpec | null, after: SiteSpec | null)
   }
   const oldUnavail = before.on_jev_unavailable ?? "deny";
   const newUnavail = after.on_jev_unavailable ?? "deny";
+  const oldBusiness = before.business_ai ? businessSummary(before.business_ai) : "常规判定";
+  const newBusiness = after.business_ai ? businessSummary(after.business_ai) : "常规判定";
+  if (oldBusiness !== newBusiness) changes.push(`业务判定 ${oldBusiness} → ${newBusiness}`);
   if (oldUnavail !== newUnavail) {
+    const label = after.business_ai ? "Jev 服务故障时" : "Jev 不可用时";
     changes.push(
-      `Jev 不可用时 ${UNAVAILABLE_TEXT[oldUnavail] ?? oldUnavail} → ${UNAVAILABLE_TEXT[newUnavail] ?? newUnavail}`,
+      `${label} ${UNAVAILABLE_TEXT[oldUnavail] ?? oldUnavail} → ${UNAVAILABLE_TEXT[newUnavail] ?? newUnavail}`,
     );
   }
   const oldOver = before.on_body_over_limit ?? "allow";

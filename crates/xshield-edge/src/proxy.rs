@@ -13,6 +13,7 @@ use pingora::prelude::{HttpPeer, ProxyHttp, Session};
 use pingora::proxy::FailToProxy;
 use pingora::{Error, ErrorSource, ErrorType, Result};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, oneshot};
+use xshield_core::context::trace::TraceBusinessAi;
 use xshield_core::context::{
     Body, DecisionPath, DecisionRecord, Mode, ObservationSummary, OnBodyOverLimit, Outcome,
     RequestView, Resolved, SessionCredential, SiteSpec, Skip, header_names,
@@ -23,7 +24,7 @@ use xshield_judge::jev::JevPort;
 use xshield_judge::values::{RESPONSE_PARSE_MAX, is_json_media, media_kind};
 
 use crate::diagnostics::{self, Report, Reports, Rewrite};
-use crate::judging::{Judging, OwnedFacts, OwnedObservation};
+use crate::judging::{Judging, ObservationAudit, OwnedFacts, OwnedObservation};
 use crate::sink::DecisionSink;
 use crate::sites::{EdgeSite, SiteTable};
 use crate::visitor;
@@ -109,6 +110,8 @@ struct Learning {
 
 /// Per-request state.
 pub struct RequestContext {
+    page: Option<xshield_core::context::business::PageReport>,
+    hook: &'static str,
     request_id: String,
     started: Instant,
     site: Option<Arc<EdgeSite>>,
@@ -118,6 +121,7 @@ pub struct RequestContext {
     origin: visitor::Origin,
     client: String,
     record: Option<DecisionRecord>,
+    observation_audit: Option<Arc<ObservationAudit>>,
     origin_started: Option<Instant>,
     origin_ms: Option<u32>,
     capture: Option<Capture>,
@@ -473,14 +477,47 @@ fn request_credential<J: JevPort>(site: &SiteSpec, header: &RequestHeader) -> Op
 }
 
 impl RequestContext {
-    fn request_facts(
+    fn rewrite(
         &self,
+        site: &SiteSpec,
+        request: &RequestHeader,
+        response: &ResponseHeader,
+        readable: bool,
+        asset: bool,
+        sized: Option<usize>,
+    ) -> Option<Rewrite> {
+        let rewrite = if self.visit.collect && self.origin.eligible && !asset && sized.is_some() {
+            Rewrite::candidate(site, request, response)
+        } else {
+            None
+        };
+        rewrite.or_else(|| {
+            if readable
+                && !asset
+                && !self.origin.authority.is_empty()
+                && self.record.as_ref().is_some_and(|r| {
+                    r.outcome == Outcome::Allowed
+                        && r.trace.body_bytes == 0
+                        && !r.trace.body_over_limit
+                })
+            {
+                Rewrite::business(site, request, response)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn request_facts(
+        &mut self,
         header: &RequestHeader,
         visitor_cookie: Option<String>,
         buffered: &Buffered,
         route: &Resolved,
     ) -> OwnedFacts {
         OwnedFacts {
+            page: self.page.take(),
+            hook: self.hook,
             visitor_cookie,
             origin: self.origin.clone(),
             request_id: self.request_id.clone(),
@@ -545,11 +582,13 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             && !over_limit
             && (header.method != http::Method::GET || bodyless);
         let facts = ctx.request_facts(header, visitor_cookie, &buffered, &resolved);
-        let (judgement, visitor, permit) = self
-            .judging
-            .judge(Arc::clone(site), facts)
-            .await
-            .ok_or_else(|| Box::new(status_error(503, "judging unavailable")))?;
+        let queued = Instant::now();
+        let Some((judgement, visitor, permit)) = self.judging.judge(Arc::clone(site), facts).await
+        else {
+            self.refuse_unavailable(session, ctx, spec, &resolved, queued.elapsed())
+                .await?;
+            return Ok(true);
+        };
         ctx.admission = Some(permit);
         ctx.forwarded = over_limit.then_some(0);
         ctx.visit.visitor = visitor;
@@ -574,6 +613,9 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         ctx.bypass = bypass;
         ctx.resolved = Some(resolved);
         let mut record = judgement.record;
+        if let Some(job) = judgement.analysis {
+            ctx.observation_audit = self.judging.analyze(*job, &mut record, &self.sink);
+        }
         record.edge.clone_from(&self.edge);
         record.host.clone_from(&ctx.host);
         record.site_version = Some(site.version());
@@ -596,6 +638,85 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         };
         refuse(session, refuse_status, &ctx.request_id, error).await?;
         Ok(true)
+    }
+
+    async fn refuse_unavailable(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestContext,
+        spec: &SiteSpec,
+        resolved: &Resolved,
+        waited: Duration,
+    ) -> Result<()> {
+        if spec.business_ai().is_none() {
+            return Err(Box::new(status_error(503, "judging unavailable")));
+        }
+        let mut record = self.refusal(
+            session,
+            ctx,
+            Some(spec),
+            DecisionPath::JevUnavailable,
+            503,
+            Some(resolved),
+        );
+        record.trace.timing.queue_us = u64::try_from(waited.as_micros()).ok();
+        record.trace.business_ai = Some(TraceBusinessAi {
+            status: "dropped".into(),
+            partial: true,
+            policy: "limited".into(),
+            failure: Some(
+                if waited >= Duration::from_secs(1) {
+                    "JEV_QUEUE_TIMEOUT"
+                } else {
+                    "JEV_QUEUE_CLOSED"
+                }
+                .into(),
+            ),
+            ..TraceBusinessAi::default()
+        });
+        ctx.record = Some(record);
+        refuse(session, 503, &ctx.request_id, "judging_unavailable").await
+    }
+
+    // Check at the last possible point before writing the upstream request.
+    // This also covers the separately buffered response transport and retries.
+    fn recheck_operation(
+        &self,
+        header: &RequestHeader,
+        site: &EdgeSite,
+        ctx: &mut RequestContext,
+    ) -> Result<()> {
+        let Some(record) = ctx.record.as_mut() else {
+            return Ok(());
+        };
+        let (mode, reason) = if let Some(mode) = self.changed_release(header, Some(site)) {
+            (mode, "release_changed")
+        } else if record.outcome != Outcome::WouldBlock
+            && !self.judging.judge.recheck_business(
+                site.spec(),
+                ctx.learning.bound,
+                ctx.credential.as_deref(),
+                &ctx.request_id,
+                now_ms(),
+            )
+        {
+            (site.spec().mode(), "stale_evidence")
+        } else {
+            return Ok(());
+        };
+        ctx.learning.skip = true;
+        if let Some(audit) = record.trace.business_ai.as_mut() {
+            reason.clone_into(&mut audit.policy);
+            audit.reason_source = "gateway".into();
+        }
+        record.decision_path = DecisionPath::AuthorizationDenied;
+        if mode == Mode::Observe {
+            record.outcome = Outcome::WouldBlock;
+            return Ok(());
+        }
+        record.outcome = Outcome::Blocked;
+        record.trace.refused = Some("forbidden".into());
+        Err(Box::new(status_error(403, "business evidence changed")))
     }
 
     fn stale_action(&self, header: &RequestHeader, ctx: &mut RequestContext) -> bool {
@@ -789,8 +910,8 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
     }
 
     /// The row of a request refused before judging (docs/07 section 7.4.1): no
-    /// site owns its host, or its body cannot be inspected. Nothing was judged,
-    /// so no Jev call was made.
+    /// site owns its host, its body cannot be inspected, or the judge cannot admit it.
+    /// Only an unread body in business mode receives a deferred analysis.
     fn refusal(
         &self,
         session: &Session,
@@ -819,9 +940,16 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             request_headers: &names,
             headers: &[],
             method_overrides: &overrides,
-            body_over_limit: false,
+            body_over_limit: decision_path == DecisionPath::BodyNotInspectable,
         };
         let mut record = refused_row(site, &facts, decision_path, status);
+        record.site_version = ctx.site.as_ref().map(|site| site.version());
+        if facts.body_over_limit
+            && let Some(spec) = site
+            && let Some(job) = self.judging.judge.defer_unread(spec, &facts, &mut record)
+        {
+            let _ = self.judging.analyze(job, &mut record, &self.sink);
+        }
         record.edge.clone_from(&self.edge);
         record.host.clone_from(&ctx.host);
         record
@@ -871,7 +999,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         {
             let (visitor, cookie) = self.judging.judge.issue_visitor(
                 site.spec().name(),
-                site.version(),
+                site.visitor_generation(),
                 &ctx.request_id,
             );
             visitor::set(response, tls, Some(&cookie))?;
@@ -993,6 +1121,8 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
 
     fn new_ctx(&self) -> Self::CTX {
         RequestContext {
+            page: None,
+            hook: "missing",
             request_id: format!("req_{}", uuid::Uuid::now_v7().simple()),
             started: Instant::now(),
             site: None,
@@ -1002,6 +1132,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             origin: visitor::Origin::default(),
             client: String::new(),
             record: None,
+            observation_audit: None,
             origin_started: None,
             origin_ms: None,
             capture: None,
@@ -1032,6 +1163,14 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         let host = request_host(session.req_header());
         ctx.host = host.as_deref().map(host_label).unwrap_or_default();
         let site = host.as_deref().and_then(|host| self.sites.find(host));
+        let tls = session.digest().is_some_and(|d| d.ssl_digest.is_some());
+        (ctx.page, ctx.hook) = self.reports.take_page(
+            session.req_header_mut(),
+            site.as_deref(),
+            tls,
+            &ctx.request_id,
+            ctx.started,
+        );
         let report = Report::take(
             session.req_header_mut(),
             site.as_deref().map(EdgeSite::spec),
@@ -1044,7 +1183,6 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         };
         ctx.site = Some(Arc::clone(&site));
         let spec = site.spec();
-        let tls = session.digest().is_some_and(|d| d.ssl_digest.is_some());
         ctx.origin = visitor::Origin::read(
             session.req_header(),
             host.as_deref().unwrap_or_default(),
@@ -1129,7 +1267,13 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             .record
             .as_ref()
             .is_some_and(|r| r.trace.authorization.is_some());
-        if action || authorization {
+        let business = ctx.record.as_ref().is_some_and(|r| {
+            r.trace
+                .business_ai
+                .as_ref()
+                .is_some_and(|a| a.mode != "static")
+        });
+        if action || authorization || business {
             let site = ctx.site.clone().ok_or_else(|| {
                 Error::explain(ErrorType::InternalError, "request without a site")
             })?;
@@ -1139,6 +1283,9 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
                 .ok_or_else(|| Error::explain(ErrorType::InternalError, "learning stopped"))?;
             if self.stale_action(session.req_header(), ctx) {
                 return Err(Box::new(status_error(401, "visitor site version changed")));
+            }
+            if business {
+                self.recheck_operation(session.req_header(), &site, ctx)?;
             }
             if let Some(record) = ctx.record.as_mut() {
                 if action
@@ -1232,6 +1379,20 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             return Ok(());
         }
         ctx.issued = issued_credential(site.spec(), response);
+        // An empty credential header can explicitly end a session. Even a
+        // successful record receipt must never override that signal.
+        if site.spec().business_ai().is_some()
+            && response.headers.contains_key(match site.spec().session() {
+                SessionCredential::Header(name) => name.as_str(),
+                SessionCredential::Cookie(_) => "set-cookie",
+            })
+            && ctx
+                .resolved
+                .as_ref()
+                .is_some_and(|route| xshield_judge::engine::is_logout_path(route.logical_path()))
+        {
+            ctx.learning.skip = true;
+        }
         let site = Arc::clone(site);
         let tls = session.digest().is_some_and(|d| d.ssl_digest.is_some());
         self.flow_response(&site, ctx, session.req_header(), response);
@@ -1276,11 +1437,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             visitor::private_cache(response)?;
         }
         if readable || ctx.visit.collect {
-            let rewrite = if ctx.visit.collect && ctx.origin.eligible && !asset && sized.is_some() {
-                Rewrite::candidate(site.spec(), request, response)
-            } else {
-                None
-            };
+            let rewrite = ctx.rewrite(site.spec(), request, response, readable, asset, sized);
             if rewrite.is_some() {
                 Rewrite::prepare(response, request.version)?;
             }
@@ -1288,7 +1445,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
                 bytes: Vec::new(),
                 overflow: false,
                 limit,
-                hold: ctx.visit.collect || ctx.visit.flow,
+                hold: ctx.visit.collect || ctx.visit.flow || rewrite.is_some(),
                 expected: sized,
                 rewrite,
             });
@@ -1336,7 +1493,15 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
                     && let Some(record) = ctx.record.as_ref()
                     && let Some(html) = rewrite.render(&capture.bytes, &ctx.request_id)
                 {
-                    self.reports.register(record, &ctx.origin.authority);
+                    if ctx.visit.collect {
+                        self.reports.register(record, &ctx.origin.authority);
+                    }
+                    if rewrite.is_business()
+                        && let Some(site) = &ctx.site
+                    {
+                        self.reports
+                            .register_business(record, &ctx.origin.authority, site.spec());
+                    }
                     Some(html)
                 } else {
                     Some(Bytes::copy_from_slice(&capture.bytes))
@@ -1358,6 +1523,14 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
                 .is_some_and(|r| matches!(r.outcome, Outcome::WouldBlock | Outcome::Unjudged))
         {
             self.cancel_authorization(ctx);
+            if let Some(site) = &ctx.site {
+                self.judging.judge.cancel_business(
+                    site.spec(),
+                    ctx.learning.bound,
+                    &ctx.request_id,
+                    now_ms(),
+                );
+            }
         }
         // Interrupted 200s still invalidate a previously confirmed release.
         if ctx.learned.is_none()
@@ -1423,6 +1596,9 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         }
         record.trace.fit();
         self.sink.send(record);
+        if let Some(gate) = ctx.observation_audit.take() {
+            gate.release(&self.sink);
+        }
     }
 
     /// Writes the answer to a failed forward. Pingora's default answer carries no

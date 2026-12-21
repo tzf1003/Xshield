@@ -8,11 +8,11 @@ import { ApiError } from "../../api/client.ts";
 import { usePreview, useSaveSite, useSite, useValidate, useVersions } from "../../api/queries.ts";
 import type { SiteDetail, SiteSpec } from "../../api/types.ts";
 import { canonical, semanticChanges, yamlDiff } from "../../lib/diff.ts";
-import { authorizationChanges } from "../../lib/authorization.ts";
 import { type FieldIssue, validateSpec } from "../../lib/site-validate.ts";
 import { ErrorBar, Loading } from "../../ui/Page.tsx";
 import { DiffView } from "./DiffView.tsx";
 import { hasNewFastAllow, ImpactView } from "./ImpactPreview.tsx";
+import { usePublicFileReview } from "./PublicFiles.tsx";
 import { type Choices, rebaseSpec, sameJson, valueText } from "./spec-model.ts";
 import { requestProblem, serverProblem } from "./site-messages.ts";
 
@@ -59,15 +59,19 @@ export function SaveDialog({
   const [rebase, setRebase] = useState<Rebase | null>(null);
   const [examplesChecked, setExamplesChecked] = useState(false);
 
+  // Only the exact version that produced the draft is a valid three-way base.
   const base =
-    versions.data?.versions.find((item) => item.version === baseVersion)?.spec ?? site.spec;
+    site.version === baseVersion
+      ? site.spec
+      : versions.data?.versions.find((item) => item.version === baseVersion)?.spec;
   const rebased = useMemo(
     () => (rebase ? rebaseSpec(rebase.base, rebase.mine, rebase.latest, rebase.choices) : null),
     [rebase],
   );
   const working: SiteSpec = rebased ? rebased.spec : draft;
   const current: SiteSpec = rebase ? rebase.latest : site.spec;
-  const expected = rebase ? rebase.latestVersion : site.version;
+  const expected = rebase?.latestVersion ?? baseVersion;
+  const files = usePublicFileReview(working, current);
   const issues = validateSpec(working);
   const localOk = issues.errors.length === 0;
   const preview = usePreview(site.name, localOk ? working : null);
@@ -100,6 +104,7 @@ export function SaveDialog({
     enforce && !examplesChecked && (preview.isPending || preview.isPlaceholderData || fastAllow);
   const canSave =
     localOk &&
+    files.ready &&
     !unchanged &&
     remote?.valid !== false &&
     !save.isPending &&
@@ -125,7 +130,10 @@ export function SaveDialog({
         onSuccess: (saved) => onSaved(working, saved.version),
         onError: (error) => {
           if (error instanceof ApiError && error.code === "VERSION_CONFLICT") {
-            setConflict(error.currentVersion ?? latest.data?.version ?? site.version + 1);
+            setRebase(null);
+            setExamplesChecked(false);
+            setShowLatest(false);
+            setConflict(error.currentVersion ?? expected + 1);
             void latest.refetch();
           }
         },
@@ -133,11 +141,12 @@ export function SaveDialog({
     );
   };
 
+  const newer =
+    conflict !== null && latest.data && latest.data.version >= conflict ? latest.data : null;
   const startRebase = () => {
-    const newer = latest.data;
-    if (!newer || conflict === null) return;
+    if (!newer || !base) return;
     setRebase({
-      base: base ?? site.spec,
+      base,
       mine: draft,
       latest: newer.spec,
       latestVersion: newer.version,
@@ -151,8 +160,8 @@ export function SaveDialog({
     );
   };
 
-  const latestChanges = latest.data ? semanticChanges(base, latest.data.spec) : [];
-  const theirVersion = conflict ?? site.version;
+  const latestChanges = newer && base ? semanticChanges(base, newer.spec) : [];
+  const theirVersion = newer?.version ?? conflict ?? site.version;
 
   return (
     <Modal open onCancel={onClose} title={`保存 ${site.name} 的配置`} width={760} footer={null}>
@@ -162,15 +171,24 @@ export function SaveDialog({
             <div>
               配置已被修改（当前 v{theirVersion}）。你的改动基于 v{baseVersion}，保存前需要先处理。
             </div>
+            {!base && !versions.isPending ? (
+              <div>无法读取草稿的原始版本 v{baseVersion}，请保留草稿并核对版本历史。</div>
+            ) : null}
             <div className="row" style={{ marginTop: 8 }}>
               <button
                 type="button"
                 className="linkbtn"
+                disabled={!base || !newer}
                 onClick={() => setShowLatest((value) => !value)}
               >
                 查看 v{theirVersion} 的改动
               </button>
-              <button type="button" className="btn" disabled={!latest.data} onClick={startRebase}>
+              <button
+                type="button"
+                className="btn"
+                disabled={!base || !newer}
+                onClick={startRebase}
+              >
                 在 v{theirVersion} 基础上重新应用我的改动
               </button>
               <button type="button" className="linkbtn" onClick={onDiscard}>
@@ -275,14 +293,10 @@ export function SaveDialog({
           ) : preview.isError ? (
             <ErrorBar error={preview.error} onRetry={() => void preview.refetch()} />
           ) : preview.data ? (
-            <ImpactView
-              preview={preview.data}
-              authorizationChanged={
-                authorizationChanges(current.authorization, working.authorization).length > 0
-              }
-            />
+            <ImpactView preview={preview.data} current={current} proposed={working} />
           ) : null
         ) : null}
+        {localOk && files.prompt}
         {localOk && enforce && fastAllow ? (
           <div className="stack-tight">
             <div className="small muted">
@@ -332,7 +346,9 @@ export function SaveDialog({
             取消
           </button>
           <button type="button" className="btn-primary" disabled={!canSave} onClick={submit}>
-            {save.isPending ? "正在保存…" : `保存为 v${expected + 1}`}
+            {save.isPending
+              ? "正在保存…"
+              : `保存为 v${(rebase?.latestVersion ?? site.version) + 1}`}
           </button>
         </div>
       </div>

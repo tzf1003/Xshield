@@ -1,7 +1,8 @@
-//! Optional browser diagnostics. Only an emitted page creates a correlation
-//! record. The report lives here until the judge has finished its work.
+//! A rendered document opens a bounded correlation window. Visitor diagnostics
+//! affect tracing only. Business observations are private input to the judge,
+//! which must also match each source and object in the current login.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -9,30 +10,53 @@ use bytes::Bytes;
 use pingora::Result;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::prelude::Session;
+use xshield_core::context::business::PageReport;
 use xshield_core::context::route::Source;
 use xshield_core::context::{DecisionRecord, SessionCredential, SiteSpec};
-use xshield_judge::context::SESSIONS_MAX;
+use xshield_judge::context::{SESSIONS_MAX, request_number};
+use xshield_judge::values::{RESPONSE_PARSE_MAX, percent_decode};
+
+use crate::sites::EdgeSite;
+use crate::visitor::{Origin, utf8_media};
 
 const HEADER: &str = "x-xshield-action";
+const PAGE_HEADER: &str = "x-xshield-page";
+const REPORT_BYTES: usize = 6144;
+const REPORT_ITEMS: usize = 32;
+const PAGE_SOURCES: usize = 128;
 pub const SCRIPT: &str = "/_xshield/visitor-v1.js";
-const SOURCE: &[u8] = include_bytes!("visitor-v1.js");
+// The visitor adapter wraps the page adapter so its original unsigned-header
+// check still sees just the application's headers on a dual-mode document.
+const SOURCE: &[u8] = concat!(
+    include_str!("business-v1.js"),
+    "\n",
+    include_str!("visitor-v1.js")
+)
+.as_bytes();
 const LIFETIME: Duration = Duration::from_mins(30);
+const DOCUMENT_LIFETIME: Duration = Duration::from_hours(24);
 
 pub fn enabled(site: &SiteSpec) -> bool {
-    site.visitor_actions().is_some_and(|a| a.diagnostics)
+    site.business_ai().is_some() || visitor_enabled(site)
+}
+
+fn visitor_enabled(site: &SiteSpec) -> bool {
+    site.visitor_actions()
+        .is_some_and(|actions| actions.diagnostics)
 }
 
 // Sites predating the reserved transport may already use this header. The
 // config validator rejects such collisions when visitor actions are enabled.
-fn legacy_header(site: &SiteSpec) -> bool {
-    site.visitor_actions().is_none()
-        && (matches!(site.session(), SessionCredential::Header(name) if name.eq_ignore_ascii_case(HEADER))
+fn legacy_header(site: &SiteSpec, header: &str) -> bool {
+    site.business_ai().is_none()
+        && (header != HEADER || site.visitor_actions().is_none())
+        && (matches!(site.session(), SessionCredential::Header(name) if name.eq_ignore_ascii_case(header))
             || site.routes().iter().any(|route| {
                 route
                     .name_from()
                     .iter()
                     .flatten()
-                    .any(|s| matches!(s, Source::Header(name) if name.eq_ignore_ascii_case(HEADER)))
+                    .any(|s| matches!(s, Source::Header(name) if name.eq_ignore_ascii_case(header)))
             }))
 }
 
@@ -67,7 +91,7 @@ pub enum Report {
 
 impl Report {
     pub fn take(request: &mut RequestHeader, site: Option<&SiteSpec>) -> Self {
-        if !request.headers.contains_key(HEADER) || site.is_some_and(legacy_header) {
+        if !request.headers.contains_key(HEADER) || site.is_some_and(|s| legacy_header(s, HEADER)) {
             return Self::Missing;
         }
         let repeated = request.headers.get_all(HEADER).iter().nth(1).is_some();
@@ -138,19 +162,71 @@ impl Report {
     }
 }
 
-struct Page {
+fn canonical_id(id: &str) -> bool {
+    request_number(id) != 0
+        && id.strip_prefix("req_").is_some_and(|hex| {
+            hex.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+}
+
+fn parse_page(encoded: &str) -> Option<PageReport> {
+    if encoded.len() > REPORT_BYTES
+        || !encoded
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"%-_.!~*'()".contains(&b))
+    {
+        return None;
+    }
+    let decoded = percent_decode(encoded, false);
+    if !decoded.trim_start().starts_with('{') {
+        return None;
+    }
+    let report: PageReport = serde_json::from_str(&decoded).ok()?;
+    if report.v != 1
+        || report.seq == 0
+        || !canonical_id(&report.page)
+        || report.items.len() > REPORT_ITEMS
+    {
+        return None;
+    }
+    let mut controls = BTreeSet::new();
+    for item in &report.items {
+        if !canonical_id(&item.source)
+            || !(1..=64).contains(&item.object.len())
+            || !item
+                .object
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || !matches!(
+                item.action.as_str(),
+                "view" | "edit" | "delete" | "approve" | "export" | "create"
+            )
+            || !matches!(
+                item.state.as_str(),
+                "enabled" | "disabled" | "hidden" | "unknown"
+            )
+            || !controls.insert((&item.object, &item.action))
+        {
+            return None;
+        }
+    }
+    Some(report)
+}
+
+struct Page<T> {
     site: String,
     version: i64,
     authority: String,
-    visitor: String,
+    binding: T,
     created: Instant,
     highest: u32,
     seen: u64,
 }
 
-impl Page {
-    fn check(&mut self, at: Instant, sequence: u32, ambiguous: bool) -> &'static str {
-        if at < self.created || at.duration_since(self.created) >= LIFETIME {
+impl<T> Page<T> {
+    fn check(&mut self, at: Instant, sequence: u32, lifetime: Duration) -> &'static str {
+        if at < self.created || at.duration_since(self.created) >= lifetime {
             return "late";
         }
         if sequence <= self.highest {
@@ -163,23 +239,117 @@ impl Page {
         }
         self.seen = self.seen.checked_shl(sequence - self.highest).unwrap_or(0) | 1;
         self.highest = sequence;
-        if ambiguous { "ambiguous" } else { "matched" }
+        "matched"
     }
 }
 
 /// Request ids are time-ordered `UUIDv7`. Evict oldest pages under pressure.
 /// Reports cannot create entries or extend their lifetime.
 #[derive(Default)]
-pub struct Reports(Mutex<BTreeMap<String, Page>>);
+pub struct Reports {
+    visitors: Mutex<BTreeMap<String, Page<String>>>,
+    documents: Mutex<BTreeMap<String, Page<VecDeque<u128>>>>,
+}
 
 impl Reports {
+    // A SPA shell may precede login. Keep the page transport independent from
+    // both the visitor cookie and the judge's session-specific evidence.
+    pub fn register_business(&self, record: &DecisionRecord, authority: &str, spec: &SiteSpec) {
+        let Some(version) = record.site_version else {
+            return;
+        };
+        if spec.business_ai().is_none()
+            || record.site.as_deref() != Some(spec.name())
+            || authority.is_empty()
+            || !canonical_id(&record.request_id)
+        {
+            return;
+        }
+        let mut pages = self
+            .documents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if pages.len() >= SESSIONS_MAX {
+            pages.pop_first();
+        }
+        pages.insert(
+            record.request_id.clone(),
+            Page {
+                site: spec.policy_scope().to_owned(),
+                version,
+                authority: authority.to_owned(),
+                binding: VecDeque::new(),
+                created: Instant::now(),
+                highest: 0,
+                seen: 0,
+            },
+        );
+    }
+
+    pub fn take_page(
+        &self,
+        request: &mut RequestHeader,
+        site: Option<&EdgeSite>,
+        tls: bool,
+        request_id: &str,
+        at: Instant,
+    ) -> (Option<PageReport>, &'static str) {
+        if !request.headers.contains_key(PAGE_HEADER)
+            || site.is_some_and(|s| legacy_header(s.spec(), PAGE_HEADER))
+        {
+            return (None, "missing");
+        }
+        let repeated = request.headers.get_all(PAGE_HEADER).iter().nth(1).is_some();
+        let value = request.remove_header(PAGE_HEADER);
+        let Some(site) = site.filter(|s| s.spec().business_ai().is_some()) else {
+            return (None, "missing");
+        };
+        let Some(report) = value
+            .filter(|_| !repeated)
+            .and_then(|v| v.to_str().ok().and_then(parse_page))
+        else {
+            return (None, "invalid");
+        };
+        let Some(authority) = Origin::page_request(request, tls) else {
+            return (None, "mismatch");
+        };
+        let mut pages = self
+            .documents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(page) = pages.get_mut(&report.page) else {
+            return (None, "mismatch");
+        };
+        if page.site != site.spec().policy_scope()
+            || page.version != site.version()
+            || page.authority != authority
+            || !canonical_id(request_id)
+            || report.items.iter().any(|item| {
+                item.source != report.page && !page.binding.contains(&request_number(&item.source))
+            })
+        {
+            return (None, "mismatch");
+        }
+        let status = page.check(at, report.seq, DOCUMENT_LIFETIME);
+        if status != "matched" {
+            return (None, status);
+        }
+        // Only gateway IDs go in this window. Whether a response actually
+        // supplied the object is decided from the judge's origin observation.
+        if page.binding.len() >= PAGE_SOURCES {
+            page.binding.pop_front();
+        }
+        page.binding.push_back(request_number(request_id));
+        (Some(report), "valid")
+    }
+
     pub fn register(&self, record: &DecisionRecord, authority: &str) {
         let (Some(site), Some(version), Some(visitor)) =
             (&record.site, record.site_version, &record.trace.visitor)
         else {
             return;
         };
-        let mut pages = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pages = self.visitors.lock().unwrap_or_else(PoisonError::into_inner);
         if pages.len() >= SESSIONS_MAX {
             pages.pop_first();
         }
@@ -189,7 +359,7 @@ impl Reports {
                 site: site.clone(),
                 version,
                 authority: authority.to_owned(),
-                visitor: visitor.clone(),
+                binding: visitor.clone(),
                 created: Instant::now(),
                 highest: 0,
                 seen: 0,
@@ -205,7 +375,7 @@ impl Reports {
         at: Instant,
         spec: &SiteSpec,
     ) {
-        if !enabled(spec) {
+        if !visitor_enabled(spec) {
             return;
         }
         let Some(action) = record.trace.action.as_mut() else {
@@ -221,13 +391,13 @@ impl Reports {
                 ambiguous,
                 parent,
             } => {
-                let mut pages = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut pages = self.visitors.lock().unwrap_or_else(PoisonError::into_inner);
                 match pages.get_mut(page) {
                     Some(p)
                         if record.site.as_ref() == Some(&p.site)
                             && record.site_version == Some(p.version)
                             && p.authority == authority
-                            && record.trace.visitor.as_ref() == Some(&p.visitor)
+                            && record.trace.visitor.as_ref() == Some(&p.binding)
                             && spec
                                 .visitor_actions()
                                 .and_then(|actions| actions.rules.get(rule.saturating_sub(1)))
@@ -246,7 +416,10 @@ impl Reports {
                                 })
                             && action.page_source.as_ref() == Some(page) =>
                     {
-                        p.check(at, *sequence, *ambiguous)
+                        match p.check(at, *sequence, LIFETIME) {
+                            "matched" if *ambiguous => "ambiguous",
+                            status => status,
+                        }
                     }
                     _ => "mismatch",
                 }
@@ -263,6 +436,7 @@ pub struct Rewrite {
     sha256: String,
     targets: String,
     xhr: bool,
+    business: bool,
 }
 
 fn transformable(headers: &http::HeaderMap) -> bool {
@@ -271,6 +445,8 @@ fn transformable(headers: &http::HeaderMap) -> bool {
             || matches!(
                 name.as_str(),
                 "digest"
+                    | "integrity-policy"
+                    | "integrity-policy-report-only"
                     | "content-digest"
                     | "repr-digest"
                     | "content-md5"
@@ -285,12 +461,19 @@ fn transformable(headers: &http::HeaderMap) -> bool {
     })
 }
 
-fn compatible_policy(headers: &http::HeaderMap) -> Option<bool> {
+fn compatible_policy(headers: &http::HeaderMap, business: bool) -> Option<bool> {
     let mut xhr = false;
     for header in headers.get_all("content-security-policy") {
         for directive in header.to_str().ok()?.split(';').map(str::trim) {
             match directive {
-                "" | "script-src 'self'" | "default-src 'self'" => (),
+                "" | "script-src 'self'" => {}
+                "default-src 'self'" => xhr |= business,
+                "frame-ancestors 'none'"
+                | "frame-ancestors 'self'"
+                | "object-src 'none'"
+                | "base-uri 'none'"
+                | "base-uri 'self'"
+                    if business => {}
                 "connect-src 'self'" => xhr = true,
                 _ => return None,
             }
@@ -299,7 +482,111 @@ fn compatible_policy(headers: &http::HeaderMap) -> Option<bool> {
     Some(xhr)
 }
 
+fn rewrite_policy(
+    request: &RequestHeader,
+    headers: &http::HeaderMap,
+    business: bool,
+) -> Option<bool> {
+    if !matches!(
+        request.version,
+        http::Version::HTTP_11 | http::Version::HTTP_2
+    ) || !transformable(&request.headers)
+        || !transformable(headers)
+        || [
+            "transfer-encoding",
+            "content-encoding",
+            "content-disposition",
+            "content-security-policy-report-only",
+            "x-content-security-policy",
+            "x-webkit-csp",
+        ]
+        .iter()
+        .any(|h| headers.contains_key(*h))
+    {
+        return None;
+    }
+    compatible_policy(headers, business)
+}
+
+/// A blocking script at a document boundary observes a SPA's initial requests.
+/// Do not search through arbitrary HTML for a tag that may be quoted or inert.
+fn document_start(lower: &str) -> Option<usize> {
+    let mut rest = lower.trim_start_matches('\u{feff}').trim_start();
+    if let Some(after) = rest.strip_prefix("<!doctype html>") {
+        rest = after.trim_start();
+    }
+    for tag in ["<html", "<head", "<body"] {
+        let Some(attrs) = rest.strip_prefix(tag) else {
+            continue;
+        };
+        if !attrs.starts_with('>') && !attrs.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let (attrs, after) = attrs.split_once('>')?;
+        if attrs.contains('<')
+            || attrs.matches('"').count() % 2 != 0
+            || attrs.matches('\'').count() % 2 != 0
+        {
+            return None;
+        }
+        if tag != "<html" {
+            return Some(lower.len() - after.len());
+        }
+        rest = after.trim_start();
+    }
+    // HTML permits implicit head and body tags.
+    [
+        "<meta ", "<title>", "<script", "<main", "<div", "<table", "<form", "<section", "<app-",
+    ]
+    .iter()
+    .any(|tag| rest.starts_with(tag))
+    .then_some(lower.len() - rest.len())
+}
+
 impl Rewrite {
+    pub fn business(
+        site: &SiteSpec,
+        request: &RequestHeader,
+        response: &ResponseHeader,
+    ) -> Option<Self> {
+        site.business_ai()?;
+        let headers = &response.headers;
+        let length = headers.get("content-length")?.to_str().ok()?.trim();
+        if request.method != http::Method::GET
+            || response.status != http::StatusCode::OK
+            || request
+                .headers
+                .get("sec-fetch-dest")
+                .is_some_and(|dest| dest != "document")
+            || request
+                .headers
+                .get("sec-fetch-mode")
+                .is_some_and(|mode| mode != "navigate")
+            || request.headers.contains_key("transfer-encoding")
+            || request
+                .headers
+                .get("content-length")
+                .is_some_and(|value| value != "0")
+            || headers.get_all("content-length").iter().count() != 1
+            || !length.bytes().all(|b| b.is_ascii_digit())
+            || !(1..=RESPONSE_PARSE_MAX).contains(&length.parse().ok()?)
+            || headers.get_all("content-type").iter().count() != 1
+            || !utf8_media(headers.get("content-type")?.to_str().ok()?, "text/html")
+        {
+            return None;
+        }
+        Some(Self {
+            sha256: String::new(),
+            targets: String::new(),
+            xhr: rewrite_policy(request, headers, true)?,
+            business: true,
+        })
+    }
+
+    pub fn is_business(&self) -> bool {
+        self.business
+    }
+
     pub fn candidate(
         site: &SiteSpec,
         request: &RequestHeader,
@@ -309,30 +596,10 @@ impl Rewrite {
         let rule = rules
             .iter()
             .find(|item| item.from.entry == request.uri.path())?;
-        let headers = &response.headers;
-        if !enabled(site)
-            || request.uri.path() != rule.from.entry
-            || site.action_conflict(rule)
-            || !matches!(
-                request.version,
-                http::Version::HTTP_11 | http::Version::HTTP_2
-            )
-            || !transformable(&request.headers)
-            || !transformable(headers)
-            || [
-                "transfer-encoding",
-                "content-encoding",
-                "content-disposition",
-                "content-security-policy-report-only",
-                "x-content-security-policy",
-                "x-webkit-csp",
-            ]
-            .iter()
-            .any(|h| headers.contains_key(*h))
-        {
+        if !visitor_enabled(site) || site.action_conflict(rule) {
             return None;
         }
-        let xhr = compatible_policy(headers)?;
+        let xhr = rewrite_policy(request, &response.headers, false)?;
         let targets = rules
             .iter()
             .enumerate()
@@ -351,6 +618,7 @@ impl Rewrite {
             sha256: rule.from.html_sha256.clone(),
             targets,
             xhr,
+            business: Self::business(site, request, response).is_some(),
         })
     }
 
@@ -376,18 +644,27 @@ impl Rewrite {
         response.insert_header("Cache-Control", "private, no-store")
     }
 
-    pub fn render(&self, bytes: &[u8], id: &str) -> Option<Bytes> {
+    fn matches_manifest(&self, bytes: &[u8]) -> bool {
         use pingora::tls::hash::{MessageDigest, hash};
-        let html = std::str::from_utf8(bytes).ok()?;
-        let digest = hash(MessageDigest::sha256(), bytes).ok()?;
+        if self.targets.is_empty() {
+            return false;
+        }
+        let Ok(digest) = hash(MessageDigest::sha256(), bytes) else {
+            return false;
+        };
         let (pairs, rest) = self.sha256.as_bytes().as_chunks::<2>();
-        if !rest.is_empty()
-            || pairs.len() != digest.len()
-            || !digest.iter().zip(pairs).all(|(&b, &pair)| {
+        rest.is_empty()
+            && pairs.len() == digest.len()
+            && digest.iter().zip(pairs).all(|(&b, &pair)| {
                 let hex = b"0123456789abcdef";
                 pair == [hex[usize::from(b >> 4)], hex[usize::from(b & 15)]]
             })
-        {
+    }
+
+    pub fn render(&self, bytes: &[u8], id: &str) -> Option<Bytes> {
+        let html = std::str::from_utf8(bytes).ok()?;
+        let visitor = self.matches_manifest(bytes);
+        if !canonical_id(id) || (!visitor && !self.business) {
             return None;
         }
         let lower = html.to_ascii_lowercase();
@@ -395,10 +672,11 @@ impl Rewrite {
             || lower.contains('\0')
             || lower.split("<meta").skip(1).any(|part| {
                 let tag = part.split('>').next().unwrap_or_default();
-                tag.contains("charset")
-                    && !["charset=\"utf-8\"", "charset='utf-8'", "charset=utf-8"]
-                        .iter()
-                        .any(|item| tag.contains(item))
+                (self.business && tag.contains("http-equiv") && tag.contains('&'))
+                    || tag.contains("charset")
+                        && !["charset=\"utf-8\"", "charset='utf-8'", "charset=utf-8"]
+                            .iter()
+                            .any(|item| tag.contains(item))
             })
             || lower.contains(SCRIPT)
             || lower.match_indices("<base").any(|(index, _)| {
@@ -413,11 +691,13 @@ impl Rewrite {
         {
             return None;
         }
-        // Restrict insertion to a terminal boundary of the confirmed document.
-        // A closing tag in an inline script may also appear earlier in the page.
+        // Legacy diagnostics keep their terminal boundary. A SPA needs the
+        // adapter before any bootstrap fetch, including parser-blocking JS.
         let end = lower.trim_end();
         let end = end.strip_suffix("</html>").unwrap_or(end).trim_end();
-        let at = if let Some(body) = end.strip_suffix("</body>") {
+        let at = if self.business {
+            document_start(&lower)?
+        } else if let Some(body) = end.strip_suffix("</body>") {
             body.len()
         } else if end.ends_with("</script>") {
             end.len()
@@ -425,10 +705,29 @@ impl Rewrite {
             return None;
         };
         let xhr = if self.xhr { " data-xhr=\"self\"" } else { "" };
+        let mode = if self.business {
+            r#" data-business="1""#
+        } else {
+            " defer"
+        };
+        let targets = if visitor { self.targets.as_str() } else { "" };
         let tag = format!(
-            r#"<script src="{SCRIPT}" data-page="{id}" data-targets="{}"{xhr} defer></script>"#,
-            self.targets
+            r#"<script src="{SCRIPT}" data-page="{id}" data-targets="{targets}"{xhr}{mode}></script>"#
         );
+        // Keep encoding declarations in the browser's initial 1024 bytes.
+        // Bound each scan even for malformed documents with no closing '>'.
+        if self.business {
+            for (index, _) in lower.match_indices("<meta") {
+                let part = lower.as_bytes().get(index..)?;
+                let close = part.iter().take(4096).position(|&b| b == b'>')?;
+                let meta = lower.get(index + 5..index + close)?;
+                if meta.contains('<')
+                    || meta.contains("charset") && index + close + 1 + tag.len() > 1024
+                {
+                    return None;
+                }
+            }
+        }
         let (before, after) = html.split_at(at);
         Some(Bytes::from([before, &tag, after].concat()))
     }
@@ -438,6 +737,242 @@ impl Rewrite {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn app() -> EdgeSite {
+        let spec = json!({"name":"orders", "hosts":["app.test"], "origin":"http://localhost:8080",
+            "session":{"cookie":"sid"}, "entries":["GET /","POST /login"], "business_ai":{}});
+        EdgeSite::new(SiteSpec::from_json(&spec.to_string()).unwrap(), 1, 1).unwrap()
+    }
+
+    fn id(n: u32) -> String {
+        format!("req_{n:032x}")
+    }
+
+    fn document(n: u32) -> DecisionRecord {
+        serde_json::from_value(json!({
+            "request_id":id(n), "site":"orders", "site_version":1, "at_millis":1,
+            "method":"GET", "path":"/", "decision_path":"jev_allow", "outcome":"allowed"
+        }))
+        .unwrap()
+    }
+
+    fn encoded(report: &serde_json::Value) -> String {
+        use std::fmt::Write;
+        let mut encoded = String::new();
+        for b in report.to_string().bytes() {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                encoded.push(char::from(b));
+            } else {
+                write!(encoded, "%{b:02X}").unwrap();
+            }
+        }
+        encoded
+    }
+
+    fn page_request(report: &serde_json::Value) -> RequestHeader {
+        let mut request = RequestHeader::build("PATCH", b"/orders?page=2", None).unwrap();
+        request.append_header("Host", "app.test").unwrap();
+        request.append_header("Origin", "https://app.test").unwrap();
+        request
+            .append_header("Referer", "https://app.test/home?page=1")
+            .unwrap();
+        request
+            .append_header("Sec-Fetch-Site", "same-origin")
+            .unwrap();
+        request.append_header(PAGE_HEADER, encoded(report)).unwrap();
+        request
+    }
+
+    #[test]
+    fn shell_can_precede_login_and_each_tab_owns_its_response_ids() {
+        let site = app();
+        let tabs = Reports::default();
+        for n in [1, 2] {
+            tabs.register_business(&document(n), "https://app.test:443", site.spec());
+        }
+        let take = |site: &EdgeSite, n, value: &serde_json::Value| {
+            let mut request = page_request(value);
+            let result = tabs.take_page(&mut request, Some(site), true, &id(n), Instant::now());
+            assert!(!request.headers.contains_key(PAGE_HEADER));
+            result
+        };
+        let first = json!({"v":1,"page":id(1),"seq":1,"prefetch":true,"items":[]});
+        assert!(take(&site, 3, &first).0.unwrap().prefetch);
+        let mut edit = json!({"v":1,"page":id(2),"seq":3,"prefetch":false,"items":[
+            {"source":id(3),"object":"1001","action":"edit","state":"enabled"}
+        ]});
+        assert_eq!(take(&site, 4, &edit), (None, "mismatch"));
+        edit["page"] = json!(id(1));
+        // A policy reload may reuse the same DB version, but changes scope.
+        assert_eq!(take(&app(), 5, &edit), (None, "mismatch"));
+        let (accepted, status) = take(&site, 6, &edit);
+        assert_eq!(status, "valid");
+        let report = accepted.unwrap();
+        assert_eq!(report.items[0].source, id(3));
+        assert_eq!(report.items[0].object, "1001");
+        assert_eq!(take(&site, 7, &edit), (None, "duplicate"));
+        edit["seq"] = json!(2);
+        assert_eq!(take(&site, 8, &edit), (None, "late"));
+        edit["page"] = json!(id(2));
+        edit["items"][0]["source"] = json!(id(2));
+        assert_eq!(take(&site, 9, &edit).1, "valid");
+        let mut expired = page_request(&first);
+        assert_eq!(
+            tabs.take_page(
+                &mut expired,
+                Some(&site),
+                true,
+                &id(10),
+                Instant::now() + DOCUMENT_LIFETIME
+            ),
+            (None, "late")
+        );
+    }
+
+    #[test]
+    fn invalid_reports_do_not_consume_sequence_or_forward_metadata() {
+        let site = app();
+        let pages = Reports::default();
+        pages.register_business(&document(1), "https://app.test:443", site.spec());
+        let control =
+            json!({"source":id(1), "object":"4711", "action":"approve", "state":"disabled"});
+        let valid = json!({"page":id(1),"v":1,"seq":1,"items":[control]});
+        let check = |mut request: RequestHeader, expected| {
+            let (report, status) =
+                pages.take_page(&mut request, Some(&site), true, &id(2), Instant::now());
+            assert_eq!(status, expected);
+            assert_eq!(report.is_some(), status == "valid");
+            assert!(!request.headers.contains_key(PAGE_HEADER));
+        };
+        for (name, value) in [
+            ("Host", "app.test:8443"),
+            ("Origin", "http://app.test"),
+            ("Sec-Fetch-Site", "same-site"),
+            ("Referer", "https://app.test:8443/"),
+            ("Sec-Fetch-Mode", "navigate"),
+            ("Sec-Fetch-Dest", "document"),
+        ] {
+            let mut request = page_request(&valid);
+            request.insert_header(name, value).unwrap();
+            check(request, "mismatch");
+        }
+        let mut missing = page_request(&valid);
+        missing.remove_header(PAGE_HEADER);
+        check(missing, "missing");
+        let mut duplicate = page_request(&valid);
+        duplicate
+            .append_header(PAGE_HEADER, encoded(&valid))
+            .unwrap();
+        check(duplicate, "invalid");
+        for (pointer, value) in [
+            ("/v", json!(2)),
+            ("/seq", json!(0)),
+            ("/page", json!("unassigned")),
+            ("/items/0/action", json!("save")),
+            ("/items/0/state", json!("other")),
+            ("/items/0/object", json!("free form text")),
+            ("/items/0/source", json!(id(0))),
+            ("/items", json!([control, control])),
+            ("/items/0/object", json!("a".repeat(REPORT_BYTES))),
+        ] {
+            let mut bad = valid.clone();
+            *bad.pointer_mut(pointer).unwrap() = value;
+            check(page_request(&bad), "invalid");
+        }
+        let mut extra = valid.clone();
+        extra["items"][0]["text"] = json!("unnecessary");
+        check(page_request(&extra), "invalid");
+        check(page_request(&valid), "valid");
+    }
+
+    #[test]
+    fn opt_in_injects_before_initial_script_and_keeps_http_framing() {
+        let site = app();
+        let request = RequestHeader::build("GET", b"/home?page=1", None).unwrap();
+        let html = br#"<!doctype html><html lang="en"><head><meta charset="utf-8"><script src="/app.js"></script></head><body></body></html>"#;
+        for version in [http::Version::HTTP_11, http::Version::HTTP_2] {
+            let mut response = ResponseHeader::build(200, None).unwrap();
+            response.insert_header("Content-Type", "text/html").unwrap();
+            response
+                .insert_header("Content-Length", html.len().to_string())
+                .unwrap();
+            response
+                .insert_header(
+                    "Content-Security-Policy",
+                    "default-src 'self'; frame-ancestors 'none'",
+                )
+                .unwrap();
+            response.insert_header("ETag", "old").unwrap();
+            let rewrite = Rewrite::business(site.spec(), &request, &response).unwrap();
+            assert!(rewrite.is_business());
+            assert!(Rewrite::candidate(site.spec(), &request, &response).is_none());
+            Rewrite::prepare(&mut response, version).unwrap();
+            assert!(!response.headers.contains_key("etag"));
+            assert!(!response.headers.contains_key("content-length"));
+            assert_eq!(
+                response.headers.contains_key("transfer-encoding"),
+                version == http::Version::HTTP_11
+            );
+            assert_eq!(response.headers["cache-control"], "private, no-store");
+            assert_eq!(
+                response.headers["content-security-policy"],
+                "default-src 'self'; frame-ancestors 'none'"
+            );
+            let output = rewrite.render(html, &id(1)).unwrap();
+            let output = std::str::from_utf8(&output).unwrap();
+            assert!(output.contains(r#"data-business="1""#));
+            assert!(output.contains(r#"data-xhr="self""#));
+            assert!(output.find(SCRIPT).unwrap() < output.find("/app.js").unwrap());
+            assert!(rewrite.render(output.as_bytes(), &id(2)).is_none());
+        }
+    }
+
+    #[test]
+    fn skip_unsafe_business_documents() {
+        let site = app();
+        let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+        let mut response = ResponseHeader::build(200, None).unwrap();
+        response.insert_header("Content-Type", "text/html").unwrap();
+        assert!(Rewrite::business(site.spec(), &request, &response).is_none());
+        response.insert_header("Content-Length", "128").unwrap();
+        for (key, value) in [
+            ("Content-Security-Policy", "script-src 'none'"),
+            (
+                "Content-Security-Policy",
+                "script-src 'self' 'strict-dynamic'",
+            ),
+            ("Content-Security-Policy-Report-Only", "default-src 'self'"),
+            ("Content-Disposition", "attachment"),
+            ("Signature", "test"),
+            ("Content-Digest", "test"),
+            ("Integrity-Policy", "blocked-destinations=(script)"),
+            ("Transfer-Encoding", "chunked"),
+            ("Cache-Control", "private, no-transform"),
+            ("Content-Encoding", "gzip"),
+            ("Content-Type", "text/html;charset=gbk"),
+            ("Content-Length", "1048577"),
+            ("Content-Range", "bytes 0-127/512"),
+        ] {
+            let mut bad = response.clone();
+            bad.insert_header(key, value).unwrap();
+            assert!(
+                Rewrite::business(site.spec(), &request, &bad).is_none(),
+                "{key}"
+            );
+        }
+        let rewrite = Rewrite::business(site.spec(), &request, &response).unwrap();
+        for html in [
+            "<html><head><meta http-equiv=content-security-policy></head></html>",
+            "<head><meta charset='gbk'></head>",
+            "<body><base href='/other/'></body>",
+            "<script src='/_xshield/visitor-v1.js'></script>",
+            "<html><head title='a>b'>",
+        ] {
+            assert!(rewrite.render(html.as_bytes(), &id(1)).is_none());
+        }
+        request.append_header("Sec-Fetch-Dest", "iframe").unwrap();
+        assert!(Rewrite::business(site.spec(), &request, &response).is_none());
+    }
 
     #[test]
     fn only_legacy_business_headers_survive_extraction() {
@@ -505,16 +1040,16 @@ mod tests {
             site: "lab".into(),
             version: 1,
             authority: "https://app.test:443".into(),
-            visitor: "guest".into(),
+            binding: "guest",
             created: now,
             highest: 0,
             seen: 0,
         };
-        assert_eq!(page.check(now, 1, false), "matched");
-        assert_eq!(page.check(now, 3, true), "ambiguous");
-        assert_eq!(page.check(now, 1, false), "duplicate");
-        assert_eq!(page.check(now, 2, false), "late");
-        assert_eq!(page.check(now, u32::MAX, false), "matched");
-        assert_eq!(page.check(now + LIFETIME, u32::MAX, false), "late");
+        assert_eq!(page.check(now, 1, LIFETIME), "matched");
+        assert_eq!(page.check(now, 3, LIFETIME), "matched");
+        assert_eq!(page.check(now, 1, LIFETIME), "duplicate");
+        assert_eq!(page.check(now, 2, LIFETIME), "late");
+        assert_eq!(page.check(now, u32::MAX, LIFETIME), "matched");
+        assert_eq!(page.check(now + LIFETIME, u32::MAX, LIFETIME), "late");
     }
 }

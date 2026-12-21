@@ -4,13 +4,15 @@
 import { reportText, sessionText } from "../../lib/visitor-trace.ts";
 import { Link } from "@tanstack/react-router";
 import { Button } from "antd";
-import { useRequestDetail } from "../../api/queries.ts";
+import { useAuditedRequest } from "../request-detail/useAuditedRequest.ts";
+import { businessExplanation } from "../request-detail/business-ai.ts";
 import { keepScope } from "../../app/scope.ts";
 import { apiValueLocations, isNameValue } from "../../lib/api-name.ts";
 import { explainRecord } from "../../lib/explain.ts";
 import { fmtElapsed, fmtLocalDateTime, fmtMs } from "../../lib/format.ts";
 import { isSessionLabel } from "../../lib/ids.ts";
-import { DecisionTag, JevCell, OutcomeTag } from "../../ui/Badges.tsx";
+import { OutcomeTag } from "../../ui/Badges.tsx";
+import { AuditDecisionTag, AuditJevCell } from "../request-detail/BusinessAudit.tsx";
 import { JevAnswers } from "../../ui/JevAnswers.tsx";
 import { ErrorBar, Loading } from "../../ui/Page.tsx";
 import { CopyButton } from "../../ui/RequestRef.tsx";
@@ -26,7 +28,7 @@ type Props = {
 };
 
 export function PeekPanel({ requestId, onClose, onOpen }: Props) {
-  const detail = useRequestDetail(requestId);
+  const detail = useAuditedRequest(requestId);
 
   if (detail.isPending) {
     return (
@@ -49,16 +51,18 @@ export function PeekPanel({ requestId, onClose, onOpen }: Props) {
   const toVerify = (trace.values ?? []).filter(
     (value) => !value.inert && !value.verified && !isNameValue(value, names),
   );
-  const explanation = explainRecord({
-    decision_path: summary.decision_path,
-    outcome: summary.outcome,
-    status: summary.status,
-    host: summary.host,
-    context: summary.context,
-    trace,
-    jev,
-    api: summary.api,
-  });
+  const explanation =
+    businessExplanation(detail.data) ??
+    explainRecord({
+      decision_path: summary.decision_path,
+      outcome: summary.outcome,
+      status: summary.status,
+      host: summary.host,
+      context: summary.context,
+      trace,
+      jev,
+      api: summary.api,
+    });
 
   return (
     <aside className="peek" aria-label="预览">
@@ -70,8 +74,8 @@ export function PeekPanel({ requestId, onClose, onOpen }: Props) {
       </div>
       <div className="row" style={{ marginTop: 6 }}>
         <OutcomeTag outcome={summary.outcome} />
-        <DecisionTag path={summary.decision_path} />
-        <JevCell jev={summary.jev} />
+        <AuditDecisionTag row={summary} />
+        <AuditJevCell row={summary} />
       </div>
       <div className="explain">
         <SafeText text={explanation} />

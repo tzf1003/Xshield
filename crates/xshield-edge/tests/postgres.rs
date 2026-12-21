@@ -12,12 +12,14 @@ use serde_json::json;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, PgPool, Row};
+use xshield_core::context::log::BusinessAiEvent;
+use xshield_core::context::trace::TraceBusinessAi;
 use xshield_core::context::{
     Api, Conclusion, ContextKind, DecisionPath, DecisionRecord, JevRecord, Outcome, Timing, Trace,
 };
 use xshield_core::model::{ApiKey, JEV_TIMEOUT_MS, JevRoute, JevSpec};
 use xshield_edge::jev_settings::JevLoader;
-use xshield_edge::sink::{Counters, DecisionSink, Gap, now_millis, write_postgres};
+use xshield_edge::sink::{Counters, DecisionSink, Gap, now_millis, write_analysis, write_postgres};
 use xshield_edge::sites::{ORIGIN_INVALID, SiteStatus, SiteTable};
 use xshield_edge::source::{SiteLoader, SiteSource};
 use xshield_edge::status::{self, Beat, Instance};
@@ -231,6 +233,123 @@ async fn edge_sites(pool: &PgPool, edge: &str) -> Option<serde_json::Value> {
         .fetch_optional(pool)
         .await
         .expect("edge_status read")
+}
+
+#[tokio::test]
+#[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
+async fn analysis_before_insert_and_duplicate_results_keep_the_original_refusal() {
+    let pool = database("analysis").await;
+    let at = now();
+    partition_for(&pool, at).await;
+    let id = "req_00000000000000000000000000000363";
+    let at_millis = u64::try_from(at).expect("positive");
+    let (sink, rx) = DecisionSink::channel(10);
+    let counters = sink.counters();
+    let (events, updates) = tokio::sync::mpsc::channel(10);
+    let merger = tokio::spawn(write_analysis(
+        Some(pool.clone()),
+        updates,
+        counters.clone(),
+    ));
+    let pending = TraceBusinessAi {
+        mode: "async".into(),
+        status: "queued".into(),
+        policy: "expired_session".into(),
+        action: "edit".into(),
+        batches: 1,
+        ..TraceBusinessAi::default()
+    };
+    let event = |status: &str, model| BusinessAiEvent {
+        at_millis,
+        request_id: id.into(),
+        business_ai: TraceBusinessAi {
+            mode: "async".into(),
+            status: status.into(),
+            model,
+            attempts: 1,
+            ..TraceBusinessAi::default()
+        },
+    };
+    let first = event("completed", Some(Conclusion::Allow));
+    events.send(first.clone()).await.expect("early result");
+    tokio::time::sleep(xshield_edge::sink::BATCH_WAIT * 2).await;
+    let writer = tokio::spawn(write_postgres(pool.clone(), rx, counters.clone()));
+    let mut row = judged(id, at_millis);
+    row.status = Some(401);
+    row.decision_path = DecisionPath::NoSession;
+    row.trace.business_ai = Some(pending);
+    row.jev = None;
+    sink.send(row);
+    drop(sink);
+    writer.await.expect("insert");
+    events
+        .send(event("started", None))
+        .await
+        .expect("out of order");
+    events.send(first).await.expect("duplicate");
+    events
+        .send(event("completed", Some(Conclusion::Deny)))
+        .await
+        .expect("late reply");
+    drop(events);
+    tokio::time::timeout(Duration::from_secs(5), merger)
+        .await
+        .expect("drain")
+        .expect("merger task");
+    assert_eq!(counters.written(), 1);
+    assert_eq!(counters.write_errors(), 0);
+    let rows = sqlx::query(
+        "SELECT status, outcome, decision_path, trace -> 'business_ai' AS audit,
+                jev IS NULL AS no_inline_call FROM decision_log WHERE request_id = $1",
+    )
+    .bind(id)
+    .fetch_all(&pool)
+    .await
+    .expect("select");
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.get::<i16, _>("status"), 401);
+    assert_eq!(row.get::<String, _>("outcome"), "blocked");
+    assert_eq!(row.get::<String, _>("decision_path"), "no_session");
+    assert!(row.get::<bool, _>("no_inline_call"));
+    let sqlx::types::Json(audit) = row.get::<sqlx::types::Json<TraceBusinessAi>, _>("audit");
+    assert_eq!(audit.action, "edit");
+    assert_eq!(audit.policy, "expired_session");
+    assert_eq!(audit.status, "completed");
+    assert_eq!(audit.model, Some(Conclusion::Allow));
+}
+
+#[tokio::test]
+#[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
+async fn unavailable_pool_expires_a_batch_of_analysis_events_within_one_retry_window() {
+    let pool = database("analysis_pool").await;
+    let mut busy = Vec::new();
+    for _ in 0..4 {
+        busy.push(pool.acquire().await.expect("reserve every connection"));
+    }
+    let (sink, _) = DecisionSink::channel(10);
+    let counters = sink.counters();
+    let (events, updates) = tokio::sync::mpsc::channel(10);
+    let at_millis = now_millis();
+    for i in 0..3 {
+        events
+            .try_send(BusinessAiEvent {
+                at_millis,
+                request_id: format!("req_{i:032x}"),
+                business_ai: TraceBusinessAi::default(),
+            })
+            .expect("enqueue analysis");
+    }
+    drop(events);
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        write_analysis(Some(pool), updates, counters.clone()),
+    )
+    .await
+    .expect("the retry window includes waiting for the pool");
+    assert_eq!(counters.write_errors(), 3);
+    assert_eq!(counters.written(), 0);
+    drop(busy);
 }
 
 #[tokio::test]
@@ -600,6 +719,11 @@ async fn a_site_change_is_reported_without_waiting_for_the_interval() {
         environment_settings_from(|_| None),
         KeySealer::from_context_secret(&[7; 32]).expect("a 32-byte secret"),
     ));
+    let mut expected = [
+        judge.prompt().id().to_owned(),
+        judge.business_prompt().id().to_owned(),
+    ];
+    expected.sort();
     let heartbeat = tokio::spawn(status::run(
         pool.clone(),
         judge,
@@ -608,7 +732,7 @@ async fn a_site_change_is_reported_without_waiting_for_the_interval() {
         instance,
         jev,
     ));
-    // The first beat happens at once; it also registers the prompt before it.
+    // The first beat registers the legacy and per-request questions before reporting.
     let deadline = Instant::now() + Duration::from_secs(5);
     while edge_sites(&pool, "edge-n").await.is_none() {
         assert!(Instant::now() < deadline, "the first beat was not written");
@@ -616,11 +740,11 @@ async fn a_site_change_is_reported_without_waiting_for_the_interval() {
     }
     let before = edge_sites(&pool, "edge-n").await.expect("first beat");
     assert_eq!(before, json!({}));
-    let prompts: i64 = sqlx::query_scalar("SELECT count(*) FROM jev_prompts")
-        .fetch_one(&pool)
+    let prompts: Vec<String> = sqlx::query_scalar("SELECT id FROM jev_prompts ORDER BY id")
+        .fetch_all(&pool)
         .await
-        .expect("prompts");
-    assert_eq!(prompts, 1);
+        .expect("registered prompt versions");
+    assert_eq!(prompts, expected);
 
     sqlx::query("INSERT INTO site_configs (name, spec, version) VALUES ('emr', $1, 1)")
         .bind(spec("a.test", "http://127.0.0.1:1"))

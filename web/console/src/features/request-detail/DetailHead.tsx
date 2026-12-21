@@ -12,10 +12,12 @@ import { explainRecord } from "../../lib/explain.ts";
 import { fmtElapsed, fmtLocalDateTime, fmtMs, fmtUtc } from "../../lib/format.ts";
 import { isRequestId, isSessionLabel, isSiteName } from "../../lib/ids.ts";
 import { API_LABEL } from "../../lib/vocab.ts";
-import { DecisionTag, JevCell, OutcomeTag } from "../../ui/Badges.tsx";
+import { OutcomeTag } from "../../ui/Badges.tsx";
+import { AuditDecisionTag, AuditJevCell } from "./BusinessAudit.tsx";
 import { CopyButton } from "../../ui/RequestRef.tsx";
 import { SafeText } from "../../ui/SafeText.tsx";
 import { REDACTED } from "./detail-model.ts";
+import { businessExplanation } from "./business-ai.ts";
 
 /**
  * The search of a neighbour link: the scope and the tab stay, the highlight of this request does not.
@@ -99,16 +101,18 @@ function ApiLine({ api }: { api: ApiInfo }) {
 
 export function DetailHead({ detail, requestId }: { detail: RequestDetail; requestId: string }) {
   const { summary, trace, jev, edge, neighbors } = detail;
-  const explanation = explainRecord({
-    decision_path: summary.decision_path,
-    outcome: summary.outcome,
-    status: summary.status,
-    host: summary.host,
-    context: summary.context,
-    trace,
-    jev,
-    api: summary.api,
-  });
+  const explanation =
+    businessExplanation(detail) ??
+    explainRecord({
+      decision_path: summary.decision_path,
+      outcome: summary.outcome,
+      status: summary.status,
+      host: summary.host,
+      context: summary.context,
+      trace,
+      jev,
+      api: summary.api,
+    });
   const utcClock = fmtUtc(summary.at_millis).split(" ")[1] ?? "";
   const prev = neighbors.prev !== null && isRequestId(neighbors.prev) ? neighbors.prev : null;
   const next = neighbors.next !== null && isRequestId(neighbors.next) ? neighbors.next : null;
@@ -190,8 +194,8 @@ export function DetailHead({ detail, requestId }: { detail: RequestDetail; reque
           </div>
           <div className="rd-tags">
             <OutcomeTag outcome={summary.outcome} />
-            <DecisionTag path={summary.decision_path} />
-            <JevCell jev={summary.jev} />
+            <AuditDecisionTag row={summary} />
+            <AuditJevCell row={summary} />
           </div>
         </div>
         {summary.api !== null ? <ApiLine api={summary.api} /> : null}

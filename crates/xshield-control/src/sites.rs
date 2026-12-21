@@ -851,6 +851,51 @@ mod tests {
     }
 
     #[test]
+    fn business_ai_write_and_revert_show_independent_site_policies() {
+        let mut body = json!({"spec": {
+            "name":"orders-example-test", "hosts":["orders.example.test"],
+            "origin":"https://origin.example.test", "session":{"header":"Authorization"},
+            "entries":["GET /", "POST /login"]
+        }});
+        let parse = |value: &Value| spec_from_body(&serde_json::from_value(value.clone()).unwrap());
+        let original = parse(&body).unwrap();
+        body["spec"]["business_ai"] = json!({});
+        let observing = parse(&body).unwrap();
+        assert_eq!(observing.mode(), Mode::Observe);
+        let forward = diff_specs(Some(&original), Some(&observing));
+        let rollback = diff_specs(Some(&observing), Some(&original));
+        for (field, value) in [
+            ("business_ai.evidence_ttl_minutes", json!(480)),
+            ("business_ai.on_unknown", json!("deny")),
+        ] {
+            assert!(forward.contains(&DiffBody::Scalar {
+                field: field.to_owned(),
+                from: Value::Null,
+                to: value.clone(),
+            }));
+            assert!(rollback.contains(&DiffBody::Scalar {
+                field: field.to_owned(),
+                from: value,
+                to: Value::Null,
+            }));
+        }
+        body["spec"]["business_ai"]["on_unknown"] = json!("allow");
+        let changed = parse(&body).unwrap();
+        assert_eq!(
+            diff_specs(Some(&observing), Some(&changed)),
+            vec![DiffBody::Scalar {
+                field: "business_ai.on_unknown".to_owned(),
+                from: json!("deny"),
+                to: json!("allow"),
+            }]
+        );
+        body["spec"]["business_ai"]["evidence_ttl_minutes"] = json!(0);
+        assert!(parse(&body).is_err());
+        body["spec"]["business_ai"] = Value::Null;
+        assert!(parse(&body).is_err());
+    }
+
+    #[test]
     fn a_reserved_site_name_is_refused() {
         let body = json!({"spec": serde_json::from_str::<Value>(&BASE.replace("juice", "validate")).expect("json")});
         let error = spec_from_body(&serde_json::from_value(body).unwrap()).expect_err("reserved");

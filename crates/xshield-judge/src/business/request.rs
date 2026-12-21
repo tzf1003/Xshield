@@ -1,0 +1,790 @@
+//! Request-side structural hints. No candidate grants a right.
+mod types;
+
+use std::collections::{HashMap, HashSet};
+
+use crate::context::{ContextKey, Digest16, SessionContext, request_number};
+use crate::engine::RequestFacts;
+use crate::trace::carries_credential;
+use crate::values::{
+    ExtractedRequest, RequestValue, business_document, is_header_at, path_segment,
+};
+use serde_json::Value;
+use xshield_core::context::SiteSpec;
+use xshield_core::context::business::{BusinessInput, PageReport};
+
+use super::{
+    Action, Control, Evidence, Target, id_field, identifier, kind, operation, route_kind, secret,
+};
+
+// The compact business input must fit alongside request values in each 8 KiB state.
+const TARGETS: usize = 32;
+const FIELDS: usize = u32::BITS as usize;
+const FIELD_BYTES: usize = 64;
+const SENT: usize = 256;
+
+// Only lives during extraction. Match the flat reading to the same JSON
+// occurrence before carrying its keyed target into the session.
+struct RowBinding {
+    at: String,
+    value: String,
+    target: Target,
+}
+
+// The wire format carries an ordered union of fields. Keep row membership
+// locally so heterogeneous batches check each row's own writable fields.
+#[derive(Debug, Default)]
+pub(super) struct Submitted {
+    pub form: Option<Digest16>,
+    names: Vec<Digest16>,
+    shared: u32,
+    rows: HashMap<Target, u32>,
+}
+
+impl Submitted {
+    pub(super) fn permitted_since(
+        &self,
+        target: Target,
+        allowed: &[(Digest16, u128)],
+    ) -> Option<u128> {
+        let qualified = self.rows.get(&target);
+        let mask = self
+            .rows
+            .iter()
+            .filter(|(row, _)| {
+                row.id == target.id
+                    && (qualified.is_none() || row.kind.is_none() || row.kind == target.kind)
+            })
+            .fold(self.shared, |union, (_, fields)| union | fields);
+        self.names
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| mask & (1 << index) != 0)
+            .try_fold(0, |since, (_, name)| {
+                let (_, first) = allowed.iter().find(|(field, _)| field == name)?;
+                Some(since.max(*first))
+            })
+    }
+}
+
+pub(super) struct Item {
+    pub source: u128,
+    pub id: Digest16,
+    pub action: Action,
+    pub state: Control,
+}
+
+pub(super) struct Report {
+    pub page: u128,
+    pub seq: u32,
+    pub items: Vec<Item>,
+}
+
+impl Report {
+    fn extract(key: &ContextKey, report: &PageReport) -> Option<Self> {
+        let page = request_number(&report.page);
+        if report.v != 1 || report.seq == 0 || page == 0 || report.items.len() > 32 {
+            return None;
+        }
+        let mut items = Vec::with_capacity(report.items.len());
+        for item in &report.items {
+            let source = request_number(&item.source);
+            let action = Action::parse(&item.action)?;
+            if source == 0 || item.action != action.name() || !identifier(&item.object) {
+                return None;
+            }
+            let state = match item.state.as_str() {
+                "enabled" => Control::Enabled,
+                "disabled" => Control::Disabled,
+                "hidden" => Control::Hidden,
+                "unknown" => Control::Unknown,
+                _ => return None,
+            };
+            items.push(Item {
+                source,
+                id: key.mac("value", item.object.as_bytes()),
+                action,
+                state,
+            });
+        }
+        Some(Self {
+            page,
+            seq: report.seq,
+            items,
+        })
+    }
+}
+
+/// Request facts safe to carry to the authenticated session. All object values,
+/// including the ones reported by a page, have already been keyed.
+pub struct RequestEvidence<'a> {
+    pub(super) key: &'a ContextKey,
+    pub(super) policy: &'a [u8],
+    pub(super) id: u128,
+    pub(super) now: u64,
+    pub(super) ttl: u64,
+    pub(super) targets: Vec<Target>,
+    pub(super) hints: Vec<Target>,
+    pub(super) fields: Submitted,
+    pub(super) input: BusinessInput,
+    pub(super) candidate: Option<String>,
+    pub(super) report: Option<Report>,
+    pub(super) sent: HashSet<Digest16>,
+    pub(super) query: Option<Digest16>,
+    landing: Option<Target>,
+    pub(super) background: bool,
+    pub(super) prefetch: bool,
+    pub(super) suppress: bool,
+}
+
+impl<'a> RequestEvidence<'a> {
+    /// Parse once before taking the site lock. Use the complete extracted
+    /// request, including inert path components and repeated fields.
+    #[must_use]
+    pub fn extract(
+        key: &'a ContextKey,
+        site: &'a SiteSpec,
+        req: &RequestFacts<'_>,
+        values: &ExtractedRequest,
+        report: Option<&PageReport>,
+    ) -> Self {
+        let parsed = report.and_then(|r| Report::extract(key, r));
+        let mut data = Self {
+            key,
+            policy: site.policy_digest(),
+            id: request_number(req.request_id),
+            now: req.now_ms,
+            ttl: site
+                .business_ai()
+                .map_or(0, |c| u64::from(c.evidence_ttl_minutes) * 60_000),
+            targets: Vec::new(),
+            hints: Vec::new(),
+            fields: Submitted::default(),
+            candidate: None,
+            input: BusinessInput {
+                hook: if report.is_some() && parsed.is_none() {
+                    "invalid"
+                } else {
+                    "missing"
+                }
+                .into(),
+                incomplete: req.body_over_limit || values.truncated || values.method_field_unread,
+                ..BusinessInput::default()
+            },
+            report: parsed,
+            sent: HashSet::new(),
+            landing: None,
+            query: req
+                .query
+                .map(|query| key.mac("business.query", query.as_bytes())),
+            prefetch: report.is_some_and(|p| p.prefetch)
+                || req.headers.iter().any(|(name, value)| {
+                    matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "purpose" | "sec-purpose" | "x-purpose"
+                    ) && value
+                        .split([';', ',', ' '])
+                        .any(|p| p.eq_ignore_ascii_case("prefetch"))
+                }),
+            background: false,
+            suppress: req.body_over_limit || values.truncated,
+        };
+        if data.ttl > 0 {
+            data.read(site, req, values);
+            if !data.input.incomplete
+                && let Some((reference, prefix)) = landing_reference(site, req)
+            {
+                let id = data.digest(reference);
+                if data.targets.iter().all(|target| target.id == id) {
+                    data.landing = Some(Target {
+                        id,
+                        kind: route_kind(key, prefix),
+                    });
+                }
+            }
+            // A native form can corroborate a known verb or supply a missing one.
+            // Site-declared operations require their own per-object evidence.
+            if data.candidate.is_none()
+                && !data.input.incomplete
+                && let [target] = data.targets.as_slice()
+            {
+                data.fields.form = super::html::submission(key, req, target.id, &data.input.fields);
+            }
+        }
+        data
+    }
+
+    /// Register the request and return its owned model input. The caller can
+    /// release the session lock as soon as this method returns.
+    #[must_use]
+    pub fn apply(mut self, session: Option<&mut SessionContext>) -> BusinessInput {
+        if self.ttl == 0 {
+            return BusinessInput::default();
+        }
+        if let Some(reference) = self.landing
+            && !session
+                .as_deref()
+                .and_then(|s| s.business.as_ref())
+                .is_some_and(|state| state.knows(reference))
+        {
+            self.targets.retain(|target| target.id != reference.id);
+            self.hints.retain(|target| target.id != reference.id);
+            self.input.action = "entry".into();
+        }
+        let Some(session) = session else {
+            return Evidence::unbound(self);
+        };
+        Evidence::for_session(session, self.policy, self.id).prepare(self)
+    }
+
+    fn read(&mut self, site: &SiteSpec, req: &RequestFacts<'_>, values: &ExtractedRequest) {
+        let path = req.route.map_or(req.path, |route| route.logical_path());
+        let route = path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or_default();
+        let registered = site
+            .matching_method_entry(req.method, path)
+            .is_some_and(|entry| !entry.contains("{id}"));
+        self.background |= matches!(
+            route.to_ascii_lowercase().as_str(),
+            "poll" | "polling" | "heartbeat" | "keepalive"
+        );
+        let guard = Privacy {
+            site,
+            credential: req
+                .credential
+                .and_then(|s| s.split_ascii_whitespace().next_back()),
+        };
+        let mut verbs = Verbs::from_route(req, route, &guard);
+        // A resolved custom verb is an operation, not an object type.
+        let collection = route_kind(
+            self.key,
+            if verbs.candidate.is_some() {
+                req.path
+            } else {
+                path
+            },
+        );
+        let mut rows = Vec::new();
+        let (json, document) = self.read_document(req.body, &guard, collection, &mut rows);
+        let rpc = document
+            .as_ref()
+            .is_some_and(|root| root.get("jsonrpc").is_some());
+        let mut preceding = None;
+        let mut possible_path_target = None;
+        for value in values.values.iter().chain(&Self::empty_form_fields(req)) {
+            if is_header_at(&value.at) || value.at.ends_with("#name") {
+                continue;
+            }
+            if !guard.visible(&value.at) || carries_credential(&value.value, guard.credential) {
+                continue;
+            }
+            if path_segment(&value.at).is_some() {
+                if preceding.is_some()
+                    && !registered
+                    && value.value == route
+                    && operation(route).is_none()
+                    && identifier(route)
+                    && (route.len() <= 2 || kind(self.key, route).is_some())
+                    && !route.contains('.')
+                    && !route.bytes().any(|c| c.is_ascii_digit())
+                {
+                    possible_path_target = Some((route, preceding));
+                }
+                self.path_part(&value.value, &mut preceding);
+                continue;
+            }
+            let field = value.at.split_once('.').map_or("", |(_, name)| name);
+            let name = leaf(field);
+            if rpc && field == "id" {
+                continue;
+            }
+            if selector(name) {
+                verbs.add(&value.value, &guard);
+                continue;
+            }
+            if self.background_marker(name, &value.value) {
+                continue;
+            }
+            if id_field(name) || value.at == "body[]" || value.at == "body.params[]" {
+                self.take_ids(value, name, collection, &mut rows);
+            } else if !pagination(name) {
+                if !json || value.at.starts_with("query.") {
+                    self.add_field(field, None);
+                }
+                self.hint(&value.value, collection);
+                self.suppress |= field.split('.').any(|part| authority_field(leaf(part)));
+            }
+        }
+        if self.targets.is_empty()
+            && let Some((value, hint)) = possible_path_target
+        {
+            self.add_target(value, hint);
+        }
+        self.qualify(document.as_ref(), values, collection, &guard);
+        self.input.action = verbs
+            .action(
+                req,
+                route,
+                registered,
+                !self.targets.is_empty(),
+                &mut self.input.incomplete,
+            )
+            .into();
+        self.candidate = verbs.candidate.filter(|_| self.input.action == "declared");
+        if !req.method_overrides.is_empty() || values.method_field_unread {
+            self.input.incomplete = true;
+        }
+        self.suppress |= self.input.incomplete;
+    }
+
+    fn read_document(
+        &mut self,
+        body: &[u8],
+        guard: &Privacy<'_>,
+        collection: Option<Digest16>,
+        rows: &mut Vec<RowBinding>,
+    ) -> (bool, Option<Value>) {
+        let body = body.trim_ascii();
+        if !matches!(body.first(), Some(b'{' | b'[')) {
+            return (false, None);
+        }
+        let document = business_document(body);
+        if let Some(root) = &document {
+            self.read_fields(root, "", guard, None, collection, rows);
+        } else {
+            self.input.incomplete = true;
+            self.suppress = true;
+        }
+        (true, document)
+    }
+
+    fn background_marker(&mut self, name: &str, text: &str) -> bool {
+        let yes = matches!(text.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+        match name.to_ascii_lowercase().as_str() {
+            "prefetch" | "preload" => self.prefetch |= yes,
+            "poll" | "polling" | "background" => self.background |= yes,
+            _ => return false,
+        }
+        true
+    }
+
+    fn read_fields(
+        &mut self,
+        node: &Value,
+        path: &str,
+        guard: &Privacy<'_>,
+        owner: Option<Target>,
+        collection: Option<Digest16>,
+        rows: &mut Vec<RowBinding>,
+    ) {
+        match node {
+            Value::Object(map) if !map.is_empty() => {
+                for (name, value) in map {
+                    if guard.visible(name)
+                        && !selector(name)
+                        && !matches!(name.as_str(), "jsonrpc" | "prefetch" | "poll")
+                    {
+                        let child = if path.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{path}.{name}")
+                        };
+                        self.read_fields(value, &child, guard, owner, collection, rows);
+                    }
+                }
+            }
+            Value::Array(array) if !array.is_empty() => {
+                let item = format!("{path}[]");
+                let named = kind(self.key, leaf(path));
+                let collection = named.or(collection);
+                for child in array {
+                    let row = child.as_object().and_then(|row| {
+                        let mut ids = row
+                            .iter()
+                            .filter(|(name, _)| id_field(name) && guard.visible(name));
+                        let (name, id) = ids.next()?;
+                        if ids.next().is_some() {
+                            return None;
+                        }
+                        let id = super::origin::scalar(id)?;
+                        if rows.len() >= TARGETS {
+                            self.input.incomplete = true;
+                            return None;
+                        }
+                        let labels = super::kinds::Labels::from_row(self.key, row);
+                        let (kind, _) =
+                            labels.resolve_row(self.key, name, collection, named.is_some());
+                        let target = Target {
+                            id: self.key.mac("value", id.as_bytes()),
+                            kind,
+                        };
+                        let separator = if item.starts_with('[') { "" } else { "." };
+                        rows.push(RowBinding {
+                            at: format!("body{separator}{item}.{name}"),
+                            value: id,
+                            target,
+                        });
+                        // An empty write set still belongs to this precise row.
+                        self.fields.rows.entry(target).or_default();
+                        Some(target)
+                    });
+                    self.read_fields(child, &item, guard, row.or(owner), collection, rows);
+                }
+            }
+            _ if !path.is_empty() && !id_field(leaf(path)) => self.add_field(path, owner),
+            _ if id_field(leaf(path)) && !matches!(node, Value::String(_) | Value::Number(_)) => {
+                self.input.incomplete = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn add_field(&mut self, field: &str, owner: Option<Target>) {
+        let index = self.input.fields.iter().position(|prior| prior == field);
+        if field.is_empty()
+            || field.len() > FIELD_BYTES
+            || index.is_none() && self.input.fields.len() >= FIELDS
+            || !field
+                .chars()
+                .all(|c| c.is_alphabetic() || c.is_ascii_digit() || "_-.[]".contains(c))
+            || field
+                .split(['.', '[', ']'])
+                .any(|part| part.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+        {
+            self.input.incomplete = true;
+            return;
+        }
+        let index = index.unwrap_or_else(|| {
+            let index = self.input.fields.len();
+            let name = field
+                .split_once("[].")
+                .filter(|_| owner.is_some())
+                .map_or(field, |(_, suffix)| suffix);
+            self.fields
+                .names
+                .push(self.key.mac("business.field", name.as_bytes()));
+            self.input.fields.push(field.to_owned());
+            index
+        });
+        if let Some(id) = owner {
+            if self.fields.rows.len() < TARGETS || self.fields.rows.contains_key(&id) {
+                *self.fields.rows.entry(id).or_default() |= 1 << index;
+            } else {
+                self.input.incomplete = true;
+            }
+        } else {
+            self.fields.shared |= 1 << index;
+        }
+    }
+
+    fn path_part(&mut self, value: &str, previous: &mut Option<Digest16>) {
+        if !identifier(value) {
+            self.input.incomplete = true;
+            return;
+        }
+        let version = value
+            .strip_prefix('v')
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()));
+        if !version && value.bytes().any(|b| b.is_ascii_digit()) {
+            self.add_target(value, *previous);
+        } else {
+            if previous.is_some() && operation(value).is_none() && !version {
+                self.hint(value, *previous);
+            }
+            *previous = kind(self.key, value);
+        }
+    }
+
+    fn take_ids(
+        &mut self,
+        value: &RequestValue,
+        name: &str,
+        collection: Option<Digest16>,
+        rows: &mut Vec<RowBinding>,
+    ) {
+        // The flat value stream omits row indices. Consume each matching
+        // JSON binding once, in document order, even for repeated IDs.
+        if let Some(index) = rows
+            .iter()
+            .position(|row| row.at == value.at && row.value == value.value)
+        {
+            let target = rows.remove(index).target;
+            self.remember(target.id);
+            self.push_target(target);
+            return;
+        }
+        let hint = kind(self.key, value.key.as_deref().unwrap_or(name)).or(collection);
+        for id in value.value.split(',') {
+            if identifier(id) {
+                self.add_target(id, hint);
+            } else {
+                self.input.incomplete = true;
+            }
+        }
+    }
+
+    fn digest(&mut self, value: &str) -> Digest16 {
+        let id = self.key.mac("value", value.as_bytes());
+        self.remember(id);
+        id
+    }
+
+    fn remember(&mut self, id: Digest16) {
+        if self.sent.len() < SENT {
+            self.sent.insert(id);
+        } else {
+            self.suppress = true;
+        }
+    }
+
+    fn hint(&mut self, value: &str, kind: Option<Digest16>) {
+        if identifier(value) && !matches!(value, "true" | "false" | "null") {
+            let id = self.digest(value);
+            if self.hints.len() < TARGETS {
+                self.hints.push(Target { id, kind });
+            }
+        }
+    }
+
+    fn add_target(&mut self, value: &str, kind: Option<Digest16>) {
+        let target = Target {
+            id: self.digest(value),
+            kind,
+        };
+        self.push_target(target);
+    }
+
+    fn push_target(&mut self, target: Target) {
+        if self.targets.contains(&target) {
+            return;
+        }
+        if self.targets.len() == TARGETS {
+            self.input.incomplete = true;
+        } else {
+            self.targets.push(target);
+        }
+    }
+}
+
+// The first ordinary navigation to a registered share link carries its
+// entry reference in the template slot. Keep it in echo filtering.
+fn landing_reference<'a, 'b>(
+    site: &'b SiteSpec,
+    req: &RequestFacts<'a>,
+) -> Option<(&'a str, &'b str)> {
+    if !matches!(req.method, "GET" | "HEAD")
+        || req.query.is_some()
+        || !req.body.is_empty()
+        || !req.method_overrides.is_empty()
+        || req
+            .route
+            .is_some_and(|route| route.entry_path() != Some(req.path))
+        || !site.strict_entries()
+    {
+        return None;
+    }
+    let entry = site.matching_method_entry(req.method, req.path)?;
+    let (_, template) = entry.split_once(' ')?;
+    let mut reference = None;
+    for (segment, value) in template.split('/').zip(req.path.split('/')) {
+        if operation(value).is_some() {
+            return None;
+        }
+        if segment == "{id}" {
+            reference = Some(value);
+        } else if value.bytes().any(|b| b.is_ascii_digit())
+            && !value
+                .strip_prefix('v')
+                .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
+    }
+    Some((reference?, template.split_once("{id}")?.0))
+}
+
+struct Privacy<'a> {
+    site: &'a SiteSpec,
+    credential: Option<&'a str>,
+}
+
+impl Privacy<'_> {
+    fn visible(&self, name: &str) -> bool {
+        !secret(self.site, name) && !carries_credential(name, self.credential)
+    }
+}
+
+fn leaf(field: &str) -> &str {
+    let mut name = field.rsplit('.').next().unwrap_or_default();
+    while let Some((parent, suffix)) = name.strip_suffix(']').and_then(|s| s.rsplit_once('[')) {
+        if !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return suffix;
+        }
+        name = parent;
+    }
+    name
+}
+
+fn selector(field: &str) -> bool {
+    matches!(
+        field.to_ascii_lowercase().as_str(),
+        "action"
+            | "op"
+            | "operation"
+            | "operationname"
+            | "method"
+            | "cmd"
+            | "command"
+            | "verb"
+            | "_method"
+    )
+}
+
+fn pagination(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "page"
+            | "limit"
+            | "offset"
+            | "size"
+            | "pagesize"
+            | "skip"
+            | "count"
+            | "index"
+            | "sort"
+            | "filter"
+    )
+}
+
+fn authority_field(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("can")
+        || matches!(
+            name.as_str(),
+            "actions" | "permissions" | "links" | "role" | "roles" | "editable"
+        )
+}
+
+#[derive(Default)]
+struct Verbs {
+    explicit: Option<Action>,
+    candidate: Option<String>,
+    ambiguous: bool,
+    list: bool,
+}
+
+impl Verbs {
+    // A resolved RPC name has already been removed from the ordinary value
+    // list. Restore only a single bounded selector, never a raw route value.
+    fn from_route(req: &RequestFacts<'_>, route: &str, guard: &Privacy<'_>) -> Self {
+        let mut verbs = Self::default();
+        if let Some(resolved) = req.route
+            && !resolved.is_unknown()
+            && !resolved.name_locations().is_empty()
+            && resolved.name_locations().iter().all(|at| {
+                let field = leaf(at);
+                selector(field) && guard.visible(at)
+            })
+            && operation(route).is_none()
+            && super::operation_name(route)
+        {
+            verbs.add(route, guard);
+        }
+        verbs
+    }
+
+    fn add(&mut self, value: &str, guard: &Privacy<'_>) {
+        if matches!(
+            value.to_ascii_lowercase().as_str(),
+            "list" | "search" | "query" | "fetch"
+        ) {
+            self.list = true;
+        } else if let Some(action) = operation(value) {
+            self.ambiguous |= self.explicit.is_some_and(|a| a != action);
+            self.explicit = Some(action);
+        } else if super::operation_name(value) && guard.visible(value) {
+            self.ambiguous |= self.candidate.as_deref().is_some_and(|s| s != value);
+            self.candidate = Some(value.to_owned());
+        } else {
+            self.ambiguous = true;
+        }
+    }
+
+    fn action(
+        &self,
+        req: &RequestFacts<'_>,
+        route: &str,
+        entry: bool,
+        targets: bool,
+        incomplete: &mut bool,
+    ) -> &'static str {
+        let method = req.method;
+        // A targetless sign-off retains its ordinary logout semantics.
+        let route_action = operation(route).filter(|action| {
+            targets || *action != Action::Approve || !crate::engine::is_logout_path(route)
+        });
+        let fixed = match method {
+            "DELETE" => Some(Action::Delete),
+            "PATCH" | "PUT" => Some(Action::Edit),
+            _ if !route.eq_ignore_ascii_case("save") => route_action,
+            _ => None,
+        };
+        if self.candidate.is_some() {
+            if !self.ambiguous
+                && !self.list
+                && self.explicit.is_none()
+                && fixed.is_none()
+                && targets
+                && method == "POST"
+            {
+                return "declared";
+            }
+            *incomplete = true;
+            return "unknown";
+        }
+        if self.ambiguous || self.list && self.explicit.is_some() {
+            *incomplete = true;
+            return fixed.map_or("unknown", Action::name);
+        }
+        // An exact POST entry may open a session. Object references, RPC
+        // selectors and write verbs still describe the actual operation.
+        if entry
+            && method == "POST"
+            && !targets
+            && self.explicit.is_none()
+            && !self.list
+            && fixed == Some(Action::View)
+        {
+            return "entry";
+        }
+        if let Some(action) = fixed {
+            *incomplete |= self.explicit.is_some_and(|other| other != action) || self.list;
+            return action.name();
+        }
+        if let Some(action) = self.explicit {
+            return action.name();
+        }
+        if self.list {
+            return if targets { "view" } else { "list" };
+        }
+        if let Some(action) = route_action {
+            return action.name();
+        }
+        match method {
+            "GET" | "HEAD" if targets => "view",
+            "GET" | "HEAD" if entry && matches!(route, "" | "login") => "entry",
+            "GET" | "HEAD" => "list",
+            "POST" if targets => "unknown",
+            _ if entry && !targets => "entry",
+            "POST" if super::html::is_form(req) => {
+                *incomplete = true;
+                "unknown"
+            }
+            "POST" => "create",
+            _ => "unknown",
+        }
+    }
+}

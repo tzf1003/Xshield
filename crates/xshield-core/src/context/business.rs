@@ -1,0 +1,105 @@
+//! Data crossing the page observer, session evidence and model boundaries.
+//! Only the second pair of types may be serialized into the model request.
+
+use serde::{Deserialize, Serialize};
+
+/// A page observation attached to a same-origin business request. Untrusted.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageReport {
+    /// Page protocol version.
+    pub v: u8,
+    /// Request identifier assigned to the containing document by the edge.
+    pub page: String,
+    /// Per-document monotonic counter.
+    pub seq: u32,
+    /// This request fetches data in the background, ahead of its display.
+    #[serde(default)]
+    pub prefetch: bool,
+    /// Bounded observations, each attributed to a specific response.
+    #[serde(default)]
+    pub items: Vec<PageItem>,
+}
+
+/// An individual control. The object value is transient and must not be logged.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageItem {
+    /// Source response request identifier.
+    pub source: String,
+    /// Candidate identifier, matched against an object the origin returned.
+    pub object: String,
+    /// Action observed on this object.
+    pub action: String,
+    /// Availability at observation time.
+    pub state: String,
+}
+
+// Debug assertions on parsed transport types must not print raw observations.
+impl std::fmt::Debug for PageItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageItem").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for PageReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageReport")
+            .field("v", &self.v)
+            .field("seq", &self.seq)
+            .field("items", &self.items.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Minimal request-specific context passed to the decision model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusinessInput {
+    /// Model context protocol version, independent of the JS transport.
+    pub version: u8,
+    /// Operation candidate for this request.
+    pub action: String,
+    /// Canonical structural name, only after matching the exact operation
+    /// advertised by the origin on every selected record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_operation: Option<String>,
+    /// Field names only, never submitted form contents.
+    pub fields: Vec<String>,
+    /// The relevant object observations from the same session.
+    pub targets: Vec<TargetEvidence>,
+    /// Observer correlation status, including absent and rejected reports.
+    pub hook: String,
+    /// True when the request cannot be covered in its entirety.
+    pub incomplete: bool,
+}
+
+impl Default for BusinessInput {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            action: "unknown".into(),
+            declared_operation: None,
+            fields: Vec::new(),
+            targets: Vec::new(),
+            hook: "missing".into(),
+            incomplete: false,
+        }
+    }
+}
+
+/// Separate origin and page evidence about a single object and operation.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetEvidence {
+    /// Opaque, scoped object reference.
+    pub object: String,
+    /// Identifier of the response that supplied the object, when available.
+    pub source: Option<String>,
+    /// Explicit operation availability, unknown, or no usable source.
+    pub origin: String,
+    /// Observed control state, or missing.
+    pub page: String,
+    /// Whether the two sources give conflicting information.
+    pub conflict: bool,
+}

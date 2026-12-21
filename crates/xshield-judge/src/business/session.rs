@@ -1,0 +1,961 @@
+//! All mutable state lives inside a single `SessionContext`, under its existing
+//! site lock. Request IDs are gateway-assigned UUIDs (docs/07 §7.3.1).
+mod forms;
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+use crate::context::{Digest16, SessionContext, label, request_text};
+use xshield_core::context::business::{BusinessInput, TargetEvidence};
+
+use super::kinds::Scope;
+use super::origin::{Body, Identity, Row};
+use super::request::{Item, Report, Submitted};
+use super::{Action, Actions, Control, OriginEvidence, Permission, RequestEvidence, Target};
+
+const OBJECTS: usize = 1024;
+const KINDS: usize = 4;
+const DOCUMENTS: usize = 32;
+const IN_FLIGHT: usize = 256;
+const LEASE_MS: u64 = 120_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Source {
+    request: u128,
+    mixed: bool,
+    document: Option<u128>,
+    acquired: u64,
+    expires: u64,
+    position: usize,
+    prefetch: bool,
+}
+
+impl Source {
+    fn live(self, now: u64) -> bool {
+        self.acquired <= now && now < self.expires
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ui {
+    document: u128,
+    source: u128,
+    seq: u32,
+    at: u64,
+    control: Control,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Right {
+    source: Source,
+    // Stable across equivalent, overlapping observations. A true state
+    // transition starts a fresh interval, even if later reversed.
+    interval: u128,
+    permission: Option<Permission>,
+    ui: Option<Ui>,
+}
+
+impl Right {
+    fn prohibited(self) -> bool {
+        matches!(
+            self.permission,
+            Some(Permission::Deny | Permission::Revoked)
+        )
+    }
+}
+
+#[derive(Debug)]
+struct WriteFields {
+    source: Source,
+    // First request in the current uninterrupted grant for each field.
+    allowed: Vec<(Digest16, u128)>,
+}
+
+#[derive(Debug)]
+struct Object {
+    kind: Option<Digest16>,
+    scope: Option<Scope>,
+    first_observed: u128,
+    withdrawn: BTreeMap<Action, u128>,
+    latest: Source,
+    observed_since: u128,
+    rights: BTreeMap<Action, Right>,
+    staged: Actions,
+    staged_fields: Option<Vec<Digest16>>,
+    write_fields: Option<WriteFields>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Proof {
+    kind: Option<Digest16>,
+    scope: Option<Scope>,
+    right: Option<Right>,
+    ambiguous: bool,
+    expired: bool,
+}
+
+impl Proof {
+    fn current(self, next: Self, now: u64) -> bool {
+        if self.kind != next.kind
+            || self.ambiguous != next.ambiguous
+            || self.expired != next.expired
+        {
+            return false;
+        }
+        match (self.right, next.right) {
+            (None, None) => true,
+            (Some(old), Some(new)) if !old.prohibited() => {
+                old == new
+                    || (old.source.live(now)
+                        && old.interval == new.interval
+                        && new.permission == old.permission
+                        && old.source.prefetch == new.source.prefetch
+                        && old.ui == new.ui)
+            }
+            _ => false,
+        }
+    }
+
+    fn describe(self, object: String) -> TargetEvidence {
+        let Some(right) = self.right else {
+            return TargetEvidence {
+                object,
+                origin: "absent".into(),
+                page: "missing".into(),
+                ..TargetEvidence::default()
+            };
+        };
+        let page = right.ui.map_or("missing", |u| u.control.name());
+        let origin = match right.permission {
+            Some(Permission::Revoked) => "revoked",
+            Some(Permission::Deny) => "deny",
+            _ if self.expired => "expired",
+            _ if right.source.prefetch => "prefetch",
+            Some(Permission::Allow) => "allow",
+            None => "unknown",
+        };
+        TargetEvidence {
+            object,
+            source: request_text(right.source.request),
+            origin: origin.into(),
+            page: if self.expired { "missing" } else { page }.into(),
+            conflict: (origin == "allow" && matches!(page, "disabled" | "hidden"))
+                || (right.prohibited() && page == "enabled"),
+        }
+    }
+}
+
+impl Object {
+    fn matches(&self, hint: Digest16) -> bool {
+        self.kind == Some(hint) || self.scope.is_some_and(|scope| scope.matches(hint))
+    }
+
+    fn update_fields(&mut self, source: Source, fields: &[Digest16], restrict: bool) {
+        if let Some(prior) = &mut self.write_fields {
+            if prior.source.request >= source.request {
+                return;
+            }
+            if restrict {
+                // A detail response repeating the requested object can narrow
+                // the known set, but only independent evidence can add fields.
+                prior.allowed.retain(|(name, _)| fields.contains(name));
+                prior.source = source;
+                return;
+            }
+        }
+        let allowed = fields
+            .iter()
+            .map(|&field| {
+                let first = self
+                    .write_fields
+                    .as_ref()
+                    .and_then(|prior| prior.allowed.iter().find(|(name, _)| *name == field))
+                    .map_or(source.request, |(_, first)| *first);
+                (field, first)
+            })
+            .collect();
+        self.write_fields = Some(WriteFields { source, allowed });
+    }
+
+    fn scoped_proof(
+        &self,
+        target: Target,
+        action: Option<Action>,
+        fields: &Submitted,
+        now: u64,
+        form: Option<forms::Bound>,
+    ) -> Proof {
+        let mut proof = self.proof(action, now);
+        if let Some(bound) = form {
+            bound.apply(&mut proof);
+        }
+        if matches!(action, Some(Action::Edit | Action::Declared(_)))
+            && let Some(right) = &mut proof.right
+            && !right.prohibited()
+            && let Some(scope) = &self.write_fields
+        {
+            // Look up fields by the same collection and subtype used during extraction.
+            if let Some(since) = fields.permitted_since(target, &scope.allowed) {
+                right.interval = right.interval.max(since);
+            } else {
+                *right = Right {
+                    source: scope.source,
+                    interval: scope.source.request,
+                    permission: Some(Permission::Deny),
+                    ui: None,
+                };
+            }
+        }
+        proof
+    }
+
+    fn proof(&self, action: Option<Action>, now: u64) -> Proof {
+        let existing = action.and_then(|a| self.rights.get(&a)).copied();
+        let fallback = Right {
+            source: self.latest,
+            interval: self.observed_since,
+            permission: None,
+            ui: None,
+        };
+        let right = existing.unwrap_or(fallback);
+        Proof {
+            kind: self.kind,
+            scope: self.scope,
+            right: Some(right),
+            expired: !right.prohibited() && !right.source.live(now),
+            ambiguous: false,
+        }
+    }
+
+    fn learn(&mut self, row: &Row, source: Source, restrict: bool) {
+        let newest = source.request >= self.latest.request;
+        if !restrict && newest {
+            if !self.latest.live(source.acquired) || self.latest.prefetch != source.prefetch {
+                self.observed_since = source.request;
+            }
+            self.latest = source;
+            self.staged.clear();
+            self.staged_fields = source.prefetch.then(|| row.write_fields.clone()).flatten();
+        }
+        // An unrelated observation can refresh another action while an
+        // earlier detail is in flight. Field order is checked in update_fields.
+        if (restrict || (newest && !source.prefetch))
+            && let Some(fields) = &row.write_fields
+        {
+            self.update_fields(source, fields, restrict);
+        }
+        let revoked = row.revoked;
+        if revoked {
+            // A blanket revocation also retires every site-defined action.
+            for (action, right) in &mut self.rights {
+                if matches!(action, Action::Declared(_)) && source.request >= right.source.request {
+                    *right = Right {
+                        source,
+                        interval: source.request,
+                        permission: Some(Permission::Revoked),
+                        ui: None,
+                    };
+                }
+            }
+        }
+        for (&action, &permission) in &row.actions {
+            if matches!(action, Action::Declared(_))
+                && (revoked
+                    || (source.prefetch && permission == Permission::Allow)
+                    || (!self.rights.contains_key(&action)
+                        && self
+                            .rights
+                            .keys()
+                            .filter(|a| matches!(a, Action::Declared(_)))
+                            .count()
+                            >= super::DECLARED_MAX))
+            {
+                continue;
+            }
+            if self
+                .rights
+                .get(&action)
+                .is_some_and(|r| r.source.request >= source.request)
+            {
+                continue;
+            }
+            if permission == Permission::Allow {
+                if restrict || !newest {
+                    continue;
+                }
+                if source.prefetch {
+                    self.staged.insert(action, permission);
+                    continue;
+                }
+            } else if !matches!(action, Action::Declared(_)) {
+                self.withdrawn.insert(action, source.request);
+            }
+            let interval = self
+                .rights
+                .get(&action)
+                .filter(|old| {
+                    old.source.live(source.acquired)
+                        && old.permission == Some(permission)
+                        && old.ui.is_none()
+                        && !old.source.prefetch
+                })
+                .map_or(source.request, |old| old.interval);
+            self.rights.insert(
+                action,
+                Right {
+                    source,
+                    interval,
+                    permission: Some(permission),
+                    ui: None,
+                },
+            );
+        }
+    }
+
+    fn report(&mut self, item: &Item, ui: Ui, detail: bool) -> &'static str {
+        let Some(mut right) = self.proof(Some(item.action), ui.at).right else {
+            return "mismatch";
+        };
+        // A detail may explain where this document rendered a control. It
+        // never supplies a grant, changes its source, or advances its expiry.
+        let latest = detail || self.latest.request == item.source;
+        if latest && !right.prohibited() {
+            // New UI-only evidence can use only a newly obtained object. It cannot
+            // renew the earlier operation's TTL by reporting the same control.
+            if right.source.request != self.latest.request
+                && (right.permission.is_none()
+                    || !right.source.live(ui.at)
+                    || self.staged.contains_key(&item.action))
+            {
+                right = Right {
+                    source: self.latest,
+                    interval: self.latest.request,
+                    permission: None,
+                    ui: None,
+                };
+            }
+        }
+        // A newer ordinary page can report a disabled control while the
+        // previous independent origin grant is still in force.
+        let supplied = if latest && !self.latest.prefetch {
+            self.latest
+        } else {
+            right.source
+        };
+        if !detail
+            && (supplied.request != item.source
+                || supplied.document.is_some_and(|id| id != ui.document))
+        {
+            return "mismatch";
+        }
+        if !supplied.live(ui.at)
+            || item.source < ui.document
+            || item.source < self.latest.request && !right.prohibited()
+        {
+            return "late";
+        }
+        if right
+            .ui
+            .is_some_and(|old| old.document != ui.document && old.source >= ui.source)
+        {
+            return "mismatch";
+        }
+        if right.source.prefetch && ui.control == Control::Enabled && !right.prohibited() {
+            right.permission = self.staged.remove(&item.action);
+            if item.action == Action::Edit
+                && let Some(fields) = self.staged_fields.take()
+            {
+                self.update_fields(right.source, &fields, false);
+            }
+            right.source.prefetch = false;
+        }
+        if right
+            .ui
+            .is_none_or(|prior| prior.control != ui.control || prior.source != ui.source)
+        {
+            right.ui = Some(ui);
+        }
+        self.rights.insert(item.action, right);
+        "valid"
+    }
+}
+
+#[derive(Debug)]
+struct Document {
+    seq: u32,
+    expires: u64,
+    forms: Option<forms::Page>,
+    // Only a view already bound to an independent row can link the most
+    // recent detail response to this document. Indexed by exact collection.
+    details: HashMap<Target, u128>,
+}
+
+#[derive(Debug)]
+struct Lease {
+    until: u64,
+    action: Option<Action>,
+    fields: Submitted,
+    checks: Vec<(Target, Proof)>,
+    document: Option<u128>,
+    query: Option<Digest16>,
+    sent: HashSet<Digest16>,
+    prefetch: bool,
+    background: bool,
+    suppress: bool,
+}
+
+impl Lease {
+    /// Resolve a repeated identifier using only the original request's
+    /// unambiguous binding. Never attach a grant through this path.
+    fn bound_row(&self, response: Target) -> Option<(Target, Proof)> {
+        let mut candidates =
+            self.checks.iter().filter(|(target, proof)| {
+                target.id == response.id
+                    && proof.right.is_some()
+                    && !proof.ambiguous
+                    && proof.kind.or(target.kind).zip(response.kind).is_none_or(
+                        |(known, received)| {
+                            known == received || proof.scope.is_some_and(|s| s.matches(received))
+                        },
+                    )
+            });
+        let (_, proof) = candidates.next()?;
+        candidates.next().is_none().then_some((
+            Target {
+                id: response.id,
+                kind: proof.kind,
+            },
+            *proof,
+        ))
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Evidence {
+    policy: Vec<u8>,
+    generation: u128,
+    identity: Identity,
+    // Observation order is independent for subject, tenant and role. Only
+    // an actual identity transition advances the session generation.
+    claim_at: [u128; 3],
+    objects: HashMap<Digest16, Vec<Object>>,
+    order: VecDeque<Digest16>,
+    documents: BTreeMap<u128, Document>,
+    pending: HashMap<u128, Lease>,
+    bootstrap: bool,
+    gap: bool,
+    evicted_before: u128,
+    object_floor: u128,
+}
+
+// Only expose a structural verb after every row advertised its permission.
+// A missing selector stays private, while an explicit denial stays decisive.
+fn bind_declared_operation(input: &mut BusinessInput, name: String) {
+    if !input.incomplete
+        && !input.targets.is_empty()
+        && input.targets.iter().all(|target| target.origin == "allow")
+    {
+        input.declared_operation = Some(name);
+    } else {
+        if !super::confirmed_denial(input) {
+            input.action = "unknown".into();
+        }
+        input.incomplete = true;
+    }
+}
+
+impl Evidence {
+    pub(super) fn knows(&self, reference: Target) -> bool {
+        self.objects.get(&reference.id).is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row.kind.is_none() || reference.kind.is_none_or(|hint| row.matches(hint))
+            })
+        })
+    }
+
+    pub(super) fn accepts(&self, policy: &[u8]) -> bool {
+        self.policy == policy
+    }
+
+    pub(super) fn for_session<'a>(
+        session: &'a mut SessionContext,
+        policy: &[u8],
+        id: u128,
+    ) -> &'a mut Self {
+        let state = session
+            .business
+            .get_or_insert_with(|| Box::new(Self::default()));
+        if state.policy != policy {
+            **state = Self {
+                policy: policy.to_vec(),
+                generation: id,
+                bootstrap: true,
+                ..Self::default()
+            };
+        }
+        state
+    }
+
+    /// Generation zero invalidates dispatch immediately. Prepared claims and
+    /// their response are published under the same lock. Keep the leases only
+    /// until that publication, so its echo and prefetch checks still apply.
+    pub(crate) fn retire(&mut self, observing: bool) {
+        *self = Self {
+            policy: std::mem::take(&mut self.policy),
+            pending: if observing {
+                std::mem::take(&mut self.pending)
+            } else {
+                HashMap::new()
+            },
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn cancel(&mut self, id: u128) {
+        if self.generation == 0 {
+            self.pending.clear();
+        } else {
+            self.pending.remove(&id);
+        }
+    }
+
+    // Disambiguate a successful record sign-off from ending the session.
+    // A matching reply alone cannot create an approval or revive an old one.
+    pub(crate) fn approved_record(&self, obs: &OriginEvidence) -> bool {
+        let [row] = obs.rows.as_slice() else {
+            return false;
+        };
+        let Some(lease) = self.pending.get(&obs.id) else {
+            return false;
+        };
+        let [(target, proof)] = lease.checks.as_slice() else {
+            return false;
+        };
+        obs.signed_record
+            && obs.body == Body::Json
+            && self.accepts(&obs.policy)
+            && !lease.suppress
+            && !lease.prefetch
+            && !lease.background
+            && lease.action == Some(Action::Approve)
+            && target.kind.is_some()
+            && *target == row.target
+            && proof.right.is_some_and(|r| {
+                r.permission == Some(Permission::Allow)
+                    && !r.source.prefetch
+                    && r.source.live(obs.now)
+            })
+            && self.current(obs.id, obs.now)
+    }
+
+    pub(super) fn current(&self, id: u128, now: u64) -> bool {
+        self.generation != 0
+            && self.pending.get(&id).is_some_and(|lease| {
+                lease.until > now
+                    && lease.checks.iter().all(|(target, expected)| {
+                        expected.current(
+                            self.lookup(*target, lease.action, &lease.fields, lease.document, now),
+                            now,
+                        )
+                    })
+            })
+    }
+
+    fn lookup(
+        &self,
+        target: Target,
+        action: Option<Action>,
+        fields: &Submitted,
+        document: Option<u128>,
+        now: u64,
+    ) -> Proof {
+        let Some(rows) = self.objects.get(&target.id) else {
+            return Proof::default();
+        };
+        let mut matching = rows.iter().filter(|row| {
+            target
+                .kind
+                .is_none_or(|hint| row.matches(hint) || (rows.len() == 1 && row.kind.is_none()))
+        });
+        let object = matching.next();
+        if matching.next().is_some() {
+            return Proof {
+                ambiguous: true,
+                ..Proof::default()
+            };
+        }
+        let form = fields.form.and_then(|s| self.form(s, document, now));
+        if fields.form.is_some() && form.map(forms::Bound::action) != action {
+            return Proof::default();
+        }
+        object.map_or_else(Proof::default, |row| {
+            row.scoped_proof(target, action, fields, now, form)
+        })
+    }
+
+    pub(super) fn unbound(mut req: RequestEvidence<'_>) -> BusinessInput {
+        if req.candidate.is_some() {
+            req.input.action = "unknown".into();
+            req.input.incomplete = true;
+        }
+        if req.report.is_some() {
+            req.input.hook = "mismatch".into();
+        }
+        for target in &req.targets {
+            let object = opaque(req.key, req.id, *target);
+            req.input.targets.push(Proof::default().describe(object));
+        }
+        req.input
+    }
+
+    pub(super) fn prepare(&mut self, mut req: RequestEvidence<'_>) -> BusinessInput {
+        if self.generation == 0 {
+            self.pending.clear();
+            self.generation = req.id;
+        }
+        self.bootstrap = false;
+        let now = req.now;
+        self.pending.retain(|_, lease| lease.until > now);
+        let mut document = None;
+        if let Some(report) = &req.report {
+            let status = self.page(report, req.id, now, req.ttl);
+            req.input.hook = status.into();
+            if status == "valid" {
+                document = Some(report.page);
+            }
+        }
+        if req.targets.is_empty() {
+            for &hint in &req.hints {
+                if self.objects.contains_key(&hint.id) && !req.targets.contains(&hint) {
+                    req.targets.push(hint);
+                }
+            }
+            if !req.targets.is_empty()
+                && matches!(req.input.action.as_str(), "entry" | "list" | "create")
+            {
+                req.input.action = if req.input.action == "list" {
+                    "view"
+                } else {
+                    "unknown"
+                }
+                .into();
+            }
+        }
+        let mut fields = req.fields;
+        if let Some(signature) = fields.form.take()
+            && (req.report.is_none() || document.is_some())
+            && let Some(bound) = self.form(signature, document, now)
+            && (req.input.action == "unknown" || req.input.action == bound.action().name())
+        {
+            req.input.action = bound.action().name().into();
+            fields.form = Some(signature);
+        }
+        let action = req
+            .candidate
+            .as_deref()
+            .map(|name| Action::declared(req.key, name))
+            .or_else(|| Action::parse(&req.input.action));
+        let mut checks = Vec::with_capacity(req.targets.len());
+        for target in req.targets {
+            let proof = self.lookup(target, action, &fields, document, now);
+            req.input.incomplete |= proof.ambiguous || (self.gap && proof.right.is_none());
+            let object = opaque(
+                req.key,
+                self.generation,
+                Target {
+                    kind: proof.kind.or(target.kind),
+                    ..target
+                },
+            );
+            let evidence = proof.describe(object);
+            if evidence.conflict {
+                req.input.hook = "conflict".into();
+            }
+            req.input.targets.push(evidence);
+            checks.push((target, proof));
+        }
+        if let Some(name) = req.candidate {
+            bind_declared_operation(&mut req.input, name);
+        }
+        if req.id == 0 || self.pending.len() >= IN_FLIGHT || self.pending.contains_key(&req.id) {
+            req.input.incomplete = true;
+            self.pending.remove(&req.id);
+        } else {
+            self.pending.insert(
+                req.id,
+                Lease {
+                    until: now.saturating_add(LEASE_MS),
+                    checks,
+                    action,
+                    fields,
+                    document,
+                    query: req.query,
+                    sent: req.sent,
+                    background: req.background,
+                    prefetch: req.prefetch,
+                    suppress: req.suppress,
+                },
+            );
+        }
+        req.input
+    }
+
+    fn page(&mut self, report: &Report, request: u128, now: u64, ttl: u64) -> &'static str {
+        if report.page >= request || report.page <= self.evicted_before {
+            return "late";
+        }
+        // A login SPA may have loaded its shell while anonymous. Only an
+        // edge-validated document can arrive here. Import no visitor facts:
+        // every referenced row must have an independent live session source.
+        if !self.documents.contains_key(&report.page) && report.page < self.generation {
+            self.document(report.page, now.saturating_add(ttl));
+        }
+        let Some(page) = self.documents.get_mut(&report.page) else {
+            return "mismatch";
+        };
+        if now >= page.expires || report.seq < page.seq {
+            return "late";
+        }
+        if report.seq == page.seq {
+            return "duplicate";
+        }
+        page.seq = report.seq;
+        let mut status = "valid";
+        for item in &report.items {
+            let Some(rows) = self.objects.get_mut(&item.id) else {
+                status = "mismatch";
+                continue;
+            };
+            let mut matches = rows.iter_mut().filter_map(|row| {
+                let target = Target {
+                    id: item.id,
+                    kind: row.kind,
+                };
+                let detail = row.latest.request < item.source
+                    && !row.latest.mixed
+                    && !row.latest.prefetch
+                    && page.details.get(&target) == Some(&item.source);
+                let direct = (row.latest.request == item.source && !row.latest.mixed)
+                    || row
+                        .rights
+                        .get(&item.action)
+                        .is_some_and(|r| r.source.request == item.source && !r.source.mixed);
+                (detail || direct).then_some((row, detail))
+            });
+            let Some((row, detail)) = matches.next() else {
+                status = "mismatch";
+                continue;
+            };
+            if matches.next().is_some() {
+                status = "mismatch";
+                continue;
+            }
+            let result = row.report(
+                item,
+                Ui {
+                    document: report.page,
+                    source: item.source,
+                    seq: report.seq,
+                    at: now,
+                    control: item.state,
+                },
+                detail,
+            );
+            if result != "valid" {
+                status = result;
+            }
+        }
+        status
+    }
+
+    fn document(&mut self, id: u128, expires: u64) {
+        self.documents.entry(id).or_insert(Document {
+            seq: 0,
+            expires,
+            forms: None,
+            details: HashMap::new(),
+        });
+        if self.documents.len() > DOCUMENTS
+            && let Some((old, _)) = self.documents.pop_first()
+        {
+            self.evicted_before = old.max(self.evicted_before);
+        }
+    }
+
+    fn changed(&mut self, obs: &OriginEvidence, lease: Option<&Lease>) -> Option<bool> {
+        let detail = lease.is_some_and(|r| {
+            r.checks
+                .iter()
+                .any(|(target, _)| obs.envelope_ids.contains(&Some(target.id)))
+        });
+        let mut values = obs.identity.0;
+        for (slot, hint) in values.iter_mut().zip(obs.envelope.0) {
+            if slot.is_none() && !detail {
+                *slot = hint;
+            }
+            *slot = slot.filter(|id| !lease.is_some_and(|r| r.sent.contains(id)));
+        }
+        // Check the complete envelope before mutating any claim. A late
+        // contradictory identity cannot supply rows under today's identity.
+        for (i, value) in values.iter().enumerate() {
+            if value.is_some() && obs.id < self.claim_at[i] && self.identity.0[i] != *value {
+                return None;
+            }
+        }
+        let mut changed = false;
+        for (i, value) in values.into_iter().enumerate() {
+            if value.is_some() && obs.id >= self.claim_at[i] {
+                self.claim_at[i] = obs.id;
+                changed |= self.identity.0[i] != value;
+                self.identity.0[i] = value;
+            }
+        }
+        Some(changed)
+    }
+
+    pub(super) fn learn(&mut self, obs: &OriginEvidence) {
+        let lease = self.pending.remove(&obs.id);
+        if self.generation == 0 {
+            self.pending.clear();
+        }
+        if (!self.bootstrap && lease.as_ref().is_none_or(|r| r.until <= obs.now))
+            || obs.id < self.generation
+        {
+            return;
+        }
+        self.bootstrap = false;
+        if obs.body == Body::Gap {
+            self.gap = true;
+            return;
+        }
+        let Some(changed) = self.changed(obs, lease.as_ref()) else {
+            return;
+        };
+        if changed || self.generation == 0 {
+            let identity = std::mem::take(&mut self.identity);
+            *self = Self {
+                generation: obs.id,
+                identity,
+                claim_at: self.claim_at,
+                policy: obs.policy.clone(),
+                ..Self::default()
+            };
+        }
+        let expires = obs.now.saturating_add(obs.ttl);
+        if obs.body == Body::Html {
+            self.document(obs.id, expires);
+        }
+        let source = Source {
+            request: obs.id,
+            mixed: false,
+            document: lease.as_ref().and_then(|r| r.document),
+            acquired: obs.now,
+            expires,
+            position: 0,
+            prefetch: obs.prefetch || lease.as_ref().is_some_and(|r| r.prefetch),
+        };
+        let restrict = obs.background || lease.as_ref().is_some_and(|r| r.suppress || r.background);
+        for row in &obs.rows {
+            let echo = row.echoed
+                || lease
+                    .as_ref()
+                    .is_some_and(|r| r.sent.contains(&row.target.id));
+            let source = Source {
+                position: row.position,
+                mixed: obs.mixed_ids.contains(&row.target.id),
+                ..source
+            };
+            let mut target = row.target;
+            if echo
+                && let Some(lease) = &lease
+                && let Some((bound, proof)) = lease.bound_row(target)
+            {
+                target = bound;
+                let page = if obs.body == Body::Html {
+                    Some(obs.id)
+                } else {
+                    lease.document
+                };
+                if lease.action == Some(Action::View)
+                    && !restrict
+                    && !source.mixed
+                    && !source.prefetch
+                    && proof.right.is_some_and(|r| {
+                        !r.prohibited() && !r.source.prefetch && r.source.live(obs.now)
+                    })
+                    && let Some(doc) = page.and_then(|id| self.documents.get_mut(&id))
+                    && (doc.details.len() < OBJECTS || doc.details.contains_key(&target))
+                {
+                    let detail = doc.details.entry(target).or_default();
+                    *detail = (*detail).max(obs.id);
+                }
+            }
+            let scope = target.kind.and_then(|hint| obs.scopes.get(&hint).copied());
+            self.store(target, scope, row, source, restrict || echo);
+        }
+        self.bind_forms(obs, lease.as_ref(), source, restrict);
+    }
+
+    fn store(
+        &mut self,
+        target: Target,
+        scope: Option<Scope>,
+        row: &Row,
+        source: Source,
+        restrict: bool,
+    ) {
+        if !self.objects.contains_key(&target.id) {
+            if restrict || source.request < self.object_floor {
+                return;
+            }
+            if self.objects.len() == OBJECTS {
+                // Prefer losing a grant to losing a confirmed prohibition.
+                let removable = self.order.iter().position(|id| {
+                    self.objects.get(id).is_some_and(|rows| {
+                        rows.iter()
+                            .all(|r| !r.rights.values().any(|a| a.prohibited()))
+                    })
+                });
+                self.gap = true;
+                let Some(old) = removable.and_then(|i| self.order.remove(i)) else {
+                    return;
+                };
+                self.objects.remove(&old);
+                self.object_floor = self.object_floor.max(source.request);
+            }
+            self.order.push_back(target.id);
+        }
+        let rows = self.objects.entry(target.id).or_default();
+        // Storage is keyed by the exact type. Inference at lookup time must
+        // never mutate a different collection's provenance or permissions.
+        if let Some(object) = rows.iter_mut().find(|r| r.kind == target.kind) {
+            object.learn(row, source, restrict);
+        } else if !restrict && rows.len() < KINDS {
+            let mut object = Object {
+                kind: target.kind,
+                scope,
+                first_observed: source.request,
+                withdrawn: BTreeMap::new(),
+                latest: source,
+                observed_since: source.request,
+                staged: Actions::new(),
+                staged_fields: None,
+                rights: BTreeMap::new(),
+                write_fields: None,
+            };
+            object.learn(row, source, false);
+            rows.push(object);
+        } else if !restrict {
+            self.gap = true;
+        }
+    }
+}
+
+fn opaque(key: &crate::context::ContextKey, generation: u128, target: Target) -> String {
+    let mut bytes = [0_u8; 48];
+    bytes[..16].copy_from_slice(&generation.to_be_bytes());
+    bytes[16..32].copy_from_slice(&target.id);
+    if let Some(kind) = target.kind {
+        bytes[32..].copy_from_slice(&kind);
+    }
+    label(&key.mac("business.object", &bytes))
+}

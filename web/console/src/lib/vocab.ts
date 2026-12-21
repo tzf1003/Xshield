@@ -174,6 +174,7 @@ export const HEALTH_LABEL: Record<JevHealth, { name: string; icon: string; tone:
 };
 
 export const FAILURE_INFO: Record<JevFailure, { short: string; desc: string }> = {
+  JEV_NOT_CONFIGURED: { short: "未配置模型", desc: "网关尚未加载可用的模型配置" },
   JEV_TIMEOUT: { short: "超时", desc: "超过所用超时仍未返回" },
   JEV_RATE_LIMITED: { short: "服务限流", desc: "模型服务返回 429" },
   JEV_TRANSPORT: { short: "连接失败", desc: "连接、TLS 或协议错误" },
@@ -260,6 +261,8 @@ export const IMPACT_INFO: Record<ImpactKind, string> = {
 };
 
 export const WARNING_TEXT: Record<string, string> = {
+  BUSINESS_AI_CHANGED:
+    "历史记录无法重放当时的会话依据和 Jev 判定。业务判定与异常策略变更的影响需在观察模式下核对。",
   SESSION_CHANGED: "会话凭证改变后，现有会话的上下文全部作废，用户需要重新从入口进入",
   HOSTS_CHANGED: "Host 改变后流量路由也改变，无法从历史记录可靠预估",
   SYNONYMS_CHANGED: "同义词改变核验结果，无法从历史记录预估影响，保存后请观察一段时间",

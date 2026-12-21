@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::route::Api;
-use super::trace::Trace;
+use super::trace::{Trace, TraceBusinessAi};
 
 /// Which step settled the request: docs/01 section 1.4, or one of the early
 /// refusals and bypasses of docs/07 section 7.4.1.
@@ -131,6 +131,65 @@ pub struct JevRecord {
     /// Stable failure code (`JEV_TIMEOUT`, `JEV_UNKNOWN`, ...) when no usable
     /// answer came back.
     pub failure: Option<String>,
+}
+
+/// Supplemental file-mode audit event keyed to the original request. It
+/// carries no outcome or decision path and cannot stand in for a decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusinessAiEvent {
+    /// The original arrival time, including for events emitted much later.
+    pub at_millis: u64,
+    /// Gateway-assigned identifier of the original decision.
+    pub request_id: String,
+    /// Cumulative analysis progress or terminal result.
+    #[serde(serialize_with = "TraceBusinessAi::serialize_sanitized")]
+    pub business_ai: TraceBusinessAi,
+}
+
+/// Per-request totals for sites using business analysis. Only
+/// `static_requests` counts public resources. All other counts refer to
+/// distinct business requests in the same window.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BusinessAiStats {
+    /// The denominator of all coverage rates.
+    pub requests: i64,
+    /// Public static resources, outside the denominator.
+    pub static_requests: i64,
+    /// At least one call actually started, including a timed-out call.
+    pub attempted: i64,
+    /// No call has started, including tasks waiting in the queue.
+    pub unsent: i64,
+    /// Usable replies, including UNKNOWN.
+    pub completed: i64,
+    /// A usable reply arrived before the gateway decided.
+    pub pre_decision_completed: i64,
+    /// Explicit allow or deny on complete input.
+    pub conclusive: i64,
+    /// An explicit conclusion on complete input before the gateway decided.
+    pub pre_decision: i64,
+    /// Completed after the gateway decided.
+    pub late: i64,
+    /// Explicit UNKNOWN replies.
+    pub unknown: i64,
+    /// Incomplete inputs or batches.
+    pub partial: i64,
+    /// Failed analysis, including failures before dispatch.
+    pub failed: i64,
+    /// Dropped tasks.
+    pub dropped: i64,
+    /// Still waiting to run.
+    pub queued: i64,
+    /// Still waiting for a reply.
+    pub started: i64,
+    /// Original gateway outcomes, independent of any late answer.
+    pub allowed: i64,
+    /// Actually refused.
+    pub blocked: i64,
+    /// Forwarded in observation mode despite a refusal.
+    pub would_block: i64,
+    /// Forwarded under a site exception.
+    pub unjudged: i64,
 }
 
 /// One decision log row.

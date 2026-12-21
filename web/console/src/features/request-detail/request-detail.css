@@ -11,6 +11,23 @@
 
 /* Head */
 
+.rd-audit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 12px 16px;
+}
+
+.rd-audit .kv {
+  margin: 0;
+}
+
+.rd-audit .rd-audit-target {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 24ch;
+}
+
 .rd-crumbs {
   display: flex;
   flex-wrap: wrap;

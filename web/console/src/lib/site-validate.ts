@@ -4,6 +4,7 @@
 
 import type { Advanced, RouteRule, SiteSpec } from "../api/types.ts";
 import { parseAuthorization, validateAuthorization } from "./authorization.ts";
+import { parseBusinessAi, validateBusinessSite } from "./business-ai.ts";
 import { ruleFor, splitSource } from "./logical-path.ts";
 import {
   entryProblem,
@@ -226,6 +227,16 @@ export function shapeIssues(input: unknown): FieldIssue[] {
   textList("bypass", "bypass", input.bypass, false);
   text("mode", "mode", input.mode, false);
   text("basics", "on_jev_unavailable", input.on_jev_unavailable, false);
+  const business = parseBusinessAi(input.business_ai);
+  if (!business.ok) add("mode", "business_ai", business.message);
+  if (
+    business.ok &&
+    business.value &&
+    input.on_jev_unavailable !== undefined &&
+    input.on_jev_unavailable !== "allow" &&
+    input.on_jev_unavailable !== "deny"
+  )
+    add("mode", "on_jev_unavailable", "服务故障策略只能是 deny 或 allow");
   text("basics", "on_body_over_limit", input.on_body_over_limit, false);
   const session = input.session;
   if (!skip("session", "session", session, true)) {
@@ -320,6 +331,7 @@ export function validateSpec(input: unknown): { errors: FieldIssue[]; warnings: 
   }
   errors.push(...validateRoutes(spec.routes ?? []));
   errors.push(...validateAuthorization(spec));
+  validateBusinessSite(spec, errors);
   validateVisitorActions(spec, errors, warnings);
   warnings.push(...unreachableRules(spec));
   for (const raw of spec.entries) {

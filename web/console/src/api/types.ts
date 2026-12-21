@@ -39,6 +39,7 @@ export type JevConclusion = "allow" | "deny" | "unknown";
 export type JevRoute = "gateway" | "direct" | "custom";
 
 export type JevFailure =
+  | "JEV_NOT_CONFIGURED"
   | "JEV_TIMEOUT"
   | "JEV_RATE_LIMITED"
   | "JEV_TRANSPORT"
@@ -55,6 +56,7 @@ export type RefusedReason =
   | "unauthenticated"
   | "forbidden"
   | "rate_limited"
+  | "judging_unavailable"
   | "body_not_inspectable"
   | "unknown_site";
 
@@ -138,6 +140,8 @@ export interface RequestRow {
   status: number | null;
   decision_path: DecisionPath;
   authorization_reason?: string | null;
+  business_ai_mode?: TraceBusinessAi["mode"];
+  business_ai_status?: TraceBusinessAi["status"];
   outcome: Outcome;
   /** 16-hex session label, or an empty string when there is no context. */
   session: string;
@@ -364,6 +368,7 @@ export interface Trace {
   unrecognized_credential?: boolean;
   action?: TraceAction;
   authorization?: TraceAuthorization;
+  business_ai?: TraceBusinessAi;
   entry?: string | null;
   bypass?: string | null;
   refused?: RefusedReason | null;
@@ -381,6 +386,38 @@ export interface Trace {
   function?: TraceFunction;
   /** The trace was cut to its 16 KiB limit. */
   trimmed?: boolean;
+}
+
+export interface TraceBusinessAi {
+  version: 1;
+  mode: "sync" | "async" | "static";
+  action: string;
+  targets: Array<{
+    object: string;
+    source: RequestId | null;
+    origin: "allow" | "deny" | "unknown" | "absent" | "prefetch" | "expired" | "revoked";
+    page: "enabled" | "disabled" | "hidden" | "unknown" | "missing";
+    conflict: boolean;
+  }>;
+  targets_omitted: number;
+  hook: string;
+  partial: boolean;
+  status: "queued" | "started" | "completed" | "failed" | "dropped" | "skipped";
+  attempts: number;
+  batches: number;
+  /** Distinct dispatched batches. Zero and legacy counts are omitted. */
+  started_batches?: number;
+  /** Distinct batches with parsed replies, including UNKNOWN. */
+  finished_batches?: number;
+  model?: JevConclusion;
+  failure?: string;
+  reason_source: "gateway" | "reported" | "inferred";
+  reason?: string;
+  references_supported: boolean;
+  references_complete: boolean;
+  policy: string;
+  queue_ms?: number;
+  model_ms?: number;
 }
 
 export interface TraceAuthorization {
@@ -544,7 +581,30 @@ export interface LookupResponse {
 
 // ------------------------------------------------------------------ statistics
 
+export interface BusinessAiStats {
+  requests: number;
+  static_requests: number;
+  attempted: number;
+  unsent: number;
+  completed: number;
+  pre_decision_completed: number;
+  conclusive: number;
+  pre_decision: number;
+  late: number;
+  unknown: number;
+  partial: number;
+  failed: number;
+  dropped: number;
+  queued: number;
+  started: number;
+  allowed: number;
+  blocked: number;
+  would_block: number;
+  unjudged: number;
+}
+
 export interface StatsSummary {
+  business_ai?: BusinessAiStats;
   since_millis: number;
   until_millis: number;
   /** Decided requests, without bypass and unknown-site stubs. */
@@ -925,7 +985,14 @@ export interface AuthorizationRule {
   };
 }
 
+/** Only presence opts a site in. The gateway fills omitted policy fields. */
+export interface BusinessAi {
+  evidence_ttl_minutes?: number;
+  on_unknown?: OnJevUnavailable;
+}
+
 export interface SiteSpec {
+  business_ai?: BusinessAi;
   visitor_actions?: VisitorActions;
   authorization?: { rules: AuthorizationRule[] };
   name: string;
@@ -1065,6 +1132,7 @@ export interface ImpactChange {
 }
 
 export type ImpactWarning =
+  | "BUSINESS_AI_CHANGED"
   | "SESSION_CHANGED"
   | "HOSTS_CHANGED"
   | "SYNONYMS_CHANGED"

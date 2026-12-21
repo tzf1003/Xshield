@@ -764,6 +764,7 @@ pub(crate) async fn write_table(
 ) -> ApiResult<()> {
     let spec = record.spec.clone().with_objects(map);
     spec.validate_visitor_actions()?;
+    spec.validate_business_ai()?;
     match site_spec_store::write(
         pool,
         name,

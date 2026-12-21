@@ -6,6 +6,7 @@ import { Segmented } from "antd";
 import { type ReactNode, useState } from "react";
 import { parseDocument } from "yaml";
 import type { ImpactChange, ImpactPreview, SiteSpec, VisitorActions } from "../../api/types.ts";
+import { businessDefaults, EVIDENCE_MINUTES_MAX } from "../../lib/business-ai.ts";
 import { fmtInt } from "../../lib/format.ts";
 import { methodEntries } from "../../lib/patterns.ts";
 import { validHost, type FieldGroup, type FieldIssue } from "../../lib/site-validate.ts";
@@ -210,7 +211,13 @@ function SessionGroup({
             { label: "请求头", value: "header" },
           ]}
           onChange={(value) =>
-            onChange(withSession(spec, value === "header" ? "header" : "cookie", name))
+            onChange(
+              withSession(
+                spec,
+                value === "header" ? "header" : "cookie",
+                spec.business_ai ? "" : name,
+              ),
+            )
           }
         />
       </Field>
@@ -237,13 +244,108 @@ function SessionGroup({
               type="button"
               className="chip"
               aria-pressed={name === common}
-              onClick={() => onChange(withSession(spec, kind, common))}
+              onClick={() =>
+                onChange(
+                  withSession(
+                    spec,
+                    spec.business_ai ? (common === "Authorization" ? "header" : "cookie") : kind,
+                    common,
+                  ),
+                )
+              }
             >
               {common}
             </button>
           ))}
         </div>
       </Field>
+    </div>
+  );
+}
+
+/** The four inputs for a new business site. Its own draft cannot inherit a copied policy. */
+export function BusinessSetupForm({
+  spec,
+  onChange,
+  issues,
+  entryText,
+  onEntryText,
+}: Pick<Props, "spec" | "onChange" | "issues"> & {
+  entryText: string;
+  onEntryText: (value: string) => void;
+}) {
+  return (
+    <div className="stack">
+      <Field
+        label="域名"
+        htmlFor="site-field-hosts"
+        help={
+          spec.name ? (
+            <>
+              自动生成站点名 <span className="mono">{spec.name}</span>
+            </>
+          ) : (
+            "填写用户访问的域名，系统会自动生成站点名。"
+          )
+        }
+      >
+        <input
+          id="site-field-hosts"
+          className="native-input mono"
+          value={spec.hosts[0] ?? ""}
+          placeholder="orders.example.test"
+          onChange={(event) => onChange({ ...spec, hosts: [event.target.value.trim()] })}
+        />
+      </Field>
+      <Field
+        label="源站地址"
+        htmlFor="site-field-origin"
+        help="使用 HTTP 或 HTTPS 地址，可带端口。"
+      >
+        <input
+          id="site-field-origin"
+          className="native-input mono"
+          value={spec.origin}
+          placeholder="https://origin.example.test"
+          onChange={(event) => onChange({ ...spec, origin: event.target.value.trim() })}
+        />
+      </Field>
+      <SessionGroup mode="create" spec={spec} saved={null} issues={issues} onChange={onChange} />
+      <Field
+        label="基础入口"
+        htmlFor="site-field-business-entries"
+        help="每行一条，填写 HTTP 方法和路径。仅登记允许在建立会话前访问的入口。"
+      >
+        <textarea
+          id="site-field-business-entries"
+          className="native-input mono"
+          rows={3}
+          value={entryText}
+          placeholder={"GET /\nPOST /login"}
+          onChange={(event) => onEntryText(event.target.value)}
+        />
+        <div className="taglist">
+          {["GET /", "POST /login"].map((entry) => (
+            <button
+              type="button"
+              key={entry}
+              className="chip"
+              disabled={spec.entries.includes(entry)}
+              onClick={() => onEntryText([entryText.trim(), entry].filter(Boolean).join("\n"))}
+            >
+              ＋ {entry}
+            </button>
+          ))}
+        </div>
+      </Field>
+      <div className="notice soft">
+        新站点从观察模式开始。Jev 逐次判定业务请求，按下方策略记录预期动作。默认有效期为 8
+        小时，两项异常策略均默认拒绝。
+      </div>
+      <details>
+        <summary>调整有效期和异常策略（可选）</summary>
+        <BusinessSettings spec={spec} onChange={onChange} issues={issues} />
+      </details>
     </div>
   );
 }
@@ -295,7 +397,11 @@ function EntriesGroup({
     <div className="stack">
       <Field
         label="入口"
-        help="至少登记一个入口。全部用纯路径（末尾可用 *），或全部写明方法，如 GET /、POST /login、GET /share/{id}。{id} 只匹配一个非空段。"
+        help={
+          spec.business_ai
+            ? "逐次判定需要为每个入口指定方法，如 GET /、POST /login、GET /share/{id}。"
+            : "至少登记一个入口。全部用纯路径（末尾可用 *），或全部写明方法，如 GET /、POST /login、GET /share/{id}。{id} 只匹配一个非空段。"
+        }
       >
         <PatternListEditor
           kind="entries"
@@ -311,9 +417,10 @@ function EntriesGroup({
               ? [
                   {
                     label: "常见登录路径",
-                    rules: methodEntries(spec.entries)
-                      ? LOGIN_PATHS.map((path) => `POST ${path}`)
-                      : LOGIN_PATHS,
+                    rules:
+                      spec.business_ai || methodEntries(spec.entries)
+                        ? LOGIN_PATHS.map((path) => `POST ${path}`)
+                        : LOGIN_PATHS,
                   },
                 ]
               : []
@@ -352,7 +459,7 @@ function BypassGroup({
   "spec" | "saved" | "mode" | "site" | "hits" | "impact" | "warnings" | "onChange" | "issues"
 >) {
   const change = impact.find((item) => item.kind === "judged_to_bypass");
-  const strict = methodEntries(spec.entries);
+  const strict = !!spec.business_ai || methodEntries(spec.entries);
   const notice = change
     ? `这条绕过会让 ${fmtInt(change.count)} 个原本判定的请求不再判定${
         change.would_block !== undefined ? `，其中本应拦截 ${fmtInt(change.would_block)} 个` : ""
@@ -363,9 +470,11 @@ function BypassGroup({
       <Field
         label="绕过"
         help={
-          strict
-            ? "只有 GET、HEAD 请求可绕过判定。每条写精确静态文件路径，如 /assets/app.js。"
-            : "命中绕过的请求不判定，直接转发。只用于静态资源，或确实需要上传大文件的接口。"
+          spec.business_ai
+            ? "只登记已确认公开的静态文件。逐条填写精确路径，如 /assets/app.js。仅 GET 和 HEAD 可绕过。"
+            : strict
+              ? "只有 GET、HEAD 请求可绕过判定。每条写精确静态文件路径，如 /assets/app.js。"
+              : "命中绕过的请求不判定，直接转发。只用于静态资源，或确实需要上传大文件的接口。"
         }
       >
         <PatternListEditor
@@ -396,13 +505,96 @@ function BypassGroup({
   );
 }
 
+function BusinessSettings({ spec, onChange, issues }: Pick<Props, "spec" | "onChange" | "issues">) {
+  const policy = businessDefaults(spec.business_ai);
+  const errors = problemsOf(issues, "mode", "business_ai");
+  return (
+    <div className="stack">
+      <Field
+        label="操作依据有效期（分钟）"
+        htmlFor="site-field-ttl"
+        errors={errors}
+        help={`每个对象的每项操作独立计时，可设为 1–${EVIDENCE_MINUTES_MAX} 分钟。退出、换号或明确撤销后立即失效。`}
+      >
+        <input
+          type="number"
+          className="native-input tnum"
+          id="site-field-ttl"
+          min={1}
+          max={EVIDENCE_MINUTES_MAX}
+          value={policy.evidence_ttl_minutes || ""}
+          aria-invalid={errors.length > 0}
+          onChange={(event) =>
+            onChange({
+              ...spec,
+              business_ai: { ...policy, evidence_ttl_minutes: Number(event.target.value) },
+            })
+          }
+        />
+      </Field>
+      <Field
+        label="Jev 无法判断时"
+        htmlFor="site-field-unknown"
+        help="仅用于模型明确答复 UNKNOWN 的请求。"
+        warnings={
+          policy.on_unknown === "allow" ? ["在拦截模式下，模型无法判断的请求可能按例外放行。"] : []
+        }
+      >
+        <select
+          id="site-field-unknown"
+          className="native-input"
+          value={policy.on_unknown}
+          onChange={(event) =>
+            onChange({
+              ...spec,
+              business_ai: {
+                ...policy,
+                on_unknown: event.target.value === "allow" ? "allow" : "deny",
+              },
+            })
+          }
+        >
+          <option value="deny">拒绝（推荐）</option>
+          <option value="allow">放行</option>
+        </select>
+      </Field>
+      <Field
+        label="Jev 服务故障时"
+        htmlFor="site-field-fault"
+        help="适用于超时、服务不可用或答复格式错误。明确拒绝、权限撤销与调用超限仍按原规则处理。"
+        warnings={
+          spec.on_jev_unavailable === "allow"
+            ? ["在拦截模式下，服务故障期间的请求可能未经判定放行。"]
+            : []
+        }
+      >
+        <select
+          id="site-field-fault"
+          className="native-input"
+          value={spec.on_jev_unavailable ?? "deny"}
+          onChange={(event) =>
+            onChange({
+              ...spec,
+              on_jev_unavailable: event.target.value === "allow" ? "allow" : "deny",
+            })
+          }
+        >
+          <option value="deny">拒绝（推荐）</option>
+          <option value="allow">放行</option>
+        </select>
+      </Field>
+    </div>
+  );
+}
+
 function ModeGroup({
   spec,
   mode,
+  issues,
   onChange,
   onSwitchMode,
   observingText,
-}: Pick<Props, "spec" | "mode" | "onChange" | "onSwitchMode" | "observingText">) {
+}: Pick<Props, "spec" | "mode" | "issues" | "onChange" | "onSwitchMode" | "observingText">) {
   const current = spec.mode ?? "observe";
   return (
     <div className="stack">
@@ -445,31 +637,57 @@ function ModeGroup({
         )}
       </Field>
       <Field
-        label="Jev 不可用时"
+        label="业务判定"
         help={
-          spec.on_jev_unavailable === "allow"
-            ? undefined
-            : "Jev 超时、出错或答不上来时，请求按拒绝处理（推荐）。调用次数达到上限的请求始终拒绝（429）。"
-        }
-        warnings={
-          spec.on_jev_unavailable === "allow"
-            ? [
-                "Jev 不可用时请求不经判定直接放行，记录标为“未经判定”。调用次数达到上限的请求仍然拒绝（429）。",
-              ]
-            : []
+          spec.business_ai
+            ? "已有授权规则继续生效。网关能确定违规时先做决定，再安排后台分析。其他业务请求逐次送 Jev 判定。策略版本变更后，用户需要从入口重新建立上下文。"
+            : "启用前请在“入口”中确认每条路径的 HTTP 方法，并在“绕过”中仅保留已确认公开的静态文件。"
         }
       >
-        <Segmented
-          value={spec.on_jev_unavailable ?? "deny"}
-          options={[
-            { label: "拒绝（推荐）", value: "deny" },
-            { label: "放行", value: "allow" },
-          ]}
-          onChange={(value) =>
-            onChange({ ...spec, on_jev_unavailable: value === "allow" ? "allow" : "deny" })
-          }
-        />
+        <label className="row">
+          <input
+            type="checkbox"
+            checked={!!spec.business_ai}
+            onChange={(event) => {
+              const next = { ...spec };
+              if (event.target.checked) next.business_ai = businessDefaults();
+              else delete next.business_ai;
+              onChange(next);
+            }}
+          />
+          使用 Jev 逐次判定业务请求
+        </label>
       </Field>
+      {spec.business_ai ? (
+        <BusinessSettings spec={spec} onChange={onChange} issues={issues} />
+      ) : (
+        <Field
+          label="Jev 不可用时"
+          help={
+            spec.on_jev_unavailable === "allow"
+              ? undefined
+              : "Jev 超时、出错或答不上来时，请求按拒绝处理（推荐）。调用次数达到上限的请求始终拒绝（429）。"
+          }
+          warnings={
+            spec.on_jev_unavailable === "allow"
+              ? [
+                  "Jev 不可用时请求不经判定直接放行，记录标为“未经判定”。调用次数达到上限的请求仍然拒绝（429）。",
+                ]
+              : []
+          }
+        >
+          <Segmented
+            value={spec.on_jev_unavailable ?? "deny"}
+            options={[
+              { label: "拒绝（推荐）", value: "deny" },
+              { label: "放行", value: "allow" },
+            ]}
+            onChange={(value) =>
+              onChange({ ...spec, on_jev_unavailable: value === "allow" ? "allow" : "deny" })
+            }
+          />
+        </Field>
+      )}
       <Field
         label="请求体超过 1 MiB 时"
         help={
