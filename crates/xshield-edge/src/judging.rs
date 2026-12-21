@@ -15,11 +15,15 @@ use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 
+use crate::sink::DecisionSink;
 use bytes::Bytes;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
-use xshield_core::context::{ObservationSummary, Resolved, Skip};
+use xshield_core::context::business::PageReport;
+use xshield_core::context::log::BusinessAiEvent;
+use xshield_core::context::{DecisionRecord, ObservationSummary, Outcome, Resolved, Skip};
 use xshield_judge::context::Digest16;
+use xshield_judge::engine::DeferredAnalysis;
 use xshield_judge::engine::{Judge, Judgement, Observation, RequestFacts, Visitor};
 use xshield_judge::jev::JevPort;
 
@@ -33,6 +37,39 @@ const JUDGE_THREADS: usize = 4;
 const LEARNERS: usize = 4;
 /// Bound active judgements, model calls, upstream exchanges and queued observations together.
 const JUDGEMENTS: usize = 1024;
+/// The background budget covers pending jobs plus those already running.
+const ANALYSIS_CAPACITY: usize = 128;
+const ANALYSIS_CONCURRENCY: usize = 8;
+
+/// In observe mode the original record is only emitted after the origin
+/// finishes. Keep the two cumulative events with this particular request
+/// until then. No analysis worker or database connection waits for the origin.
+pub(crate) struct ObservationAudit(Mutex<Option<[Option<BusinessAiEvent>; 2]>>);
+
+impl ObservationAudit {
+    fn pending() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Some([None, None]))))
+    }
+
+    fn publish(&self, sink: &DecisionSink, event: BusinessAiEvent) {
+        let mut pending = lock(&self.0);
+        if let Some(events) = pending.as_mut() {
+            let index = usize::from(event.business_ai.status != "started");
+            events[index] = Some(event);
+        } else {
+            sink.analysis(event);
+        }
+    }
+
+    pub(crate) fn release(&self, sink: &DecisionSink) {
+        let mut pending = lock(&self.0);
+        if let Some(events) = pending.take() {
+            for event in events.into_iter().flatten() {
+                sink.analysis(event);
+            }
+        }
+    }
+}
 
 /// A job that changes the context it is given, run on the thread of an [`Ordered`].
 type Job<C> = Box<dyn FnOnce(&C) + Send>;
@@ -117,6 +154,8 @@ impl Fence {
 /// A request as the judge sees it, owned so that it can move to a judge thread. [`OwnedFacts::view`]
 /// gives the [`RequestFacts`] the judge takes.
 pub struct OwnedFacts {
+    pub page: Option<PageReport>,
+    pub hook: &'static str,
     pub visitor_cookie: Option<String>,
     pub origin: crate::visitor::Origin,
     pub request_id: String,
@@ -215,6 +254,8 @@ pub struct Judging<J: JevPort + 'static> {
     learners: Vec<Ordered<Judge<J>>>,
     routing: RandomState,
     admission: Arc<tokio::sync::Semaphore>,
+    analyses: Arc<tokio::sync::Semaphore>,
+    running: Arc<tokio::sync::Semaphore>,
     /// Shut down on drop without waiting: a runtime cannot be dropped inside another runtime's context,
     /// and a judgement still running when the proxy stops is abandoned with it.
     runtime: Option<Runtime>,
@@ -239,6 +280,8 @@ impl<J: JevPort + 'static> Judging<J> {
             learners,
             routing: RandomState::new(),
             admission: Arc::new(tokio::sync::Semaphore::new(JUDGEMENTS)),
+            analyses: Arc::new(tokio::sync::Semaphore::new(ANALYSIS_CAPACITY)),
+            running: Arc::new(tokio::sync::Semaphore::new(ANALYSIS_CONCURRENCY)),
             runtime: Some(runtime),
         })
     }
@@ -275,17 +318,69 @@ impl<J: JevPort + 'static> Judging<J> {
                 .visitor_cookie
                 .as_deref()
                 .and_then(|cookie| {
-                    judge.visitor(site.spec().name(), site.version(), cookie, &request)
+                    judge.visitor(
+                        site.spec().name(),
+                        site.visitor_generation(),
+                        cookie,
+                        &request,
+                    )
                 })
                 .map(|v| facts.origin.bind(v));
             let wait = queued.elapsed();
             let mut decision = judge
-                .judge_with_visitor(site.spec(), &request, visitor)
+                .judge_with_page(
+                    site.spec(),
+                    &request,
+                    visitor,
+                    facts.page.as_ref(),
+                    facts.hook,
+                )
                 .await;
             decision.record.trace.timing.queue_us = u64::try_from(wait.as_micros()).ok();
             Some((decision, visitor.filter(|v| v.live()), permit))
         });
         task.await.ok().flatten()
+    }
+
+    /// Queue post-decision inference independently of the response learner.
+    /// Both admission and reporting are nonblocking for the client.
+    pub(crate) fn analyze(
+        &self,
+        job: DeferredAnalysis,
+        record: &mut DecisionRecord,
+        sink: &DecisionSink,
+    ) -> Option<Arc<ObservationAudit>> {
+        let audit = record.trace.business_ai.as_mut()?;
+        let (Some(runtime), Ok(permit)) = (
+            &self.runtime,
+            Arc::clone(&self.analyses).try_acquire_owned(),
+        ) else {
+            audit.status = "dropped".into();
+            audit.partial = true;
+            audit.failure = Some("JEV_QUEUE_FULL".into());
+            return None;
+        };
+        let pending = (record.outcome == Outcome::WouldBlock).then(ObservationAudit::pending);
+        let wait = pending.clone();
+        let judge = Arc::clone(&self.judge);
+        let running = Arc::clone(&self.running);
+        let sink = sink.clone();
+        runtime.spawn(async move {
+            let _admitted = permit;
+            let Ok(_slot) = running.acquire_owned().await else {
+                return;
+            };
+            let publish = |event| {
+                if let Some(gate) = &wait {
+                    gate.publish(&sink, event);
+                } else {
+                    sink.analysis(event);
+                }
+            };
+            let result = judge.analyze_rejection(job, &publish).await;
+            publish(result);
+        });
+        pending
     }
 
     /// Include page changes queued while DNS and the upstream connection were pending.
@@ -332,7 +427,37 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use super::Ordered;
+    use super::{BusinessAiEvent, DecisionSink, ObservationAudit, Ordered};
+
+    #[test]
+    fn a_slow_observed_response_delays_database_delivery_but_never_loses_progress() {
+        let (mut sink, _records) = DecisionSink::channel(2);
+        let mut events = sink.analysis_channel();
+        let event = |status: &str| BusinessAiEvent {
+            at_millis: 100,
+            request_id: "req_00000000000000000000000000000363".into(),
+            business_ai: xshield_core::context::trace::TraceBusinessAi {
+                mode: "async".into(),
+                status: status.into(),
+                ..Default::default()
+            },
+        };
+        for early in [true, false] {
+            let gate = ObservationAudit::pending();
+            gate.publish(&sink, event("started"));
+            if early {
+                gate.publish(&sink, event("completed"));
+            }
+            assert!(events.try_recv().is_err());
+            gate.release(&sink);
+            if !early {
+                gate.publish(&sink, event("completed"));
+            }
+            assert_eq!(events.try_recv().unwrap(), event("started"));
+            assert_eq!(events.try_recv().unwrap(), event("completed"));
+            assert!(events.try_recv().is_err());
+        }
+    }
 
     #[tokio::test]
     async fn jobs_are_applied_in_the_order_they_were_submitted() {

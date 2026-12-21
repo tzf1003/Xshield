@@ -15,6 +15,7 @@ import type {
 } from "../../api/types.ts";
 import { judgementChoiceOf, judgementKey, withJudgement } from "../../lib/judgement.ts";
 import { orderedAuthorization, parseAuthorization } from "../../lib/authorization.ts";
+import { businessDefaults, businessSummary, parseBusinessAi } from "../../lib/business-ai.ts";
 import { methodEntries } from "../../lib/patterns.ts";
 import {
   declarationKey,
@@ -58,6 +59,18 @@ export function emptySpec(): SiteSpec {
     mode: "observe",
     on_jev_unavailable: "deny",
   };
+}
+
+/** Reserve the API and wizard routes as well as names already in use. */
+export function generatedSiteName(host: string, taken: readonly string[]): string {
+  const base = host.toLowerCase().replaceAll(".", "-").slice(0, 64);
+  const used = new Set(["validate", "new", ...taken]);
+  let name = base;
+  for (let index = 2; used.has(name); index++) {
+    const suffix = `-${index}`;
+    name = base.slice(0, 64 - suffix.length) + suffix;
+  }
+  return name;
 }
 
 export function sameJson(a: unknown, b: unknown): boolean {
@@ -273,6 +286,8 @@ export function normalizeSpec(raw: unknown): Check<SiteSpec> {
   if (!entries.ok) return entries;
   const authorization = parseAuthorization(raw.authorization);
   if (!authorization.ok) return authorization;
+  const business = parseBusinessAi(raw.business_ai);
+  if (!business.ok) return business;
   const bypass = listOf(raw.bypass, "绕过", "[/static/*]");
   if (!bypass.ok) return bypass;
   const mode = enumOf(raw.mode, ["observe", "enforce"] as const, "模式");
@@ -299,6 +314,7 @@ export function normalizeSpec(raw: unknown): Check<SiteSpec> {
   };
   if (actions.value) spec.visitor_actions = actions.value;
   if (authorization.value) spec.authorization = authorization.value;
+  if (business.value) spec.business_ai = business.value;
   if (mode.value !== undefined) spec.mode = mode.value;
   if (unavailable.value !== undefined) spec.on_jev_unavailable = unavailable.value;
   if (overLimit.value !== undefined) spec.on_body_over_limit = overLimit.value;
@@ -342,6 +358,7 @@ const CONFLICT_LABELS: Record<string, string> = {
   session: "会话凭证",
   entries: "入口",
   authorization: "授权规则",
+  business_ai: "业务判定",
   visitor_actions: "访客功能",
   mode: "模式",
   on_jev_unavailable: "Jev 不可用时",
@@ -562,6 +579,14 @@ export function rebaseSpec(
     orderedAuthorization(latest.authorization),
   );
   if (authorization) spec.authorization = authorization;
+  // A concurrent switch back to the original policy must not restore an exception.
+  const business = pick(
+    "business_ai",
+    base.business_ai && businessDefaults(base.business_ai),
+    mine.business_ai && businessDefaults(mine.business_ai),
+    latest.business_ai && businessDefaults(latest.business_ai),
+  );
+  if (business) spec.business_ai = business;
   // A rule is identified by its whole text: an edited rule is a removal and an addition.
   const routes = mergeList(base.routes ?? [], mine.routes ?? [], latest.routes ?? [], (rule) =>
     JSON.stringify(rule),
@@ -579,6 +604,11 @@ const VALUE_UNITS: Record<string, string> = {
 
 /** A configuration value in words, for the conflict choices and the change summaries. */
 export function valueText(field: string, value: unknown): string {
+  if (field === "business_ai") {
+    const parsed = parseBusinessAi(value);
+    if (!parsed.ok) return parsed.message;
+    return parsed.value ? businessSummary(parsed.value) : "常规判定";
+  }
   if (field === "authorization") return value ? JSON.stringify(value) : "未配置";
   if (value === undefined || value === null) return "默认";
   if (field === "objects.learning") {

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use http::Uri;
 use serde::Serialize;
@@ -19,10 +19,12 @@ pub const HOST_TAKEN: &str = "SITE_HOST_TAKEN";
 
 /// A site together with the parsed origin address, the version it was loaded at and
 /// when this process loaded that version.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct EdgeSite {
     spec: SiteSpec,
     version: i64,
+    source_id: i64,
+    generation: i64,
     loaded_at_millis: i64,
     address: (String, u16),
     tls: bool,
@@ -63,9 +65,12 @@ impl EdgeSite {
         // installed policy a separate process-local session generation even
         // if the same bytes are installed twice in one millisecond. Unchanged
         // sites keep their existing Arc when the loader polls the source.
+        let source_id = NEXT_POLICY.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
-            spec: spec.with_policy_version(NEXT_POLICY.fetch_add(1, Ordering::Relaxed)),
+            spec: spec.with_policy_version(source_id),
             version,
+            source_id,
+            generation: source_id,
             loaded_at_millis,
             address: (host, port),
             tls,
@@ -82,6 +87,13 @@ impl EdgeSite {
     #[must_use]
     pub fn version(&self) -> i64 {
         self.version
+    }
+
+    /// Process-local release identity for issuing and looking up visitor cookies.
+    /// The audit version can repeat when a file is restored.
+    #[must_use]
+    pub fn visitor_generation(&self) -> i64 {
+        self.generation
     }
 
     /// When this process loaded that version, Unix milliseconds.
@@ -144,6 +156,9 @@ impl SiteStatus {
 /// Shared, atomically replaced routing table, with the status of every site.
 #[derive(Default)]
 pub struct SiteTable {
+    // Serialize publishers separately from readers. Keep only the current
+    // installations, keyed by site name even when hosts move or conflict.
+    installed: Mutex<Option<HashMap<String, Arc<EdgeSite>>>>,
     routes: RwLock<Arc<HashMap<String, Arc<EdgeSite>>>>,
     statuses: RwLock<BTreeMap<String, SiteStatus>>,
     changed: Arc<Notify>,
@@ -158,26 +173,57 @@ impl SiteTable {
 
     /// Replaces the whole table. When two sites claim one host the first in
     /// the given order keeps it; the loser's name is returned.
-    pub fn replace(&self, sites: Vec<Arc<EdgeSite>>) -> Vec<String> {
+    pub fn replace(&self, mut sites: Vec<Arc<EdgeSite>>) -> Vec<String> {
+        self.install(&mut sites)
+    }
+
+    // Update the loader's Arcs in place so it shares the published configuration.
+    pub(crate) fn install<'a>(
+        &self,
+        sites: impl IntoIterator<Item = &'a mut Arc<EdgeSite>>,
+    ) -> Vec<String> {
+        let mut installed = self
+            .installed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = HashMap::new();
         let mut routes = HashMap::new();
         let mut conflicts = Vec::new();
         for site in sites {
+            if let Some(current) = installed.as_ref() {
+                let previous = current.get(site.spec().name());
+                if let Some(active) = previous.filter(|old| old.source_id == site.source_id) {
+                    *site = Arc::clone(active);
+                } else {
+                    // A caller may even reinstall the original Arc after a rollback.
+                    // Bind the published copy, leaving in-flight requests untouched.
+                    let release = Arc::make_mut(site);
+                    release.generation = NEXT_POLICY.fetch_add(1, Ordering::Relaxed);
+                    release.spec.bind_session_generation(
+                        previous.map(|old| old.spec()),
+                        release.generation,
+                    );
+                }
+            }
             let mut lost = false;
             for host in site.spec().hosts() {
                 if routes.contains_key(host) {
                     lost = true;
                 } else {
-                    routes.insert(host.clone(), Arc::clone(&site));
+                    routes.insert(host.clone(), Arc::clone(site));
                 }
             }
             if lost {
                 conflicts.push(site.spec().name().to_owned());
             }
+            next.insert(site.spec().name().to_owned(), Arc::clone(site));
         }
+        *installed = Some(next);
         *self
             .routes
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(routes);
+        drop(installed);
         self.changed.notify_one();
         conflicts
     }
@@ -249,7 +295,35 @@ impl SiteTable {
 mod tests {
     use std::time::Duration;
 
+    use xshield_judge::context::ContextKey;
+    use xshield_judge::engine::{Judge, Observation, RequestFacts};
+    use xshield_judge::jev::{JevFailure, JevPort};
+
     use super::*;
+
+    struct FakeJev;
+
+    #[async_trait::async_trait]
+    impl JevPort for FakeJev {
+        fn model(&self) -> String {
+            "fake".into()
+        }
+        fn route(&self) -> String {
+            "fake".into()
+        }
+        fn endpoint(&self) -> String {
+            String::new()
+        }
+        fn endpoint_host(&self) -> String {
+            String::new()
+        }
+        fn default_timeout(&self) -> Duration {
+            Duration::from_secs(1)
+        }
+        async fn ask(&self, _: Vec<u8>, _: Duration) -> Result<Vec<u8>, JevFailure> {
+            panic!("a missing session must be rejected locally")
+        }
+    }
 
     fn site(name: &str, host: &str, origin: &str) -> Result<Arc<EdgeSite>, String> {
         let json = format!(
@@ -284,6 +358,106 @@ mod tests {
             install("/login", 1).spec().policy_scope(),
             install("/login", 2).spec().policy_scope()
         );
+    }
+
+    fn migration() -> (Arc<EdgeSite>, Arc<EdgeSite>) {
+        let mut input = serde_json::json!({
+            "name":"a", "hosts":["a.test"], "origin":"http://o:1", "mode":"enforce",
+            "session":{"cookie":"sid"}, "entries":["/login"]
+        });
+        let legacy =
+            Arc::new(EdgeSite::new(SiteSpec::from_value(&input).unwrap(), 7, 1700).unwrap());
+        input["entries"] = serde_json::json!(["POST /login"]);
+        input["business_ai"] = serde_json::json!({});
+        let strict =
+            Arc::new(EdgeSite::new(SiteSpec::from_value(&input).unwrap(), 8, 1700).unwrap());
+        (legacy, strict)
+    }
+
+    #[test]
+    fn reinstalling_a_strict_site_retires_its_previous_generation() {
+        let table = SiteTable::new();
+        let (legacy, strict) = migration();
+        table.replace(vec![Arc::clone(&strict)]);
+        table.replace(vec![Arc::clone(&legacy)]);
+        let first = table.find("a.test").unwrap();
+        table.replace(vec![Arc::clone(&strict)]);
+        let second = table.find("a.test").unwrap();
+        assert_ne!(second.spec().policy_scope(), strict.spec().policy_scope());
+        assert_ne!(second.visitor_generation(), strict.visitor_generation());
+        table.replace(vec![strict]);
+        assert!(Arc::ptr_eq(&second, &table.find("a.test").unwrap()));
+        table.replace(vec![]);
+        table.replace(vec![legacy]);
+        let restored = table.find("a.test").unwrap();
+        assert_ne!(first.spec().policy_scope(), restored.spec().policy_scope());
+        assert_ne!(first.visitor_generation(), restored.visitor_generation());
+        let rebuilt = restored
+            .spec()
+            .clone()
+            .with_objects(restored.spec().objects().clone());
+        assert_eq!(rebuilt.policy_scope(), restored.spec().policy_scope());
+    }
+
+    #[tokio::test]
+    async fn a_legacy_session_and_its_revocation_stay_in_their_own_release() {
+        let table = SiteTable::new();
+        let (legacy, strict) = migration();
+        let judge = Judge::new(ContextKey::new(vec![1; 32]), FakeJev);
+        let login = Observation {
+            request_id: "req_00000000000000000000000000000001",
+            credential: Some("synthetic-session"),
+            issued_credential: None,
+            client: "192.0.2.1",
+            method: "POST",
+            path: "/login",
+            status: 200,
+            route: None,
+            content_type: Some("application/json"),
+            body: br#"{"id":42}"#,
+            unread: None,
+            would_block: false,
+            now_ms: 1,
+            sent: &[],
+            typed: &[],
+            echo: &[],
+            skip_learning: false,
+            password: false,
+        };
+        table.replace(vec![Arc::clone(&legacy)]);
+        judge.observe(legacy.spec(), &login);
+        assert_eq!(judge.session_count(), 1);
+        table.replace(vec![strict]);
+        table.replace(vec![Arc::clone(&legacy)]);
+        let restored = table.find("a.test").unwrap();
+        let request = RequestFacts {
+            request_id: "req_00000000000000000000000000000002",
+            credential: login.credential,
+            client: login.client,
+            method: "GET",
+            path: "/orders/42",
+            now_ms: 2,
+            query: None,
+            content_type: None,
+            body: b"",
+            route: None,
+            request_headers: &[],
+            headers: &[],
+            method_overrides: &[],
+            body_over_limit: false,
+        };
+        let result = judge.judge(restored.spec(), &request).await;
+        assert!(result.record.trace.unrecognized_credential);
+        assert_eq!(result.refuse_status, 401);
+
+        // A fresh login may reuse the same credential. A delayed revocation
+        // belongs to the release that sent the original request.
+        judge.observe(restored.spec(), &Observation { now_ms: 3, ..login });
+        assert_eq!(judge.session_count(), 2);
+        judge.revoke_credential(legacy.spec(), request.credential, 4);
+        assert_eq!(judge.session_count(), 1);
+        judge.revoke_credential(restored.spec(), request.credential, 5);
+        assert_eq!(judge.session_count(), 0);
     }
 
     #[test]

@@ -79,7 +79,10 @@ export function ModeSwitchDialog({ site, dirty, onClose, onSaved }: Props) {
             )}
           </div>
         ) : (
-          <div className="small">切回观察后不再拦截任何请求，只记录本应拦截。</div>
+          <div className="small">
+            切回观察后，业务策略只记录本应拦截的请求。请求体超限且站点配置为拒绝时仍返回
+            413，无法进入判定队列时仍返回 503。
+          </div>
         )}
 
         <div>
@@ -89,7 +92,7 @@ export function ModeSwitchDialog({ site, dirty, onClose, onSaved }: Props) {
           ) : preview.isError ? (
             <ErrorBar error={preview.error} onRetry={() => void preview.refetch()} />
           ) : preview.data ? (
-            <ImpactView preview={preview.data} />
+            <ImpactView preview={preview.data} current={site.spec} proposed={next} />
           ) : null}
         </div>
 

@@ -11,7 +11,7 @@ import { canonical, semanticChanges, yamlDiff } from "../../lib/diff.ts";
 import { ErrorBar, Loading } from "../../ui/Page.tsx";
 import { DiffView } from "./DiffView.tsx";
 import { ImpactView } from "./ImpactPreview.tsx";
-import { authorizationChanges } from "../../lib/authorization.ts";
+import { usePublicFileReview } from "./PublicFiles.tsx";
 import { requestProblem } from "./site-messages.ts";
 
 /**
@@ -37,7 +37,8 @@ export function RollbackDialog({ site, target, dirty, onClose, onDone }: Props) 
   const [note, setNote] = useState(() => target.undoes?.note ?? "");
 
   const unchanged = targetSpec !== null && canonical(targetSpec) === canonical(site.spec);
-  const ready = targetSpec !== null && !dirty && !rollback.isPending;
+  const files = usePublicFileReview(targetSpec, site.spec);
+  const ready = targetSpec !== null && !dirty && files.ready && !rollback.isPending;
   const changes = targetSpec === null ? [] : semanticChanges(site.spec, targetSpec);
 
   const submit = () => {
@@ -118,16 +119,12 @@ export function RollbackDialog({ site, target, dirty, onClose, onDone }: Props) 
             ) : preview.isError ? (
               <ErrorBar error={preview.error} onRetry={() => void preview.refetch()} />
             ) : preview.data ? (
-              <ImpactView
-                preview={preview.data}
-                authorizationChanged={
-                  authorizationChanges(site.spec.authorization, targetSpec.authorization).length > 0
-                }
-              />
+              <ImpactView preview={preview.data} current={site.spec} proposed={targetSpec} />
             ) : null}
           </div>
         ) : null}
 
+        {files.prompt}
         <label className="field" style={{ margin: 0 }}>
           <span className="field-label">备注（可选，最多 500 字）</span>
           <input

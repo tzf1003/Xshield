@@ -28,6 +28,55 @@ impl Origin {
         visitor.with_origin(&self.authority, self.eligible)
     }
 
+    /// Fetch and XHR may use query strings and methods outside the visitor
+    /// protocol. Require a browser origin signal and check every other one
+    /// supplied against the actual downstream scheme, host and port.
+    pub fn page_request(header: &RequestHeader, tls: bool) -> Option<String> {
+        let headers = &header.headers;
+        let scheme = if tls { "https" } else { "http" };
+        let host = match headers.get("host") {
+            Some(value) => value.to_str().ok()?,
+            None => header.uri.authority()?.as_str(),
+        };
+        let expected = authority(host, tls)?;
+        if [
+            "host",
+            "origin",
+            "referer",
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "sec-fetch-dest",
+        ]
+        .iter()
+        .any(|key| headers.get_all(*key).iter().nth(1).is_some())
+            || header.uri.scheme_str().is_some_and(|s| s != scheme)
+            || header
+                .uri
+                .authority()
+                .is_some_and(|a| authority(a.as_str(), tls).as_ref() != Some(&expected))
+            || !["origin", "referer", "sec-fetch-site"]
+                .iter()
+                .any(|key| headers.contains_key(*key))
+            || headers
+                .get("sec-fetch-site")
+                .is_some_and(|v| v != "same-origin")
+            || headers
+                .get("sec-fetch-mode")
+                .is_some_and(|v| v != "same-origin" && v != "cors")
+            || headers.get("sec-fetch-dest").is_some_and(|v| v != "empty")
+            || ["origin", "referer"].iter().any(|key| {
+                headers.get(*key).is_some_and(|value| {
+                    !value
+                        .to_str()
+                        .is_ok_and(|text| same_origin(text, *key == "origin", tls, &expected))
+                })
+            })
+        {
+            return None;
+        }
+        Some(format!("{scheme}://{expected}"))
+    }
+
     pub fn read(header: &RequestHeader, host: &str, tls: bool, action: bool) -> Self {
         let scheme = if tls { "https" } else { "http" };
         let Some(authority) = authority(host, tls) else {

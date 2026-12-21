@@ -2,11 +2,13 @@
 // while the site observes, the readiness checklist. The trend line of 6.4.2 is not shown here. The Jev evidence
 // is not read here: the Advanced group of the configuration tab reads it when it opens (docs/07 7.10.4).
 
+import { Link } from "@tanstack/react-router";
 import { useInsights } from "../../api/queries.ts";
 import type { SiteDetail } from "../../api/types.ts";
+import { businessDefaults } from "../../lib/business-ai.ts";
 import { fmtInt } from "../../lib/format.ts";
 import { methodEntries } from "../../lib/patterns.ts";
-import { Card, ErrorBar, Loading, Tile } from "../../ui/Page.tsx";
+import { Card, ErrorBar, Kv, Loading, Tile } from "../../ui/Page.tsx";
 import { AuthorizationEffects } from "./AuthorizationEffects.tsx";
 import { ReadinessList } from "./Readiness.tsx";
 
@@ -18,6 +20,7 @@ type Props = {
 
 export function OverviewTab({ site, now, onInsights }: Props) {
   const observing = site.mode === "observe";
+  const policy = site.spec.business_ai && businessDefaults(site.spec.business_ai);
   const insights = useInsights(site.name);
   const hot = [...(insights.data?.suggestions ?? [])]
     .filter((item) => item.kind === "hot_would_block")
@@ -57,7 +60,34 @@ export function OverviewTab({ site, now, onInsights }: Props) {
         />
       </div>
 
-      {methodEntries(site.spec.entries) ? (
+      {policy ? (
+        <Card
+          title="Jev 逐次判定"
+          aside={
+            <Link
+              to="/sites/$name"
+              params={{ name: site.name }}
+              search={{ tab: "config", group: "mode" }}
+            >
+              调整业务判定
+            </Link>
+          }
+        >
+          <Kv
+            items={[
+              ["操作依据有效期", `${policy.evidence_ttl_minutes} 分钟`],
+              ["无法判断时", policy.on_unknown === "allow" ? "按例外放行" : "拒绝"],
+              ["服务故障时", site.spec.on_jev_unavailable === "allow" ? "按例外放行" : "拒绝"],
+            ]}
+          />
+          <div className="small muted">
+            {observing ? "观察模式只记录预期动作。" : "拦截模式执行本站策略。"}
+            每次判定使用当前会话的操作依据，历史放行结论仅供追溯。
+          </div>
+        </Card>
+      ) : null}
+
+      {methodEntries(site.spec.entries) && (!policy || site.spec.authorization) ? (
         <AuthorizationEffects key={site.name} site={site.name} />
       ) : null}
 

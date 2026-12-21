@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use xshield_core::context::Api;
+use xshield_core::context::{Api, log::BusinessAiEvent, trace::TraceBusinessAi};
 use xshield_postgres::{
     decision_log_store::{
         self, ApiMatch, NewDecision, PathMatch, RequestDetail, RequestFilter, RequestSummary,
@@ -285,6 +285,11 @@ pub struct RequestRow {
     /// Local authorization result, when applicable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authorization_reason: Option<String>,
+    /// Model task and progress are independent of the request outcome.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub business_ai_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub business_ai_status: Option<String>,
     /// What the gateway did.
     pub outcome: String,
     /// Session label; empty when the request had no session.
@@ -332,6 +337,8 @@ impl From<&RequestSummary> for RequestRow {
             status: row.status,
             decision_path: row.decision_path.clone(),
             authorization_reason: row.authorization_reason.clone(),
+            business_ai_mode: row.business_ai_mode.clone(),
+            business_ai_status: row.business_ai_status.clone(),
             outcome: row.outcome.clone(),
             session: row.session.clone(),
             context: row.context.clone(),
@@ -494,6 +501,14 @@ pub async fn counts(
 /// The request ids a trace refers to: value sources, the cached decision, the
 /// recent requests of the session and the entries it passed (docs/07 section 7.3.2).
 fn collect_trace_ids(trace: &Value, out: &mut BTreeSet<String>) {
+    if let Some(targets) = trace
+        .pointer("/business_ai/targets")
+        .and_then(Value::as_array)
+    {
+        for target in targets {
+            push_id(out, target.get("source"));
+        }
+    }
     if let Some(values) = trace.get("values").and_then(Value::as_array) {
         for value in values {
             if let Some(sources) = value.get("sources").and_then(Value::as_array) {
@@ -851,6 +866,57 @@ pub async fn export(
     Ok(response)
 }
 
+// Required by the v1 decision schema for both main rows and progress events.
+// Older records can lack the distinct batch counters.
+const BUSINESS_AUDIT_REQUIRED: &[&str] = &[
+    "version",
+    "mode",
+    "action",
+    "targets",
+    "targets_omitted",
+    "hook",
+    "partial",
+    "status",
+    "attempts",
+    "batches",
+    "reason_source",
+    "references_supported",
+    "references_complete",
+    "policy",
+];
+
+/// A required field must survive sanitization unchanged. In particular, an
+/// absent mode or an invalid mode must never turn into a synchronous result.
+fn normalize_imported_audit(raw: &Value, audit: &mut TraceBusinessAi) -> bool {
+    audit.sanitize();
+    let Ok(clean) = serde_json::to_value(&*audit) else {
+        return false;
+    };
+    if audit.version != 1
+        || BUSINESS_AUDIT_REQUIRED
+            .iter()
+            .any(|key| raw.get(*key) != clean.get(*key))
+        || audit.started_batches > audit.batches
+        || audit.started_batches > audit.attempts
+        || audit.finished_batches > audit.started_batches
+        || (audit.status == "completed") != audit.model.is_some()
+        || (audit.mode == "static") != (audit.status == "skipped")
+    {
+        return false;
+    }
+    match audit.status.as_str() {
+        "started" | "completed" if audit.attempts == 0 || audit.batches == 0 => return false,
+        "queued" | "started" if audit.mode != "async" => return false,
+        "skipped" | "queued" if audit.attempts != 0 => return false,
+        "skipped" if audit.batches != 0 => return false,
+        // A pending snapshot can still finish every batch. Once a result is
+        // final, absent counters cannot establish complete coverage.
+        "completed" | "failed" => audit.partial |= audit.finished_batches < audit.batches,
+        _ => {}
+    }
+    true
+}
+
 /// Reads one imported line, or returns `None` when it is not a decision row
 /// this build understands. A line without `trace` is an older v4 row; it gets
 /// `{"v": 0}` and the console labels it as an old format.
@@ -890,6 +956,18 @@ fn decision_from_json(value: &Value) -> Option<NewDecision> {
                 .collect()
         })
         .unwrap_or_default();
+    let mut trace = value
+        .get("trace")
+        .filter(|trace| !trace.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!({ "v": 0 }));
+    if let Some(doc) = trace.get_mut("business_ai") {
+        let mut audit = TraceBusinessAi::deserialize(&*doc).ok()?;
+        if !normalize_imported_audit(doc, &mut audit) {
+            return None;
+        }
+        *doc = serde_json::to_value(audit).ok()?;
+    }
     Some(NewDecision {
         at_millis: value.get("at_millis").and_then(Value::as_i64)?,
         request_id: text("request_id")?,
@@ -909,20 +987,18 @@ fn decision_from_json(value: &Value) -> Option<NewDecision> {
         status,
         decision_path,
         outcome,
-        trace: value
-            .get("trace")
-            .filter(|trace| !trace.is_null())
-            .cloned()
-            .unwrap_or_else(|| json!({ "v": 0 })),
+        trace,
         jev: value.get("jev").filter(|jev| !jev.is_null()).cloned(),
     })
 }
 
 /// One non-blank line of an import body, read against the day partitions that exist and
 /// the kept window (section 7.9.9).
-enum ImportLine {
+enum ImportLine<'a> {
     /// A row to write. Boxed, because a row is much larger than the other two variants.
     Row(Box<NewDecision>),
+    /// Borrow the original bytes until the decision batches are committed.
+    Analysis(&'a [u8]),
     /// A row whose time lies outside the kept window. It has no partition to go to, which
     /// is counted as out of range, not as an error.
     OutOfRange,
@@ -936,7 +1012,7 @@ fn import_lines<'a>(
     body: &'a [u8],
     days: &'a HashSet<chrono::NaiveDate>,
     window: (i64, i64),
-) -> impl Iterator<Item = (usize, ImportLine)> + 'a {
+) -> impl Iterator<Item = (usize, ImportLine<'a>)> + 'a {
     body.split(|byte| *byte == b'\n')
         .enumerate()
         .filter_map(move |(index, line)| {
@@ -947,15 +1023,22 @@ fn import_lines<'a>(
 
 /// Classifies one line against the kept `window` (both ends included) and the days that
 /// have a partition.
-fn classify_import_line(
-    text: &[u8],
+fn classify_import_line<'a>(
+    text: &'a [u8],
     days: &HashSet<chrono::NaiveDate>,
     window: (i64, i64),
-) -> ImportLine {
-    let row = serde_json::from_slice::<Value>(text)
-        .ok()
-        .as_ref()
-        .and_then(decision_from_json);
+) -> ImportLine<'a> {
+    let Ok(value) = serde_json::from_slice::<Value>(text) else {
+        return ImportLine::Failed;
+    };
+    if value.get("business_ai").is_some() {
+        return match value.get("at_millis").and_then(Value::as_i64) {
+            Some(time) if time < window.0 || time > window.1 => ImportLine::OutOfRange,
+            Some(_) => ImportLine::Analysis(text),
+            None => ImportLine::Failed,
+        };
+    }
+    let row = decision_from_json(&value);
     match row {
         Some(row) if row.at_millis < window.0 || row.at_millis > window.1 => ImportLine::OutOfRange,
         Some(row)
@@ -976,6 +1059,41 @@ struct ImportTally {
     out_of_range: i64,
     failed: i64,
     error_lines: Vec<usize>,
+}
+
+impl ImportTally {
+    fn fail(&mut self, line: usize) {
+        self.failed += 1;
+        if self.error_lines.len() < IMPORT_ERROR_LINES {
+            self.error_lines.push(line);
+        }
+    }
+}
+
+/// Apply progress after the last insert, including events preceding their
+/// decision in the file or arriving in another import. Orphans are reported
+/// by line number so the operator can reimport after the decision arrives.
+async fn merge_import_event(pool: &PgPool, line: &[u8]) -> ApiResult<bool> {
+    let Ok(raw) = serde_json::from_slice::<Value>(line) else {
+        return Ok(false);
+    };
+    let Ok(mut event) = BusinessAiEvent::deserialize(&raw) else {
+        return Ok(false);
+    };
+    let Ok(time) = i64::try_from(event.at_millis) else {
+        return Ok(false);
+    };
+    let audit = &mut event.business_ai;
+    if request_time_millis(&event.request_id).is_none()
+        || !normalize_imported_audit(&raw["business_ai"], audit)
+        || !audit.is_analysis_update()
+    {
+        return Ok(false);
+    }
+    Ok(
+        decision_log_store::merge_imported_business_ai(pool, time, &event.request_id, audit)
+            .await?,
+    )
 }
 
 /// Writes one batch of rows: a row that already exists is skipped, and the others are written
@@ -1014,7 +1132,11 @@ async fn write_import_batch(
 /// # Errors
 /// `INTERNAL` for a database failure while writing.
 pub async fn import(State(state): State<Arc<ControlState>>, body: Bytes) -> ApiResult<Json<Value>> {
-    let days: HashSet<chrono::NaiveDate> = partitions::list_partitions(&state.pool)
+    import_decisions(&state.pool, &body).await
+}
+
+async fn import_decisions(pool: &PgPool, body: &[u8]) -> ApiResult<Json<Value>> {
+    let days: HashSet<chrono::NaiveDate> = partitions::list_partitions(pool)
         .await?
         .iter()
         .filter_map(|partition| partition.day)
@@ -1024,8 +1146,9 @@ pub async fn import(State(state): State<Arc<ControlState>>, body: Bytes) -> ApiR
     // A row repeated within the file is skipped here; a row already stored is skipped by the
     // lookup in each batch.
     let mut seen = HashSet::new();
+    let mut analyses = Vec::new();
     let mut batch = Vec::with_capacity(IMPORT_BATCH);
-    for (line, read) in import_lines(&body, &days, window) {
+    for (line, read) in import_lines(body, &days, window) {
         match read {
             ImportLine::Row(row) => {
                 if seen.insert((row.request_id.clone(), row.at_millis)) {
@@ -1034,19 +1157,21 @@ pub async fn import(State(state): State<Arc<ControlState>>, body: Bytes) -> ApiR
                     tally.skipped += 1;
                 }
                 if batch.len() == IMPORT_BATCH {
-                    write_import_batch(&state.pool, &mut batch, &mut tally).await?;
+                    write_import_batch(pool, &mut batch, &mut tally).await?;
                 }
             }
+            ImportLine::Analysis(bytes) => analyses.push((line, bytes)),
             ImportLine::OutOfRange => tally.out_of_range += 1,
-            ImportLine::Failed => {
-                tally.failed += 1;
-                if tally.error_lines.len() < IMPORT_ERROR_LINES {
-                    tally.error_lines.push(line);
-                }
-            }
+            ImportLine::Failed => tally.fail(line),
         }
     }
-    write_import_batch(&state.pool, &mut batch, &mut tally).await?;
+    write_import_batch(pool, &mut batch, &mut tally).await?;
+    for (line, bytes) in analyses {
+        if !merge_import_event(pool, bytes).await? {
+            tally.fail(line);
+        }
+    }
+    tally.error_lines.sort_unstable();
     Ok(Json(json!({
         "imported": tally.imported,
         "skipped": tally.skipped,
@@ -1112,6 +1237,89 @@ mod tests {
         assert!(decision_from_json(&unknown).is_none());
     }
 
+    fn business_row(time: i64, id: &str, audit: &TraceBusinessAi) -> Value {
+        json!({
+            "at_millis":time, "request_id":id, "site":"business-coverage",
+            "method":"GET", "path":"/", "status":403, "decision_path":"jev_deny",
+            "outcome":"blocked", "trace":{"v":1,"business_ai":audit}
+        })
+    }
+
+    fn completed_audit() -> TraceBusinessAi {
+        TraceBusinessAi {
+            status: "completed".into(),
+            policy: "model".into(),
+            model: Some(xshield_core::context::Conclusion::Deny),
+            attempts: 3,
+            batches: 2,
+            started_batches: 2,
+            finished_batches: 2,
+            ..TraceBusinessAi::default()
+        }
+    }
+
+    #[test]
+    fn business_ai_import_requires_the_schema_fields_before_applying_defaults() {
+        let schema: Value =
+            serde_json::from_str(include_str!("../../../schemas/decision-record.schema.json"))
+                .unwrap();
+        let row = business_row(
+            1,
+            "req_00000000000100000000000000000001",
+            &completed_audit(),
+        );
+        assert!(decision_from_json(&row).is_some());
+        for field in schema["$defs"]["trace_business_ai"]["required"]
+            .as_array()
+            .unwrap()
+        {
+            let mut missing = row.clone();
+            missing["trace"]["business_ai"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field.as_str().unwrap());
+            assert!(decision_from_json(&missing).is_none(), "missing {field}");
+        }
+        for (key, invalid) in [
+            ("mode", json!("other")),
+            ("mode", json!("static")),
+            ("version", json!(2)),
+            ("partial", json!("false")),
+            ("status", json!("other")),
+            ("status", json!("queued")),
+            ("attempts", json!(0)),
+            ("started_batches", json!(3)),
+            ("finished_batches", json!(3)),
+            ("references_complete", json!(true)),
+            ("model", Value::Null),
+        ] {
+            let mut bad = row.clone();
+            bad["trace"]["business_ai"][key] = invalid;
+            assert!(decision_from_json(&bad).is_none(), "invalid {key}");
+        }
+    }
+
+    #[test]
+    fn business_ai_import_marks_unfinished_and_unrecorded_batches_partial() {
+        let mut audit = completed_audit();
+        for (started, finished, partial, expected) in [
+            (2, 2, false, false),
+            (2, 2, true, true),
+            (2, 1, false, true),
+            (2, 0, false, true),
+            (0, 0, false, true),
+        ] {
+            audit.started_batches = started;
+            audit.finished_batches = finished;
+            audit.partial = partial;
+            let row = business_row(1, "req_00000000000100000000000000000001", &audit);
+            let parsed = decision_from_json(&row).unwrap();
+            assert_eq!(parsed.trace["business_ai"]["partial"], expected);
+            assert_eq!(parsed.trace["business_ai"]["model"], "deny");
+            assert_eq!(parsed.outcome, "blocked");
+        }
+    }
+
     #[test]
     fn an_import_counts_a_row_outside_the_kept_window_apart_from_an_error() {
         const DAY: i64 = 86_400_000;
@@ -1156,11 +1364,250 @@ mod tests {
         for (line, read) in import_lines(body.as_bytes(), days, window) {
             match read {
                 ImportLine::Row(_) => rows += 1,
+                ImportLine::Analysis(_) => {}
                 ImportLine::OutOfRange => out_of_range += 1,
                 ImportLine::Failed => failed.push(line),
             }
         }
         (rows, out_of_range, failed)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL database (XSHIELD_DATABASE_URL)"]
+    async fn business_ai_import_rejects_incomplete_documents_and_preserves_partial_denials() {
+        use xshield_postgres::decision_stats::{Scope, business_ai_summary};
+
+        let pool = PgPool::connect(&std::env::var("XSHIELD_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        partitions::ensure_partition(&pool, chrono::Utc::now().date_naive())
+            .await
+            .unwrap();
+        let time = now_millis();
+        let id = |n: u32| format!("req_{time:012x}{n:020x}");
+        let mut missing_partial = business_row(time, &id(1), &completed_audit());
+        missing_partial["trace"]["business_ai"]
+            .as_object_mut()
+            .unwrap()
+            .remove("partial");
+        let mut missing_mode = business_row(time, &id(2), &completed_audit());
+        missing_mode["trace"]["business_ai"]
+            .as_object_mut()
+            .unwrap()
+            .remove("mode");
+        let queued = TraceBusinessAi {
+            mode: "async".into(),
+            status: "queued".into(),
+            batches: 2,
+            policy: "gateway_deny".into(),
+            ..TraceBusinessAi::default()
+        };
+        let mut pending = business_row(time, &id(3), &queued);
+        pending["decision_path"] = json!("authorization_denied");
+        let mut bad_event = json!({
+            "at_millis": time, "request_id": id(3), "business_ai": completed_audit()
+        });
+        bad_event["business_ai"]["mode"] = json!("async");
+        bad_event["business_ai"]
+            .as_object_mut()
+            .unwrap()
+            .remove("partial");
+        let incomplete = TraceBusinessAi {
+            finished_batches: 1,
+            ..completed_audit()
+        };
+        let sync = business_row(time, &id(4), &incomplete);
+        let mut late = json!({
+            "at_millis": time, "request_id": id(3), "business_ai": incomplete
+        });
+        late["business_ai"]["mode"] = json!("async");
+        let complete = business_row(time, &id(5), &completed_audit());
+        let lines = format!(
+            "{missing_partial}\n{missing_mode}\n{bad_event}\n{late}\n{pending}\n{sync}\n{complete}\n"
+        );
+        let Json(tally) = import_decisions(&pool, lines.as_bytes()).await.unwrap();
+        assert_eq!(tally["imported"], 3);
+        assert_eq!(tally["errors"], 3);
+        assert_eq!(tally["error_lines"], json!([1, 2, 3]));
+        for n in [3, 4] {
+            let row = decision_log_store::get_detail(&pool, &id(n), time)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.trace["business_ai"]["partial"], true);
+            assert_eq!(row.trace["business_ai"]["finished_batches"], 1);
+            assert_eq!(row.trace["business_ai"]["model"], "deny");
+        }
+        let scope = Scope {
+            site: Some("business-coverage".into()),
+            since_millis: time,
+            until_millis: time,
+        };
+        let stats = business_ai_summary(&pool, &scope).await.unwrap().unwrap();
+        assert_eq!((stats.requests, stats.attempted, stats.blocked), (3, 3, 3));
+        assert_eq!(
+            (stats.completed, stats.late, stats.pre_decision_completed),
+            (3, 1, 2)
+        );
+        assert_eq!(
+            (stats.partial, stats.conclusive, stats.pre_decision),
+            (2, 1, 1)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL database (XSHIELD_DATABASE_URL)"]
+    async fn business_ai_import_joins_out_of_order_progress_and_reports_orphans() {
+        let url = std::env::var("XSHIELD_DATABASE_URL").unwrap();
+        let pool = PgPool::connect(&url).await.unwrap();
+        partitions::ensure_partition(&pool, chrono::Utc::now().date_naive())
+            .await
+            .unwrap();
+        let time = now_millis();
+        let id = format!("req_{time:012x}00000000000000000001");
+        let source = format!("req_{time:012x}00000000000000000002");
+        let queued = TraceBusinessAi {
+            mode: "async".into(),
+            status: "queued".into(),
+            policy: "expired_session".into(),
+            batches: 1,
+            ..TraceBusinessAi::default()
+        };
+        let mut decision = json!({
+            "at_millis": time, "request_id": id, "site": "business-import",
+            "method": "GET", "path": "/", "status":401,
+            "decision_path": "no_session", "outcome": "blocked",
+            "trace": {"v": 1, "business_ai": queued}
+        });
+        decision["trace"]["business_ai"]["targets"] = json!([{
+            "object":"0123456789abcdef","source":source,
+            "origin":"expired","page":"missing","conflict":false
+        }]);
+        let event = |request_id: &str, status: &str| {
+            let mut audit = json!(queued);
+            audit["status"] = json!(status);
+            audit["attempts"] = json!(1);
+            audit["started_batches"] = json!(1);
+            audit["queue_ms"] = json!(0);
+            if status == "completed" {
+                audit["finished_batches"] = json!(1);
+                audit["model"] = json!("allow");
+                audit["model_ms"] = json!(5);
+                audit["policy"] = json!("model");
+                audit["reason"] = json!("synthetic_note");
+            }
+            json!({"at_millis":time, "request_id":request_id, "business_ai":audit})
+        };
+        let done = event(&id, "completed");
+        let started = event(&id, "started");
+        let orphan = event(&source, "completed");
+        let lines = format!("{done}\n{decision}\n{started}\n{done}\n{orphan}\n");
+        let Json(tally) = import_decisions(&pool, lines.as_bytes()).await.unwrap();
+        assert_eq!(tally["imported"], 1);
+        assert_eq!(tally["errors"], 1);
+        assert_eq!(tally["error_lines"], json!([5]));
+        let Json(again) = import_decisions(&pool, lines.as_bytes()).await.unwrap();
+        assert_eq!(again["imported"], 0);
+        assert_eq!(again["skipped"], 1);
+        let detail = decision_log_store::get_detail(&pool, &id, time)
+            .await
+            .unwrap()
+            .unwrap();
+        let list_row = RequestRow::from(&detail.summary);
+        assert_eq!(list_row.business_ai_status.as_deref(), Some("completed"));
+        assert_eq!(list_row.business_ai_mode.as_deref(), Some("async"));
+        assert_eq!(list_row.outcome, "blocked");
+        let mut ids = BTreeSet::new();
+        collect_trace_ids(&detail.trace, &mut ids);
+        assert_eq!(ids, BTreeSet::from([source]));
+        let exported = jsonl_line(&detail);
+        assert!(!exported.contains("synthetic_note"));
+        let row = decision_from_json(&serde_json::from_str(&exported).unwrap()).unwrap();
+        assert_eq!(row.trace["business_ai"]["policy"], "expired_session");
+        assert_eq!(row.trace["business_ai"]["model"], "allow");
+        assert_eq!(row.trace["business_ai"]["queue_ms"], 0);
+        assert_eq!(row.trace["business_ai"]["partial"], false);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL database (XSHIELD_DATABASE_URL)"]
+    async fn business_ai_import_preserves_admission_and_body_refusals_in_coverage() {
+        use xshield_postgres::decision_stats::{Scope, business_ai_summary};
+
+        let pool = PgPool::connect(&std::env::var("XSHIELD_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        partitions::ensure_partition(&pool, chrono::Utc::now().date_naive())
+            .await
+            .unwrap();
+        let time = now_millis();
+        let admission_id = format!("req_{time:012x}00000000000000000503");
+        let body_id = format!("req_{time:012x}00000000000000000413");
+        let dropped = TraceBusinessAi {
+            status: "dropped".into(),
+            policy: "limited".into(),
+            failure: Some("JEV_QUEUE_TIMEOUT".into()),
+            partial: true,
+            ..TraceBusinessAi::default()
+        };
+        let queued = TraceBusinessAi {
+            mode: "async".into(),
+            status: "queued".into(),
+            policy: "body_not_inspectable".into(),
+            partial: true,
+            batches: 1,
+            ..TraceBusinessAi::default()
+        };
+        let admission = json!({
+            "at_millis": time, "request_id": admission_id, "site": "business-refusals",
+            "method": "GET", "path": "/", "status":503,
+            "decision_path": "jev_unavailable", "outcome": "blocked",
+            "trace": {"v":1,"refused":"judging_unavailable","business_ai":dropped}
+        });
+        let body = json!({
+            "at_millis": time, "request_id": body_id, "site": "business-refusals",
+            "method": "POST", "path": "/", "status":413,
+            "decision_path": "body_not_inspectable", "outcome": "blocked",
+            "trace": {"v":1,"refused":"body_not_inspectable","business_ai":queued}
+        });
+        let event = json!(BusinessAiEvent {
+            at_millis: u64::try_from(time).unwrap(),
+            request_id: body_id.clone(),
+            business_ai: TraceBusinessAi {
+                status: "completed".into(),
+                attempts: 1,
+                started_batches: 1,
+                finished_batches: 1,
+                model: Some(xshield_core::context::Conclusion::Allow),
+                partial: false,
+                ..queued
+            },
+        });
+        let lines = format!("{event}\n{admission}\n{body}\n");
+        let Json(tally) = import_decisions(&pool, lines.as_bytes()).await.unwrap();
+        assert_eq!(tally["imported"], 2);
+        assert_eq!(tally["errors"], 0);
+        for (id, status, reason) in [
+            (admission_id, 503, "judging_unavailable"),
+            (body_id, 413, "body_not_inspectable"),
+        ] {
+            let row = decision_log_store::get_detail(&pool, &id, time)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.summary.status, Some(status));
+            assert_eq!(row.trace["refused"], reason);
+            assert_eq!(row.trace["business_ai"]["partial"], true);
+        }
+        let scope = Scope {
+            site: Some("business-refusals".into()),
+            since_millis: time,
+            until_millis: time,
+        };
+        let stats = business_ai_summary(&pool, &scope).await.unwrap().unwrap();
+        assert_eq!((stats.requests, stats.blocked, stats.partial), (2, 2, 2));
+        assert_eq!((stats.attempted, stats.unsent, stats.dropped), (1, 1, 1));
+        assert_eq!((stats.completed, stats.late, stats.conclusive), (1, 1, 0));
     }
 
     #[tokio::test]

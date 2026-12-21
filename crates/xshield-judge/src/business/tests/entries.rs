@@ -1,0 +1,157 @@
+use super::*;
+
+fn lab() -> Lab {
+    let mut lab = Lab::new();
+    lab.site = SiteSpec::from_json(
+        r#"{
+        "name":"share","hosts":["local.test"],"origin":"http://local.test",
+        "session":{"cookie":"SID"},
+        "entries":["GET /share/{id}","HEAD /preview/{id}","GET /v1/folder/{id}/page",
+                   "GET /share/{id}/edit","POST /transfer/{id}"],
+        "business_ai":{"evidence_ttl_minutes":1}
+    }"#,
+    )
+    .unwrap();
+    lab
+}
+
+#[test]
+fn registered_template_reference_is_an_entry_on_an_ordinary_first_navigation() {
+    let mut lab = lab();
+    for (i, (method, path)) in [
+        ("GET", "/share/841"),
+        ("GET", "/share/alpha"),
+        ("HEAD", "/preview/report-82"),
+        ("GET", "/v1/folder/144/page"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input = lab.request(1 + i as u128, method, path, "", None);
+        assert_eq!(input.action, "entry", "{method} {path}");
+        assert!(input.targets.is_empty());
+        assert!(!input.incomplete);
+    }
+    // A repeated path reference in the response still cannot self-grant.
+    lab.response(1, "/share/841", r#"{"id":841,"canEdit":true}"#);
+    assert_eq!(lab.edit(5, 841).targets[0].origin, "absent");
+}
+
+#[test]
+fn method_scope_selectors_and_additional_parameters_preserve_the_original_checks() {
+    let mut lab = lab();
+    for (i, (method, path, body, count)) in [
+        ("HEAD", "/share/841", "", 1),
+        ("POST", "/transfer/841", "", 1),
+        ("GET", "/share/841/", "", 1),
+        ("GET", "/Share/841", "", 1),
+        ("GET", "/share/841?unexpected=1", "", 1),
+        ("GET", "/share/841?limit=1", "", 1),
+        ("GET", "/share/841?action=delete", "", 1),
+        ("GET", "/share/841?id=99", "", 2),
+        ("GET", "/share/841", r#"{"id":99}"#, 2),
+        ("GET", "/share/841", r#"{"action":"approve"}"#, 1),
+        ("GET", "/share/841/edit", "", 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input = lab.request(i as u128 + 1, method, path, body, None);
+        assert_ne!(input.action, "entry", "{method} {path}");
+        assert_eq!(input.targets.len(), count, "{method} {path}");
+    }
+    assert_eq!(
+        lab.request(20, "GET", "/share/841?action=delete", "", None)
+            .action,
+        "delete"
+    );
+    assert_eq!(
+        lab.request(21, "GET", "/share/841/edit", "", None).action,
+        "edit"
+    );
+}
+
+#[test]
+fn unbound_share_entry_distinguishes_method_overrides_and_existing_prohibitions() {
+    let mut lab = lab();
+    let id = rid(1);
+    let mut request = RequestFacts {
+        request_id: &id,
+        method: "GET",
+        path: "/share/841",
+        query: None,
+        content_type: None,
+        body: b"",
+        credential: None,
+        client: "",
+        now_ms: lab.now,
+        route: None,
+        request_headers: &[],
+        headers: &[],
+        method_overrides: &[],
+        body_over_limit: false,
+    };
+    let values = extract_request(request.path, None, None, b"");
+    let first = RequestEvidence::extract(&lab.key, &lab.site, &request, &values, None).apply(None);
+    assert_eq!(first.action, "entry");
+    assert!(first.targets.is_empty());
+    let overrides = ["DELETE".to_owned()];
+    request.method_overrides = &overrides;
+    let changed =
+        RequestEvidence::extract(&lab.key, &lab.site, &request, &values, None).apply(None);
+    assert!(changed.incomplete);
+    assert_ne!(changed.action, "entry");
+    assert_eq!(changed.targets.len(), 1);
+    lab.fetch(2, "/share", r#"[{"id":841,"canView":false}]"#);
+    let known = lab.request(3, "GET", "/share/841", "", None);
+    assert!(confirmed_denial(&known));
+}
+
+#[test]
+fn declared_share_veto_applies_even_when_the_source_is_a_mixed_catalog() {
+    let mut lab = lab();
+    lab.fetch(
+        1,
+        "/catalog",
+        r#"[{"id":42,"objectType":"book","canView":true},{"id":42,"objectType":"share","canView":false},{"id":43,"objectType":"book","canView":false}]"#,
+    );
+    let vetoed = lab.request(2, "GET", "/share/42", "", None);
+    assert!(confirmed_denial(&vetoed));
+    assert_eq!(vetoed.targets[0].source, Some(rid(1)));
+    let first = lab.request(3, "GET", "/share/43", "", None);
+    assert_eq!(first.action, "entry");
+    assert!(first.targets.is_empty());
+    assert!(!first.incomplete);
+}
+
+#[test]
+fn unrelated_catalog_ids_do_not_claim_a_share_link_but_same_realm_vetoes_still_apply() {
+    let mut lab = lab();
+    lab.fetch(
+        1,
+        "/catalog",
+        r#"[{"id":841,"canView":false},{"id":"alpha","canView":false}]"#,
+    );
+    for (id, path) in [(2, "/share/841"), (3, "/share/alpha")] {
+        let first = lab.request(id, "GET", path, "", None);
+        assert_eq!(first.action, "entry");
+        assert!(first.targets.is_empty());
+    }
+    lab.fetch(
+        4,
+        "/share",
+        r#"[{"id":841,"canView":false},{"id":"alpha","canView":false}]"#,
+    );
+    for (id, path) in [(5, "/share/841"), (6, "/share/alpha")] {
+        let known = lab.request(id, "GET", path, "", None);
+        assert!(confirmed_denial(&known));
+    }
+    lab.fetch(7, "/list", r#"[{"id":99,"canView":false}]"#);
+    assert!(confirmed_denial(&lab.request(
+        8,
+        "GET",
+        "/share/99",
+        "",
+        None
+    )));
+}

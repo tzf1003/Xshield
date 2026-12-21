@@ -2,11 +2,17 @@
 //! decision (docs/07 sections 7.4 and 7.5).
 
 pub(crate) mod authorization;
+mod business_ai;
+use crate::business;
+pub use business_ai::DeferredAnalysis;
+use business_ai::{CallScope, ReplyInfo};
+use xshield_core::context::business::{BusinessInput, PageReport};
+use xshield_core::context::trace::TraceBusinessAi;
 pub(crate) mod flow;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -37,8 +43,8 @@ use crate::slots::{
     request_place, response_slot, route_template, tier_name,
 };
 use crate::state::{
-    Answers, Batched, JudgeError, Prompt, StateFunction, StateInput, StateValue, build_states,
-    conclude, parse_response, request_body,
+    Answers, Batched, JudgeError, Prompt, StateFunction, StateInput, StateValue,
+    build_states_with_business, conclude, parse_response, request_body,
 };
 use crate::subject;
 use crate::tiers;
@@ -171,6 +177,8 @@ pub struct RequestFacts<'a> {
 /// What to do with the request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Judgement {
+    /// A frozen, redacted request for post-decision analysis, never for forwarding.
+    pub analysis: Option<Box<DeferredAnalysis>>,
     /// Runtime session that was active on dispatch. Returned to observation
     /// only so a late response cannot recreate a retired session.
     pub bound: Option<Digest16>,
@@ -350,6 +358,7 @@ pub struct Judge<J: JevPort> {
     key: ContextKey,
     jev: J,
     prompt: Prompt,
+    business_prompt: Prompt,
     sites: RwLock<HashMap<String, Arc<SiteEntry>>>,
     limiter: Mutex<Limiter>,
     origin_counts: Mutex<HashMap<Digest16, usize>>,
@@ -424,7 +433,11 @@ impl<'a> Tuning<'a> {
             jev_timeout: Duration::from_millis(u64::from(advanced.jev_timeout_ms_or(default_ms))),
             session_calls: advanced.session_calls_per_minute_or(SESSION_CALLS_PER_MINUTE),
             address_calls: advanced.address_calls_per_minute_or(ADDRESS_CALLS_PER_MINUTE),
-            cache_ms: u64::from(advanced.allow_cache_minutes_or(CACHE_MINUTES)) * 60_000,
+            cache_ms: if site.business_ai().is_some() {
+                0
+            } else {
+                u64::from(advanced.allow_cache_minutes_or(CACHE_MINUTES)) * 60_000
+            },
             rules: Rules::of(advanced),
             secret_words: advanced.secret_fields(),
             objects: site.objects(),
@@ -487,6 +500,7 @@ struct Turn<'a> {
     continued: Option<Continued>,
     extracted: &'a ExtractedRequest,
     prepared_values: &'a [PreparedValue<'a>],
+    business: Option<&'a BusinessInput>,
     unplaceable: bool,
     cache_key: &'a Digest16,
     tuning: &'a Tuning<'a>,
@@ -500,6 +514,27 @@ impl Turn<'_> {
     // Only the configured visitor path can reach Jev with neither a session nor an entry.
     fn visitor_operation(&self) -> bool {
         self.session_id.is_none() && !self.entry
+    }
+
+    fn public_asset(&self) -> bool {
+        // Only an exact dependency of this visitor can pass outside entries.
+        // Requests with additional input or business policy stay protected.
+        self.visitor.is_some_and(Visitor::asset)
+            && !self.entry
+            && self
+                .function
+                .as_ref()
+                .is_none_or(|f| !f.attempt && !f.unknown)
+            && !self.extracted.truncated
+            && self
+                .extracted
+                .values
+                .iter()
+                .all(|value| !is_header_at(&value.at))
+            && self
+                .prepared_values
+                .iter()
+                .all(|p| p.request_object.is_none() && p.access.is_none())
     }
 
     fn current_ms(&self) -> u64 {
@@ -706,6 +741,7 @@ impl<J: JevPort> Judge<J> {
             key,
             jev,
             prompt: Prompt::new(),
+            business_prompt: Prompt::business_ai(),
             sites: RwLock::new(HashMap::new()),
             limiter: Mutex::new(Limiter::default()),
             origin_counts: Mutex::new(HashMap::new()),
@@ -723,6 +759,12 @@ impl<J: JevPort> Judge<J> {
     #[must_use]
     pub fn prompt(&self) -> &Prompt {
         &self.prompt
+    }
+
+    /// The instruction version used by sites with per-request analysis.
+    #[must_use]
+    pub fn business_prompt(&self) -> &Prompt {
+        &self.business_prompt
     }
 
     fn site(&self, name: &str) -> Arc<SiteEntry> {
@@ -1032,13 +1074,26 @@ impl<J: JevPort> Judge<J> {
     }
 
     /// Judge an edge request with its already resolved anonymous context.
-    // The steps for one request stay in one function, in the order they happen, as observe() does.
-    #[allow(clippy::too_many_lines)]
     pub async fn judge_with_visitor(
         &self,
         site: &SiteSpec,
         request: &RequestFacts<'_>,
         visitor: Option<Visitor>,
+    ) -> Judgement {
+        self.judge_with_page(site, request, visitor, None, "missing")
+            .await
+    }
+
+    /// Evaluate a request using only a page report validated by the edge.
+    // The steps for one request stay in one function, in the order they happen, as observe() does.
+    #[allow(clippy::too_many_lines)]
+    pub async fn judge_with_page(
+        &self,
+        site: &SiteSpec,
+        request: &RequestFacts<'_>,
+        visitor: Option<Visitor>,
+        page: Option<&PageReport>,
+        hook: &str,
     ) -> Judgement {
         let started = Instant::now();
         let routed = resolved_of(request);
@@ -1065,7 +1120,13 @@ impl<J: JevPort> Judge<J> {
             record.outcome = Outcome::Allowed;
             record.trace.bypass = Some(pattern.to_owned());
             record.trace.timing.judge_ms = elapsed_millis(started);
+            record.trace.business_ai = site.business_ai().map(|_| TraceBusinessAi {
+                mode: "static".into(),
+                policy: "static".into(),
+                ..TraceBusinessAi::default()
+            });
             return Judgement {
+                analysis: None,
                 bound: None,
                 forward: true,
                 refuse_status: 0,
@@ -1078,8 +1139,10 @@ impl<J: JevPort> Judge<J> {
             };
         }
         let entry = logical.and_then(|path| site.matching_method_entry(request.method, path));
-        let address =
-            visitor.map_or_else(|| self.address_key(site.name(), request.client), |v| v.id);
+        let address = visitor.map_or_else(
+            || self.address_key(site.policy_scope(), request.client),
+            |v| v.id,
+        );
         let origin = self.origin_key(request.client);
         let credential = request
             .credential
@@ -1181,14 +1244,32 @@ impl<J: JevPort> Judge<J> {
                 }
             })
             .collect();
-        let cache_key = self.cache_key(
-            request,
-            resolved,
-            &extracted.values,
-            site.policy_digest(),
-            admin,
-            org,
-        );
+        let business = site.business_ai().map(|_| {
+            let candidate =
+                business::RequestEvidence::extract(&self.key, site, request, &extracted, page);
+            let mut guard = site_entry.lock();
+            let session = session_id.and_then(|id| guard.store.existing(id, request.now_ms));
+            let mut input = candidate.apply(session);
+            drop(guard);
+            if page.is_none() {
+                hook.clone_into(&mut input.hook);
+            }
+            input.incomplete |= extracted.truncated || request.body_over_limit;
+            record.trace.business_ai = Some(TraceBusinessAi::from_input(&input, "sync"));
+            input
+        });
+        let cache_key = if business.is_some() {
+            [0; 16]
+        } else {
+            self.cache_key(
+                request,
+                resolved,
+                &extracted.values,
+                site.policy_digest(),
+                admin,
+                org,
+            )
+        };
         let function = function_view(
             tuning.objects,
             request,
@@ -1223,6 +1304,7 @@ impl<J: JevPort> Judge<J> {
             continued,
             extracted: &extracted,
             prepared_values: &prepared_values,
+            business: business.as_ref(),
             unplaceable,
             cache_key: &cache_key,
             tuning: &tuning,
@@ -1230,11 +1312,21 @@ impl<J: JevPort> Judge<J> {
             function,
         };
         let mut jev = None;
+        let mut analysis = None;
         let mut sent = Vec::new();
         let mut typed = Vec::new();
         let mut echo = Vec::new();
         let verdict = match self.plan(&turn, &mut record, &mut sent, &mut typed, &mut echo) {
-            Plan::Done(verdict) => verdict,
+            Plan::Done(verdict) => {
+                if let Some(input) = turn.business
+                    && matches!(verdict, Verdict::Unsafe(_))
+                {
+                    analysis = self
+                        .defer_analysis(&turn, input, &mut record, verdict)
+                        .map(Box::new);
+                }
+                verdict
+            }
             Plan::Ask {
                 session_id: active_session,
                 limit_keys,
@@ -1268,9 +1360,12 @@ impl<J: JevPort> Judge<J> {
         };
         let partial = jev.as_ref().is_some_and(|row| row.left_out.is_some());
         let verdict = authorization::resolve(&mut record.trace, verdict, partial);
-        let (decision_path, outcome, forward, refuse_status) = apply_policy(site, verdict);
+        let verdict = self.review_business(&turn, &mut record.trace, verdict, jev.as_ref());
+        let (decision_path, outcome, forward, refuse_status) =
+            business_ai::policy(site, verdict, &mut record.trace);
         if !forward || outcome == Outcome::WouldBlock {
             authorization::cancel(&turn);
+            self.cancel_business(site, session_id, request.request_id, turn.current_ms());
         }
         let mut skip_learning =
             record.trace.action.is_some() || (site.strict_entries() && outcome != Outcome::Allowed);
@@ -1335,7 +1430,9 @@ impl<J: JevPort> Judge<J> {
         }
         record.trace.timing.judge_ms = elapsed_millis(started);
         Judgement {
-            bound: session_id.filter(|_| forward && site.authorization().is_some()),
+            analysis,
+            bound: session_id
+                .filter(|_| forward && (site.authorization().is_some() || business.is_some())),
             forward,
             refuse_status,
             record,
@@ -1363,26 +1460,18 @@ impl<J: JevPort> Judge<J> {
         if let Some(verdict) = authorization::preflight(turn, &mut record.trace) {
             return Plan::Done(verdict);
         }
-        // Only an exact dependency of this visitor can pass outside entries.
-        // Requests with additional input or business policy stay protected.
-        if turn.visitor.is_some_and(Visitor::asset)
-            && !turn.entry
-            && turn
-                .function
-                .as_ref()
-                .is_none_or(|f| !f.attempt && !f.unknown)
-            && !turn.extracted.truncated
-            && turn
-                .extracted
-                .values
-                .iter()
-                .all(|value| !is_header_at(&value.at))
-            && turn
-                .prepared_values
-                .iter()
-                .all(|p| p.request_object.is_none() && p.access.is_none())
-        {
-            return Plan::Done(Verdict::Safe(DecisionPath::FastAllow));
+        if turn.public_asset() {
+            let path = if let Some(audit) = record.trace.business_ai.as_mut() {
+                audit.mode = "static".into();
+                audit.policy = "static".into();
+                DecisionPath::Bypass
+            } else {
+                DecisionPath::FastAllow
+            };
+            return Plan::Done(Verdict::Safe(path));
+        }
+        if turn.business.is_some_and(business::confirmed_denial) {
+            return Plan::Done(Verdict::Unsafe(DecisionPath::AuthorizationDenied));
         }
         if turn.visitor_operation() {
             return self.plan_visitor(turn, &mut record.trace, sent, typed, echo);
@@ -1404,17 +1493,10 @@ impl<J: JevPort> Judge<J> {
         let (session, limit_keys): (&mut SessionContext, Vec<Digest16>) = match turn.session_id {
             Some(id) => {
                 if let Some(existing) = guard.store.existing(id, request.now_ms) {
-                    // A call counts under the credential the request carries. A session that was
-                    // reissued a credential also counts it under its budget key, so a credential
-                    // that is an alias on one site and has its own session on another spends one
-                    // budget across both (docs/02 section 2.5).
-                    let mut keys = vec![session_limit_key.unwrap_or(address_limit_key)];
-                    if let Some(budget) = existing.budget()
-                        && !keys.contains(&budget)
-                    {
-                        keys.push(budget);
-                    }
-                    (existing, keys)
+                    (
+                        existing,
+                        vec![session_limit_key.unwrap_or(address_limit_key)],
+                    )
                 } else {
                     effective_session = None;
                     record.session.clear();
@@ -1575,13 +1657,17 @@ impl<J: JevPort> Judge<J> {
     ) -> Result<Vec<StateValue>, Verdict> {
         let request = turn.request;
         let tuning = turn.tuning;
+        let mut planned = Self::plan_values(turn, session, sent, typed, echo);
+        if turn.business.is_some() {
+            business_ai::minimize(&mut planned);
+        }
         let PlannedValues {
             values,
             shown,
             all_known,
             attempted,
             unplaceable,
-        } = Self::plan_values(turn, session, sent, typed, echo);
+        } = planned;
         trace.values = shown;
         trace.session = Some(TraceSession {
             age_seconds: session.age_seconds(request.now_ms),
@@ -1604,7 +1690,7 @@ impl<J: JevPort> Judge<J> {
         // An unknown interface always goes to Jev: neither its values nor a cached
         // allow of another request can settle it. A path the map cannot place does too.
         let unknown = turn.resolved.is_unknown();
-        if turn.visitor_operation() {
+        if turn.business.is_some() || turn.visitor_operation() {
             return Ok(values);
         }
         if all_known
@@ -1778,6 +1864,46 @@ impl<J: JevPort> Judge<J> {
         }
     }
 
+    fn model_row(&self, turn: &Turn<'_>) -> JevRecord {
+        JevRecord {
+            prompt: self.prompt_for(turn).id().to_owned(),
+            model: self.jev.model(),
+            route: self.jev.route(),
+            timeout_ms: millis_u32(turn.tuning.jev_timeout),
+            ..JevRecord::default()
+        }
+    }
+
+    fn model_batches(
+        turn: &Turn<'_>,
+        snapshot: &Snapshot,
+        values: Vec<StateValue>,
+        logical: &str,
+    ) -> Result<Batched, JudgeError> {
+        let request = turn.request;
+        let tuning = turn.tuning;
+        let entries: Vec<String> = snapshot
+            .entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        let input = StateInput {
+            entry_matched: turn.entry,
+            session_age_seconds: snapshot.age,
+            entries_passed: &entries,
+            recent: snapshot.recent.iter().collect(),
+            method: request.method,
+            path: logical,
+            values,
+            truncated: turn.extracted.truncated,
+            credential: turn.secret,
+            secret_words: tuning.secret_words,
+            function: turn.function.as_ref().and_then(FunctionView::state),
+            authorization: authorization::rule(turn),
+        };
+        build_states_with_business(&input, turn.business)
+    }
+
     /// Steps 6 and 7: asks Jev within the limits and reads its answer. Returns
     /// the verdict with the record of the call.
     async fn ask_jev(
@@ -1790,13 +1916,11 @@ impl<J: JevPort> Judge<J> {
     ) -> (Verdict, JevRecord) {
         let request = turn.request;
         let tuning = turn.tuning;
-        let mut row = JevRecord {
-            prompt: self.prompt.id().to_owned(),
-            model: self.jev.model(),
-            route: self.jev.route(),
-            timeout_ms: millis_u32(tuning.jev_timeout),
-            ..JevRecord::default()
-        };
+        let generation = self.jev.generation();
+        let mut row = self.model_row(turn);
+        if turn.business.is_some() && row.model.is_empty() {
+            return unjudged(row, "JEV_NOT_CONFIGURED");
+        }
         let snapshot = match self.admit(turn, session_id, limit_keys, trace.action.as_ref()) {
             Ok(snapshot) => snapshot,
             Err(reason) if reason != "JEV_CALL_LIMIT" => {
@@ -1816,27 +1940,9 @@ impl<J: JevPort> Judge<J> {
             session.entries_passed = Some(snapshot.entries.iter().map(entry_trace).collect());
             session.recent = Some(snapshot.recent.iter().map(recent_trace).collect());
         }
-        let entries: Vec<String> = snapshot
-            .entries
-            .iter()
-            .map(|entry| entry.path.clone())
-            .collect();
-        let logical = redacted_path(turn.resolved.logical_path(), turn.secret);
-        let input = StateInput {
-            entry_matched: turn.entry,
-            session_age_seconds: snapshot.age,
-            entries_passed: &entries,
-            recent: snapshot.recent.iter().collect(),
-            method: request.method,
-            path: &logical,
-            values,
-            truncated: turn.extracted.truncated,
-            credential: turn.secret,
-            secret_words: tuning.secret_words,
-            function: turn.function.as_ref().and_then(FunctionView::state),
-            authorization: authorization::rule(turn),
-        };
-        let batched = match build_states(&input) {
+        let logical =
+            business_ai::display_path(Some(turn.spec), turn.resolved.logical_path(), turn.secret);
+        let batched = match Self::model_batches(turn, &snapshot, values, &logical) {
             Ok(batched) if turn.visitor_operation() && batched.left_out > 0 => {
                 row.left_out = Some(batched.left_out);
                 return incomplete(trace, row);
@@ -1866,7 +1972,22 @@ impl<J: JevPort> Judge<J> {
             row.failure = Some(JudgeError::StateTooLarge.to_string());
             return (Verdict::Unsafe(DecisionPath::JevUnavailable), row);
         }
-        let (verdict, mut row) = self.call_batches(turn, session_id, &row, batched).await;
+        let scope = CallScope::new(
+            &row,
+            tuning.jev_timeout,
+            turn.business.map(|_| request.request_id),
+            generation,
+        );
+        let (verdict, mut row) = self
+            .call_batches(&scope, batched, trace.business_ai.as_mut())
+            .await;
+        if turn.business.is_none()
+            && matches!(verdict, Verdict::Safe(_))
+            && row.left_out.is_none()
+            && !turn.visitor_operation()
+        {
+            self.remember_allow(turn, session_id);
+        }
         if over_small_route && matches!(verdict, Verdict::Safe(_)) {
             row.failure = Some(JudgeError::StateTooLarge.to_string());
             return (Verdict::WouldRefuse, row);
@@ -1880,20 +2001,15 @@ impl<J: JevPort> Judge<J> {
     /// left out of the batches are counted in the record and keep the request out of the cache.
     async fn call_batches(
         &self,
-        turn: &Turn<'_>,
-        session_id: Option<Digest16>,
-        template: &JevRecord,
+        scope: &CallScope<'_>,
         batched: Batched,
+        audit: Option<&mut TraceBusinessAi>,
     ) -> (Verdict, JevRecord) {
         let Batched { states, left_out } = batched;
         let started = Instant::now();
-        let sent = AtomicU64::new(0);
-        let timeout = turn.tuning.jev_timeout;
         let total = states.len();
         let mut calls = stream::iter(states.into_iter().enumerate())
-            .map(|(index, (state, trim))| {
-                self.call_batch(index, state, trim, template, timeout, &sent)
-            })
+            .map(|(index, (state, trim))| self.call_batch(index, state, trim, scope))
             .buffer_unordered(JEV_PARALLEL_MAX);
         let mut answers = Vec::with_capacity(total);
         while let Some(answer) = calls.next().await {
@@ -1905,19 +2021,24 @@ impl<J: JevPort> Judge<J> {
         }
         drop(calls);
         let Some(position) = decisive(&answers) else {
-            return unjudged(template.clone(), "JEV_UNKNOWN");
+            return unjudged(scope.template.clone(), "JEV_UNKNOWN");
         };
         let usage = if total > 1 {
             merged_usage(&answers, position)
         } else {
             None
         };
+        let supported = answers.iter().all(|a| a.info.references_supported);
+        let all_returned = answers.len() == total;
+        let finished = answers.iter().filter(|a| a.kind != Kind::Failed).count();
+        let complete = all_returned && answers.iter().all(|a| a.info.references_complete);
         let BatchAnswer {
             index,
             kind,
             mut row,
+            info,
         } = answers.swap_remove(position);
-        row.request_bytes = u32::try_from(sent.load(Ordering::Relaxed)).ok();
+        row.request_bytes = u32::try_from(scope.sent.load(Ordering::Relaxed)).ok();
         row.millis = elapsed_millis(started);
         if total > 1 {
             row.batches = u16::try_from(total).ok();
@@ -1925,14 +2046,13 @@ impl<J: JevPort> Judge<J> {
             row.usage = usage;
         }
         row.left_out = (left_out > 0).then_some(left_out);
+        if let Some(audit) = audit {
+            audit.finished_batches = u32::try_from(finished).unwrap_or(u32::MAX);
+            audit.partial |= !all_returned || finished < total;
+            scope.record(audit, &row, info, total, supported, complete);
+        }
         match kind {
-            Kind::Allow => {
-                // A verdict that judged only part of the request is not kept for the cache window.
-                if left_out == 0 && !turn.visitor_operation() {
-                    self.remember_allow(turn, session_id);
-                }
-                (Verdict::Safe(DecisionPath::JevAllow), row)
-            }
+            Kind::Allow => (Verdict::Safe(DecisionPath::JevAllow), row),
             Kind::Deny => (Verdict::Unsafe(DecisionPath::JevDeny), row),
             Kind::Unknown | Kind::Failed => {
                 let code = row
@@ -1944,6 +2064,40 @@ impl<J: JevPort> Judge<J> {
         }
     }
 
+    async fn transmit_batch(
+        &self,
+        body: &[u8],
+        scope: &CallScope<'_>,
+    ) -> Result<Vec<u8>, JevFailure> {
+        let body_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let started_call = || {
+                scope.sent.fetch_add(body_bytes, Ordering::Relaxed);
+                scope.attempt(attempts == 1);
+            };
+            let result = if let Some(request_id) = scope.request_id {
+                self.jev
+                    .ask_current(
+                        body.to_vec(),
+                        scope.timeout,
+                        request_id,
+                        scope.generation,
+                        &started_call,
+                    )
+                    .await
+            } else {
+                started_call();
+                self.jev.ask(body.to_vec(), scope.timeout).await
+            };
+            match result {
+                Err(JevFailure::Timeout) if attempts < JEV_TIMEOUT_ATTEMPTS => {}
+                reply => return reply,
+            }
+        }
+    }
+
     /// One call for one batch: its state goes to Jev, and the reply is read into the batch's
     /// record, which fills the same fields a single call always filled.
     async fn call_batch(
@@ -1951,58 +2105,72 @@ impl<J: JevPort> Judge<J> {
         index: usize,
         state: String,
         trim: u8,
-        template: &JevRecord,
-        timeout: Duration,
-        sent: &AtomicU64,
+        scope: &CallScope<'_>,
     ) -> BatchAnswer {
-        let body = request_body(&self.jev.model(), &state, &self.prompt);
+        let template = scope.template;
+        let prompt = if scope.request_id.is_some() {
+            &self.business_prompt
+        } else {
+            &self.prompt
+        };
+        let body = request_body(&template.model, &state, prompt);
         let mut row = JevRecord {
             trim: Some(trim),
             state: Some(state),
             request_bytes: u32::try_from(body.len()).ok(),
             ..template.clone()
         };
-        let body_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
         let started = Instant::now();
-        let mut attempts = 0;
-        let reply = loop {
-            attempts += 1;
-            sent.fetch_add(body_bytes, Ordering::Relaxed);
-            match self.jev.ask(body.clone(), timeout).await {
-                Err(JevFailure::Timeout) if attempts < JEV_TIMEOUT_ATTEMPTS => {}
-                reply => break reply,
-            }
-        };
+        let reply = self.transmit_batch(&body, scope).await;
         row.millis = elapsed_millis(started);
         let reply = match reply {
             Ok(reply) => reply,
             Err(failure) => {
                 if let Some((status, body)) = failure_reply(&failure) {
                     row.http_status = Some(status);
-                    row.response = Some(lenient_text(body));
+                    if scope.request_id.is_none() {
+                        row.response = Some(lenient_text(body));
+                    }
                 }
                 row.failure = Some(failure_code(&failure).to_owned());
                 return BatchAnswer {
                     index,
                     kind: Kind::Failed,
+                    info: ReplyInfo::default(),
                     row,
                 };
             }
         };
         row.http_status = Some(200);
-        row.response = Some(lenient_text(&reply));
-        let answers = match parse_response(&reply) {
-            Ok(answers) => answers,
+        let decoded = if scope.request_id.is_some() {
+            crate::state::parse_business_response(&reply, row.state.as_deref().unwrap_or_default())
+                .map(|parsed| {
+                    let info = ReplyInfo {
+                        references_supported: parsed.references_supported,
+                        references_complete: parsed.references_complete,
+                        reason: parsed.reason,
+                    };
+                    (parsed.answers, parsed.conclusion, info)
+                })
+        } else {
+            row.response = Some(lenient_text(&reply));
+            parse_response(&reply).map(|answers| {
+                let conclusion = conclude(&answers);
+                (answers, conclusion, ReplyInfo::default())
+            })
+        };
+        let (answers, conclusion, info) = match decoded {
+            Ok(decoded) => decoded,
             Err(error) => {
                 row.failure = Some(error.to_string());
                 return BatchAnswer {
                     index,
                     kind: Kind::Failed,
+                    info: ReplyInfo::default(),
                     row,
                 };
             }
         };
-        let conclusion = conclude(&answers);
         let Answers {
             access,
             attack,
@@ -2010,7 +2178,11 @@ impl<J: JevPort> Judge<J> {
         } = answers;
         row.access = access;
         row.attack = attack;
-        row.usage = usage;
+        row.usage = if scope.request_id.is_some() {
+            None
+        } else {
+            usage
+        };
         row.conclusion = Some(conclusion);
         let kind = match conclusion {
             Conclusion::Allow => Kind::Allow,
@@ -2020,7 +2192,12 @@ impl<J: JevPort> Judge<J> {
                 Kind::Unknown
             }
         };
-        BatchAnswer { index, kind, row }
+        BatchAnswer {
+            info,
+            index,
+            kind,
+            row,
+        }
     }
 
     /// Keeps Jev's allow for the cache window under the session that asked (docs/01 section 1.4
@@ -2089,12 +2266,18 @@ impl<J: JevPort> Judge<J> {
     ) -> Result<Snapshot, &'static str> {
         let request = turn.request;
         let tuning = turn.tuning;
-        let (origin, snapshot) = self.with_site(turn.site, |state| {
+        let (origin, original_budget, snapshot) = self.with_site(turn.site, |state| {
             if let Some(action) = action {
                 turn.check_source(state, action)?;
             }
             let live_id = session_id.filter(|id| state.store.contains(id, request.now_ms));
             let origin = live_id.and_then(|id| state.store.origin_of(&id, request.now_ms));
+            // Credential rotation must keep charging the original allowance, including
+            // for a deferred analysis of a local denial. Visitor contexts have no budget.
+            let original_budget = live_id
+                .and_then(|id| state.store.existing(id, request.now_ms))
+                .and_then(|session| session.budget())
+                .filter(|key| !limit_keys.contains(key));
             // Visitor history belongs in the snapshot, but only a business session changes the budget.
             let snapshot = live_id
                 .or_else(|| turn.visitor.map(|visitor| visitor.id))
@@ -2109,7 +2292,7 @@ impl<J: JevPort> Judge<J> {
                         .collect(),
                 })
                 .unwrap_or_default();
-            Ok::<_, &'static str>((origin, snapshot))
+            Ok::<_, &'static str>((origin, original_budget, snapshot))
         })?;
         let origin_budget_key = origin.map(|origin| self.key.mac("address-sessions", &origin));
         let allowed = {
@@ -2123,7 +2306,13 @@ impl<J: JevPort> Judge<J> {
                     origin_key,
                     tuning.session_calls.saturating_mul(ADDRESS_SESSIONS_FACTOR),
                 ))
-                .chain(limit_keys.iter().map(|key| (*key, tuning.session_calls)))
+                .chain(
+                    limit_keys
+                        .iter()
+                        .copied()
+                        .chain(original_budget)
+                        .map(|key| (key, tuning.session_calls)),
+                )
                 .collect(),
                 None => limit_keys
                     .iter()
@@ -2359,10 +2548,15 @@ impl<J: JevPort> Judge<J> {
         let scope = site.policy_scope();
         let issued_id = issued.map(|credential| self.session_key(scope, credential));
         summary.issued_session = issued_id.as_ref().map(label);
-        if logical.is_some_and(|path| {
-            site.matching_method_bypass(observation.method, path)
-                .is_some()
-        }) {
+        // The request side knows the actual query, body and method overrides.
+        // A matching path alone cannot classify a strict entry as a public file.
+        if observation.unread == Some(Skip::Bypass)
+            || (!site.strict_entries()
+                && logical.is_some_and(|path| {
+                    site.matching_method_bypass(observation.method, path)
+                        .is_some()
+                }))
+        {
             summary.skip = Some(Skip::Bypass);
             return summary;
         }
@@ -2387,6 +2581,7 @@ impl<J: JevPort> Judge<J> {
             summary.skip = Some(Skip::Status);
         }
         if !(success || issuing_redirect) {
+            self.cancel_business(site, bound, observation.request_id, observation.now_ms);
             self.cancel_authorization(
                 site,
                 observation.credential,
@@ -2397,6 +2592,7 @@ impl<J: JevPort> Judge<J> {
         }
         // A request the gateway would refuse teaches its response nothing (docs/07 section 7.4.6).
         if observation.would_block || (site.strict_entries() && observation.skip_learning) {
+            self.cancel_business(site, bound, observation.request_id, observation.now_ms);
             self.cancel_authorization(
                 site,
                 observation.credential,
@@ -2440,7 +2636,7 @@ impl<J: JevPort> Judge<J> {
             .credential
             .map(|credential| credential_token(site, credential))
             .filter(|secret| !secret.is_empty());
-        let shown_path = redacted_path(resolved.logical_path(), secret);
+        let shown_path = business_ai::display_path(Some(site), resolved.logical_path(), secret);
         // A sighting is displayed by this text, not by `request`: the session holds the credential
         // only as a digest, so once the credential is reissued under another one (an alias), a text
         // built from the raw path could no longer be scrubbed of it.
@@ -2496,7 +2692,7 @@ impl<J: JevPort> Judge<J> {
             request_credential.map(|credential| self.key.mac("session", credential.as_bytes()));
         let address_id = (success && entry && !observation.client.is_empty()).then(|| {
             visitor.map_or_else(
-                || self.address_key(site.name(), observation.client),
+                || self.address_key(site.policy_scope(), observation.client),
                 |v| v.id,
             )
         });
@@ -2548,6 +2744,9 @@ impl<J: JevPort> Judge<J> {
             };
         let updates =
             authorization::Updates::prepare(site, observation, resolved, &values, &value_digests);
+        let mut origin_evidence = site
+            .business_ai()
+            .map(|_| business::OriginEvidence::extract(&self.key, site, observation));
         let declared_user = prepared_claims
             .iter()
             .any(|claim| claim.role == IdentityRole::User);
@@ -2705,9 +2904,13 @@ impl<J: JevPort> Judge<J> {
             && let Some((held, long, identity)) = held_login
         {
             summary.pending_values = Some(held.len() + long.len());
-            guard
-                .store
-                .hold_login(scope, request_id, observation.now_ms, held, long, identity);
+            guard.store.hold_login_with_evidence(
+                scope,
+                request_id,
+                observation.now_ms,
+                (held, long, identity),
+                origin_evidence.take(),
+            );
         }
         // The new-value count is the one of the first context the response
         // reaches: the address (a sign-up page) or the session.
@@ -2748,6 +2951,9 @@ impl<J: JevPort> Judge<J> {
                 false
             };
             updates.publish(session, site, observation, changed, known == Some(id));
+            if let Some(evidence) = &origin_evidence {
+                evidence.publish(session);
+            }
             exposure_users.push(session.identity().user_digest());
             if new_values.is_none() {
                 new_values = Some(added);
@@ -3200,12 +3406,13 @@ fn base_row(
         session: String::new(),
         context: None,
         method: request.method.to_owned(),
-        path: redacted_path(request.path, secret).into_owned(),
-        logical_path: redacted_path(resolved.logical_path(), secret).into_owned(),
+        path: business_ai::display_path(site, request.path, secret).into_owned(),
+        logical_path: business_ai::display_path(site, resolved.logical_path(), secret).into_owned(),
         api: resolved.api().cloned(),
         request_headers: request.request_headers.to_vec(),
         query: request
             .query
+            .filter(|_| site.and_then(SiteSpec::business_ai).is_none())
             .map(|query| redacted_query(query, secret, secret_words)),
         status: None,
         decision_path: DecisionPath::NoSession,
@@ -3222,8 +3429,8 @@ fn not_forwarded() -> ObservationSummary {
     summary
 }
 
-/// The row for a request the gateway refuses before judging, with no Jev call
-/// and nothing learned: no site owns its host (`unknown_site`, 404), or its
+/// The row for a request the gateway refuses before synchronous judging
+/// and nothing learned: no admission (503), no site owns its host (404), or its
 /// body is over the read limit on a site that rejects those
 /// (`body_not_inspectable`, 413). Both are refusals
 /// that happen whatever the site's mode (docs/07 section 7.4.1).
@@ -3240,10 +3447,10 @@ pub fn refused_row(
     record.outcome = Outcome::Blocked;
     record.status = Some(status);
     record.trace.refused = Some(
-        if decision_path == DecisionPath::UnknownSite {
-            "unknown_site"
-        } else {
-            "body_not_inspectable"
+        match decision_path {
+            DecisionPath::UnknownSite => "unknown_site",
+            DecisionPath::JevUnavailable => "judging_unavailable",
+            _ => "body_not_inspectable",
         }
         .to_owned(),
     );
@@ -3272,6 +3479,7 @@ enum Kind {
 /// What one batch's call came to: the batch's place in the request, how the call ended, and the
 /// record of the call.
 struct BatchAnswer {
+    info: ReplyInfo,
     index: usize,
     kind: Kind,
     row: JevRecord,
@@ -3513,6 +3721,7 @@ fn apply_policy(site: &SiteSpec, verdict: Verdict) -> (DecisionPath, Outcome, bo
 #[cfg(test)]
 mod tests {
     mod authorization_tests;
+    mod business_decisions;
     mod visitor_actions;
     use super::*;
     use crate::jev::JevFailure;
@@ -6990,6 +7199,67 @@ mod tests {
             .await;
         assert!(!other.forward);
         assert_eq!(fake.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn json_login_business_evidence_expires_from_the_login_response() {
+        let fake = FakeJev::new();
+        let judge = judge(&fake);
+        let site = SiteSpec::from_value(&json!({
+            "name":"desk", "hosts":["desk.test"], "origin":"http://o:1",
+            "session":{"header":"Authorization"}, "entries":["POST /login"],
+            "mode":"enforce", "business_ai":{"evidence_ttl_minutes":1}
+        }))
+        .unwrap();
+        let token = long_login_token(1);
+        let body = json!({"token":token, "orders":[{"id":82_591_037, "canEdit":true}]}).to_string();
+        let login = judge.observe(&site, &json_login(body.as_bytes(), "10.0.0.1", 100));
+        assert!(login.pending_values.is_some());
+
+        let bearer = format!("Bearer {token}");
+        let edit = RequestFacts {
+            method: "PATCH",
+            content_type: Some("application/json"),
+            body: br#"{"title":"new"}"#,
+            ..get("/orders/82591037", None, Some(&bearer), 30_100)
+        };
+        let first = judge.judge(&site, &edit).await;
+        assert!(first.forward);
+        assert_eq!(first.record.decision_path, DecisionPath::JevAllow);
+        let trace = &first.record.trace;
+        assert_eq!(
+            trace.session.as_ref().unwrap().login_request_id.as_deref(),
+            Some(RID)
+        );
+        let target = &trace.business_ai.as_ref().unwrap().targets[0];
+        assert_eq!(target.source.as_deref(), Some(RID));
+        assert_eq!(target.origin, "allow");
+        let recheck =
+            |now| judge.recheck_business(&site, first.bound, edit.credential, edit.request_id, now);
+        assert!(recheck(60_099));
+        assert!(!recheck(60_100));
+
+        let expired = judge
+            .judge(
+                &site,
+                &RequestFacts {
+                    request_id: "req_00000000000000000000000000000003",
+                    now_ms: 60_101,
+                    ..edit
+                },
+            )
+            .await;
+        assert!(!expired.forward);
+        assert_eq!(
+            expired.record.trace.business_ai.as_ref().unwrap().targets[0].origin,
+            "expired"
+        );
+        let audit = serde_json::to_string(&[first.record, expired.record]).unwrap();
+        let wire = fake.sent().join(" ");
+        for marker in [token.as_str(), "82591037"] {
+            assert!(!audit.contains(marker));
+            assert!(!wire.contains(marker));
+        }
     }
 
     #[tokio::test]

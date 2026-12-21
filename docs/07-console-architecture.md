@@ -11,12 +11,12 @@
 | 保留高级配置 | 站点的全部字段都能在界面上改，包括会话凭证用请求头、`bypass`、`on_jev_unavailable`；可以直接编辑 YAML/JSON；每次修改有版本号、差异和回滚；新增站点级判定参数 `advanced`（Jev 超时、调用限额、放行缓存时长、追加脱敏字段、同义词，[7.6](#76-站点级判定参数advanced)）；其余运行参数只读展示网关的实际值 |
 | 兼顾便捷性 | 常用操作不进表单：从一条请求直接“登记为入口 / 加入绕过”，保存前给出影响预估；观察模式下自动汇总调优建议，建议可以一键应用（包括调整判定参数）；按请求 ID、会话、路径一个搜索框直达；批量粘贴请求 ID 对照结论 |
 | 每个请求都可追溯 | 网关处理的**每个**请求都有一条记录，包括目前不记录的绕过、未知站点（第四轮试跑里有两个探针因为命中 `/assets/*` 绕过而查不到记录，[04.5.4](04-deployment-testing.md#454-第四轮548-条记录)）；记录之间可以跳转：值从哪个响应学到（来源请求 ID）、缓存放行复用了哪次 Jev 结论、会话由哪个登录请求签发、判定时用的是哪个配置版本；网关队列拥堵时先丢绕过的简记录并计数，缺口在控制台如实显示（[7.4.1](#741-每个请求一条)） |
-| Jev 调用可查看详细上下文 | 保存发给 Jev 的 `state` 原文、指令版本（可还原完整请求）、原始响应、概率、耗时、超时、裁剪级别和失败码；控制台按结构化、JSON、原文三种视图展示，并把 `state` 里的每个值和最近访问链接到对应的请求 |
+| Jev 调用可查看详细上下文 | 同步判定保存脱敏的 `state`、指令版本、概率、耗时、超时、裁剪级别和失败码。逐次判定另记操作依据和模型引用状态，事后分析只回填审计摘要 |
 
 ### 7.1.2 不变的约束
 
 - 单管理员，口令登录，没有角色和审批（[03.1](03-admin-config-audit.md#31-单管理员)）。
-- 判定逻辑不因控制台改变：发给 Jev 的 `state` 逐字节不变，新增的追溯信息走旁路结构（[7.5.2](#752-state-与追溯信息的对齐)）。站点不写 `advanced` 时，判定行为与现在完全相同。
+- 站点省略 `business_ai` 时沿用原判定和 Jev 协议。逐次判定单独扩展 [模型输入](#752-state-与追溯信息的对齐)，追溯数据与判定输入分别构造。
 - 会话凭证、口令类字段不落日志，不发给 Jev；判定日志不作为授权依据（AGENTS.md）。
 - 存储只用 PostgreSQL，不引入 ClickHouse、消息队列或对象存储。
 - 不新增环境变量、角色或 crate。
@@ -67,7 +67,7 @@ AGENTS.md 要求新增配置项、表、依赖之前先确认现有机制不够�
 ### 7.2.2 一个请求的数据流
 
 1. 网关为请求分配 `request_id`（[7.3.1](#731-请求标识)），在响应头 `X-Xshield-Request-Id`、拦截响应体和转发给源站的请求头里带上它。
-2. 判定过程把每一步的依据写进记录的 `trace`；调用 Jev 时把交换内容写进 `jev`。
+2. 判定过程把每一步的依据写进记录的 `trace`，同步送判的交换记录写进 `jev`。事后分析按原请求回填 `trace.business_ai`（[7.7.4](#774-日志发送)）。
 3. 源站响应结束时，网关把“这个响应教给会话什么”写进 `trace.response`。
 4. Pingora `logging` 阶段补上状态码和耗时，记录进入发送队列；后台任务每 250 ms 或攒满 500 条批量插入。
 5. 控制台按请求 ID、会话、路径、结论等查询；详情页沿记录里的请求 ID 链跳转。
@@ -120,23 +120,25 @@ GET /api/patients ──响应里出现 id=7──┐
 
 ### 7.4.1 每个请求一条
 
-网关处理的每个请求都写一条记录。现在不记录的三类改为写简记录：
+每个进入追溯的请求写一条主记录。异步分析沿用原请求编号。
 
 | `decision_path` | 含义 | `outcome` | 记录级别 |
 |---|---|---|---|
 | `unknown_site` | Host 不属于任何站点，返回 404（新增） | `blocked` | 简记录 |
 | `body_not_inspectable` | 请求体超过 1 MiB 且站点设了 `on_body_over_limit: reject`，返回 413，不判定、不转发（默认的 `allow` 站点只判定前 1 MiB，不产生这个值）。旧版本的网关对超过 48 KiB 或没有 `Content-Length` 的请求体一律写这个值 | `blocked` | 简记录 |
-| `bypass` | 命中 `bypass`，直接转发（新增） | `allowed` | 简记录 |
+| `bypass` | 命中显式绕过，或逐次判定下通过检查的访客静态依赖 | `allowed` | 简记录 |
 | `no_session` | 没有会话凭证且不是入口 | `blocked` / `would_block` | 判定记录 |
 | `visitor_rejected` | 访客功能的结构、权限或完整性检查失败 | `blocked` / `would_block` | 判定记录 |
 | `authorization_denied` | 站点授权检查未通过。可能发生在请求检查、转发前复核或源站响应检查阶段 | `blocked` / `would_block` | 判定记录，有 Jev 交换时一并保留 |
-| `fast_allow` | 全部请求值已核验 | `allowed` | 判定记录 |
-| `cached_allow` | 缓存时长内同一请求已由 Jev 放行 | `allowed` | 判定记录 |
+| `fast_allow` | 常规判定快速放行 | `allowed` | 判定记录 |
+| `cached_allow` | 常规判定复用缓存时长内同一请求的 Jev 放行 | `allowed` | 判定记录 |
 | `jev_allow` | Jev 通过 | `allowed` | Jev 记录 |
 | `jev_deny` | Jev 判越权或攻击 | `blocked` / `would_block` | Jev 记录 |
 | `jev_unavailable` | Jev 超时、出错、限额用尽、state 过大或答 UNKNOWN | `blocked` / `would_block` / `unjudged` | Jev 记录（限额用尽和 state 过大时没有 `state`，也没有调用） |
 
-`jev_unavailable` 的拒绝不全由 `on_jev_unavailable` 决定。调用限额用完时回 429，`refused` 为 `rate_limited`。state 裁剪后仍超过 8 KiB 时回 403。观察模式下只记“本应拦截”并照常转发。普通请求的其余失败按 `on_jev_unavailable` 处理，`deny` 回 403，`allow` 记为 `unjudged` 并转发（见 7.5.4）。高风险授权操作需要本次判定依据，模型不可用时即使选择了 `allow` 也可能走 `authorization_denied`，原因是 `model_unavailable`。
+`jev_unavailable` 下，网关调用限额用完时回 429（`rate_limited`），分批后仍无法装入必要输入时回 403。普通请求的 UNKNOWN 在逐次判定下取 `business_ai.on_unknown`，常规判定下取 `on_jev_unavailable`。服务故障均取 `on_jev_unavailable`。默认 `deny`，按例外放行记 `unjudged`。明确拒绝和高风险授权约束优先。上述策略拒绝在观察模式记 `would_block` 并转发。
+
+逐次判定的同步排队超时或队列关闭也记 `jev_unavailable`，此时 `trace.refused=judging_unavailable`，返回 503。它和请求体超限策略直接返回的 413 在观察模式也不转发。413 可附带不完整的事后分析。
 
 `404` 与模式无关，观察模式下也拒绝（现有行为，[01.7](01-request-flow.md#17-网关对请求和响应的处理边界)）。源站不可达等转发错误不是新的判定路径：记录照常写，`status` 为网关返回的 502/504，`trace.upstream_error` 写原因。
 
@@ -184,7 +186,7 @@ GET /api/patients ──响应里出现 id=7──┐
 
 控制台分别读取授权原因、判定路径和最终结论。`matched` 后仍可能由 Jev 拒绝，`user_missing` 也可随 `no_session` 出现。观察模式下请求已被判为本应拦截时，后续响应检查保留首次拒绝原因，另写 `authorization.response`。响应阶段拒绝意味着请求已到达源站，详情保留源站耗时。遇到未知原因时显示原码，旧记录缺少授权字段时沿用原有解释。
 
-访客关联使用两个可选字段。`trace.visitor` 为访客键的脱敏标签，`trace.asset_source` 为向此访客声明当前静态依赖的请求 ID。原有 `session` 保留给业务凭证，匿名入口的 `context` 仍为 `address`，表示 Jev 按地址限流。旧记录没有这两个字段，静态依赖按 `fast_allow` 或站点已有的 `bypass` 记录。
+访客关联使用两个可选字段。`trace.visitor` 为访客键的脱敏标签，`trace.asset_source` 为向此访客声明当前静态依赖的请求 ID。原有 `session` 保留给业务凭证，匿名入口的 `context` 仍为 `address`，表示 Jev 按地址限流。旧记录没有这两个字段。常规判定的静态依赖按 `fast_allow` 或站点已有的 `bypass` 记录。
 
 配置访客功能时增加可选 `trace.action`。`key`、`mode`、`reason` 为必填，`page_source`、`script_sources` 可追溯到同一来源链。浏览器按配置顺序给规则编号，第一条沿用 `v1`，其余使用 `v2`。网关剥离诊断请求头，`report` 只记录关联结果。来源过期时保留原判定。字段枚举见 [Schema](../schemas/decision-record.schema.json)。
 
@@ -268,7 +270,21 @@ GET /api/patients ──响应里出现 id=7──┐
 | `response.after_would_block` | 这次请求是“本应拦截”但在观察模式下被转发。它的响应不学习，`skip` 为 `would_block`（[7.4.6](#746-观察模式下本应拦截请求的响应不学习)） |
 | `response.exposure` | 属性越权告警（W6，[7.9.17](#7917-属性越权告警w6)）：响应里有一个不属于本会话的用户类对象，同时有手机号、邮箱或身份证号类属性。`users` 为用户类位置（至多 4 个），`attributes` 为敏感属性的位置、`kind`（`phone`、`email`、`id_card`）和识别方式 `by`（`name` 按字段名，`format` 按值的格式）（至多 8 个），`truncated` 表示被截断。只记位置和类别，不存值。没有身份位置的站点、未见过身份的会话，以及没有告警的响应都不写这一项。只告警，不影响判定 |
 
+**逐次判定审计**。列表行和详情摘要可带 `business_ai_mode`、`business_ai_status`。详情的 `trace.business_ai.version=1`，含以下字段。
+
+| 字段 | 读法 |
+|---|---|
+| `mode`、`status` | 同步判定 `sync`、事后分析 `async`、公开静态资源 `static`。静态资源记 `skipped`，其余进度见 [7.9.2](#792-端点一览) |
+| `action`、`hook`、`targets` | 候选操作、页面报告关联状态、最多 16 个目标样本。每项含作用域内的对象摘要、来源请求、源站操作、页面状态及冲突标记。保留两侧信息，原始页面报告不入日志 |
+| `targets_omitted`、`partial` | 前者只计审计样本省略的目标。后者标记输入或分批覆盖缺口，包括未送出、提前拒绝后其余批次未返回等情况 |
+| `attempts`、`batches`、`queue_ms`、`model_ms` | 实际启动次数（含重试）、计划批数、后台排队与模型耗时。同步排队读 `trace.timing.queue_us` |
+| `started_batches`、`finished_batches` | 实际发出过的批数、收到了可解析答复的批数。发出后超时可能重试，重试只增加 `attempts`。零值可省略，旧记录缺少分批信息时不推算重试次数 |
+| `model`、`failure`、`policy` | 模型结论、失败码和网关当时采用的策略。最终动作查主记录的 `outcome`，响应检查另看 `trace.authorization.response` |
+| `reason_source`、`reason`、`references_supported`、`references_complete` | 原决定的解释来源（网关、模型报告、推断）、可选模型原因码、是否提供引用及核对是否完整。事后回答的原因码不改变原决定的解释来源 |
+
 ### 7.4.4 脱敏与上限
+
+逐次判定的路径使用路由模板，省略查询串，送判值和追溯值保留必要结构、顺序代号及权限标记。站点仍需检查固定路由词和字段名是否含敏感信息。
 
 - 值和查询串的脱敏与 `state` 用同一函数：字段名或位置含内置词（`password`、`passwd`、`pwd`、`secret`、`token`、`otp`、`credential`、`authorization`、`cvv`、`securityanswer`）或站点 `advanced.secret_fields` 中的词的值，以及含会话凭证原文的值，写成 `<redacted>`，另记 `len`。查询串按 `k=v` 逐对脱敏后重新拼接。
 - 单个值最长保存 256 个字符，超出截断并标 `clipped: true`、原长 `len`。
@@ -337,7 +353,7 @@ GET /api/patients ──响应里出现 id=7──┐
 
 - `state`：`seen_as` 每一项在括号里附上来源位置的档位和可靠性，如 `"id @ GET /api/search [patient] (tier public, reliability high)"`，没有标档位的来源不带括号。请求值带 `public_access`，形如 `{"accepts": false, "reliability": "high"}`，位置没有 `accepts_public` 时不带。尝试越权的值带 `"attempt": "over_privilege"`（[02 §2.2](02-jev.md#22-调用内容)）。
 - `trace`：`values[].public_access`、`values[].attempt`、`values[].sources[].tier`、`values[].sources[].reliability`，见 [7.4.3](#743-trace-结构)。
-- 没有标档位的站点：`state` 的数据、`trace` 的新字段与判定都与之前相同。指令文字（`ACCESS_INSTRUCTIONS`）新增了对档位的说明，所以指令版本号 `prompt`（见 [7.5.1](#751-jevrecord-v2)）对所有站点都变了，现在是 `jq_d5df87392a92b44d`（见 [7.5.5](#755-指令版本表)）。
+- 未标档位时不追加档位信息。指令版本按站点判定方式选择，见 [7.5.5](#755-指令版本表)。
 
 ## 7.5 Jev 调用上下文的保存
 
@@ -354,8 +370,8 @@ GET /api/patients ──响应里出现 id=7──┐
 | `left_out` | 分批超过 16 批时才有（新增，`None` 时不写出）：没有送出的值和片段数（[02.4](02-jev.md#24-输入上限与脱敏)）。有值时，结论只依据送出的部分，放行也不写放行缓存 |
 | `request_bytes` | 完整请求体字节数（新增） |
 | `http_status` | 模型服务的 HTTP 状态；超时和连接失败为 null（新增） |
-| `response` | 模型服务原始响应体，按 UTF-8 宽松解码，最多 8 KiB（新增）；超时和连接失败为 null |
-| `usage` | 响应里的 `usage` 对象原样保存（新增），用于估算费用 |
+| `response` | 常规判定保存模型服务原始响应体，按 UTF-8 宽松解码，最多 8 KiB。逐次判定、超时和连接失败时省略原文 |
+| `usage` | 常规判定保存响应里的用量，用于估算费用。逐次判定省略 |
 | `access` / `attack` | 两个问题的完整概率，与现有字段相同 |
 | `conclusion` | `allow` / `deny` / `unknown`（新增，[02.3](02-jev.md#23-结论规则) 的结论） |
 | `millis` | 往返耗时，与现有字段相同 |
@@ -365,7 +381,9 @@ GET /api/patients ──响应里出现 id=7──┐
 
 ### 7.5.2 state 与追溯信息的对齐
 
-`state` 不带请求 ID，也不因控制台改变（Jev 不需要 ID，多写只增加 token）。控制台展示时把 `state` 和 `trace` 对齐：
+逐次判定沿用 `model`、`state`、`questions` 和两个 Choice 问题。仅启用时增加 `state.request.business_ai`，每批携带目标与来源请求的绑定。当前请求编号通过 `X-Xshield-Request-Id` 传给 Jev，分批、重试和事后分析沿用同一编号。仅返回选择时可保留结论，引用能力单独记录。可选 `answers.business_ai` 的绑定校验见 [2.1.1](02-jev.md#211-全量业务判定)。
+
+控制台展示时把 `state` 和 `trace` 对齐：
 
 - `state.request.values` 由非惰性值按提取顺序构成，所以 `state.request.values[i]` 对应 `trace.values` 中第 i 个 `inert == false` 的元素。不用 `at` 对齐，因为数组元素会共享同一个 `at`（`body.ids[]`）。
 - `state.request.values[i].seen_as[j]` 对应该值 `sources[j]`：`seen_as` 是 `sources` 的前缀，裁剪级别 3 只发 1 个来源、级别 4 不发来源，所以可以更短，不要求等长。
@@ -406,8 +424,8 @@ GET /api/patients ──响应里出现 id=7──┐
 | `JEV_TRANSPORT` | 连接、TLS 或协议错误 | 有 | 按 `on_jev_unavailable` |
 | `JEV_HTTP_ERROR` | 其他非 200 状态，状态码在 `http_status` | 有 | 按 `on_jev_unavailable` |
 | `JEV_RESPONSE_TOO_LARGE` | 响应超过 64 KiB | 有 | 按 `on_jev_unavailable` |
-| `JEV_RESPONSE_INVALID` | 响应结构不符合约定，原文在 `response` | 有 | 按 `on_jev_unavailable` |
-| `JEV_UNKNOWN` | 最高项是 UNKNOWN 或两项并列 | 有 | 按 `on_jev_unavailable` |
+| `JEV_RESPONSE_INVALID` | 响应结构不符合约定 | 有 | 按 `on_jev_unavailable` |
+| `JEV_UNKNOWN` | 无法判断 | 有 | 逐次判定取 `business_ai.on_unknown`，常规判定取 `on_jev_unavailable` |
 | `JEV_NOT_CONFIGURED` | 没有加载任何 Jev 配置：控制台没有保存密钥，环境变量也没有可用的配置。没有发出调用 | 无 | 按 `on_jev_unavailable` |
 | `JEV_STATE_TOO_LARGE` | 分批后仍有单个值放不进 8 KiB（级别 4 也放不下），或没核验的非输入值（含片段）在 16 批内装不完，或路由在 `objects.small_bodies` 里（平时正文较小，见 [02](02-jev.md) 2.4）且超出 16 批（`over_budget_bodies` 为 `refuse` 时没有发出调用；默认的 `observe` 下，送出的批次全部放行时只记 `WouldBlock`，请求照常转发）。正常不出现 | 无 | 403（`forbidden`），不论 `on_jev_unavailable`；观察模式下的超预算放行照常转发 |
 | `JEV_CALL_LIMIT` | 会话或地址每分钟调用次数用完（默认 60 / 30，站点可调）。没有发出调用 | 无 | 429（`rate_limited`），不论 `on_jev_unavailable` |
@@ -423,10 +441,13 @@ GET /api/patients ──响应里出现 id=7──┐
 | `jq_d5df87392a92b44d` | 功能表之后的指令，加上分批的片段说明：`ACCESS` 增加“同一请求分几份送来，带 `part` 的值只判这一片”的说明，`ATTACK` 增加“片段边缘的载荷也算出现”的说明（见 [02 2.2](02-jev.md)）。这两句尚未用真实模型探测，定稿前须探测 |
 | `jq_c11cba30d973e5fa` | 批量赋值（批次 6）：`ACCESS` 增加 `kind` 为 `privilege` 的说明（注册或修改自己资料时提权答 DENY，管理员管理别的账号设置角色不算，见 [02 2.2](02-jev.md#22-调用内容)）。尚未用真实模型验证 |
 | `jq_255dca506373cf28` | 请求头和 Cookie（批次 8）：`ACCESS` 说明 `kind` 为 `header` 的值不选择对象；`ATTACK` 说明 `header.<名>`、`cookie.<名>` 位置的值按同样标准检查（见 [02 2.2](02-jev.md#22-调用内容)）。尚未用真实模型验证 |
-
-所有站点都会换用新 ID，不论它是否有功能表：指令文字对每个请求都一样。
+| `jq_a4d7c767ec6519ae` | Jev 逐次判定，结合当前目标、操作与证据冲突。常规判定仍使用 `jq_255dca506373cf28` |
 
 ## 7.6 站点级判定参数（advanced）
+
+**逐次判定开关在站点顶层**。`business_ai: {}` 启用默认策略，等价于 `business_ai: {evidence_ttl_minutes: 480, on_unknown: deny}`。有效期为 1–1440 分钟，按会话、对象和操作计时，轮询和重复页面上报不续期。删除整个字段切回常规判定。启用时跳过快速放行与放行缓存，仍执行已有授权规则、超时和调用限额。站点版本变化后重新建立依据，回滚操作见 [6.4.9](06-console-ui.md#649-站点详情)。
+
+逐次判定要求方法入口。页面脚本保留 `/_xshield/visitor-v1.js`，会话和接口名规则须避开 `X-Xshield-Page`、`X-Xshield-Action`。网关在符合条件的 HTML 上自动启用页面观察，访客操作诊断仍受 `visitor_actions.diagnostics` 控制。显式绕过只接受公开静态文件精确路径，限无查询、无正文、无方法覆盖且未经接口名改写的 GET 或 HEAD。满足来源检查的访客静态依赖同样记为 `static`。页面缺报和预取的处理见 [1.8](01-request-flow.md#18-逐次判定流程)。
 
 ### 7.6.1 字段
 
@@ -450,7 +471,7 @@ advanced:
 | `jev_timeout_ms` | `XSHIELD_JEV_TIMEOUT_MS`，未设时 2000 | 100–30000 | 本站点每次 Jev 调用的超时 | 调大：慢链路下少按 `on_jev_unavailable` 处理，但要判定的请求最多多等这么久；调小：反之 |
 | `session_calls_per_minute` | 60 | 1–600 | 每个会话每分钟 Jev 调用上限，超出的请求回 429 拒绝，不论 `on_jev_unavailable`；同一来源地址建立的所有会话合计另有这个值 10 倍的上限，同样回 429（[02.5](02-jev.md#25-延迟费用与限流)） | 调大：单个会话能消耗的模型费用上限提高，同一地址的合计上限也按 10 倍提高 |
 | `address_calls_per_minute` | 30 | 1–600 | 没有会话的请求（登录、注册等入口）按客户端地址的同一上限 | NAT 或代理后多个用户共用一个地址时需要调大；调大后未登录请求能消耗的额度也提高 |
-| `allow_cache_minutes` | 10 | 0–60 | 同一会话、同一请求被 Jev 放行后直接复用结论的时长 | 调大：调用次数减少；修改配置或提示词后，旧的放行结论仍复用到期。已缓存的条目按写入时的时长到期 |
+| `allow_cache_minutes` | 10 | 0–60 | 仅常规判定复用同一会话、同一请求的 Jev 放行结论 | 调大可减少调用次数。已缓存的条目按写入时的时长到期 |
 | `secret_fields` | 空 | 最多 32 个词，每个 3–32 个字符，小写字母、数字、`_`、`-` | 追加在内置脱敏词之后（不能删除内置词），按“字段名或位置包含该词”匹配；命中的值发给 Jev 和写日志时都写成 `<redacted>` | 被脱敏的值 Jev 只看到长度，无法判断它是否越权。只加纯输入字段（身份证号、银行卡号），不要加对象引用字段；最短 3 个字符就是为了挡住 `id`、`no` 这类会把所有 ID 都脱敏的词 |
 | `synonyms` | 空 | 最多 32 组，每组两个不同的词，每个 3–24 个小写字母 | 追加在内置的 `payment ↔ card` 之后。字段名里的词与展示该值的接口名属于同一类对象时，短值（少于 8 个字符）也算已核验，来源排序也按同类处理 | 加错会让短 ID 跨对象类型被当成已核验，放宽越权判定。只加确实指同一对象的词，例如字段 `paymentId` 的值来自 `/api/Cards` |
 | `field_kinds` | 空 | 最多 32 条。`field` 1–32 个字符（字母、数字、`_`、`-`；大小写和分隔符不计）；`kind` 3–24 个小写字母（去掉结尾 `s` 后仍至少 3 个字母，且不是 `api`、`rest`、`data`、`value` 等通用词）；`in` 可省略（全站），否则最多 8 个路径模式，空列表无效 | 声明某个字段名或参数名装的对象类别。只作用于字段名和参数名，不作用于路径词；单向；命中的字段只算声明的类别，不再同时算名字里的词。展示侧按返回该值的请求匹配 `in`，使用侧按当前请求匹配 `in` | 声明错类别会放宽或收紧判定。同一字段名在重叠路径上不能声明两个类别（保存时报错）。站点里同名字段指两种对象时必须写 `in`，否则两处都按声明的同一类别判定 |
@@ -509,7 +530,7 @@ advanced:
 - `Judgement.record` 对绕过路径不再是 `None`，而是简记录；判定记录填写 `trace.values`、`trace.session`、`trace.cache_source`、`trace.entry`、`trace.bypass`。
 - `Observation` 增加 `request_id` 和这次请求的结论；`Judge::observe` 返回 `ObservationSummary`（7.4.3 的 `response` 对象），代理把它写进同一请求的记录。
 - `build_states` 返回 `Batched`：`states` 是 `(String, trim)` 的列表，装得下一份时只有一项，超过 8 KiB 时分批（7.5.3），最多 16 批；`left_out` 是没送出的值数；`request_body` 改为使用启动时构建一次的 `questions`，并暴露 `prompt_id()`。
-- 判定层在 `JEV_RESPONSE_INVALID`、`JEV_HTTP_ERROR` 时保存响应体前 8 KiB 和状态码。
+- 常规判定在 `JEV_RESPONSE_INVALID`、`JEV_HTTP_ERROR` 时保存响应体前 8 KiB 和状态码。
 
 ### 7.7.3 代理
 
@@ -530,7 +551,11 @@ advanced:
 - **队列压力下先丢简记录**。`QUEUE_CAPACITY` 仍是 10,000。`send` 在队列已用达到 80% 及以上时，对 `decision_path == bypass` 的记录不入队，只给 `dropped_bypass` 加一；其他记录照常入队，队列满时才丢弃并给 `dropped` 加一。取舍：绕过记录量大、价值低（静态资源），判定记录（含拦截、Jev 调用）是追溯的核心，必须尽量保住。
 - 计数器：`written`、`dropped`（队列满丢弃）、`dropped_bypass`（压力下主动丢弃的绕过记录）、`write_errors`（写入失败丢失的行数），经心跳上报。
 - **缺口历史**。心跳只有累计计数，看不出“什么时候丢的”。sink 按分钟累计丢失数（只保留最近 24 小时、有丢失的分钟），心跳把连续的分钟合并成区间 `gaps: [{from_ms, to_ms, dropped, dropped_bypass, write_errors}]`，最多 50 个最新的。控制台列表上方的“日志缺口”提示、系统页的缺口列表都读它。网关重启后历史清空，累计计数也重新开始，这是已知限制。
-- 文件模式（`XSHIELD_EDGE_SITES_FILE`）仍把完整记录按 JSON 行写到标准输出，内容与数据库行一致，可以导入控制台（[7.9.9](#799-导入与导出)）。
+- 文件模式（`XSHIELD_EDGE_SITES_FILE`）把主记录和事后分析事件分别按 JSON 行写到标准输出，导入时按原请求关联（[7.9.9](#799-导入与导出)）。
+
+**事后分析**。网关可在送判前确定拒绝时，用当时的脱敏快照提交后台任务，主决定不等模型。每实例最多容纳 128 个任务，其中最多 8 个并发执行。队列满、排队超时或模型配置换版可导致任务丢弃。结果只更新审计，不重发业务请求，也不更新会话依据。
+
+事件按 `(at_millis, request_id)` 合并到原行的 `trace.business_ai`。事件先到时写入端限时等待主记录。仅 `queued`、`started` 可推进，重复或迟到事件不能覆盖终态、原策略和证据。进程中断或回写丢失时，记录可能停留在排队中或已发起，须结合日志缺口核对。
 
 ### 7.7.5 心跳
 
@@ -741,6 +766,17 @@ CREATE TABLE jev_prompts (
 
 `GET /api/stats/summary` 的 `spark` 是概览的小趋势线：把时间窗（两端都计入）均分为 12 段，按时间从早到晚排列。`judged`、`blocked`、`would_block`、`unjudged`、`jev_calls` 是每段的计数，12 段相加等于同名的总量。`jev_p95_ms` 是每段 Jev 往返的 95 分位，取整到毫秒；该段没有 Jev 调用时为 0。`spark` 与总量读自同一批行，超过 200 万行时都只计最新的 200 万行。
 
+**业务请求 AI 覆盖率**。`GET /api/stats/summary` 只为当前窗口返回可选的 `business_ai` 计数。先按站点和时间取最新至多 200 万条日志，再选取版本 1 的有效模式，按 `request_id` 去重（保留窗口内最小 `id`）。无匹配记录时省略该对象。四项比例都除以 `requests`（`sync` 与 `async`），`static_requests` 单列。分母为零时不计算比例。
+
+| 分子 | 条件 |
+|---|---|
+| `attempted` | `attempts > 0`，含发起后超时。其余业务请求计 `unsent` |
+| `completed` | 已发起且状态为 `completed`，模型回答 `allow`、`deny` 或 `unknown`。同步计 `pre_decision_completed`，异步计 `late` |
+| `conclusive` | 已收到回答，且 `partial=false`、回答允许或拒绝 |
+| `pre_decision` | 明确结论中模式为 `sync` 的请求 |
+
+`queued`、`started`、`failed`、`dropped` 按当前状态计。`unknown` 计已收到的无法判断答复，`partial` 按覆盖缺口标记计。进度可重叠。`allowed`、`blocked`、`would_block`、`unjudged` 按原网关决定计。事后回答归入原请求时间窗，不增加业务请求数或顶层 `jev_calls`。扫描截断（`complete=false`）或丢日志时，比例只反映已统计的记录。
+
 ### 7.9.3 请求列表
 
 `GET /api/requests` 支持 `site`、`since_millis`、`until_millis`、`scope`、`outcome`（逗号分隔多选）、`decision_path`（多选）、`authorization_reason`（单值）、`method`、`status`（`404` 或 `4xx`）、`path`（精确匹配，末尾 `*` 表示前缀）、`session`、`client`、`request_id`、`jev_access`、`jev_attack`、`jev_failure`、`max_confidence`、`min_ms`、`site_version`、`entry`（`true`/`false`，读 `trace.entry`，没有索引，靠时间窗和其他条件缩小范围）、`cursor`、`limit`。
@@ -790,14 +826,14 @@ CREATE TABLE jev_prompts (
   "summary": { "...": "同列表行" },
   "edge": "edge-1",
   "trace": { "...": "7.4.3" },
-  "jev": { "...": "7.5.1，没有调用时为 null" },
+  "jev": { "...": "7.5.1，无同步交换记录时为 null" },
   "neighbors": { "prev": "req_…", "next": "req_…" },
   "sources": { "req_01a1973f5b2a…": { "method": "GET", "path": "/api/patients/7", "status": 200,
                                        "decision_path": "fast_allow", "at_millis": 1793538874154 } }
 }
 ```
 
-`neighbors` 是同一会话的前一个、后一个请求；`sources` 是 `trace` 里引用到的所有请求 ID 的摘要（值的来源、缓存来源、最近访问、经过的入口、签发的会话），一次返回，界面悬停即可显示，不必逐个请求。已过保留期的 ID 不出现在 `sources` 里，界面显示“已过保留期”。
+`neighbors` 是同一会话的前一个、后一个请求。`sources` 一次返回 `trace` 中可查到的来源请求摘要，含业务目标、值、缓存、最近访问、经过的入口和签发的会话。逐次判定的目标有来源编号但查不到记录时显示“未查到来源记录”。
 
 ### 7.9.5 批量对照
 
@@ -851,6 +887,8 @@ CREATE TABLE jev_prompts (
 ```
 
 ### 7.9.9 导入与导出
+
+文件模式的事后分析事件在主记录写入后统一合并，允许同文件内乱序。只更新 `edge=import` 且时间和请求编号匹配的记录。找不到主记录的事件计入错误，补齐主记录后可重导。导出的 JSONL 每条主记录包含导出时的分析进度。
 
 - 导出：`GET /api/requests/export?format=jsonl|csv&…`。JSONL 每行一条完整记录，格式与网关文件模式的标准输出相同，已有的离线分析脚本可以直接用；CSV 只含列表列，单元格以 `=`、`+`、`-`、`@`、制表符或回车开头时前置 `'`，防止表格软件执行公式。
 - 导入：`POST /api/import`，请求体为 JSON 行（`application/x-ndjson`，最大 100 MiB），逐行解析为 `DecisionRecord`，`edge` 记为 `import`，同一 `request_id` 与时间已存在的跳过。v4 当前格式（没有 `trace`）的行也接受，`trace` 记为 `{"v":0}`，界面标“旧格式记录”。`at_millis` 超出保留窗口（早于 `now − 7 天`，或晚于 `now + 7 天`）的行没有分区可写，不入库，单独计入 `out_of_range`，不算出错。返回导入、跳过、超出保留窗口、出错的行数和前 20 个错误行号。行按每 1000 行一批读取，每批查重、写入后即释放，内存里不会同时存放整个文件解析出的行。每条写入语句单独提交，导入不在一个事务里：中途失败时已写入的行保留，重新导入同一文件会跳过它们，可以直接重试。用途：把 Windows 文件模式试跑的 `decisions.jsonl` 放进控制台看。

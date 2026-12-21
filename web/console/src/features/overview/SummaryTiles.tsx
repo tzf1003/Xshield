@@ -6,6 +6,7 @@ import { type Scope, scopeQuery } from "../../app/scope.ts";
 import { fmtInt, fmtMs } from "../../lib/format.ts";
 import { Sparkline } from "../../ui/Charts.tsx";
 import { ErrorBar, Loading, Tile } from "../../ui/Page.tsx";
+import { BusinessCoverage } from "./BusinessCoverage.tsx";
 
 const SKELETON = [1, 2, 3, 4, 5, 6];
 
@@ -103,6 +104,9 @@ export function SummaryTiles({ scope }: { scope: Scope }) {
         </Tile>
       </div>
       {data.complete ? null : <p className="ov-note">按前 {fmtInt(data.scanned)} 条记录计算</p>}
+      {data.business_ai && !summary.isPlaceholderData && (
+        <BusinessCoverage stats={data.business_ai} complete={data.complete} />
+      )}
     </>
   );
 }

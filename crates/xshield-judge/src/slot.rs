@@ -58,6 +58,7 @@ struct Active {
 struct SlotState {
     active: Option<Active>,
     error: Option<String>,
+    generation: u64,
 }
 
 /// The Jev client in use, swapped when the settings change.
@@ -76,6 +77,8 @@ impl JevSlot {
     /// Makes `client` the one in use and clears the last failure.
     pub fn install(&self, source: Source, version: Option<i64>, client: JevClient) {
         let mut state = self.write();
+        // A new client can change its endpoint or key while retaining both model and route.
+        state.generation = state.generation.wrapping_add(1);
         state.active = Some(Active {
             client: Arc::new(client),
             source,
@@ -92,7 +95,9 @@ impl JevSlot {
     /// Drops the configuration in use: nothing is loaded any more.
     pub fn clear(&self) {
         let mut state = self.write();
-        state.active = None;
+        if state.active.take().is_some() {
+            state.generation = state.generation.wrapping_add(1);
+        }
         state.error = None;
     }
 
@@ -134,6 +139,10 @@ impl JevSlot {
 
 #[async_trait]
 impl JevPort for JevSlot {
+    fn generation(&self) -> u64 {
+        self.read().generation
+    }
+
     fn model(&self) -> String {
         self.client()
             .map(|client| client.model())
@@ -168,12 +177,49 @@ impl JevPort for JevSlot {
             None => Err(JevFailure::NotConfigured),
         }
     }
+
+    async fn ask_for(
+        &self,
+        body: Vec<u8>,
+        timeout: Duration,
+        request_id: &str,
+    ) -> Result<Vec<u8>, JevFailure> {
+        match self.client() {
+            Some(client) => client.ask_for(body, timeout, request_id).await,
+            None => Err(JevFailure::NotConfigured),
+        }
+    }
+
+    async fn ask_current(
+        &self,
+        body: Vec<u8>,
+        timeout: Duration,
+        request_id: &str,
+        generation: u64,
+        on_start: &(dyn Fn() + Sync),
+    ) -> Result<Vec<u8>, JevFailure> {
+        let client = {
+            let state = self.read();
+            if state.generation != generation {
+                return Err(JevFailure::NotConfigured);
+            }
+            let active = state.active.as_ref().ok_or(JevFailure::NotConfigured)?;
+            Arc::clone(&active.client)
+        };
+        // The callback and the entire exchange use the pinned client outside the lock.
+        on_start();
+        client.ask_for(body, timeout, request_id).await
+    }
 }
 
 /// A shared port is a port: the gateway's judge and its settings loader hold the
 /// same slot.
 #[async_trait]
-impl<T: JevPort> JevPort for Arc<T> {
+impl<T: JevPort + ?Sized> JevPort for Arc<T> {
+    fn generation(&self) -> u64 {
+        (**self).generation()
+    }
+
     fn model(&self) -> String {
         (**self).model()
     }
@@ -196,6 +242,28 @@ impl<T: JevPort> JevPort for Arc<T> {
 
     async fn ask(&self, body: Vec<u8>, timeout: Duration) -> Result<Vec<u8>, JevFailure> {
         (**self).ask(body, timeout).await
+    }
+
+    async fn ask_for(
+        &self,
+        body: Vec<u8>,
+        timeout: Duration,
+        request_id: &str,
+    ) -> Result<Vec<u8>, JevFailure> {
+        (**self).ask_for(body, timeout, request_id).await
+    }
+
+    async fn ask_current(
+        &self,
+        body: Vec<u8>,
+        timeout: Duration,
+        request_id: &str,
+        generation: u64,
+        on_start: &(dyn Fn() + Sync),
+    ) -> Result<Vec<u8>, JevFailure> {
+        (**self)
+            .ask_current(body, timeout, request_id, generation, on_start)
+            .await
     }
 }
 
@@ -224,6 +292,13 @@ mod tests {
             Err(JevFailure::NotConfigured)
         );
         assert_eq!(slot.status(), ConfigStatus::default());
+        let shared = Arc::new(slot);
+        assert_eq!(
+            shared
+                .ask_for(vec![], TIMEOUT, "req_0123456789abcdef0123456789abcdef")
+                .await,
+            Err(JevFailure::NotConfigured)
+        );
     }
 
     #[test]
@@ -244,6 +319,35 @@ mod tests {
             }
         );
         assert_eq!(slot.in_use(), Some((Source::Console, Some(6))));
+    }
+
+    #[tokio::test]
+    async fn absent_or_replaced_configurations_never_start_a_business_call() {
+        let slot = Arc::new(JevSlot::new());
+        let id = "req_0123456789abcdef0123456789abcdef";
+        let unexpected = || panic!("a stale or unconfigured call started");
+        let rejected = |generation| slot.ask_current(vec![], TIMEOUT, id, generation, &unexpected);
+        assert_eq!(slot.generation(), 0);
+        assert_eq!(rejected(0).await, Err(JevFailure::NotConfigured));
+
+        slot.install(Source::Console, Some(5), client("same-model"));
+        let first = slot.generation();
+        assert_eq!(first, 1);
+        slot.fail("MODEL_KEY_UNREADABLE");
+        assert_eq!(slot.generation(), first);
+        // A later client can have the same model, route and even the same version.
+        slot.install(Source::Console, Some(5), client("same-model"));
+        let second = slot.generation();
+        assert_eq!(second, first + 1);
+        assert_eq!(rejected(first).await, Err(JevFailure::NotConfigured));
+
+        slot.clear();
+        assert_eq!(slot.generation(), second + 1);
+        slot.clear();
+        assert_eq!(slot.generation(), second + 1);
+        assert_eq!(rejected(second + 1).await, Err(JevFailure::NotConfigured));
+        slot.install(Source::Console, Some(5), client("same-model"));
+        assert_eq!(rejected(second).await, Err(JevFailure::NotConfigured));
     }
 
     #[test]

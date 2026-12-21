@@ -64,6 +64,7 @@
         "visitor": {"type": "string", "description": "访客上下文的脱敏标签。"},
         "asset_source": {"type": "string", "description": "声明该静态依赖的来源请求 ID。"},
         "action": {"$ref": "#/$defs/trace_action"},
+        "business_ai": {"$ref": "#/$defs/trace_business_ai"},
         "authorization": {
           "type": "object", "additionalProperties": false, "required": ["reason", "high_risk"],
           "properties": {
@@ -75,10 +76,11 @@
         },
         "entry": {"type": ["string", "null"], "description": "覆盖该路径的入口模式，原样记录。"},
         "bypass": {"type": ["string", "null"], "description": "覆盖该路径的绕过模式，原样记录。"},
-        "refused": {"type": ["string", "null"], "enum": ["unauthenticated", "forbidden", "rate_limited", "body_not_inspectable", "unknown_site", null], "description": "网关自己给出的拒绝原因。rate_limited 表示 Jev 调用限额用完，回 429（不论 on_jev_unavailable）。body_not_inspectable 表示请求体超过 1 MiB 且站点设了 on_body_over_limit: reject，回 413（旧版本的网关对超过 48 KiB 或没有 Content-Length 的请求体也写这个值）。"},
+        "refused": {"type": ["string", "null"], "enum": ["unauthenticated", "forbidden", "rate_limited", "judging_unavailable", "body_not_inspectable", "unknown_site", null], "description": "网关自己给出的拒绝原因。rate_limited 表示 Jev 调用限额用完，回 429。judging_unavailable 表示业务判定排队超时或服务不可用，回 503。body_not_inspectable 表示请求体超限且站点要求拒绝，回 413。业务模式下可另行分析不完整的请求摘要。"},
         "values_truncated": {"type": "boolean", "description": "请求没有被完整拆成请求值（请求体不是结构化数据，整段作为一个文本判定；或 multipart 含文件部分，文件内容不拆值）。"},
         "body_over_limit": {"type": "boolean", "description": "请求体比网关读取的 1 MiB 更长，只判定了前 1 MiB，其余原样转发（同时 values_truncated 为真，这次放行不进缓存）。没有超过时不写。"},
         "body_bytes": {"type": "integer", "minimum": 0, "description": "网关看到的请求体字节数：读完整的请求体是它的长度；超过上限的请求是实际转发的总字节数（转发前就被拒绝的只有读到的前缀）。没有请求体时不写。"},
+        "partly_judged": {"type": "boolean", "description": "模型只判断了部分请求值。"},
         "values": {"type": "array", "items": {"$ref": "#/$defs/trace_value"}, "description": "请求拆出的全部请求值，按提取顺序，包括惰性值。"},
         "session": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/trace_session"}]},
         "unrecognized_credential": {"type": "boolean", "description": "请求带了凭证，而源站没有认过它（没有活会话）时为真，请求按没有凭证处理（docs/01 1.2）。没有凭证或凭证已被认可时不写。"},
@@ -101,6 +103,67 @@
         "upstream_error": {"type": ["string", "null"], "description": "源站无法应答时的失败类别。"},
         "trimmed": {"type": "boolean", "description": "为了控制在大小上限内，去掉了部分细节。"}
       }
+    },
+    "business_ai_event": {
+      "description": "文件模式下的分析进度。使用原始时间和请求编号关联主记录。",
+      "type": "object", "additionalProperties": false,
+      "required": ["at_millis", "request_id", "business_ai"],
+      "properties": {
+        "at_millis": {"$ref": "#/properties/at_millis"},
+        "request_id": {"$ref": "#/properties/request_id"},
+        "business_ai": {
+          "$ref": "#/$defs/trace_business_ai",
+          "properties": {"mode": {"const": "async"}, "status": {"enum": ["started", "completed", "failed", "dropped"]}}
+        }
+      }
+    },
+    "trace_business_ai": {
+      "type": "object", "additionalProperties": false,
+      "required": [
+        "version", "mode", "action", "targets", "targets_omitted", "hook", "partial",
+        "status", "attempts", "batches", "reason_source", "references_supported", "references_complete", "policy"
+      ],
+      "properties": {
+        "version": {"const": 1},
+        "mode": {"enum": ["sync", "async", "static"]},
+        "action": {"enum": ["view", "edit", "delete", "approve", "export", "create", "list", "entry", "grant", "declared", "unknown"]},
+        "targets": {
+          "type": "array", "maxItems": 16,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["object", "source", "origin", "page", "conflict"],
+            "properties": {
+              "object": {"type": "string", "pattern": "^(obj_)?([0-9a-f]{16}|[0-9a-f]{32}|[0-9a-f]{64})$"},
+              "source": {"type": ["string", "null"], "pattern": "^req_[0-9a-f]{32}$"},
+              "origin": {"enum": ["allow", "deny", "unknown", "absent", "prefetch", "expired", "revoked"]},
+              "page": {"enum": ["enabled", "disabled", "hidden", "unknown", "missing"]},
+              "conflict": {"type": "boolean"}
+            }
+          }
+        },
+        "targets_omitted": {"type": "integer", "minimum": 0, "description": "审计样本中省略的目标数。"},
+        "hook": {"enum": ["missing", "valid", "invalid", "duplicate", "late", "mismatch", "conflict", "ambiguous", "prefetch"]},
+        "partial": {"type": "boolean", "description": "模型输入或分批覆盖不完整。"},
+        "status": {"enum": ["queued", "started", "completed", "failed", "dropped", "skipped"]},
+        "attempts": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "已发起的实际调用次数，包括重试和分批。"},
+        "batches": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "计划发送的批次数。"},
+        "started_batches": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "至少实际调用一次的批次数，重试只计一批。零值省略，旧记录可能缺失。"},
+        "finished_batches": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "收到可解析回答的批次数，包含 UNKNOWN。零值省略，旧记录可能缺失。"},
+        "model": {"enum": ["allow", "deny", "unknown"]},
+        "failure": {"enum": ["JEV_CALL_LIMIT", "JEV_HTTP_ERROR", "JEV_NOT_CONFIGURED", "JEV_RATE_LIMITED", "JEV_RESPONSE_INVALID", "JEV_RESPONSE_TOO_LARGE", "JEV_STATE_TOO_LARGE", "JEV_TIMEOUT", "JEV_TRANSPORT", "JEV_UNKNOWN", "JEV_NOT_SENT", "JEV_QUEUE_FULL", "JEV_QUEUE_TIMEOUT", "JEV_QUEUE_CLOSED", "JEV_CHANGED"]},
+        "reason_source": {"enum": ["gateway", "reported", "inferred"]},
+        "reason": {"enum": ["entry", "list", "create", "origin_allow", "page_enabled", "origin_deny", "revoked", "expired", "absent", "prefetch", "missing_action", "conflict", "incomplete", "unknown_action", "privilege", "mixed_allow"]},
+        "references_supported": {"type": "boolean"},
+        "references_complete": {"type": "boolean"},
+        "policy": {"enum": ["none", "model", "static", "unknown_allow", "unknown_deny", "unavailable_allow", "unavailable_deny", "gateway_deny", "expired_session", "limited", "stale_evidence", "missing_evidence", "partial_deny", "release_changed", "high_risk_deny", "response_denied", "body_not_inspectable"]},
+        "queue_ms": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "model_ms": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+      },
+      "allOf": [
+        {"if": {"properties": {"status": {"const": "completed"}}}, "then": {"required": ["model"], "properties": {"attempts": {"minimum": 1}}}},
+        {"if": {"properties": {"status": {"const": "started"}}}, "then": {"properties": {"attempts": {"minimum": 1}}}},
+        {"if": {"properties": {"references_complete": {"const": true}}}, "then": {"properties": {"references_supported": {"const": true}}}}
+      ]
     },
     "trace_action": {
       "type": "object",

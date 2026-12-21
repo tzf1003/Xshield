@@ -7,12 +7,14 @@ Run from the repository root:
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import unittest
 from collections import Counter
 from pathlib import Path
+from unittest.mock import Mock, patch
 
-from fake_jev import FakeJev, attack_forms_of, judge, normalize
+from fake_jev import FakeJev, _Handler, attack_forms_of, judge, normalize
 
 CORPUS = Path(__file__).resolve().parent / "corpus"
 ATTACK_CLASSES = ("sqli", "cmd", "traversal", "xss", "nosql", "ssti", "ssrf")
@@ -337,6 +339,148 @@ class PrivilegeTest(unittest.TestCase):
             with self.subTest(item=item):
                 doc = document("/api/profile", [item], method="PATCH")
                 self.assertEqual(choices(doc), ("ALLOW", "BENIGN"))
+
+
+class BusinessModelTest(unittest.TestCase):
+    """C4 examples use the same save operation across independent records."""
+
+    @staticmethod
+    def target(origin: str, page: str = "missing", *, row: int = 1, conflict: bool = False) -> dict:
+        return {"object": f"{row:032x}", "source": None if origin == "absent" else f"req_{row:032x}",
+                "origin": origin, "page": page, "conflict": conflict}
+
+    @staticmethod
+    def submitted(*targets: dict, action: str = "edit", entry: bool = False, **change: object) -> dict:
+        doc = document("/save", [], method="POST", entry=entry)
+        doc["state"]["request"]["business_ai"] = {
+            "version": 1, "action": action, "fields": ["title"], "targets": list(targets),
+            "hook": "valid" if any(item["page"] != "missing" for item in targets) else "missing",
+            "incomplete": False, **change,
+        }
+        return doc
+
+    def test_same_operation_with_distinct_source_and_display_evidence(self) -> None:
+        for origin, page, choice, code in (
+            ("allow", "missing", "ALLOW", "origin_allow"),
+            ("allow", "disabled", "UNKNOWN", "conflict"),
+            ("allow", "hidden", "UNKNOWN", "conflict"),
+            ("unknown", "enabled", "ALLOW", "page_enabled"),
+            ("unknown", "missing", "DENY", "missing_action"),
+            ("unknown", "disabled", "DENY", "missing_action"),
+            ("prefetch", "missing", "DENY", "prefetch"),
+            ("prefetch", "enabled", "ALLOW", "page_enabled"),
+            ("deny", "enabled", "DENY", "origin_deny"),
+            ("absent", "enabled", "DENY", "absent"),
+            ("expired", "enabled", "DENY", "expired"),
+            ("revoked", "enabled", "DENY", "revoked"),
+        ):
+            with self.subTest(origin=origin, page=page):
+                target = self.target(origin, page)
+                doc = self.submitted(target)
+                answers = judge(doc)["answers"]
+                self.assertEqual(answers["access"]["choice"], choice)
+                self.assertEqual(answers["attack"]["choice"], "BENIGN")
+                self.assertEqual(answers["business_ai"], {
+                    "version": 1, "action": "edit", "fields": ["title"], "incomplete": False,
+                    "reason": code, "targets": [{"object": target["object"], "source": target["source"],
+                                                 "choice": choice, "reason": code}],
+                })
+
+    def test_batch_checks_each_row_and_never_borrows_the_first_rows_control(self) -> None:
+        first = self.target("unknown", "enabled")
+        second = self.target("unknown", "missing", row=2)
+        third = self.target("allow", "enabled", row=3, conflict=True)
+        for rows in ((first, second, third), (third, second, first)):
+            doc = self.submitted(*rows, action="approve")
+            answers = judge(doc)["answers"]
+            self.assertEqual(answers["access"]["choice"], "DENY")
+            self.assertEqual(answers["business_ai"]["action"], "approve")
+            by_ref = {item["object"]: item["choice"] for item in answers["business_ai"]["targets"]}
+            self.assertEqual(by_ref, {first["object"]: "ALLOW", second["object"]: "DENY",
+                                      third["object"]: "UNKNOWN"})
+
+    def test_missing_or_ambiguous_context_and_public_inputs(self) -> None:
+        item = self.target("allow")
+        for doc in (self.submitted(), self.submitted(item, action="unknown"),
+                    self.submitted(item, incomplete=True), self.submitted(item, version=2),
+                    self.submitted(item, item), self.submitted(dict(item, source=None)),
+                    self.submitted(dict(item, object="raw-object")),
+                    self.submitted(action="entry")):
+            self.assertEqual(choices(doc), ("UNKNOWN", "BENIGN"))
+        for action in ("entry", "list", "create"):
+            self.assertEqual(choices(self.submitted(action=action, entry=True)), ("ALLOW", "BENIGN"))
+        self.assertEqual(choices(self.submitted(self.target("deny"), incomplete=True)), ("DENY", "BENIGN"))
+
+    def test_only_submitted_state_can_select_the_ordinary_answer(self) -> None:
+        doc = self.submitted(self.target("unknown", "enabled"))
+        expected = judge(doc)
+        doc.update(model="different", questions={}, expected="DENY", case="synthetic")
+        self.assertEqual(judge(doc), expected)
+        doc["state"]["request"]["business_ai"]["targets"][0]["page"] = "missing"
+        self.assertEqual(choices(doc), ("DENY", "BENIGN"))
+        self.assertNotIn("business_ai", judge(document("/list", []))["answers"])
+
+    def test_a_different_explicit_operation_requires_its_own_evidence(self) -> None:
+        doc = self.submitted(self.target("allow"))
+        request = doc["state"]["request"]
+        request["values"] = [value("body.action", "approve")]
+        self.assertEqual(choices(doc), ("UNKNOWN", "BENIGN"))
+        request["values"] = [value("body.action", "edit")]
+        self.assertEqual(choices(doc), ("ALLOW", "BENIGN"))
+        request["method"] = "DELETE"
+        self.assertEqual(choices(doc), ("UNKNOWN", "BENIGN"))
+
+    def test_receipts_and_provider_faults_are_independent_of_decision_labels(self) -> None:
+        with patch("fake_jev.ThreadingHTTPServer") as server:
+            server.return_value.server_address = ("localhost", 0)
+            service = FakeJev()
+        doc = self.submitted(self.target("allow"))
+        request_id = "req_" + "a" * 32
+        status, _ = service.receive(doc, request_id)
+        self.assertEqual(status, 200)
+        self.assertEqual(service.receipts[0], {"request_id": request_id, "status": 200,
+                                             "access": "ALLOW", "attack": "BENIGN", "reason": "origin_allow"})
+        service.business_fault = "partial"
+        _, partial = service.receive(doc, request_id)
+        self.assertEqual(partial["answers"]["business_ai"]["targets"], [])
+        self.assertTrue(partial["answers"]["business_ai"]["incomplete"])
+        self.assertIsNone(service.receipts[-1]["reason"])
+        service.business_fault = "invalid"
+        self.assertEqual(service.receive(doc, request_id), (200, {"answers": {}}))
+        service.business_fault = "unavailable"
+        self.assertEqual(service.receive(doc, request_id)[0], 503)
+        service.business_fault = "slow"
+        with patch("fake_jev.time.sleep") as sleep:
+            self.assertEqual(service.receive(doc, request_id), (200, judge(doc)))
+            sleep.assert_called_once_with(1.0)
+        self.assertEqual(service.request_ids, [request_id] * 5)
+        self.assertEqual(service.calls, len(service.receipts))
+        self.assertEqual(len(service.states), service.calls)
+        service.business_fault = None
+        for invalid in (None, "req_short", request_id.upper(), request_id + "z"):
+            service.receive(doc, invalid)
+            self.assertIsNone(service.request_ids[-1])
+        service.receive(document("/list", []), request_id)
+        self.assertIsNone(service.request_ids[-1])
+
+    def test_http_handler_accepts_a_single_correlation_header(self) -> None:
+        with patch("fake_jev.ThreadingHTTPServer") as server:
+            server.return_value.server_address = ("localhost", 0)
+            service = FakeJev()
+        doc = self.submitted(self.target("allow"))
+        body = json.dumps(doc).encode()
+        request_id = "req_" + "a" * 32
+        header = f"X-Xshield-Request-Id: {request_id}\r\n"
+        for count, expected in ((1, request_id), (0, None), (2, None)):
+            endpoint = Mock()
+            head = ("POST /v1/systemone HTTP/1.0\r\n"
+                    f"Content-Length: {len(body)}\r\n{header * count}\r\n")
+            endpoint.makefile.return_value = io.BytesIO(head.encode() + body)
+            _Handler(endpoint, ("localhost", 0), service.server)
+            self.assertEqual(service.receipts[-1]["request_id"], expected)
+            self.assertEqual(service.receipts[-1]["status"], 200)
+            self.assertEqual(service.bodies[-1], doc)
+            self.assertNotIn(request_id, json.dumps(service.states[-1]))
 
 
 class ServedTest(unittest.TestCase):

@@ -8,7 +8,8 @@ import { useRequests } from "../../api/queries.ts";
 import { keepScope, type Scope, scopeQuery, useGlobalSearch } from "../../app/scope.ts";
 import { fmtLocalDateTime } from "../../lib/format.ts";
 import { isRequestId } from "../../lib/ids.ts";
-import { DecisionTag, JevCell, OutcomeTag } from "../../ui/Badges.tsx";
+import { OutcomeTag } from "../../ui/Badges.tsx";
+import { AuditDecisionTag, AuditJevCell } from "../request-detail/BusinessAudit.tsx";
 import { Card, Empty, ErrorBar, Loading } from "../../ui/Page.tsx";
 import { SafeText } from "../../ui/SafeText.tsx";
 import { hms } from "./clock.ts";
@@ -85,8 +86,8 @@ export function RecentBlocks({ scope }: { scope: Scope }) {
                 </td>
                 <td className="keep">
                   <span className="ov-judge">
-                    <DecisionTag path={row.decision_path} />
-                    <JevCell jev={row.jev} />
+                    <AuditDecisionTag row={row} />
+                    <AuditJevCell row={row} />
                   </span>
                 </td>
               </tr>

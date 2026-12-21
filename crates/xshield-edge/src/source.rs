@@ -126,13 +126,11 @@ impl SiteLoader {
                     .is_none_or(|(known_version, _)| known_version != version)
             });
         if changed {
-            let mut ordered: Vec<_> = next.iter().collect();
+            let mut ordered: Vec<_> = next.iter_mut().collect();
             ordered.sort_by(|a, b| a.0.cmp(b.0));
-            let sites = ordered
-                .iter()
-                .map(|(_, (_, site))| Arc::clone(site))
-                .collect();
-            self.losers = self.table.replace(sites);
+            self.losers = self
+                .table
+                .install(ordered.into_iter().map(|(_, (_, site))| site));
             for loser in &self.losers {
                 eprintln!("xshield-edge: site {loser} shares a host with an earlier site");
             }
@@ -268,6 +266,79 @@ mod tests {
         assert!(table.find("a.test").is_none());
         assert!(!table.statuses().contains_key("a"));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn file_rollback_retires_only_the_migrated_sites_session_scope() {
+        let path =
+            std::env::temp_dir().join(format!("xshield-rollback-{}.json", std::process::id()));
+        let table = Arc::new(SiteTable::new());
+        let mut loader = SiteLoader::new(SiteSource::File(path.clone()), Arc::clone(&table));
+        let legacy = spec("a", "a.test");
+        let other = spec("b", "b.test");
+        let edit = legacy.replace("/login", "/signin");
+        let business = legacy.replace(r#""/login"]"#, r#""POST /login"],"business_ai":{}"#);
+        let write = |site: &str| {
+            std::fs::write(&path, format!("[{site},{other}]")).unwrap();
+        };
+        write(&legacy);
+        loader.refresh().await.unwrap();
+        let original = table.find("a.test").unwrap();
+        let untouched = table.find("b.test").unwrap();
+        write(&edit);
+        loader.refresh().await.unwrap();
+        let edited = table.find("a.test").unwrap();
+        assert_eq!(edited.spec().policy_scope(), original.spec().policy_scope());
+
+        let mut previous = edited;
+        for _ in 0..2 {
+            write(&business);
+            loader.refresh().await.unwrap();
+            let enabled = table.find("a.test").unwrap();
+            assert!(enabled.spec().business_ai().is_some());
+            assert_ne!(
+                enabled.spec().policy_scope(),
+                previous.spec().policy_scope()
+            );
+            write(&legacy);
+            loader.refresh().await.unwrap();
+            let restored = table.find("a.test").unwrap();
+            assert_eq!(restored.version(), original.version());
+            assert_ne!(restored.visitor_generation(), original.visitor_generation());
+            assert_ne!(
+                restored.spec().policy_digest(),
+                original.spec().policy_digest()
+            );
+            assert_ne!(
+                restored.spec().policy_scope(),
+                original.spec().policy_scope()
+            );
+            assert_ne!(
+                restored.spec().policy_scope(),
+                previous.spec().policy_scope()
+            );
+            assert_ne!(
+                restored.spec().policy_scope(),
+                enabled.spec().policy_scope()
+            );
+            assert_eq!(
+                serde_json::to_value(restored.spec()).unwrap(),
+                serde_json::to_value(original.spec()).unwrap()
+            );
+            assert!(Arc::ptr_eq(&untouched, &table.find("b.test").unwrap()));
+            write(&edit);
+            loader.refresh().await.unwrap();
+            previous = table.find("a.test").unwrap();
+            assert_ne!(
+                previous.spec().policy_digest(),
+                restored.spec().policy_digest()
+            );
+            assert_eq!(
+                previous.spec().policy_scope(),
+                restored.spec().policy_scope()
+            );
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

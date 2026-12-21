@@ -58,6 +58,7 @@ function focusIdFor(issue: FieldIssue): string {
   if (issue.field === "name") return "site-field-name";
   if (issue.field === "origin") return "site-field-origin";
   if (issue.field === "session") return "site-field-session";
+  if (issue.field === "business_ai") return "site-field-ttl";
   if (issue.field === "secret_fields") return "site-field-secret";
   // A rule's problem focuses its path field (`routes[2].name_from[0]` focuses rule 3).
   const rule = /^routes\[(\d+)\]/.exec(issue.field);
@@ -171,8 +172,10 @@ export function ConfigTab({
           <LazyYamlEditor spec={draft} onParsed={parsed} />
           {yamlProblem === null &&
             [...issues.errors, ...issues.warnings]
-              .filter((issue) =>
-                ["visitor_actions", "entries", "bypass", "authorization"].includes(issue.group),
+              .filter(
+                (issue) =>
+                  ["visitor_actions", "entries", "bypass", "authorization"].includes(issue.group) ||
+                  (!!draft.business_ai && ["session", "mode", "routes"].includes(issue.group)),
               )
               .map((issue) => (
                 <div

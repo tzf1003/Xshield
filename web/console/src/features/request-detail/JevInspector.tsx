@@ -24,6 +24,7 @@ import {
   utf8Bytes,
 } from "./detail-model.ts";
 import { JevAnswerArea } from "./JevAnswerArea.tsx";
+import { businessExplanation, judgingUnavailableText } from "./business-ai.ts";
 import { JevStructured } from "./JevCards.tsx";
 import { JevJson, JevRaw, PromptView } from "./JevViews.tsx";
 import { CopyAction, LinkedRequest } from "./parts.tsx";
@@ -93,6 +94,7 @@ export function JevInspector({ detail, requestId, view, doc, hl }: Props) {
     <div className="stack rd-jev">
       <JevAnswerArea
         jev={jev}
+        businessDecision={businessExplanation(detail)}
         outcome={summary.outcome}
         status={summary.status}
         path={summary.decision_path}
@@ -219,7 +221,9 @@ function NoCall({ detail }: { detail: RequestDetail }) {
             缓存来源：<LinkedRequest id={cacheSource}>{cacheSource}</LinkedRequest>
           </div>
         ) : null}
-        {summary.decision_path === "jev_unavailable" && siteName !== null ? (
+        {summary.decision_path === "jev_unavailable" &&
+        trace.refused !== "judging_unavailable" &&
+        siteName !== null ? (
           <div className="small">
             <Link
               to="/sites/$name"
@@ -258,6 +262,7 @@ function noCallReason(
     case "unknown_site":
       return "未知站点：Host 不属于任何站点，返回 404，不调用 Jev。";
     case "jev_unavailable":
+      if (trace.refused === "judging_unavailable") return judgingUnavailableText(trace.business_ai);
       return "这次没有发出调用：调用次数达到上限或上下文过大，记录里没有调用的详情。";
     case "jev_allow":
     case "jev_deny":

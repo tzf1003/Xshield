@@ -50,8 +50,7 @@ pub enum JevFailure {
     },
     /// The response exceeded the size limit.
     TooLarge,
-    /// No settings are loaded: neither the console nor the environment holds a usable
-    /// configuration. No call is made.
+    /// The requested configuration is absent or has been replaced. No call is made.
     NotConfigured,
 }
 
@@ -110,6 +109,12 @@ fn config_error(error: ConfigError) -> JevConfigError {
 /// Sends one prepared request body and returns the response body.
 #[async_trait]
 pub trait JevPort: Send + Sync {
+    /// Capture before preparing business input and reuse for all batches and retries.
+    /// Fixed clients keep the same generation throughout their lifetime.
+    fn generation(&self) -> u64 {
+        0
+    }
+
     /// The wire model name in the request. Empty while nothing is loaded.
     fn model(&self) -> String;
     /// The route the calls take: `gateway`, `direct`, `custom`, or `none` while
@@ -123,6 +128,43 @@ pub trait JevPort: Send + Sync {
     fn default_timeout(&self) -> Duration;
     /// Performs the exchange within `timeout`.
     async fn ask(&self, body: Vec<u8>, timeout: Duration) -> Result<Vec<u8>, JevFailure>;
+
+    /// Correlates a business call with the gateway request across batches and
+    /// retries. Ports that only implement the original wire still work.
+    async fn ask_for(
+        &self,
+        body: Vec<u8>,
+        timeout: Duration,
+        _request_id: &str,
+    ) -> Result<Vec<u8>, JevFailure> {
+        self.ask(body, timeout).await
+    }
+
+    /// Start a business call only if the original configuration is still available.
+    /// A replaceable port must pin its client together with the generation check.
+    async fn ask_current(
+        &self,
+        body: Vec<u8>,
+        timeout: Duration,
+        request_id: &str,
+        generation: u64,
+        on_start: &(dyn Fn() + Sync),
+    ) -> Result<Vec<u8>, JevFailure> {
+        if generation != self.generation() {
+            return Err(JevFailure::NotConfigured);
+        }
+        on_start();
+        self.ask_for(body, timeout, request_id).await
+    }
+}
+
+pub(crate) fn valid_request_id(id: &str) -> bool {
+    id.strip_prefix("req_").is_some_and(|digits| {
+        digits.len() == 32
+            && digits
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    })
 }
 
 type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
@@ -159,20 +201,46 @@ impl Transport {
         api_key: &str,
         body: Vec<u8>,
     ) -> Result<Vec<u8>, JevFailure> {
+        self.post_for(endpoint, api_key, body, None).await
+    }
+
+    fn request(
+        endpoint: &Uri,
+        api_key: &str,
+        body: Vec<u8>,
+        request_id: Option<&str>,
+    ) -> Result<Request<Full<Bytes>>, JevFailure> {
         let bearer = Zeroizing::new(format!("Bearer {api_key}"));
         let mut authorization =
             HeaderValue::from_str(&bearer).map_err(|_| JevFailure::Transport)?;
         authorization.set_sensitive(true);
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method(Method::POST)
             .version(Version::HTTP_11)
             .uri(endpoint.clone())
             .header(header::AUTHORIZATION, authorization)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "application/json")
-            .header(header::ACCEPT_ENCODING, "identity")
+            .header(header::ACCEPT_ENCODING, "identity");
+        if let Some(id) = request_id {
+            if !valid_request_id(id) {
+                return Err(JevFailure::Transport);
+            }
+            request = request.header("x-xshield-request-id", id);
+        }
+        request
             .body(Full::new(Bytes::from(body)))
-            .map_err(|_| JevFailure::Transport)?;
+            .map_err(|_| JevFailure::Transport)
+    }
+
+    async fn post_for(
+        &self,
+        endpoint: &Uri,
+        api_key: &str,
+        body: Vec<u8>,
+        request_id: Option<&str>,
+    ) -> Result<Vec<u8>, JevFailure> {
+        let request = Self::request(endpoint, api_key, body, request_id)?;
         let response = self
             .client
             .request(request)
@@ -340,6 +408,21 @@ impl JevPort for JevClient {
         .await
         .unwrap_or(Err(JevFailure::Timeout))
     }
+
+    async fn ask_for(
+        &self,
+        body: Vec<u8>,
+        timeout: Duration,
+        request_id: &str,
+    ) -> Result<Vec<u8>, JevFailure> {
+        tokio::time::timeout(
+            timeout,
+            self.transport
+                .post_for(&self.endpoint, &self.api_key, body, Some(request_id)),
+        )
+        .await
+        .unwrap_or(Err(JevFailure::Timeout))
+    }
 }
 
 /// What the environment says about Jev (docs/03 section 3.3). Read once, at start-up,
@@ -433,6 +516,29 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    #[test]
+    fn only_business_calls_attach_a_canonical_gateway_id() {
+        let endpoint = Uri::from_static("https://example.test/v1/systemone");
+        let request = |id| Transport::request(&endpoint, "fixture", vec![], id);
+        let name = "x-xshield-request-id";
+        let id = "req_0123456789abcdef0123456789abcdef";
+        assert!(!request(None).unwrap().headers().contains_key(name));
+        let business = request(Some(id)).unwrap();
+        assert_eq!(business.headers()[name], id);
+        assert!(business.headers()[header::AUTHORIZATION].is_sensitive());
+        for invalid in [
+            "",
+            "req_01",
+            "req_0123456789abcdef0123456789abcdeF",
+            "req_0123456789abcdef0123456789abcdef0",
+            "req_0123456789abcdef0123456789abcde/",
+            "REQ_0123456789abcdef0123456789abcdef",
+            "req_0123456789abcdef0123456789abcdef\n",
+        ] {
+            assert!(matches!(request(Some(invalid)), Err(JevFailure::Transport)));
+        }
+    }
+
     async fn serve(
         reply: &'static str,
         delay: Duration,
@@ -470,6 +576,77 @@ mod tests {
 
     fn client(url: &str, timeout: Duration) -> JevClient {
         JevClient::new(url, "secret-key", "m", timeout).unwrap()
+    }
+
+    #[tokio::test]
+    async fn fixed_client_checks_generation_before_starting_and_correlates_the_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (url, request) = serve(
+            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+            Duration::ZERO,
+        )
+        .await;
+        let port = client(&url, TIMEOUT);
+        let id = "req_0123456789abcdef0123456789abcdef";
+        let starts = AtomicUsize::new(0);
+        let start = || {
+            starts.fetch_add(1, Ordering::Relaxed);
+        };
+        assert_eq!(port.generation(), 0);
+        assert_eq!(
+            port.ask_current(vec![], TIMEOUT, id, 1, &start).await,
+            Err(JevFailure::NotConfigured)
+        );
+        assert_eq!(starts.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            port.ask_current(b"{}".to_vec(), TIMEOUT, id, 0, &start)
+                .await,
+            Ok(b"{}".to_vec())
+        );
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
+        assert!(
+            request
+                .await
+                .unwrap()
+                .contains(&format!("x-xshield-request-id: {id}"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slot_change_in_the_start_callback_cannot_redirect_the_pinned_call() {
+        use crate::slot::{JevSlot, Source};
+        use std::sync::Arc;
+
+        let (url, request) = serve(
+            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+            Duration::ZERO,
+        )
+        .await;
+        let slot = Arc::new(JevSlot::new());
+        slot.install(Source::Env, None, client(&url, TIMEOUT));
+        let port: Arc<dyn JevPort> = slot.clone();
+        let generation = port.generation();
+        let id = "req_0123456789abcdef0123456789abcdef";
+        // This write also proves that the slot lock is released before on_start.
+        let change = || slot.clear();
+        assert_eq!(
+            port.ask_current(b"{}".to_vec(), TIMEOUT, id, generation, &change)
+                .await,
+            Ok(b"{}".to_vec())
+        );
+        assert_eq!(slot.generation(), generation + 1);
+        assert!(
+            request
+                .await
+                .unwrap()
+                .contains(&format!("x-xshield-request-id: {id}"))
+        );
+        assert_eq!(
+            port.ask_current(vec![], TIMEOUT, id, generation, &|| panic!("stale retry"))
+                .await,
+            Err(JevFailure::NotConfigured)
+        );
     }
 
     #[tokio::test]

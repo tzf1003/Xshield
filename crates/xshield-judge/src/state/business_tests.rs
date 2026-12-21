@@ -1,0 +1,361 @@
+use super::tests::{input, response, value};
+use super::*;
+use xshield_core::context::business::TargetEvidence;
+
+fn operation(rows: usize) -> BusinessInput {
+    BusinessInput {
+        action: "edit".into(),
+        fields: vec!["title".into()],
+        targets: (1..=rows)
+            .map(|n| TargetEvidence {
+                object: format!("{n:032x}"),
+                source: Some(format!("req_{:032x}", n + rows)),
+                origin: "allow".into(),
+                page: "missing".into(),
+                conflict: false,
+            })
+            .collect(),
+        ..BusinessInput::default()
+    }
+}
+
+fn batch(context: &BusinessInput) -> String {
+    let mut request = input(Vec::new(), None, Vec::new());
+    request.method = "POST";
+    request.path = "/save";
+    build_states_with_business(&request, Some(context))
+        .unwrap()
+        .states
+        .remove(0)
+        .0
+}
+
+fn allowed() -> Vec<u8> {
+    response(("ALLOW", [0.9, 0.05, 0.05]), ("BENIGN", [0.9, 0.05, 0.05]))
+}
+
+fn extension(context: &BusinessInput) -> Value {
+    let targets: Vec<_> = context.targets.iter().map(|item| json!({
+        "object": item.object, "source": item.source, "choice": "ALLOW", "reason": "origin_allow",
+    })).collect();
+    json!({
+        "version": 1, "action": context.action, "fields": context.fields, "incomplete": false,
+        "reason": "origin_allow", "targets": targets,
+    })
+}
+
+fn parsed(state: &str, result: &Value) -> BusinessReply {
+    let mut reply: Value = serde_json::from_slice(&allowed()).unwrap();
+    reply["answers"]["business_ai"] = result.clone();
+    parse_business_response(&serde_json::to_vec(&reply).unwrap(), state).unwrap()
+}
+
+#[test]
+fn opt_in_preserves_the_choice_wire_and_versions_both_structured_questions() {
+    let request = input(vec![], None, vec![]);
+    let legacy = build_states(&request).unwrap();
+    assert_eq!(legacy, build_states_with_business(&request, None).unwrap());
+    assert!(!legacy.states[0].0.contains("business_ai"));
+    let context = operation(2);
+    let state = batch(&context);
+    let make_body = |prompt| -> Value {
+        serde_json::from_slice(&request_body("fixture", &state, prompt)).unwrap()
+    };
+    let old = Prompt::new();
+    let new = Prompt::business_ai();
+    assert_eq!(old.id(), "jq_255dca506373cf28");
+    assert_eq!(new.id(), "jq_a4d7c767ec6519ae");
+    assert_eq!(new.id(), Prompt::business_ai().id());
+    let body = make_body(&new);
+    let request = &body["state"]["request"];
+    assert!(request.get("operation_scope").is_none());
+    let mut sent = request["business_ai"].clone();
+    assert!(
+        sent.as_object_mut()
+            .unwrap()
+            .remove("operation_scope")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("explicitly offers")
+    );
+    assert_eq!(sent, json!(context));
+    assert_eq!(body["model"], "fixture");
+    assert_eq!(body.as_object().unwrap().len(), 3);
+    assert_eq!(body["questions"].as_object().unwrap().len(), 2);
+    let original = make_body(&old);
+    assert_eq!(
+        body["questions"]["attack"]["criteria"],
+        original["questions"]["attack"]["criteria"]
+    );
+    assert_ne!(
+        body["questions"]["attack"]["instructions"],
+        original["questions"]["attack"]["instructions"]
+    );
+    assert!(
+        body["questions"]["attack"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("aliases")
+    );
+    assert_eq!(body["questions"]["access"]["type"], "choice");
+    for option in ACCESS_OPTIONS {
+        assert!(body["questions"]["access"]["criteria"][option].is_string());
+    }
+}
+
+#[test]
+fn each_batch_retains_the_authenticated_targets_and_marks_omitted_values() {
+    let context = operation(4);
+    for (chars, omitted) in [(25_000, false), (180_000, true)] {
+        let text = "a".repeat(chars);
+        let request = input(
+            vec![value("body.note", &text, Some("note"), &[])],
+            None,
+            vec![],
+        );
+        let result = build_states_with_business(&request, Some(&context)).unwrap();
+        assert_eq!(result.left_out > 0, omitted);
+        assert!((2..=JEV_BATCHES_MAX).contains(&result.states.len()));
+        let mut expected = context.clone();
+        expected.incomplete = omitted;
+        for (wire, _) in result.states {
+            assert!(wire.len() <= STATE_BYTES_MAX);
+            let state: Value = serde_json::from_str(&wire).unwrap();
+            let mut sent = state["request"]["business_ai"].clone();
+            assert!(
+                sent.as_object_mut()
+                    .unwrap()
+                    .remove("operation_scope")
+                    .is_some()
+            );
+            assert_eq!(sent, json!(expected));
+            if omitted {
+                assert_eq!(
+                    parse_business_response(&allowed(), &wire)
+                        .unwrap()
+                        .conclusion,
+                    Conclusion::Unknown
+                );
+            }
+        }
+    }
+    let request = input(vec![], None, vec![]);
+    assert_eq!(
+        build_states_with_business(&request, Some(&operation(80))),
+        Err(JudgeError::StateTooLarge)
+    );
+}
+
+#[test]
+fn credentials_and_noncanonical_evidence_stay_out_of_the_serialized_body() {
+    let marker = "fixture+sample";
+    let encoded = "fixture%252Bsample";
+    let recent = Recent {
+        method: "GET".into(),
+        path: format!("/list/{encoded}"),
+        status: 200,
+        request_id: 1,
+        at_ms: 0,
+    };
+    let mut request = input(
+        vec![
+            value("body.api_key", "private_fixture", Some("api_key"), &[]),
+            value(
+                "body.nationalNumber",
+                "private_number",
+                Some("nationalNumber"),
+                &[],
+            ),
+            value("query.next", encoded, Some("next"), &[]),
+            value("header.x-xshield-page", "private_page", None, &[]),
+            value("header.x-xshield-action", "private_action", None, &[]),
+            value("cookie.preference", "visible_theme", None, &[]),
+            value("body.title", "draft", Some("title"), &[encoded]),
+        ],
+        Some(marker),
+        vec![&recent],
+    );
+    request.path = "/file/fixture%252Bsample";
+    let words = ["nationalnumber".to_owned()];
+    request.secret_words = &words;
+    let mut context = operation(3);
+    context
+        .fields
+        .extend(["api_key".into(), "nationalNumber".into(), marker.into()]);
+    context.targets[1].object = "private_object".into();
+    context.targets[2].source = Some("private_source".into());
+    context.hook = "private_report".into();
+    let state = build_states_with_business(&request, Some(&context))
+        .unwrap()
+        .states
+        .remove(0)
+        .0;
+    let body = String::from_utf8(request_body("fixture", &state, &Prompt::business_ai())).unwrap();
+    for hidden in [
+        marker,
+        encoded,
+        "private_fixture",
+        "private_number",
+        "private_object",
+        "private_source",
+        "private_report",
+        "private_page",
+        "private_action",
+    ] {
+        assert!(!body.contains(hidden));
+    }
+    let parsed: Value = serde_json::from_str(&state).unwrap();
+    let evidence = &parsed["request"]["business_ai"];
+    assert_eq!(evidence["incomplete"], true);
+    assert_eq!(evidence["fields"], json!(["title"]));
+    assert_eq!(evidence["targets"], json!([context.targets[0]]));
+    assert!(state.contains(REDACTED));
+    assert!(state.contains("draft"));
+    assert!(state.contains("visible_theme"));
+}
+
+#[test]
+fn choice_only_provider_keeps_its_conclusion_and_reports_capability_gaps() {
+    let context = operation(1);
+    for (wire, expected) in [
+        (allowed(), Conclusion::Allow),
+        (
+            response(("UNKNOWN", [0.1, 0.1, 0.8]), ("BENIGN", [0.9, 0.05, 0.05])),
+            Conclusion::Unknown,
+        ),
+        (
+            response(("DENY", [0.1, 0.8, 0.1]), ("BENIGN", [0.9, 0.05, 0.05])),
+            Conclusion::Deny,
+        ),
+    ] {
+        let reply = parse_business_response(&wire, &batch(&context)).unwrap();
+        assert_eq!(reply.answers, parse_response(&wire).unwrap());
+        assert_eq!(reply.conclusion, expected);
+        assert!(!reply.references_supported && !reply.references_complete);
+        assert!(!reply.reason_supported && reply.reason.is_none());
+    }
+    for invalid in [b"{}".to_vec(), vec![b' '; RESPONSE_BYTES_MAX + 1]] {
+        assert_eq!(
+            parse_business_response(&invalid, &batch(&context)),
+            Err(JudgeError::ResponseInvalid)
+        );
+    }
+}
+
+#[test]
+fn unbound_and_unknown_inputs_cannot_turn_into_choice_only_approval() {
+    let mut context = operation(1);
+    context.targets[0].source = None;
+    let mut duplicate = operation(1);
+    duplicate.targets.push(duplicate.targets[0].clone());
+    for candidate in [operation(0), context, duplicate, BusinessInput::default()] {
+        let wire = batch(&candidate);
+        let reply = parse_business_response(&allowed(), &wire).unwrap();
+        assert_eq!(reply.conclusion, Conclusion::Unknown);
+        assert!(reply.reason.is_none());
+    }
+    let mut truncated = input(
+        vec![value("body", "unstructured_private_fixture", None, &[])],
+        None,
+        vec![],
+    );
+    truncated.truncated = true;
+    let wire = build_states_with_business(&truncated, Some(&operation(1)))
+        .unwrap()
+        .states
+        .remove(0)
+        .0;
+    assert!(!wire.contains("unstructured_private_fixture"));
+    assert_eq!(
+        parse_business_response(&allowed(), &wire)
+            .unwrap()
+            .conclusion,
+        Conclusion::Unknown
+    );
+}
+
+#[test]
+fn results_bind_by_object_source_action_and_changed_fields() {
+    let context = operation(2);
+    let state = batch(&context);
+    let mut result = extension(&context);
+    result["targets"].as_array_mut().unwrap().reverse();
+    let reply = parsed(&state, &result);
+    assert_eq!(reply.conclusion, Conclusion::Allow);
+    assert!(reply.references_supported && reply.references_complete && reply.reason_supported);
+    assert_eq!(reply.reason.as_deref(), Some("origin_allow"));
+    for (pointer, replacement) in [
+        ("/targets/0/object", result["targets"][1]["object"].clone()),
+        ("/targets/0/source", result["targets"][1]["source"].clone()),
+        ("/targets/0/choice", json!("OTHER")),
+        ("/version", json!(2)),
+        ("/action", json!("approve")),
+        ("/fields", json!(["title", "price"])),
+        ("/incomplete", json!(true)),
+        ("/targets", json!([result["targets"][1]])),
+        ("", Value::Null),
+    ] {
+        let mut changed = result.clone();
+        *changed.pointer_mut(pointer).unwrap() = replacement;
+        let reply = parsed(&state, &changed);
+        assert_eq!(reply.conclusion, Conclusion::Unknown, "{pointer}");
+        assert!(reply.references_supported && !reply.references_complete);
+        assert!(reply.reason.is_none());
+    }
+    result["reason"] = json!("provider free text");
+    let reply = parsed(&state, &result);
+    assert!(reply.references_complete);
+    assert!(!reply.reason_supported && reply.reason.is_none());
+}
+
+#[test]
+fn denial_wins_over_unknown_or_incomplete_references_and_any_item_can_deny() {
+    let context = operation(2);
+    let state = batch(&context);
+    let mut result = extension(&context);
+    result["targets"][1]["choice"] = json!("UNKNOWN");
+    assert_eq!(parsed(&state, &result).conclusion, Conclusion::Unknown);
+    result["targets"][0]["choice"] = json!("DENY");
+    result["reason"] = json!("origin_deny");
+    let reply = parsed(&state, &result);
+    assert_eq!(reply.conclusion, Conclusion::Deny);
+    assert_eq!(reply.reason.as_deref(), Some("origin_deny"));
+    result["targets"].as_array_mut().unwrap().pop();
+    let partial = parsed(&state, &result);
+    assert_eq!(partial.conclusion, Conclusion::Deny);
+    assert!(!partial.references_complete);
+    assert!(partial.reason.is_none());
+    result["targets"][0]["source"] = json!(context.targets[1].source);
+    assert_eq!(parsed(&state, &result).conclusion, Conclusion::Unknown);
+    let mut denied: Value = serde_json::from_slice(&response(
+        ("ALLOW", [0.9, 0.05, 0.05]),
+        ("ATTACK", [0.05, 0.9, 0.05]),
+    ))
+    .unwrap();
+    denied["answers"]["business_ai"] = json!({"targets":[]});
+    let reply = parse_business_response(&serde_json::to_vec(&denied).unwrap(), &state).unwrap();
+    assert_eq!(reply.conclusion, Conclusion::Deny);
+    assert!(!reply.references_complete);
+    assert!(reply.reason.is_none());
+}
+
+#[test]
+fn an_extended_reply_identifies_the_particular_declared_operation() {
+    let mut context = operation(1);
+    context.action = "declared".into();
+    context.declared_operation = Some("archive".into());
+    let state = batch(&context);
+    let mut result = extension(&context);
+    assert_eq!(parsed(&state, &result).conclusion, Conclusion::Unknown);
+    result["declared_operation"] = json!("publish");
+    assert_eq!(parsed(&state, &result).conclusion, Conclusion::Unknown);
+    result["declared_operation"] = json!("archive");
+    assert_eq!(parsed(&state, &result).conclusion, Conclusion::Allow);
+    assert_eq!(
+        parse_business_response(&allowed(), &state)
+            .unwrap()
+            .conclusion,
+        Conclusion::Allow
+    );
+}

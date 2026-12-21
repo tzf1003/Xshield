@@ -1,0 +1,263 @@
+//! Small, bounded reader for explicit local links, form and per-row controls.
+//! Script contents, text outside controls and external links are never evidence.
+mod forms;
+pub(super) use forms::{Binding, is_form, submission};
+
+use super::origin::Reader;
+use super::{
+    Action, Actions, Permission, id_field, identifier, operation, record, route_kind, secret,
+};
+use crate::values::percent_decode;
+
+pub(super) fn compatible(url: &str, id: &str) -> bool {
+    link(url).is_some_and(|(_, target)| target.is_none_or(|target| target == id))
+}
+
+pub(super) fn link(url: &str) -> Option<(Option<Action>, Option<String>)> {
+    if url.is_empty() || url.len() > 1024 || url.starts_with("//") || url.contains([':', '\\']) {
+        return None;
+    }
+    let clean = url.split('#').next()?.replace("&amp;", "&");
+    let (path, query) = clean.split_once('?').unwrap_or((&clean, ""));
+    let mut action = None;
+    let mut target = None;
+    for segment in path.split('/').filter(|s| !s.is_empty()) {
+        let value = percent_decode(segment, false);
+        if let Some(op) = Action::parse(&value.to_ascii_lowercase()) {
+            action = Some(op);
+        } else if identifier(&value)
+            && value.bytes().any(|b| b.is_ascii_digit())
+            && !value
+                .strip_prefix('v')
+                .is_some_and(|s| s.bytes().all(|c| c.is_ascii_digit()))
+        {
+            if target.is_some() {
+                return None;
+            }
+            target = Some(value);
+        }
+    }
+    for pair in query.split('&') {
+        let Some((name, text)) = pair.split_once('=') else {
+            continue;
+        };
+        let value = percent_decode(text, true);
+        if id_field(name) {
+            if !identifier(&value) || target.as_ref().is_some_and(|id| id != &value) {
+                return None;
+            }
+            target = Some(value);
+        } else if matches!(name, "action" | "op" | "operation") {
+            action = operation(&value);
+        }
+    }
+    Some((action, target))
+}
+
+struct Tag<'a> {
+    name: String,
+    attrs: Vec<(String, &'a str)>,
+}
+
+impl<'a> Tag<'a> {
+    fn parse(raw: &'a str) -> Option<Self> {
+        let raw = raw.trim().trim_end_matches('/');
+        let end = raw.find(char::is_whitespace).unwrap_or(raw.len());
+        let mut tag = Self {
+            name: raw[..end].to_ascii_lowercase(),
+            attrs: Vec::new(),
+        };
+        let mut rest = raw[end..].trim_start();
+        while !rest.is_empty() {
+            let end = rest
+                .find(|c: char| c.is_whitespace() || c == '=')
+                .unwrap_or(rest.len());
+            if end == 0 || tag.attrs.len() >= 64 {
+                return None;
+            }
+            let key = rest[..end].to_ascii_lowercase();
+            rest = rest[end..].trim_start();
+            let mut value = "";
+            if let Some(tail) = rest.strip_prefix('=') {
+                rest = tail.trim_start();
+                if let Some(quote @ ('\'' | '"')) = rest.chars().next() {
+                    (value, rest) = rest[1..].split_once(quote)?;
+                } else {
+                    let next = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                    (value, rest) = rest.split_at(next);
+                }
+            }
+            if tag.attrs.iter().any(|(k, _)| k == &key) {
+                return None;
+            }
+            tag.attrs.push((key, value));
+            rest = rest.trim_start();
+        }
+        Some(tag)
+    }
+
+    fn get(&self, name: &str) -> Option<&'a str> {
+        self.attrs
+            .iter()
+            .find_map(|(k, v)| (k == name).then_some(*v))
+    }
+
+    fn id(&self, reader: &Reader<'_>) -> Option<forms::Owner<'a>> {
+        let mut ids = self.attrs.iter().filter_map(|(field, id)| {
+            let field = field.strip_prefix("data-")?;
+            (id_field(field) && !secret(reader.site, field) && identifier(id)).then(|| {
+                forms::Owner {
+                    id,
+                    kind: super::kind(reader.key, field),
+                }
+            })
+        });
+        let first = ids.next()?;
+        ids.next().is_none().then_some(first)
+    }
+
+    fn control(&self, reader: &mut Reader<'_>, owner: Option<forms::Owner<'_>>, caption: &str) {
+        let row = owner.map(|row| row.id);
+        let url = self
+            .get("href")
+            .or_else(|| self.get("action"))
+            .or_else(|| self.get("formaction"));
+        let (verb, target) = if let Some(url) = url {
+            let Some(pair) = link(url) else { return };
+            pair
+        } else {
+            (None, None)
+        };
+        if row.is_some() && target.as_deref().is_some_and(|id| Some(id) != row) {
+            return;
+        }
+        let Some(id) = target.as_deref().or(row) else {
+            return;
+        };
+        let mut actions = Actions::new();
+        for (name, text) in &self.attrs {
+            if let Some(action) = name.strip_prefix("data-can-").and_then(Action::parse) {
+                let state = match *text {
+                    "true" | "1" => Permission::Allow,
+                    "false" | "0" => Permission::Deny,
+                    _ => continue,
+                };
+                record(&mut actions, action, state);
+            }
+        }
+        if self.get("disabled").is_none()
+            && self.get("hidden").is_none()
+            && self.get("aria-disabled") != Some("true")
+            && self.get("aria-hidden") != Some("true")
+        {
+            let op = self
+                .get("data-action")
+                .or_else(|| self.get("data-operation"))
+                .or_else(|| self.get("aria-label"))
+                .and_then(operation)
+                .or(verb)
+                .or_else(|| {
+                    matches!(self.name.as_str(), "button" | "a")
+                        .then(|| operation(caption.trim()))
+                        .flatten()
+                })
+                .or_else(|| (self.name == "a" && target.is_some()).then_some(Action::View));
+            if let Some(action) = op {
+                record(&mut actions, action, Permission::Allow);
+            }
+        }
+        // A local action URL may be named for the operation's destination
+        // rather than the object. Keep the enclosing row's explicit type.
+        let collection = owner.map_or_else(
+            || url.and_then(|s| route_kind(reader.key, s.split('?').next().unwrap_or_default())),
+            |row| row.kind,
+        );
+        reader.add(id, collection, actions);
+    }
+}
+
+pub(super) fn read(reader: &mut Reader<'_>, html: &str, document: &str) -> Vec<Binding> {
+    let mut forms = forms::Forms::default();
+    let mut rest = html;
+    let mut rows = Vec::<(String, forms::Owner<'_>)>::new();
+    let mut tags = 0;
+    let mut skip = None::<String>;
+    while let Some((_, tail)) = rest.split_once('<') {
+        if let Some(comment) = tail.strip_prefix("!--") {
+            let Some((_, after)) = comment.split_once("-->") else {
+                reader.incomplete();
+                return Vec::new();
+            };
+            rest = after;
+            continue;
+        }
+        let Some((raw, after)) = tail.split_once('>') else {
+            break;
+        };
+        rest = after;
+        tags += 1;
+        if tags > 16_384 || raw.len() > 8192 {
+            reader.incomplete();
+            return Vec::new();
+        }
+        if let Some(end) = &skip {
+            if raw.trim().eq_ignore_ascii_case(end) {
+                skip = None;
+            }
+            continue;
+        }
+        if let Some(name) = raw.strip_prefix('/') {
+            forms.end(name.trim());
+            if name.trim().eq_ignore_ascii_case("form") {
+                forms.close(reader.key);
+            }
+            if rows
+                .last()
+                .is_some_and(|(n, _)| n.eq_ignore_ascii_case(name.trim()))
+            {
+                rows.pop();
+            }
+            continue;
+        }
+        if raw.starts_with(['!', '?']) {
+            continue;
+        }
+        let Some(tag) = Tag::parse(raw) else {
+            reader.incomplete();
+            return Vec::new();
+        };
+        if matches!(tag.name.as_str(), "script" | "style" | "template") {
+            skip = Some(format!("/{}", tag.name));
+            continue;
+        }
+        let own = tag.id(reader);
+        if let Some(id) = own
+            && !raw.ends_with('/')
+            && !matches!(
+                tag.name.as_str(),
+                "input" | "img" | "br" | "hr" | "meta" | "link"
+            )
+        {
+            if rows.len() >= 16 {
+                reader.incomplete();
+                return Vec::new();
+            }
+            rows.push((tag.name.clone(), id));
+        }
+        let row = own.or_else(|| rows.last().map(|(_, id)| *id));
+        let caption = after.split('<').next().unwrap_or_default();
+        if tag.name == "textarea" {
+            skip = Some("/textarea".to_owned());
+        }
+        if forms.tag(reader, &tag, row, caption, document) {
+            continue;
+        }
+        if own.is_some()
+            || tag.get("data-action").is_some()
+            || matches!(tag.name.as_str(), "a" | "button" | "form" | "input")
+        {
+            tag.control(reader, row, caption);
+        }
+    }
+    forms.finish()
+}

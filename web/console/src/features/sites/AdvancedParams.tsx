@@ -473,28 +473,34 @@ export function AdvancedParams({ name, spec, onChange, issues, warnings, impact 
         </div>
       </NumericItem>
 
-      <NumericItem
-        field="allow_cache_minutes"
-        defaultValue={defaults?.allow_cache_minutes}
-        value={advanced?.allow_cache_minutes}
-        problems={issueFor("allow_cache_minutes")}
-        suggestion={null}
-        onCommit={(value) => commit({ allow_cache_minutes: value })}
-      >
-        {ev ? (
-          <div className="small dim">缓存放行 {fmtInt(ev.cache.cached_allows)} 次</div>
-        ) : (
-          evidenceBlock
-        )}
-        {advanced?.allow_cache_minutes === 0 ? (
-          <div className="field-warn">▲ 0 时每个未核验的请求都会调用 Jev</div>
-        ) : null}
-        {cacheChange ? (
-          <div className="impact-line small">
-            {IMPACT_INFO.cache}：{fmtInt(cacheChange.count)} 次
-          </div>
-        ) : null}
-      </NumericItem>
+      {spec.business_ai ? (
+        <div className="notice soft">
+          业务请求逐次判定。已保存的放行缓存时长仅在切回常规判定后生效。
+        </div>
+      ) : (
+        <NumericItem
+          field="allow_cache_minutes"
+          defaultValue={defaults?.allow_cache_minutes}
+          value={advanced?.allow_cache_minutes}
+          problems={issueFor("allow_cache_minutes")}
+          suggestion={null}
+          onCommit={(value) => commit({ allow_cache_minutes: value })}
+        >
+          {ev ? (
+            <div className="small dim">缓存放行 {fmtInt(ev.cache.cached_allows)} 次</div>
+          ) : (
+            evidenceBlock
+          )}
+          {advanced?.allow_cache_minutes === 0 ? (
+            <div className="field-warn">▲ 0 时每个未核验的请求都会调用 Jev</div>
+          ) : null}
+          {cacheChange ? (
+            <div className="impact-line small">
+              {IMPACT_INFO.cache}：{fmtInt(cacheChange.count)} 次
+            </div>
+          ) : null}
+        </NumericItem>
+      )}
 
       <section className="adv-item" aria-label={PARAM_INFO.secret_fields.label}>
         <div className="adv-head">

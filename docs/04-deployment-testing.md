@@ -2,7 +2,7 @@
 
 ## 4.1 部署形态
 
-首版参考部署只有一种：单机 Docker Compose，包含网关、控制台和 PostgreSQL 三个服务。它就是仓库根目录的 `docker-compose.yml`，两个角色的镜像由 `Dockerfile` 构建（`docker-compose.dev.yml` 是另一份，只启动开发用的 PostgreSQL）。源站不需要接入 SDK，也不需要注入脚本。
+参考部署使用仓库根目录的 `docker-compose.yml`，在单机运行网关、控制台和 PostgreSQL。两个角色的镜像由 `Dockerfile` 构建。`docker-compose.dev.yml` 只启动开发用的 PostgreSQL。源站沿用已有接口和登录方式。启用逐次判定后，网关在符合条件的 HTML 中加入同源观察脚本，部署前应核对页面安全策略和缓存行为。
 
 多实例部署需要先把会话上下文换成共享存储（见 [01.2](01-request-flow.md#12-会话与上下文)），在那之前不提供 Helm、systemd 等其他参考部署。v3 的 `deploy/helm`、`deploy/systemd`、`deploy/prometheus` 已删除。
 
@@ -46,6 +46,8 @@ docker compose up -d --build
 
 ## 4.2 上线步骤
 
+**逐次判定**。按[四项接入](03-admin-config-audit.md#323-逐次判定)先在单站观察，复用[系统中的 Jev 配置](03-admin-config-audit.md#331-模型配置在控制台保存)。旧站点升级程序后仍按原配置运行。下面的访客功能录制仅供使用 `visitor_actions` 的站点选用。
+
 **访客功能录制。** 升级全部网关和控制面后，在本机隔离副本用 `node scripts/record_visitor_actions.cjs http://127.0.0.1:53000 tests/security-lab/visitor-register.json` 录制注册。聊天沿用 `node scripts/record_visitor_chat.cjs http://127.0.0.1:53000`。浏览器保持离线，由录制器代取清单内固定的 GET。POST 只在浏览器模拟，输出供管理员核对的预览配置。每个场景比较一次空闲和两次操作。单步操作各产生一次相同结构的标准 JSON POST。录制前核对资源、路径和字段名不含敏感数据。前端更新时按实际资源和控件修改场景，重新录制。
 
 多步场景指定 `continuation.created`、`into` 和可选 `selection`，用 `choice: true` 标记列表选项。录制器用两个不同的合成编号、两种选择和一次 1.5 秒延迟核对两次提交，在模拟创建失败时检查后继未触发。已有相同的创建规则时，可单独追加预览后继。先确认源站实际返回完整 201，检查后继的 `trace.action.flow` 及两个来源链接，再启用后继。在隔离环境复测诊断开关、业务成功提示和创建失败。回滚后继时切回预览或恢复原站点版本，降级到不支持后继的程序前删除 `continuation`。
@@ -55,11 +57,15 @@ docker compose up -d --build
 回归使用 `node --test scripts/test_record_visitor_chat.cjs scripts/test_record_visitor_actions.cjs`、`cargo build --locked -p xshield-edge`、`python3 tests/security-lab/test_visitor_actions.py --browser`。浏览器测试需要控制台的 Playwright 依赖与本机 Chrome，省略 `--browser` 可单跑 HTTP 对照。
 
 1. 部署网关、控制台和 PostgreSQL，设置 [03.3](03-admin-config-audit.md#33-部署级环境变量) 列出的环境变量。控制台启动时先执行 `migrations/` 里尚未记录的迁移，迁移编译进二进制，记录在 `_sqlx_migrations` 表中，然后才开始服务。不需要手动执行 SQL，也不要把迁移挂到 PostgreSQL 的 `docker-entrypoint-initdb.d`。迁移失败时控制台打印失败的版本并退出，由 Compose 的重启策略重试。
-2. 在控制台新建站点，填写源站、会话凭证位置、入口和静态资源路径。站点默认处于观察模式。
+2. 在控制台新建站点，填写域名、源站、会话凭证位置和入口。默认处于观察模式。另行核对需公开的静态文件。
    源站不能写 `localhost` 或 `127.0.0.1`：网关跑在自己的容器里，那是网关容器自己的地址，连不到源站。源站也不能只监听 `127.0.0.1`：要监听在网关容器能访问到的地址上，监听 `0.0.0.0`（所有地址）对两种写法都适用。源站在宿主机上时，有两种写法：写宿主机的局域网 IP；或者在 `xshield-edge` 下加 `extra_hosts: ["host.docker.internal:host-gateway"]`，源站写成 `http://host.docker.internal:端口`。仓库里的 `docker-compose.yml` 没有这一项，需要自己加。
 3. 把流量切到网关，正常使用一段时间。用全新浏览器打开登记的首页，检查访客 Cookie、主脚本、拆分脚本和字体是否加载。用第二个浏览器验证访客记录独立，登录后确认业务会话照常建立。生产部署应使用 TLS。如果前置代理终结 TLS 且与网关之间走明文，可在该代理上为 `xshield-visitor` 加 `Secure`。
 4. 在判定日志里查看"本应拦截"的记录：确认是真正的越权或攻击，还是漏登记的入口、Jev 误判。漏登记的入口补到 `entries`。
 5. 误判可以接受之后，切到拦截模式。切换前在控制台「系统」页的「模型」标签确认 Jev 已配置（见 [03.3.1](03-admin-config-audit.md#331-模型配置在控制台保存)）。没有配置时判定记为 `JEV_NOT_CONFIGURED`。
+
+**切换和恢复检查**。切换前后均按 4.1.1 核对容器与控制面 `/health`，再查网关心跳、站点生效版本、模型配置错误和日志丢失。用新会话完成登录、列表、详情和一次正常提交，核对来源请求、Jev 结果、源站收件与客户端内容。检查另一站点的版本和会话保持稳定。观察期的 `would_block` 仍转发，响应不积累依据。请求体硬限制等技术拒绝另计。
+
+逐次判定会增加调用量。按会话、共享出口和高峰时段检查 429、503、排队时长、未送达、超时及例外放行。发现跨身份复用、高风险漏放、受保护内容交付、敏感信息泄露或审计缺失时，停止扩大范围，保留脱敏失败样本，按[回退顺序](03-admin-config-audit.md#323-逐次判定)恢复已验证配置并复做上述检查。进程重启后复核未完成分析的差额，避免重复提交业务。
 
 ### 已有数据库的一次性处理
 
@@ -96,7 +102,7 @@ psql "$XSHIELD_DATABASE_URL" -v ON_ERROR_STOP=1 -c "INSERT INTO _sqlx_migrations
 
 ## 4.3 验收场景
 
-以医生和患者为例，至少覆盖：
+以下场景以原判定方式下的医生和患者为例。逐次判定的调用、交付和独立评分见 [4.8](#48-逐次判定验收)。
 
 | 编号 | 场景 | 预期 |
 |---|---|---|
@@ -405,3 +411,71 @@ rtk python3 tests/security-lab/test_business_authorization.py --out target/autho
 `CASES` 在发请求前声明业务真值。直连源站先核对合成业务响应。`labels.jsonl` 保存真值，`results.jsonl` 保存实测结果，两者通过 `request_id` 关联。`evidence.jsonl` 另含登录和清单等准备步骤，可核对源站回执、判定及客户端正文 SHA-256。拦截模式拒绝时检查客户端 403 和源站零收件，观察模式检查 `would_block` 与完整交付。
 
 `report.json` 保留独立评分器的覆盖和样本量门槛。同一业务案例在两种模式下只计一次。逐项回归通过时，样本量或类别覆盖不足仍会得到 `passed=false`。
+
+## 4.8 逐次判定验收
+
+从仓库根目录运行。准备 Python 3.11+、仓库指定的 Rust 工具链和依赖缓存。浏览器用例另需 Node.js、`web/console` 依赖和 Playwright Chromium。自动化使用合成源站与 FakeJev，验证网关行为和实际交付。部署所用 Jev 的准确率、容量及延迟须独立实测。每次换用新的输出目录，保留首次失败。
+
+### 业务流程与交付
+
+```sh
+rtk cargo test --locked --offline -p xshield-core --test business_ai_config
+rtk cargo test --locked --offline -p xshield-judge --lib business
+rtk python3 -m unittest discover -s tests/security-lab -p 'test_business_bench.py'
+rtk env PYTHONPATH=tests/security-lab python3 -m unittest discover -s tests/security-lab/effectiveness -p 'test_business*.py'
+rtk python3 tests/security-lab/business_ai_lab.py --suite smoke --out target/business/smoke
+rtk python3 tests/security-lab/business_ai_lab.py --suite extended --out target/business/extended
+rtk python3 tests/security-lab/business_ai_lab.py --suite ttl --out target/business/ttl
+rtk python3 tests/security-lab/business_ai_lab.py --suite concurrent --out target/business/concurrent
+rtk python3 tests/security-lab/business_ai_lab.py --suite rollout --out target/business/rollout
+rtk python3 tests/security-lab/test_business_recovery.py --out target/business/recovery
+```
+
+业务套件与恢复测试临时链接只监听回环地址的网关。`smoke` 在首个异常停止。`extended` 对照旧配置、观察与拦截、已有规则、站点例外及受限响应。`ttl` 实际等待一分钟有效期届满。`concurrent` 核对并发审批、单次消费及等待期间退出。`rollout` 在同一进程切换并恢复配置，检查旧依据失效及相邻站点隔离。这项测试只覆盖同一程序内的配置切换。验证程序升级时，须另用旧镜像与新镜像分别运行同一批样本。
+
+恢复测试查看 `summary.json` 和 `evidence.jsonl`。分别核对迟到允许、队列饱和、重启、分批、重试、超时和无效答复。拦截模式下网关确定拒绝时源站应零收件，分析排空后原决定保持不变。中断时仍在排队和执行的分析保留为缺口。
+
+### 页面与控制台
+
+```sh
+rtk node tests/security-lab/test_business_hook.cjs
+rtk python3 tests/security-lab/business_ai_lab.py --suite browser --out target/business/browser
+rtk npm --prefix web/console run test:e2e -- business-site.spec.ts business-audit.spec.ts business-hook.spec.ts
+```
+
+核对登录前加载的单页应用、登录后来源绑定、翻页、预取后展示、多标签页及控件状态变化。控制台测试使用固定 API 样例。实际站点还要检查压缩、内容长度、CSP 和跨域限制导致的缺报。保留站点安全策略，按缺报情况复核误判。
+
+以下命令使用预构建网关，限只有 `lo` 的隔离 Linux 环境。预先缓存构建和浏览器依赖。`test_business_observation.py` 用独立的合成事件时间线测异常识别率、正常误报率和无法核实占比。它衡量报告一致性，无法证明用户意图。
+
+```sh
+rtk cargo build --locked --offline -p xshield-edge --bin xshield-edge
+rtk python3 tests/security-lab/test_business_hook.py
+rtk python3 tests/security-lab/test_business_observation.py --binary "${CARGO_TARGET_DIR:-target}/debug/xshield-edge" --out target/business/observation
+```
+
+### 独立评分与首次接入
+
+```sh
+rtk python3 tests/security-lab/business_ai_lab.py --suite campaign --seed 20261221 --out target/business/campaign
+rtk python3 tests/security-lab/business_ai_lab.py --suite model-campaign --seed 20261222 --out target/business/model-campaign
+rtk python3 scripts/measure_effectiveness.py business --labels target/business/campaign/labels.jsonl --results target/business/campaign/results.jsonl --out target/business/rescore
+rtk python3 scripts/measure_effectiveness.py business --labels target/business/model-campaign/labels.jsonl --results target/business/model-campaign/results.jsonl --out target/business/model-rescore
+```
+
+- `campaign` 检查源站明确禁止、网关拒绝后异步分析。`model-campaign` 检查源站只提供查看依据、FakeJev 同步拒绝其他操作。按 `SHA256SUMS` 核对文件，比较原报告和复算的 `report.json`。小套件的 `manifest.json.suite_passed` 和逐项 `checks_passed` 可与总体 `passed` 不同。离线评分退出码 0 表示通过，1 表示门槛未满足，2 表示输入或运行错误。
+- 发请求前在 `cases.jsonl` 冻结案例，分别标注会话路径 `path_label` 和业务权限 `permission_label`。按 `request_id` 对齐客户端、网关、FakeJev 与源站回执，查 `evidence.jsonl` 和失败明细。请求阶段拒绝须零收件，响应阶段拒绝须零受保护字节交付，正常请求核对完整内容。源站误给操作和有权却缺少访问依据分别保留在 `label_disagreements`。
+- 按 `case` 去重并保留最差结果。路径评分至少需要 10,000 个正常和 1,000 个违规独立样本，正确原因拦截率 ≥99%，正常误拦率 ≤0.1%，高风险必测零漏放。按业务、风险和阶段报告分母与 Wilson 95% 区间。原因、目标、阶段和交付都要相符。限流、故障和事后结论不能补作识别成功。
+- 首次接入另选未参与调试的业务，冻结版本、配置与独立标签。用空会话和四项基础信息分别测首次、后续及新会话，人工修正后另报。记录业务代码修改、额外配置、专用规则、人工确认及业务误归静态的数量，目标均为零。对象、动作和目标请求同时正确才算命中，准确率和召回率的分母分别为全部给出的映射和应识别映射。记录首次命中耗时与请求数、完整流程通过率、未知、误拦和漏放。保留缺报及未识别样本。
+
+### 并发与覆盖率
+
+在上述隔离 Linux 环境使用同一份网关。默认负载读取详情，`--mix` 每四次请求中有一次修改标题。先做短测，持续测量预留足够空间保存逐请求回执。
+
+```sh
+rtk python3 tests/security-lab/business_ai_bench.py --seconds 10 --out target/business/bench
+rtk python3 tests/security-lab/business_ai_bench.py --mix --warmup 10 --rounds 3 --seconds 600 --direct-seconds 600 --out target/business/bench-mix
+```
+
+记录硬件、构建类型与摘要、并发、会话和共享出口分布、连接复用及替身副本数。对照 `environment.json`、`trials.jsonl`、`decisions.json` 和 `summary.json`。每轮以正常业务成功数除以稳态秒数，同轮受保护链路的 P95、P99 分别减去直连源站对应分位数。FakeJev 验收目标为单实例 ≥5,000 次/秒，额外延迟 P95 ≤2 毫秒、P99 ≤10 毫秒，四方回执一致。限流、故障、静态和快速拒绝单列。
+
+以独立清单中的全部业务请求为分母，按请求编号去重。用模型回执核对实际调用，正常窗口排空后覆盖率目标为 100%。分别列出完整输入、已完成、明确结论、决定前明确结论、迟到、未发出和例外放行。在线可对照 `GET /api/stats/summary` 的 `business_ai` 统计和[请求详情](03-admin-config-audit.md#34-判定日志)。缺记录时保留差额，故障演练另报实际覆盖率和恢复时间。

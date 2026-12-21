@@ -40,6 +40,21 @@
       "description": "入口统一使用纯路径或带 HTTP 方法的路径。纯路径支持末尾 * 前缀匹配。方法入口支持精确路径或一个独立的 {id} 段，如 GET /share/{id}。"
     },
     "authorization": {"$ref": "#/$defs/authorization"},
+    "business_ai": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "启用逐次业务判定。基础入口须写明 HTTP 方法。省略整个字段时沿用原站点策略。",
+      "properties": {
+        "evidence_ttl_minutes": {
+          "type": "integer", "minimum": 1, "maximum": 1440, "default": 480,
+          "description": "单个对象的操作依据有效期，单位为分钟。"
+        },
+        "on_unknown": {
+          "type": "string", "enum": ["deny", "allow"], "default": "deny",
+          "description": "Jev 明确回答无法判断时的处理。服务故障使用站点的 on_jev_unavailable。"
+        }
+      }
+    },
     "bypass": {
       "type": "array",
       "maxItems": 64,
@@ -64,7 +79,7 @@
       "type": "string",
       "enum": ["deny", "allow"],
       "default": "deny",
-      "description": "Jev 超时、出错或答不上来时的处理。deny 拦截（默认）；allow 放行，并在判定日志里标注为未经判定。超出调用限额的请求始终拒绝（429），不受此项影响。"
+      "description": "Jev 超时或服务出错时的处理，默认拒绝。省略 business_ai 时这项策略也用于无法判断的答复。超出调用限额的请求始终拒绝（429）。"
     },
     "on_body_over_limit": {
       "type": "string",
@@ -91,7 +106,52 @@
         }
       }
     },
-    "else": {"not": {"required": ["authorization"]}}
+    "else": {"not": {"anyOf": [{"required": ["authorization"]}, {"required": ["business_ai"]}]}}
+  }, {
+    "if": {"required": ["business_ai"]},
+    "then": {
+      "properties": {
+        "session": {
+          "properties": {
+            "cookie": {"not": {"enum": ["xshield-visitor", "__Host-xshield-visitor"]}},
+            "header": {"not": {"pattern": "^(?:[Cc][Oo][Oo][Kk][Ii][Ee]|[Xx]-[Xx][Ss][Hh][Ii][Ee][Ll][Dd]-(?:[Pp][Aa][Gg][Ee]|[Aa][Cc][Tt][Ii][Oo][Nn]))$"}}
+          }
+        },
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/business_path_exclusions",
+            "not": {"enum": ["GET /{id}", "GET /{id}/", "HEAD /{id}", "HEAD /{id}/"]}
+          }
+        },
+        "bypass": {
+          "description": "管理员逐条确认对所有访客公开的静态文件。仅精确匹配的 GET 和 HEAD 可绕过。",
+          "items": {"$ref": "#/$defs/action_exclusions"}
+        },
+        "routes": {
+          "items": {
+            "properties": {
+              "path": {
+                "$ref": "#/$defs/action_exclusions",
+                "not": {"enum": ["/_xshield", "/_xshield*"]}
+              },
+              "name_from": {"items": {"items": {"not": {"pattern": "^header\\.[Xx]-[Xx][Ss][Hh][Ii][Ee][Ll][Dd]-(?:[Pp][Aa][Gg][Ee]|[Aa][Cc][Tt][Ii][Oo][Nn])$"}}}}
+            }
+          }
+        },
+        "authorization": {
+          "properties": {
+            "rules": {
+              "items": {
+                "properties": {
+                  "key": {"$ref": "#/$defs/business_path_exclusions"},
+                  "sources": {"items": {"$ref": "#/$defs/business_path_exclusions"}}
+                }
+              }
+            }
+          }
+        }
+      }
+    }
   }],
   "if": {"required": ["visitor_actions"]},
   "then": {
@@ -214,6 +274,10 @@
         "required": ["from"], "properties": {"from": {"minItems": 1}},
         "not": {"required": ["capture"]}
       }
+    },
+    "business_path_exclusions": {
+      "description": "浏览器脚本保留路径及与其重叠的方法入口和授权模板。",
+      "not": {"pattern": "^[A-Z]+ /(?:_xshield/(?:visitor-v1\\.js|\\{id\\})|\\{id\\}/visitor-v1\\.js)(?: |$)"}
     },
     "action_exclusions": {
       "description": "诊断脚本保留路径。具体功能路径冲突由站点解析器检查。",

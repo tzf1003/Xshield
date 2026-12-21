@@ -16,6 +16,7 @@ import { errorText, IMPACT_INFO, PARAM_INFO } from "../../lib/vocab.ts";
 import { validateSpec } from "../../lib/site-validate.ts";
 import { RETENTION_MS } from "../../lib/time-range.ts";
 import { ErrorBar, Loading } from "../../ui/Page.tsx";
+import { usePublicFileReview } from "./PublicFiles.tsx";
 // The dialog opens from the request list and the request detail too, which do not load the site pages.
 import "./sites.css";
 
@@ -156,6 +157,7 @@ function QuickRuleBody({ target, onClose }: { target: QuickTarget; onClose: () =
     }
   }, [site.data, target, choices, selected, numeric, suggestion]);
 
+  const files = usePublicFileReview(draft, site.data?.spec);
   const issues = draft ? validateSpec(draft) : { errors: [], warnings: [] };
   if (
     strict &&
@@ -332,6 +334,7 @@ function QuickRuleBody({ target, onClose }: { target: QuickTarget; onClose: () =
 
           {savedVersion === null ? (
             <>
+              {issues.errors.length === 0 && files.prompt}
               <label className="field" style={{ margin: 0 }}>
                 <span className="field-label">备注（可选）</span>
                 <input
@@ -361,7 +364,7 @@ function QuickRuleBody({ target, onClose }: { target: QuickTarget; onClose: () =
                 <button
                   type="button"
                   className="btn-primary"
-                  disabled={issues.errors.length > 0 || save.isPending}
+                  disabled={issues.errors.length > 0 || !files.ready || save.isPending}
                   onClick={confirm}
                 >
                   {save.isPending ? "正在保存…" : `保存为 v${(site.data.version ?? 0) + 1}`}

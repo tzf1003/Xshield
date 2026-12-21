@@ -15,7 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use sqlx::{PgPool, QueryBuilder};
 use tokio::sync::mpsc::{self, Receiver, WeakSender};
+use xshield_core::context::log::BusinessAiEvent;
 use xshield_core::context::{DecisionPath, DecisionRecord, JevRecord};
+use xshield_postgres::decision_log_store::merge_business_ai;
 
 /// Rows waiting for the writer.
 pub const QUEUE_CAPACITY: usize = 10_000;
@@ -161,6 +163,7 @@ fn forget_before(minutes: &mut BTreeMap<u64, Loss>, now_minute: u64, window: u64
 #[derive(Clone)]
 pub struct DecisionSink {
     tx: mpsc::Sender<DecisionRecord>,
+    analysis: Option<mpsc::Sender<BusinessAiEvent>>,
     shared: Arc<Shared>,
 }
 
@@ -172,10 +175,36 @@ impl DecisionSink {
         (
             Self {
                 tx,
+                analysis: None,
                 shared: Arc::new(Shared::default()),
             },
             rx,
         )
+    }
+
+    /// Install the separate, bounded queue for progress and completion. A
+    /// stalled database update cannot block enqueueing the original verdict.
+    pub fn analysis_channel(&mut self) -> Receiver<BusinessAiEvent> {
+        let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+        self.analysis = Some(tx);
+        rx
+    }
+
+    pub(crate) fn analysis(&self, event: BusinessAiEvent) {
+        let at = event.at_millis;
+        if self
+            .analysis
+            .as_ref()
+            .is_none_or(|tx| tx.try_send(event).is_err())
+        {
+            self.shared.lose(
+                at,
+                Loss {
+                    dropped: 1,
+                    ..Loss::default()
+                },
+            );
+        }
     }
 
     /// The counters for the writer and the heartbeat. They hold no sender, so
@@ -289,6 +318,71 @@ impl Counters {
     }
 }
 
+/// Deliver cumulative analysis events separately from the business decision.
+/// A quick model may finish before the original row enters its INSERT batch.
+/// Collapse updates by request, and retry missing rows for a bounded interval.
+/// On restart an interrupted job remains visibly queued or started.
+pub async fn write_analysis(
+    pool: Option<PgPool>,
+    mut rx: Receiver<BusinessAiEvent>,
+    counters: Counters,
+) {
+    let miss = |at| {
+        counters.shared.lose(
+            at,
+            Loss {
+                write_errors: 1,
+                ..Loss::default()
+            },
+        );
+    };
+    let Some(pool) = pool else {
+        while let Some(event) = rx.recv().await {
+            if write_line(&event).is_err() {
+                miss(event.at_millis);
+            }
+        }
+        return;
+    };
+    let mut pending = BTreeMap::new();
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + BATCH_WAIT, BATCH_WAIT);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut done = false;
+    while !done || !pending.is_empty() {
+        tokio::select! {
+            event = rx.recv(), if !done && pending.len() < QUEUE_CAPACITY => {
+                let Some(event) = event else { done = true; continue };
+                let key = (event.at_millis, event.request_id);
+                pending.entry(key)
+                    .and_modify(|(audit, _): &mut (xshield_core::context::trace::TraceBusinessAi, _)| {
+                        audit.merge_analysis(&event.business_ai);
+                    })
+                    .or_insert((event.business_ai, tokio::time::Instant::now()));
+            }
+            _ = ticker.tick() => {
+                for ((at, id), (audit, start)) in std::mem::take(&mut pending) {
+                    let time = i64::try_from(at).unwrap_or(i64::MAX);
+                    // Include pool acquisition and row locks in the retry window.
+                    // A stalled database must not add its full timeout per row.
+                    let deadline = start + Duration::from_secs(10);
+                    if tokio::time::Instant::now() >= deadline {
+                        miss(at);
+                        continue;
+                    }
+                    let write = merge_business_ai(&pool, time, &id, &audit);
+                    match tokio::time::timeout_at(deadline, write).await {
+                        Ok(Ok(true)) => {}
+                        Ok(_) => {
+                            pending.insert((at, id), (audit, start));
+                        }
+                        Err(_) => miss(at),
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Writes rows to `decision_log` until the channel closes.
 ///
 /// Rows go in batches of at most [`BATCH_MAX`], collected for at most
@@ -316,10 +410,10 @@ pub async fn write_stdout(mut rx: Receiver<DecisionRecord>, counters: Counters) 
 /// Writes one record as a JSON line. It uses blocking standard output, because
 /// tokio's stdout needs a feature this crate does not enable; the mode is for
 /// development, and each line is small.
-fn write_line(record: &DecisionRecord) -> std::io::Result<()> {
+fn write_line(record: &impl Serialize) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(record).map_err(std::io::Error::other)?;
     line.push(b'\n');
-    let mut out = std::io::stdout();
+    let mut out = std::io::stdout().lock();
     out.write_all(&line)?;
     out.flush()
 }

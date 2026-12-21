@@ -431,11 +431,11 @@ function SiteDetailBody({ name }: { name: string }) {
 
       {body}
 
-      {saveOpen && dirty ? (
+      {saveOpen && dirty && draft ? (
         <SaveDialog
           site={data}
-          draft={working}
-          baseVersion={draft?.base ?? data.version}
+          draft={draft.spec}
+          baseVersion={draft.base}
           initialNote={saveHint.note}
           objectEvent={saveHint.objectEvent}
           onClose={() => setSaveOpen(false)}

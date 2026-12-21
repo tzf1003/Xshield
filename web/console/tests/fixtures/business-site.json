@@ -1,0 +1,11 @@
+{
+  "name": "orders-example-test",
+  "hosts": ["orders.example.test"],
+  "origin": "https://origin.example.test",
+  "session": { "cookie": "SID" },
+  "entries": ["GET /", "POST /login"],
+  "bypass": [],
+  "business_ai": { "evidence_ttl_minutes": 480, "on_unknown": "deny" },
+  "mode": "observe",
+  "on_jev_unavailable": "deny"
+}

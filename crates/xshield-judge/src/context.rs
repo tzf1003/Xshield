@@ -588,6 +588,8 @@ pub struct SessionContext {
     pub(crate) assets: HashMap<Digest16, u128>,
     pub(crate) flows: crate::engine::flow::Flows,
     pub(crate) permissions: Option<Box<crate::engine::authorization::Permissions>>,
+    /// Populated only for an authenticated session on a business AI site.
+    pub(crate) business: Option<Box<crate::business::Evidence>>,
     pub(crate) pages: crate::actions::Pages,
     seen: HashMap<Digest16, Seen>,
     order: VecDeque<Digest16>,
@@ -630,6 +632,7 @@ impl SessionContext {
             assets: HashMap::new(),
             flows: crate::engine::flow::Flows::default(),
             permissions: None,
+            business: None,
             pages: crate::actions::Pages::default(),
             seen: HashMap::new(),
             order: VecDeque::new(),
@@ -685,8 +688,9 @@ impl SessionContext {
                 IdentityRole::Org => self.identity.org = None,
             }
         }
-        self.declare_identity_prepared(claims);
-        self.identity != old
+        self.identity
+            .update(&SessionIdentity::from_prepared(claims));
+        self.identity_changed(&old, true)
     }
 
     pub(crate) fn role(&self) -> Option<&str> {
@@ -696,14 +700,32 @@ impl SessionContext {
     /// Records what a successful response declares about the session (W1). `claims` are its
     /// values at the site's identity positions, with any echoes of the request already removed.
     pub fn declare_identity(&mut self, key: &ContextKey, claims: &[(IdentityRole, &str)]) {
-        self.identity
-            .update(&SessionIdentity::declared(key, claims));
+        self.merge_identity(&SessionIdentity::declared(key, claims), false);
     }
 
     /// Records precomputed identity claims without computing HMACs inside the lock.
     pub(crate) fn declare_identity_prepared(&mut self, claims: &[PreparedClaim]) {
-        self.identity
-            .update(&SessionIdentity::from_prepared(claims));
+        self.merge_identity(&SessionIdentity::from_prepared(claims), true);
+    }
+
+    fn merge_identity(&mut self, claims: &SessionIdentity, observing: bool) {
+        if self.business.is_none() {
+            self.identity.update(claims);
+            return;
+        }
+        let old = self.identity.clone();
+        self.identity.update(claims);
+        self.identity_changed(&old, observing);
+    }
+
+    // Compare the final set of claims, including an explicitly cleared role.
+    // Invalidate at the change itself so A -> B -> A cannot reuse an A snapshot.
+    fn identity_changed(&mut self, old: &SessionIdentity, observing: bool) -> bool {
+        let changed = self.identity != *old;
+        if changed && let Some(evidence) = &mut self.business {
+            evidence.retire(observing);
+        }
+        changed
     }
 
     /// Seconds since the session was first seen.
@@ -799,12 +821,16 @@ impl SessionContext {
         true
     }
 
-    /// Takes the values, and the identity, of the login response that set this session up (docs/01
+    /// Takes the values, identity and operation evidence of the login that set this session up (docs/01
     /// section 1.7). The credential is not a value of the session, so it is left out. Each value
     /// shows the login response as its source.
     fn take_login(&mut self, credential: &Digest16, login: HeldLogin) {
         self.login = Some(login.request_id);
         self.identity.update(&login.identity);
+        // The original response time determines expiry, even if binding took several minutes.
+        if let Some(evidence) = login.business {
+            evidence.publish(self);
+        }
         for value in login.values {
             if value.digest == *credential {
                 continue;
@@ -915,7 +941,6 @@ pub struct HeldValue {
 }
 
 /// A JSON login response held for the credential it issues.
-#[derive(Debug)]
 struct HeldLogin {
     /// The site whose login this is. Only a credential of the same site takes it: the values and
     /// the identity of a login belong to the site that answered it.
@@ -930,6 +955,18 @@ struct HeldLogin {
     /// The identity the response declares, in the form the session keeps it: keyed hashes and
     /// role labels only, with the values the request sent left out.
     identity: SessionIdentity,
+    /// Parsed, keyed facts awaiting a unique credential match in this policy scope.
+    business: Option<crate::business::OriginEvidence>,
+}
+
+impl std::fmt::Debug for HeldLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldLogin")
+            .field("request_id", &self.request_id)
+            .field("at_ms", &self.at_ms)
+            .field("weight", &self.weight())
+            .finish_non_exhaustive()
+    }
 }
 
 impl HeldLogin {
@@ -1373,6 +1410,23 @@ impl ContextStore {
         credentials: Vec<Digest16>,
         identity: SessionIdentity,
     ) {
+        self.hold_login_with_evidence(
+            site,
+            request_id,
+            at_ms,
+            (values, credentials, identity),
+            None,
+        );
+    }
+
+    pub(crate) fn hold_login_with_evidence(
+        &mut self,
+        site: &str,
+        request_id: u128,
+        at_ms: u64,
+        (values, credentials, identity): (Vec<HeldValue>, Vec<Digest16>, SessionIdentity),
+        business: Option<crate::business::OriginEvidence>,
+    ) {
         self.held.hold(HeldLogin {
             site: site.to_owned(),
             request_id,
@@ -1380,6 +1434,7 @@ impl ContextStore {
             values,
             credentials,
             identity,
+            business,
         });
     }
 
@@ -2138,6 +2193,76 @@ mod tests {
             "a taken login is no longer held"
         );
         assert_eq!(store.held.values, 0, "its values leave the budget with it");
+    }
+
+    #[test]
+    fn only_a_unique_live_login_publishes_business_evidence() {
+        let key = key();
+        let site = xshield_core::context::SiteSpec::from_json(
+            r#"{"name":"desk","hosts":["desk.test"],"origin":"http://o:1",
+                "session":{"cookie":"SID"},"entries":["POST /login"],"business_ai":{}}"#,
+        )
+        .unwrap();
+        let scope = site.policy_scope();
+        let token = "x".repeat(LOGIN_CREDENTIAL_CHARS);
+        let digest = key.mac("value", token.as_bytes());
+        let id = key.mac("session", token.as_bytes());
+        let body =
+            serde_json::json!({"token":token, "orders":[{"id":42, "canEdit":true}]}).to_string();
+        for (copies, claimed_scope, now, reason) in [
+            (1, scope, 1, None),
+            (2, scope, 1, Some(LoginUnbound::Ambiguous)),
+            (1, scope, HELD_LOGIN_MS + 1, Some(LoginUnbound::Expired)),
+            (1, "other", 1, Some(LoginUnbound::Unmatched)),
+        ] {
+            let mut store = ContextStore::new();
+            for request in 1..=copies {
+                let response = crate::engine::Observation {
+                    request_id: &request_text(request).unwrap(),
+                    credential: None,
+                    issued_credential: None,
+                    client: "",
+                    method: "POST",
+                    path: "/login",
+                    status: 200,
+                    route: None,
+                    content_type: Some("application/json"),
+                    body: body.as_bytes(),
+                    unread: None,
+                    would_block: false,
+                    now_ms: 0,
+                    sent: &[],
+                    typed: &[],
+                    echo: &[],
+                    skip_learning: false,
+                    password: false,
+                };
+                let evidence = crate::business::OriginEvidence::extract(&key, &site, &response);
+                store.hold_login_with_evidence(
+                    scope,
+                    request,
+                    response.now_ms,
+                    (
+                        vec![held(&key, &token, "token")],
+                        vec![],
+                        SessionIdentity::default(),
+                    ),
+                    Some(evidence),
+                );
+            }
+            if reason.is_some() {
+                assert_eq!(
+                    store.start_from_login(claimed_scope, id, HOME, digest, now),
+                    reason
+                );
+                assert!(store.is_empty());
+            }
+            // An entry can independently establish a session even when the login cannot bind.
+            store.start_session(claimed_scope, id, HOME, digest, now);
+            let session = store.existing(id, now).unwrap();
+            assert_eq!(session.login_unbound(), reason);
+            assert_eq!(session.business.is_some(), reason.is_none());
+        }
     }
 
     #[test]

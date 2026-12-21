@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use xshield_core::context::{Mode, Route as RouteRule, SiteSpec};
 use xshield_postgres::{
-    decision_stats::{self, Breakdown, PathGroup, Scope},
+    decision_stats::{self, Breakdown, PathGroup, RefusedGroup, Scope},
     site_spec_store,
 };
 
@@ -48,6 +48,7 @@ const JUDGED_TO_BYPASS: &str = "judged_to_bypass";
 const BYPASS_TO_JUDGED: &str = "bypass_to_judged";
 const WOULD_BLOCK_TO_BLOCKED: &str = "would_block_to_blocked";
 const BLOCKED_TO_WOULD_BLOCK: &str = "blocked_to_would_block";
+const BUSINESS_AI_CHANGED: &str = "BUSINESS_AI_CHANGED";
 const SESSION_CHANGED: &str = "SESSION_CHANGED";
 const HOSTS_CHANGED: &str = "HOSTS_CHANGED";
 const SYNONYMS_CHANGED: &str = "SYNONYMS_CHANGED";
@@ -278,10 +279,11 @@ impl Tally {
             .paths
             .entry((group.method.clone(), group.path.clone()))
             .or_insert(0) += group.count;
-        if self
-            .sample
-            .as_ref()
-            .is_none_or(|(best, _)| group.count > *best)
+        if !group.sample.is_empty()
+            && self
+                .sample
+                .as_ref()
+                .is_none_or(|(best, _)| group.count > *best)
         {
             self.sample = Some((group.count, group.sample.clone()));
         }
@@ -304,6 +306,34 @@ impl Tally {
             sample: self.sample.as_ref().map(|(_, sample)| sample.clone()),
             detail: is_estimate(kind)
                 .then_some(ChangeDetailBody::Approximate { approximate: true }),
+        }
+    }
+}
+
+// Admission failures are logged before a session is assigned. They share
+// jev_unavailable with ordinary, mode-dependent model failures on the same path.
+fn may_include_queue_refusal(group: &PathGroup) -> bool {
+    !group.has_session && group.outcome == BLOCKED && group.decision_path == "jev_unavailable"
+}
+
+fn exclude_queue_refusals(groups: &mut [PathGroup], refused: &[RefusedGroup]) {
+    let capped = i64::try_from(refused.len()) == Ok(decision_stats::GROUP_LIMIT);
+    let by_path: BTreeMap<_, _> = refused
+        .iter()
+        .map(|row| ((&row.method, &row.path), row))
+        .collect();
+    for group in groups.iter_mut().filter(|g| may_include_queue_refusal(g)) {
+        if let Some(row) = by_path.get(&(&group.method, &group.path)) {
+            group.count = (group.count - row.count).max(0);
+            // Both aggregates use max(request_id). Never show a queue refusal
+            // as the example of a request that would now be forwarded.
+            if group.sample == row.sample {
+                group.sample.clear();
+            }
+        } else if capped {
+            // The two top lists can differ. In an incomplete window a missing
+            // path cannot prove that the whole group would now be forwarded.
+            group.count = 0;
         }
     }
 }
@@ -332,7 +362,7 @@ fn path_changes(current: &SiteSpec, proposed: &SiteSpec, groups: &[PathGroup]) -
     let mut changes = PathChanges::default();
     let mode = mode_change(current.mode(), proposed.mode());
     let cache_on = Effective::of(proposed).cache_minutes > 0;
-    for group in groups {
+    for group in groups.iter().filter(|group| group.count > 0) {
         let split = naming_changed(current, proposed, &group.path);
         if split {
             changes.split.add(group);
@@ -375,6 +405,7 @@ fn path_changes(current: &SiteSpec, proposed: &SiteSpec, groups: &[PathGroup]) -
         } else if let Some((kind, outcome)) = mode
             && after != Route::Bypass
             && group.outcome == outcome
+            && group.decision_path != "body_not_inspectable"
         {
             changes.changed.entry(kind).or_default().add(group);
         }
@@ -549,15 +580,19 @@ fn synonyms_of(spec: &SiteSpec) -> BTreeSet<&(String, String)> {
     spec.advanced().synonyms().iter().collect()
 }
 
-/// The warnings for what history cannot estimate: a new session credential, new
-/// hosts, changed synonyms, a longer allow cache, or a route that names requests of the
-/// window by interface (`interface_unverified`), whose names the history does not hold.
+/// Settings whose effect the recorded path groups cannot reliably predict.
 fn warning_codes(
     current: &SiteSpec,
     proposed: &SiteSpec,
     interface_unverified: bool,
 ) -> Vec<&'static str> {
     let mut codes = Vec::new();
+    // A path group cannot reconstruct the session evidence or rerun Jev.
+    if current.business_ai() != proposed.business_ai()
+        || current.on_jev_unavailable() != proposed.on_jev_unavailable()
+    {
+        codes.push(BUSINESS_AI_CHANGED);
+    }
     if current.session() != proposed.session() {
         codes.push(SESSION_CHANGED);
     }
@@ -603,7 +638,16 @@ pub async fn preview(
         since_millis: now - DAY_MILLIS,
         until_millis: now,
     };
-    let (groups, complete) = decision_stats::path_groups(&state.pool, &scope).await?;
+    let (mut groups, complete) = decision_stats::path_groups(&state.pool, &scope).await?;
+    let total: i64 = groups.iter().map(|group| group.count).sum();
+    if record.spec.mode() == Mode::Enforce
+        && proposed.mode() == Mode::Observe
+        && groups.iter().any(may_include_queue_refusal)
+    {
+        let refused =
+            decision_stats::refused_groups(&state.pool, &scope, "judging_unavailable").await?;
+        exclude_queue_refusals(&mut groups, &refused);
+    }
     let rows = decision_stats::breakdown(&state.pool, &scope).await?;
     let paths = path_changes(&record.spec, &proposed, &groups);
     let current = Effective::of(&record.spec);
@@ -650,7 +694,6 @@ pub async fn preview(
     }
     changes.extend(secret_change(&state.pool, &scope, &record.spec, &proposed).await?);
 
-    let total: i64 = groups.iter().map(|group| group.count).sum();
     Ok(Json(PreviewBody {
         window_hours: WINDOW_HOURS,
         rows: total,
@@ -791,6 +834,96 @@ mod tests {
             Some((WOULD_BLOCK_TO_BLOCKED, WOULD_BLOCK))
         );
         assert_eq!(mode_change(Mode::Enforce, Mode::Enforce), None);
+    }
+
+    fn business_site(mode: &str, policy: Option<serde_json::Value>) -> SiteSpec {
+        let mut spec = serde_json::json!({
+            "name":"emr", "hosts":["emr.test"], "origin":"http://o:1", "session":{"cookie":"SID"},
+            "entries":["GET /","POST /login"], "mode":mode
+        });
+        if let Some(policy) = policy {
+            spec["business_ai"] = policy;
+        }
+        SiteSpec::from_value(&spec).unwrap()
+    }
+
+    #[test]
+    fn business_policy_changes_warn_even_when_no_routes_move() {
+        let legacy = business_site("observe", None);
+        let ai = business_site("observe", Some(serde_json::json!({})));
+        let groups = [group("/orders", true, "jev_deny", "would_block", 3)];
+        for other in [
+            legacy,
+            business_site("observe", Some(serde_json::json!({"on_unknown":"allow"}))),
+            business_site(
+                "observe",
+                Some(serde_json::json!({"evidence_ttl_minutes":15})),
+            ),
+        ] {
+            assert!(path_changes(&other, &ai, &groups).changed.is_empty());
+            for (a, b) in [(&ai, &other), (&other, &ai)] {
+                assert_eq!(warning_codes(a, b, false), ["BUSINESS_AI_CHANGED"]);
+            }
+        }
+        let enforce = business_site("enforce", Some(serde_json::json!({"on_unknown":"deny"})));
+        assert!(warning_codes(&ai, &enforce, false).is_empty());
+        let mut fault = serde_json::to_value(&ai).unwrap();
+        fault["on_jev_unavailable"] = serde_json::json!("allow");
+        let fault = SiteSpec::from_value(&fault).unwrap();
+        assert_eq!(warning_codes(&ai, &fault, false), ["BUSINESS_AI_CHANGED"]);
+    }
+
+    #[test]
+    fn switching_to_observe_counts_only_mode_dependent_denials() {
+        let enforce = business_site("enforce", Some(serde_json::json!({})));
+        let observe = business_site("observe", Some(serde_json::json!({})));
+        let mut groups = [
+            group("/upload", false, "body_not_inspectable", BLOCKED, 10),
+            group("/orders", true, "jev_deny", BLOCKED, 3),
+            group("/orders", true, "jev_unavailable", BLOCKED, 2),
+            group("/orders", false, "jev_unavailable", BLOCKED, 7),
+            group("/login", false, "jev_unavailable", BLOCKED, 8),
+        ];
+        let queued = |path: &str, count, sample: &str| RefusedGroup {
+            method: "GET".into(),
+            path: path.into(),
+            count,
+            sample: sample.into(),
+        };
+        exclude_queue_refusals(
+            &mut groups,
+            &[queued("/orders", 3, "req_7"), queued("/login", 8, "req_8")],
+        );
+        let changes = path_changes(&enforce, &observe, &groups);
+        let moved = &changes.changed[BLOCKED_TO_WOULD_BLOCK];
+        // Three policy denials, two session failures and four anonymous
+        // model failures. The queue shares a path with both failure groups.
+        assert_eq!(moved.count, 9);
+        assert_eq!(moved.paths.len(), 1);
+        assert_eq!(moved.sample.as_ref().unwrap().1, "req_3");
+        let only_technical = [groups[0].clone(), groups[4].clone()];
+        assert!(
+            path_changes(&enforce, &observe, &only_technical)
+                .changed
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn capped_queue_history_does_not_promise_unverified_allows() {
+        let mut groups = [group("/orders", false, "jev_unavailable", BLOCKED, 3)];
+        exclude_queue_refusals(&mut groups, &[]);
+        assert_eq!(groups[0].count, 3);
+        let capped: Vec<_> = (0..decision_stats::GROUP_LIMIT)
+            .map(|i| RefusedGroup {
+                method: "GET".into(),
+                path: format!("/other/{i}"),
+                count: 2,
+                sample: format!("req_{i}"),
+            })
+            .collect();
+        exclude_queue_refusals(&mut groups, &capped);
+        assert_eq!(groups[0].count, 0);
     }
 
     fn routed(entries: &str, routes: &str) -> SiteSpec {

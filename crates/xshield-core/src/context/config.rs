@@ -17,7 +17,7 @@ use super::actions::{self, VisitorActions};
 use super::advanced::{Advanced, AdvancedDto};
 use super::authorization::{Authorization, literal_path, parse_key, paths_overlap};
 use super::objects::{IdentityRole, ObjectMap, ObjectMapDto, ObjectsIssue, ObjectsPlace};
-use super::route::{self, ROUTES_MAX, RequestView, Resolved, Route, overlaps};
+use super::route::{self, Body, ROUTES_MAX, RequestView, Resolved, Route, Source, overlaps};
 
 const NAME_MAX: usize = 64;
 const HOSTS_MAX: usize = 16;
@@ -89,7 +89,7 @@ pub enum Mode {
     Enforce,
 }
 
-/// What to do when Jev times out, fails, is rate limited or answers UNKNOWN.
+/// Site policies for service failures and inconclusive model answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OnJevUnavailable {
@@ -98,6 +98,39 @@ pub enum OnJevUnavailable {
     Deny,
     /// Forward the request and mark it as not judged in the decision log.
     Allow,
+}
+
+/// Opt in to a fresh Jev decision for each business request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BusinessAi {
+    /// Lifetime of evidence for one object and action, in minutes.
+    pub evidence_ttl_minutes: u32,
+    /// Policy for an explicit UNKNOWN answer. Service faults use the site policy.
+    pub on_unknown: OnJevUnavailable,
+}
+
+impl Default for BusinessAi {
+    fn default() -> Self {
+        Self {
+            evidence_ttl_minutes: 8 * 60,
+            on_unknown: OnJevUnavailable::Deny,
+        }
+    }
+}
+
+// Only absence selects legacy behaviour. Keep duplicate fields visible to serde
+// and reject null and positional arrays, including the empty array.
+fn read_business_ai<'de, D: Deserializer<'de>>(d: D) -> Result<Option<BusinessAi>, D::Error> {
+    let raw = Box::<RawValue>::deserialize(d)?;
+    if !raw.get().starts_with('{') {
+        return Err(serde::de::Error::custom("expected business_ai object"));
+    }
+    let policy: BusinessAi = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+    if !(1..=24 * 60).contains(&policy.evidence_ttl_minutes) {
+        return Err(serde::de::Error::custom("invalid evidence lifetime"));
+    }
+    Ok(Some(policy))
 }
 
 /// What to do with a request whose body is longer than the gateway reads
@@ -320,7 +353,7 @@ struct CompiledPolicy {
 
 impl CompiledPolicy {
     // Always start from the normalized site, even when rebinding a loaded spec.
-    fn bind_version(&mut self, name: &str, version: Option<i64>) {
+    fn bind_version(&mut self, name: &str, version: Option<i64>, strict: bool) {
         self.version = version;
         let digest = match version {
             Some(version) => Sha256::new()
@@ -329,7 +362,13 @@ impl CompiledPolicy {
                 .finalize(),
             None => self.site_digest.into(),
         };
-        self.scope = format!("{name}:{digest:x}");
+        // The cache digest follows the full configuration. A path-only
+        // session can span several such revisions within one generation.
+        self.scope = if strict {
+            format!("{name}:{digest:x}")
+        } else {
+            version.map_or_else(String::new, |v| format!("{name}:legacy:{v}"))
+        };
         self.digest = digest.into();
     }
 
@@ -388,6 +427,8 @@ pub struct SiteSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     visitor_actions: Option<VisitorActions>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    business_ai: Option<BusinessAi>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     authorization: Option<Authorization>,
     mode: Mode,
     on_jev_unavailable: OnJevUnavailable,
@@ -422,6 +463,8 @@ struct SiteSpecDto {
     routes: Vec<RouteDto>,
     #[serde(default, deserialize_with = "actions::read_section")]
     visitor_actions: Option<Result<VisitorActions, ConfigError>>,
+    #[serde(default, deserialize_with = "read_business_ai")]
+    business_ai: Option<BusinessAi>,
     #[serde(default, deserialize_with = "read_authorization")]
     authorization: Option<Result<Authorization, ConfigError>>,
     #[serde(default)]
@@ -527,6 +570,7 @@ impl TryFrom<SiteSpecDto> for SiteSpec {
             bypass,
             routes,
             visitor_actions: dto.visitor_actions.transpose()?,
+            business_ai: dto.business_ai,
             authorization: dto.authorization.transpose()?,
             mode: dto.mode,
             on_jev_unavailable: dto.on_jev_unavailable,
@@ -535,6 +579,7 @@ impl TryFrom<SiteSpecDto> for SiteSpec {
             objects,
             compiled: CompiledPolicy::default(),
         };
+        site.validate_business_ai()?;
         site.validate_visitor_actions()?;
         site.validate_authorization()?;
         site.compile_policy();
@@ -594,10 +639,99 @@ impl SiteSpec {
         self.mode
     }
 
-    /// Behaviour when Jev cannot answer.
+    /// Policy for service failures and, on legacy sites only, UNKNOWN.
     #[must_use]
     pub fn on_jev_unavailable(&self) -> OnJevUnavailable {
         self.on_jev_unavailable
+    }
+
+    /// The site's per-request business policy, absent on legacy sites.
+    #[must_use]
+    pub fn business_ai(&self) -> Option<&BusinessAi> {
+        self.business_ai.as_ref()
+    }
+
+    /// Check the policy on a full site write or after replacing the object map.
+    /// Legacy sites keep their original entry and transport rules.
+    ///
+    /// # Errors
+    /// Returns the section that conflicts with method entries or hook transport.
+    pub fn validate_business_ai(&self) -> Result<(), ConfigError> {
+        const SCRIPT: &str = "/_xshield/visitor-v1.js";
+        if self.business_ai.is_none() {
+            return Ok(());
+        }
+        let reserved_header = |name: &str| {
+            name.eq_ignore_ascii_case("x-xshield-page")
+                || name.eq_ignore_ascii_case("x-xshield-action")
+        };
+        let reserved_path = |key: &str| {
+            key.split_whitespace()
+                .nth(1)
+                .is_some_and(|path| paths_overlap(path, SCRIPT))
+        };
+        match self.session() {
+            SessionCredential::Header(name)
+                if reserved_header(name) || name.eq_ignore_ascii_case("cookie") =>
+            {
+                return Err(ConfigError::Session);
+            }
+            SessionCredential::Cookie(name)
+                if matches!(name.as_str(), "xshield-visitor" | "__Host-xshield-visitor") =>
+            {
+                return Err(ConfigError::Session);
+            }
+            _ => {}
+        }
+        let Entries::Methods(keys) = &self.entries else {
+            return Err(ConfigError::Entries);
+        };
+        // A root wildcard migrated to a lone parameter still makes every
+        // single-segment page an entry. Require a named route for public reads.
+        if keys.iter().any(|key| {
+            reserved_path(key)
+                || matches!(
+                    key.as_str(),
+                    "GET /{id}" | "GET /{id}/" | "HEAD /{id}" | "HEAD /{id}/"
+                )
+        }) {
+            return Err(ConfigError::Entries);
+        }
+        if self.matching_method_bypass("GET", SCRIPT).is_some() {
+            return Err(ConfigError::Bypass);
+        }
+        if self
+            .resolve(&RequestView {
+                path: SCRIPT,
+                query: None,
+                headers: &[],
+                body: Body::Unread,
+            })
+            .api()
+            .is_some()
+            || self
+                .routes()
+                .iter()
+                .flat_map(Route::name_from)
+                .flatten()
+                .any(|source| matches!(source, Source::Header(name) if reserved_header(name)))
+        {
+            return Err(ConfigError::Routes);
+        }
+        if self.authorization().is_some_and(|policy| {
+            policy.rules.iter().any(|rule| {
+                reserved_path(&rule.key) || rule.sources.iter().any(|source| reserved_path(source))
+            })
+        }) {
+            return Err(ConfigError::Authorization);
+        }
+        if self.objects().knows_function("OPTIONS", SCRIPT) {
+            return Err(ConfigError::Objects(ObjectsIssue {
+                place: ObjectsPlace::Section,
+                reason: None,
+            }));
+        }
+        Ok(())
     }
 
     /// Behaviour for a request body longer than the gateway reads.
@@ -678,24 +812,39 @@ impl SiteSpec {
     #[must_use]
     pub fn with_policy_version(mut self, version: i64) -> Self {
         if self.strict_entries() {
-            self.compiled.bind_version(&self.name, Some(version));
+            self.compiled.bind_version(&self.name, Some(version), true);
         }
         self
     }
 
-    /// SHA-256 over the normalized site, bound to its version on loaded strict sites.
+    /// Install a new release after the gateway's initial load. Only uninterrupted
+    /// path-only refreshes carry their session namespace into the next release.
+    /// A missing predecessor may be a removed site returning under its old name.
+    pub fn bind_session_generation(&mut self, previous: Option<&Self>, generation: i64) {
+        let strict = self.strict_entries();
+        let version = match previous {
+            Some(old) if !strict && !old.strict_entries() && old.name == self.name => {
+                old.compiled.version
+            }
+            _ => Some(generation),
+        };
+        self.compiled.bind_version(&self.name, version, strict);
+    }
+
+    /// SHA-256 over the normalized site and its session generation, when bound.
     #[must_use]
     pub fn policy_digest(&self) -> &[u8] {
         &self.compiled.digest
     }
 
-    /// Strict sessions belong to one policy version. Legacy sessions keep the site name.
+    /// Strict sessions belong to one release. Path-only sessions keep the same
+    /// scope across edits, starting with the site name on initial load.
     #[must_use]
     pub fn policy_scope(&self) -> &str {
-        if self.strict_entries() {
-            &self.compiled.scope
-        } else {
+        if self.compiled.scope.is_empty() {
             self.name()
+        } else {
+            &self.compiled.scope
         }
     }
 
@@ -739,11 +888,10 @@ impl SiteSpec {
             hash.update(format!("\0{self:?}"));
         }
         self.compiled.site_digest = hash.finalize().into();
-        if self.strict_entries() {
-            self.compiled.bind_version(&self.name, version);
+        let strict = self.strict_entries();
+        self.compiled.bind_version(&self.name, version, strict);
+        if strict {
             self.compiled.index_identities(&self.objects);
-        } else {
-            self.compiled.digest = self.compiled.site_digest;
         }
         if let Some(policy) = &self.authorization {
             self.compiled.index_sources(policy);

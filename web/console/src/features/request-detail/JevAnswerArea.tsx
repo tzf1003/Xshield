@@ -6,7 +6,8 @@ import type { JevRecord, Outcome, DecisionPath } from "../../api/types.ts";
 import { STATE_LIMIT_BYTES, gatewayText, timeoutSource } from "./detail-model.ts";
 import { fmtBytes, fmtInt, fmtMs, pct } from "../../lib/format.ts";
 import { trimNote } from "../../lib/align.ts";
-import { FAILURE_INFO, ROUTE_LABEL } from "../../lib/vocab.ts";
+import { ROUTE_LABEL } from "../../lib/vocab.ts";
+import { failureText } from "./business-ai.ts";
 import { JevAnswers } from "../../ui/JevAnswers.tsx";
 import { SafeText } from "../../ui/SafeText.tsx";
 import { Card } from "../../ui/Page.tsx";
@@ -17,6 +18,7 @@ type Props = {
   outcome: Outcome;
   status: number | null;
   path: DecisionPath;
+  businessDecision?: string | null;
   /** The deployment's default timeout, to say where the timeout came from; null while unknown. */
   defaultTimeout: number | null;
   /** The UTF-8 size of the state text, or null when no state was sent. */
@@ -29,11 +31,12 @@ export function JevAnswerArea({
   outcome,
   status,
   path,
+  businessDecision,
   defaultTimeout,
   stateBytes,
   onPrompt,
 }: Props) {
-  const gateway = gatewayText(outcome, status, path, jev.failure);
+  const gateway = businessDecision ?? gatewayText(outcome, status, path, jev.failure);
   const usage: Record<string, unknown> = jev.usage ?? {};
   const input = typeof usage.input_tokens === "number" ? usage.input_tokens : null;
   const output = typeof usage.output_tokens === "number" ? usage.output_tokens : null;
@@ -98,7 +101,7 @@ export function JevAnswerArea({
 function FailureCard({ jev, gateway }: { jev: JevRecord; gateway: string }) {
   const failure = jev.failure;
   if (failure === null) return null;
-  const info = FAILURE_INFO[failure];
+  const info = failureText(failure);
   return (
     <div className="notice bad rd-failure" role="status">
       <div>

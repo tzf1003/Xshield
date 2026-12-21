@@ -5,6 +5,35 @@
   margin-top: 16px;
 }
 
+.ov-coverage {
+  padding: 12px 16px;
+}
+
+.ov-rates {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+  gap: 12px;
+  margin: 0;
+}
+
+.ov-rates dd {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  flex-wrap: wrap;
+  margin: 4px 0 0;
+  font-size: 20px;
+}
+
+.ov-coverage-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  border-top: 1px solid var(--border);
+  margin-top: 12px;
+  padding-top: 10px;
+}
+
 .ov-note {
   margin: 8px 0 0;
   font-size: 12px;

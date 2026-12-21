@@ -9,7 +9,9 @@ use xshield_edge::jev_settings::JevLoader;
 use xshield_edge::proxy::EdgeProxy;
 use xshield_edge::server::build_server;
 use xshield_edge::settings::Settings;
-use xshield_edge::sink::{DecisionSink, QUEUE_CAPACITY, now_millis, write_postgres, write_stdout};
+use xshield_edge::sink::{
+    DecisionSink, QUEUE_CAPACITY, now_millis, write_analysis, write_postgres, write_stdout,
+};
 use xshield_edge::sites::SiteTable;
 use xshield_edge::source::{SiteLoader, SiteSource};
 use xshield_edge::status::{self, Instance};
@@ -41,7 +43,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     jev.start();
 
     let table = Arc::new(SiteTable::new());
-    let (sink, rx) = DecisionSink::channel(QUEUE_CAPACITY);
+    let (mut sink, rx) = DecisionSink::channel(QUEUE_CAPACITY);
+    let analyses = sink.analysis_channel();
     let counters = sink.counters();
     let judge = Arc::new(Judge::new(
         ContextKey::new(settings.context_key),
@@ -69,6 +72,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         // The saved settings apply before the first judgement when they can be read.
         runtime.block_on(jev.refresh(&pool));
         runtime.spawn(Arc::clone(&jev).run(pool.clone()));
+        runtime.spawn(write_analysis(
+            Some(pool.clone()),
+            analyses,
+            counters.clone(),
+        ));
         runtime.spawn(write_postgres(pool.clone(), rx, counters.clone()));
         runtime.spawn(status::run(
             pool.clone(),
@@ -80,6 +88,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         ));
         SiteSource::Postgres(pool)
     } else if let Some(path) = &settings.sites_file {
+        runtime.spawn(write_analysis(None, analyses, counters.clone()));
         runtime.spawn(write_stdout(rx, counters));
         SiteSource::File(path.clone())
     } else {

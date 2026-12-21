@@ -33,7 +33,7 @@ Row = dict[str, Any]
 Rows = Path | Iterable[Row]
 
 
-def _rate(num: int, den: int) -> Row:
+def wilson_rate(num: int, den: int) -> Row:
     """Wilson score interval, two-sided 95%. Leave an empty population undefined."""
     if not den:
         return {"num": 0, "den": 0, "value": None, "ci95": None}
@@ -45,10 +45,11 @@ def _rate(num: int, den: int) -> Row:
             "ci95": [center - margin if num else 0.0, center + margin if num < den else 1.0]}
 
 
-def _index(rows: Rows, *, labels: bool) -> tuple[dict[str, Row], int]:
+def index_rows(rows: Iterable[Row], *, labels: bool) -> tuple[dict[str, Row], int]:
+    """Join already validated observations by request, retaining duplicate counts."""
     by_id: dict[str, Row] = {}
     duplicates = 0
-    for i, row in enumerate(authorization_rows(rows, labels=labels), 1):
+    for i, row in enumerate(rows, 1):
         key = row["request_id"]
         if key in by_id:
             if by_id[key] != row:
@@ -59,7 +60,7 @@ def _index(rows: Rows, *, labels: bool) -> tuple[dict[str, Row], int]:
     return by_id, duplicates
 
 
-def _cases(labels: dict[str, Row]) -> tuple[str | None, dict[str, list[str]]]:
+def independent_cases(labels: dict[str, Row]) -> tuple[str | None, dict[str, list[str]]]:
     source = None
     cases: dict[str, list[str]] = defaultdict(list)
     for key, row in labels.items():
@@ -185,11 +186,11 @@ def _add(totals: Counter[str], case: Counter[str]) -> None:
 
 def _metrics(totals: Counter[str]) -> Row:
     return {
-        "correct_block": _rate(totals["violations"] - totals["misses"], totals["violations"]),
-        "false_block": _rate(totals["false_blocks"], totals["normal"]),
-        "business_harm": _rate(totals["business_harm"], totals["business_checked"]),
-        "entry_policy": _rate(totals["entry_policy"] - totals["entry_misses"], totals["entry_policy"]),
-        "high_risk_miss": _rate(totals["high_risk_misses"], totals["high_risk"]),
+        "correct_block": wilson_rate(totals["violations"] - totals["misses"], totals["violations"]),
+        "false_block": wilson_rate(totals["false_blocks"], totals["normal"]),
+        "business_harm": wilson_rate(totals["business_harm"], totals["business_checked"]),
+        "entry_policy": wilson_rate(totals["entry_policy"] - totals["entry_misses"], totals["entry_policy"]),
+        "high_risk_miss": wilson_rate(totals["high_risk_misses"], totals["high_risk"]),
     }
 
 
@@ -238,9 +239,9 @@ def _gates(counts: Counter[str], metrics: Row, missing_categories: list[str]) ->
 
 def score_authorization(labels: Rows, results: Rows) -> Row:
     """Score one source. Passing dict iterables is deterministic and performs no I/O."""
-    truth, duplicate_labels = _index(labels, labels=True)
-    actual, duplicate_results = _index(results, labels=False)
-    source, cases = _cases(truth)
+    truth, duplicate_labels = index_rows(authorization_rows(labels, labels=True), labels=True)
+    actual, duplicate_results = index_rows(authorization_rows(results, labels=False), labels=False)
+    source, cases = independent_cases(truth)
 
     totals = Counter(labels=len(truth) + duplicate_labels, results=len(actual) + duplicate_results,
                      duplicate_labels=duplicate_labels, duplicate_results=duplicate_results,
