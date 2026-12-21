@@ -47,6 +47,7 @@ pub struct OriginEvidence {
     pub(super) now: u64,
     pub(super) ttl: u64,
     pub(super) body: Body,
+    pub(super) signed_record: bool,
     pub(super) prefetch: bool,
     pub(super) background: bool,
     pub(super) rows: Vec<Row>,
@@ -70,6 +71,7 @@ impl OriginEvidence {
                 .business_ai()
                 .map_or(0, |c| u64::from(c.evidence_ttl_minutes) * 60_000),
             body: Body::Skip,
+            signed_record: false,
             prefetch: false,
             background: false,
             rows: Vec::new(),
@@ -113,6 +115,16 @@ impl OriginEvidence {
         if is_json_media(&media) {
             if let Some(root) = business_document(obs.body) {
                 reader.data.body = Body::Json;
+                reader.data.signed_record = obs.method == "POST"
+                    && obs.status == 200
+                    && obs.issued_credential.is_none()
+                    && path
+                        .trim_matches('/')
+                        .rsplit_once('/')
+                        .is_some_and(|(_, verb)| {
+                            Action::parse(&verb.to_ascii_lowercase()) == Some(Action::Approve)
+                        })
+                    && root.as_object().is_some_and(signed_receipt);
                 reader.metadata(&root, path);
                 reader.walk(&root, collection, false);
             }
@@ -391,16 +403,17 @@ impl Reader<'_> {
     // Restrict subject hints to the response envelope. A row's owner, role
     // or tenant is about that row and must never switch the login's scope.
     fn claims(&mut self, map: &Object, identity: bool) {
-        let envelope = identity || !map.keys().any(|k| k.eq_ignore_ascii_case("id"));
-        if !envelope {
-            return;
-        }
+        // Stage claims until every key has been checked. Even tied row IDs
+        // distinguish a detail from an envelope, e.g. memberId plus userId.
+        let mut claims = self.data.identity.clone();
         for (name, value) in map {
             let index = match compact(name).as_str() {
                 "sub" | "subject" | "subjectid" | "userid" | "currentuserid" | "principalid" => 0,
                 "user" | "id" if identity => 0,
                 "tenant" | "tenantid" | "organizationid" | "organisationid" | "org" | "orgid" => 1,
                 "role" | "roles" | "roleid" | "currentrole" => 2,
+                "id" => return,
+                _ if !identity && row_id_candidate(name, value, self.site).is_some() => return,
                 _ => continue,
             };
             let item = value.get("id").unwrap_or(value);
@@ -418,10 +431,11 @@ impl Reader<'_> {
             if let Some(text) = text {
                 let id = self.key.mac("value", text.as_bytes());
                 if !self.echoes.contains(&id) && !self.sensitive(&text) {
-                    self.data.identity.0[index] = Some(id);
+                    claims.0[index] = Some(id);
                 }
             }
         }
+        self.data.identity = claims;
     }
 }
 
@@ -464,25 +478,40 @@ fn controls(name: &str) -> bool {
             | "acl"
             | "buttons"
             | "controls"
+            | "menu"
             | "can"
     )
+}
+
+// A compact receipt on a record action must say what happened to that
+// record. Generic success, extra claims and a bare echo cannot identify it.
+fn signed_receipt(row: &Object) -> bool {
+    row.len() == 2
+        && row.iter().any(|(name, value)| {
+            matches!(name.as_str(), "status" | "state" | "progress")
+                && matches!(value.as_str(), Some("signed" | "approved"))
+        })
+}
+
+fn row_id_candidate(name: &str, value: &Value, site: &SiteSpec) -> Option<(u8, String)> {
+    let score = match compact(name).as_str() {
+        "id" | "pk" | "uuid" | "guid" => 4,
+        "objectid" | "rowid" | "rowkey" | "key" | "identifier" => 3,
+        "tenantid" | "orgid" | "ownerid" | "roleid" | "parentid" | "createdbyid" => return None,
+        _ if id_field(name) => 2,
+        _ => return None,
+    };
+    if secret(site, name) {
+        return None;
+    }
+    Some((score, scalar(value)?))
 }
 
 fn row_id<'a>(row: &'a Object, site: &SiteSpec) -> Option<(&'a str, String)> {
     let mut candidate = None;
     let mut rank = 0;
     for (name, value) in row {
-        if secret(site, name) {
-            continue;
-        }
-        let score = match compact(name).as_str() {
-            "id" | "pk" | "uuid" | "guid" => 4,
-            "objectid" | "rowid" | "rowkey" | "key" | "identifier" => 3,
-            "tenantid" | "orgid" | "ownerid" | "roleid" | "parentid" | "createdbyid" => continue,
-            _ if id_field(name) => 2,
-            _ => continue,
-        };
-        if let Some(id) = scalar(value) {
+        if let Some((score, id)) = row_id_candidate(name, value, site) {
             if score > rank {
                 candidate = Some((name.as_str(), id));
                 rank = score;

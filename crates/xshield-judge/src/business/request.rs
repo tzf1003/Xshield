@@ -23,6 +23,14 @@ const FIELDS: usize = u32::BITS as usize;
 const FIELD_BYTES: usize = 64;
 const SENT: usize = 256;
 
+// Only lives during extraction. Match the flat reading to the same JSON
+// occurrence before carrying its keyed target into the session.
+struct RowBinding {
+    at: String,
+    value: String,
+    target: Target,
+}
+
 // The wire format carries an ordered union of fields. Keep row membership
 // locally so heterogeneous batches check each row's own writable fields.
 #[derive(Debug, Default)]
@@ -247,10 +255,6 @@ impl<'a> RequestEvidence<'a> {
                 .credential
                 .and_then(|s| s.split_ascii_whitespace().next_back()),
         };
-        let (json, document) = self.read_document(req.body, &guard);
-        let rpc = document
-            .as_ref()
-            .is_some_and(|root| root.get("jsonrpc").is_some());
         let mut verbs = Verbs::from_route(req, route, &guard);
         // A resolved custom verb is an operation, not an object type.
         let collection = route_kind(
@@ -261,9 +265,14 @@ impl<'a> RequestEvidence<'a> {
                 path
             },
         );
+        let mut rows = Vec::new();
+        let (json, document) = self.read_document(req.body, &guard, collection, &mut rows);
+        let rpc = document
+            .as_ref()
+            .is_some_and(|root| root.get("jsonrpc").is_some());
         let mut preceding = None;
         let mut possible_path_target = None;
-        for value in &values.values {
+        for value in values.values.iter().chain(&Self::empty_form_fields(req)) {
             if is_header_at(&value.at) || value.at.ends_with("#name") {
                 continue;
             }
@@ -298,8 +307,7 @@ impl<'a> RequestEvidence<'a> {
                 continue;
             }
             if id_field(name) || value.at == "body[]" || value.at == "body.params[]" {
-                let hint = kind(self.key, value.key.as_deref().unwrap_or(name)).or(collection);
-                self.take_ids(value, hint);
+                self.take_ids(value, name, collection, &mut rows);
             } else if !pagination(name) {
                 if !json || value.at.starts_with("query.") {
                     self.add_field(field, None);
@@ -330,14 +338,20 @@ impl<'a> RequestEvidence<'a> {
         self.suppress |= self.input.incomplete;
     }
 
-    fn read_document(&mut self, body: &[u8], guard: &Privacy<'_>) -> (bool, Option<Value>) {
+    fn read_document(
+        &mut self,
+        body: &[u8],
+        guard: &Privacy<'_>,
+        collection: Option<Digest16>,
+        rows: &mut Vec<RowBinding>,
+    ) -> (bool, Option<Value>) {
         let body = body.trim_ascii();
         if !matches!(body.first(), Some(b'{' | b'[')) {
             return (false, None);
         }
         let document = business_document(body);
         if let Some(root) = &document {
-            self.read_fields(root, "", guard, None);
+            self.read_fields(root, "", guard, None, collection, rows);
         } else {
             self.input.incomplete = true;
             self.suppress = true;
@@ -361,6 +375,8 @@ impl<'a> RequestEvidence<'a> {
         path: &str,
         guard: &Privacy<'_>,
         owner: Option<Target>,
+        collection: Option<Digest16>,
+        rows: &mut Vec<RowBinding>,
     ) {
         match node {
             Value::Object(map) if !map.is_empty() => {
@@ -374,12 +390,14 @@ impl<'a> RequestEvidence<'a> {
                         } else {
                             format!("{path}.{name}")
                         };
-                        self.read_fields(value, &child, guard, owner);
+                        self.read_fields(value, &child, guard, owner, collection, rows);
                     }
                 }
             }
             Value::Array(array) if !array.is_empty() => {
                 let item = format!("{path}[]");
+                let named = kind(self.key, leaf(path));
+                let collection = named.or(collection);
                 for child in array {
                     let row = child.as_object().and_then(|row| {
                         let mut ids = row
@@ -390,13 +408,28 @@ impl<'a> RequestEvidence<'a> {
                             return None;
                         }
                         let id = super::origin::scalar(id)?;
+                        if rows.len() >= TARGETS {
+                            self.input.incomplete = true;
+                            return None;
+                        }
                         let labels = super::kinds::Labels::from_row(self.key, row);
-                        Some(Target {
+                        let (kind, _) =
+                            labels.resolve_row(self.key, name, collection, named.is_some());
+                        let target = Target {
                             id: self.key.mac("value", id.as_bytes()),
-                            kind: labels.resolve(self.key, name, None).0,
-                        })
+                            kind,
+                        };
+                        let separator = if item.starts_with('[') { "" } else { "." };
+                        rows.push(RowBinding {
+                            at: format!("body{separator}{item}.{name}"),
+                            value: id,
+                            target,
+                        });
+                        // An empty write set still belongs to this precise row.
+                        self.fields.rows.entry(target).or_default();
+                        Some(target)
                     });
-                    self.read_fields(child, &item, guard, row.or(owner));
+                    self.read_fields(child, &item, guard, row.or(owner), collection, rows);
                 }
             }
             _ if !path.is_empty() && !id_field(leaf(path)) => self.add_field(path, owner),
@@ -463,7 +496,25 @@ impl<'a> RequestEvidence<'a> {
         }
     }
 
-    fn take_ids(&mut self, value: &RequestValue, hint: Option<Digest16>) {
+    fn take_ids(
+        &mut self,
+        value: &RequestValue,
+        name: &str,
+        collection: Option<Digest16>,
+        rows: &mut Vec<RowBinding>,
+    ) {
+        // The flat value stream omits row indices. Consume each matching
+        // JSON binding once, in document order, even for repeated IDs.
+        if let Some(index) = rows
+            .iter()
+            .position(|row| row.at == value.at && row.value == value.value)
+        {
+            let target = rows.remove(index).target;
+            self.remember(target.id);
+            self.push_target(target);
+            return;
+        }
+        let hint = kind(self.key, value.key.as_deref().unwrap_or(name)).or(collection);
         for id in value.value.split(',') {
             if identifier(id) {
                 self.add_target(id, hint);
@@ -475,12 +526,16 @@ impl<'a> RequestEvidence<'a> {
 
     fn digest(&mut self, value: &str) -> Digest16 {
         let id = self.key.mac("value", value.as_bytes());
+        self.remember(id);
+        id
+    }
+
+    fn remember(&mut self, id: Digest16) {
         if self.sent.len() < SENT {
             self.sent.insert(id);
         } else {
             self.suppress = true;
         }
-        id
     }
 
     fn hint(&mut self, value: &str, kind: Option<Digest16>) {
@@ -497,6 +552,10 @@ impl<'a> RequestEvidence<'a> {
             id: self.digest(value),
             kind,
         };
+        self.push_target(target);
+    }
+
+    fn push_target(&mut self, target: Target) {
         if self.targets.contains(&target) {
             return;
         }
@@ -661,7 +720,10 @@ impl Verbs {
         incomplete: &mut bool,
     ) -> &'static str {
         let method = req.method;
-        let route_action = operation(route);
+        // A targetless sign-off retains its ordinary logout semantics.
+        let route_action = operation(route).filter(|action| {
+            targets || *action != Action::Approve || !crate::engine::is_logout_path(route)
+        });
         let fixed = match method {
             "DELETE" => Some(Action::Delete),
             "PATCH" | "PUT" => Some(Action::Edit),
@@ -684,6 +746,17 @@ impl Verbs {
         if self.ambiguous || self.list && self.explicit.is_some() {
             *incomplete = true;
             return fixed.map_or("unknown", Action::name);
+        }
+        // An exact POST entry may open a session. Object references, RPC
+        // selectors and write verbs still describe the actual operation.
+        if entry
+            && method == "POST"
+            && !targets
+            && self.explicit.is_none()
+            && !self.list
+            && fixed == Some(Action::View)
+        {
+            return "entry";
         }
         if let Some(action) = fixed {
             *incomplete |= self.explicit.is_some_and(|other| other != action) || self.list;

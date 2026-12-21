@@ -406,14 +406,45 @@ impl<J: JevPort> Judge<J> {
         let Some(value) = credential else {
             return false;
         };
-        let key = self.session_key(site.policy_scope(), value);
+        self.with_business_owner(site, id, value, now, |session| {
+            business::recheck(session, request_id, now)
+        })
+    }
+
+    fn with_business_owner(
+        &self,
+        site: &SiteSpec,
+        id: Digest16,
+        credential: &str,
+        now: u64,
+        check: impl FnOnce(&crate::context::SessionContext) -> bool,
+    ) -> bool {
+        let key = self.session_key(site.policy_scope(), credential);
         let entry = self.site(site.name());
         let mut guard = entry.lock();
         guard.store.owner_of(&key, now) == Some(id)
             && guard
                 .store
                 .existing(id, now)
-                .is_some_and(|session| business::recheck(session, request_id, now))
+                .is_some_and(|session| check(session))
+    }
+
+    pub(super) fn record_signoff(
+        &self,
+        site: &SiteSpec,
+        bound: Option<Digest16>,
+        obs: &super::Observation<'_>,
+        receipt: Option<&business::OriginEvidence>,
+    ) -> bool {
+        let (Some(id), Some(credential), Some(receipt)) = (bound, obs.credential, receipt) else {
+            return false;
+        };
+        self.with_business_owner(site, id, credential, obs.now_ms, |session| {
+            session
+                .business
+                .as_ref()
+                .is_some_and(|state| state.approved_record(receipt))
+        })
     }
 
     /// Discard the reservation if the exchange failed before observation.

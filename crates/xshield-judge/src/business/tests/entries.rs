@@ -7,7 +7,7 @@ fn lab() -> Lab {
         "name":"share","hosts":["local.test"],"origin":"http://local.test",
         "session":{"cookie":"SID"},
         "entries":["GET /share/{id}","HEAD /preview/{id}","GET /v1/folder/{id}/page",
-                   "GET /share/{id}/edit","POST /transfer/{id}"],
+                   "GET /share/{id}/edit","POST /transfer/{id}","POST /access/open"],
         "business_ai":{"evidence_ttl_minutes":1}
     }"#,
     )
@@ -154,4 +154,19 @@ fn unrelated_catalog_ids_do_not_claim_a_share_link_but_same_realm_vetoes_still_a
         "",
         None
     )));
+}
+
+#[test]
+fn registered_open_with_no_target_starts_a_session_but_keeps_object_checks() {
+    let mut lab = lab();
+    let entry = lab.request(1, "POST", "/access/open", "", None);
+    assert_eq!(entry.action, "entry");
+    assert!(!entry.incomplete);
+    let detail = lab.request(2, "POST", "/access/open", r#"{"reportId":31}"#, None);
+    assert_eq!(detail.action, "view");
+    assert_eq!(detail.targets[0].origin, "absent");
+    let selector = lab.request(3, "POST", "/access/open", r#"{"action":"edit"}"#, None);
+    assert!(selector.incomplete);
+    let other = lab.request(4, "POST", "/desk/open", "", None);
+    assert_ne!(other.action, "entry");
 }

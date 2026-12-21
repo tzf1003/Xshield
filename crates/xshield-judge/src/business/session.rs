@@ -178,7 +178,7 @@ impl Object {
 
     fn scoped_proof(
         &self,
-        target: Digest16,
+        target: Target,
         action: Option<Action>,
         fields: &Submitted,
         now: u64,
@@ -193,11 +193,8 @@ impl Object {
             && !right.prohibited()
             && let Some(scope) = &self.write_fields
         {
-            let owner = Target {
-                id: target,
-                kind: self.scope.map(|s| s.subtype).or(self.kind),
-            };
-            if let Some(since) = fields.permitted_since(owner, &scope.allowed) {
+            // Look up fields by the same collection and subtype used during extraction.
+            if let Some(since) = fields.permitted_since(target, &scope.allowed) {
                 right.interval = right.interval.max(since);
             } else {
                 *right = Right {
@@ -510,6 +507,35 @@ impl Evidence {
         }
     }
 
+    // Disambiguate a successful record sign-off from ending the session.
+    // A matching reply alone cannot create an approval or revive an old one.
+    pub(crate) fn approved_record(&self, obs: &OriginEvidence) -> bool {
+        let [row] = obs.rows.as_slice() else {
+            return false;
+        };
+        let Some(lease) = self.pending.get(&obs.id) else {
+            return false;
+        };
+        let [(target, proof)] = lease.checks.as_slice() else {
+            return false;
+        };
+        obs.signed_record
+            && obs.body == Body::Json
+            && self.accepts(&obs.policy)
+            && !lease.suppress
+            && !lease.prefetch
+            && !lease.background
+            && lease.action == Some(Action::Approve)
+            && target.kind.is_some()
+            && *target == row.target
+            && proof.right.is_some_and(|r| {
+                r.permission == Some(Permission::Allow)
+                    && !r.source.prefetch
+                    && r.source.live(obs.now)
+            })
+            && self.current(obs.id, obs.now)
+    }
+
     pub(super) fn current(&self, id: u128, now: u64) -> bool {
         self.generation != 0
             && self.pending.get(&id).is_some_and(|lease| {
@@ -551,7 +577,7 @@ impl Evidence {
             return Proof::default();
         }
         object.map_or_else(Proof::default, |row| {
-            row.scoped_proof(target.id, action, fields, now, form)
+            row.scoped_proof(target, action, fields, now, form)
         })
     }
 

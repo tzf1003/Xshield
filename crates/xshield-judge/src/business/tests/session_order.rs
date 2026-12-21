@@ -68,6 +68,78 @@ fn same_principal_refresh_keeps_older_list_and_restriction_responses() {
     assert!(!lab.valid(3));
 }
 
+fn pending_order_edit() -> Lab {
+    let mut lab = Lab::new();
+    lab.fetch(
+        1,
+        "/me",
+        r#"{"userId":"one","tenantId":"office","role":"editor"}"#,
+    );
+    lab.fetch(2, "/orders", r#"[{"id":11,"canEdit":true}]"#);
+    assert_eq!(lab.edit(3, 11).targets[0].origin, "allow");
+    assert!(lab.valid(3));
+    lab
+}
+
+#[test]
+fn colleague_details_preserve_the_pending_order_edit_and_its_source() {
+    for detail in [
+        r#"{"memberId":22,"role":"reader"}"#,
+        r#"{"uuid":"member-22","tenantId":"other"}"#,
+        r#"{"row_key":22,"userId":"two","roles":["reader"]}"#,
+        r#"{"memberNo":22,"organizationId":"other","roleId":7}"#,
+        r#"{"member_id":22,"userId":"two","role":"reader"}"#,
+    ] {
+        let mut lab = pending_order_edit();
+        lab.fetch(4, "/members/22", detail);
+        assert!(lab.valid(3), "{detail}");
+        let edit = lab.edit(5, 11);
+        assert_eq!(edit.targets[0].origin, "allow", "{detail}");
+        assert_eq!(edit.targets[0].source, Some(rid(2)), "{detail}");
+    }
+}
+
+#[test]
+fn unwrapped_and_explicit_identity_changes_retire_pending_edits() {
+    for (path, change) in [
+        ("/home", r#"{"userId":"two","tenantId":"office"}"#),
+        ("/home", r#"{"userId":"one","tenantId":"other"}"#),
+        ("/home", r#"{"current_user_id":"two"}"#),
+        ("/home", r#"{"organizationId":"other"}"#),
+        ("/profile", r#"{"memberId":22,"role":"reader"}"#),
+        (
+            "/members/22",
+            r#"{"memberId":22,"principal":{"role":"reader"}}"#,
+        ),
+    ] {
+        let mut lab = pending_order_edit();
+        lab.fetch(4, path, change);
+        assert!(!lab.valid(3), "{change}");
+        assert_eq!(lab.edit(5, 11).targets[0].origin, "absent", "{change}");
+    }
+}
+
+#[test]
+fn order_detail_revocation_only_retires_the_named_order() {
+    let mut lab = Lab::new();
+    lab.fetch(1, "/me", r#"{"role":"editor"}"#);
+    lab.fetch(
+        2,
+        "/orders",
+        r#"[{"id":11,"canEdit":true},{"id":12,"canEdit":true}]"#,
+    );
+    lab.edit(3, 11);
+    lab.edit(4, 12);
+    lab.fetch(
+        5,
+        "/orders/11",
+        r#"{"orderId":11,"role":"reader","revoked":true}"#,
+    );
+    assert!(!lab.valid(3));
+    assert!(lab.valid(4));
+    assert!(confirmed_denial(&lab.edit(6, 11)));
+}
+
 #[test]
 fn stale_disagreeing_claims_cannot_switch_accounts_or_supply_rows() {
     let mut lab = Lab::new();

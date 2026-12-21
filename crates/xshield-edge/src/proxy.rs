@@ -1379,6 +1379,20 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             return Ok(());
         }
         ctx.issued = issued_credential(site.spec(), response);
+        // An empty credential header can explicitly end a session. Even a
+        // successful record receipt must never override that signal.
+        if site.spec().business_ai().is_some()
+            && response.headers.contains_key(match site.spec().session() {
+                SessionCredential::Header(name) => name.as_str(),
+                SessionCredential::Cookie(_) => "set-cookie",
+            })
+            && ctx
+                .resolved
+                .as_ref()
+                .is_some_and(|route| xshield_judge::engine::is_logout_path(route.logical_path()))
+        {
+            ctx.learning.skip = true;
+        }
         let site = Arc::clone(site);
         let tls = session.digest().is_some_and(|d| d.ssl_digest.is_some());
         self.flow_response(&site, ctx, session.req_header(), response);

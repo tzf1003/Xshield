@@ -245,6 +245,178 @@ fn equal_ids_in_a_typed_batch_have_independent_write_sets() {
     assert_eq!(invalid.targets[1].origin, "allow");
 }
 
+const MEDIA: &str = r#"{
+    "books":[{"id":19,"canEdit":true,"editableFields":["title"]}],
+    "films":[{"id":19,"canEdit":true,"editableFields":["length"]}]
+}"#;
+
+#[test]
+fn named_batches_keep_equal_ids_and_their_write_sets_separate() {
+    let mut lab = Lab::new();
+    lab.fetch(1, "/catalog", MEDIA);
+    let book = lab.request(2, "PATCH", "/books/19", "{}", None);
+    let film = lab.request(3, "PATCH", "/films/19", "{}", None);
+    assert_ne!(book.targets[0].object, film.targets[0].object);
+    for (id, body) in [
+        (
+            4,
+            r#"{"books":[{"id":19,"title":"intro"}],"films":[{"id":19,"length":24}]}"#,
+        ),
+        (
+            5,
+            r#"{"films":[{"id":19,"length":24}],"books":[{"id":19,"title":"intro"}]}"#,
+        ),
+    ] {
+        let edit = lab.request(id, "PATCH", "/catalog", body, None);
+        assert!(!edit.incomplete);
+        assert_eq!(edit.fields, ["books[].title", "films[].length"]);
+        assert_eq!(
+            edit.targets,
+            [book.targets[0].clone(), film.targets[0].clone()]
+        );
+        assert!(edit.targets.iter().all(|t| t.origin == "allow"));
+        assert!(lab.valid(id));
+    }
+}
+
+#[test]
+fn named_batch_checks_each_row_and_rejects_the_whole_invalid_edit() {
+    let mut lab = Lab::new();
+    lab.fetch(1, "/catalog", MEDIA);
+    let mixed = lab.request(
+        2,
+        "POST",
+        "/save",
+        r#"{"films":[{"id":19,"title":"intro"}],"books":[{"id":19,"title":"draft"}]}"#,
+        None,
+    );
+    assert!(!mixed.incomplete);
+    assert_eq!(mixed.targets.len(), 2);
+    assert_eq!(mixed.targets[0].origin, "allow");
+    assert_eq!(mixed.targets[1].origin, "deny");
+    assert!(confirmed_denial(&mixed));
+}
+
+#[test]
+fn named_batch_preserves_an_empty_row_write_set() {
+    let mut lab = Lab::new();
+    lab.fetch(1, "/catalog", MEDIA);
+    let edit = lab.request(
+        2,
+        "PATCH",
+        "/catalog",
+        r#"{"books":[{"id":19}],"films":[{"id":19,"length":24}]}"#,
+        None,
+    );
+    assert!(!edit.incomplete);
+    assert_eq!(edit.targets.len(), 2);
+    assert!(edit.targets.iter().all(|t| t.origin == "allow"));
+}
+
+#[test]
+fn named_batch_resolves_row_selectors_within_their_collection() {
+    let mut lab = Lab::new();
+    lab.fetch(
+        1,
+        "/desk",
+        r#"{"catalog":[
+            {"id":19,"type":"book","canEdit":true,"editableFields":["type","title"]},
+            {"id":19,"type":"film","canEdit":true,"editableFields":["type","length"]}
+        ]}"#,
+    );
+    let edit = lab.request(
+        2,
+        "PATCH",
+        "/desk",
+        r#"{"catalog":[
+            {"id":19,"type":"film","length":24},
+            {"id":19,"type":"book","title":"draft"}
+        ]}"#,
+        None,
+    );
+    assert!(!edit.incomplete);
+    assert_eq!(edit.targets.len(), 2);
+    assert_ne!(edit.targets[0].object, edit.targets[1].object);
+    assert!(edit.targets.iter().all(|t| t.origin == "allow"));
+    assert!(lab.valid(2));
+    let mixed = lab.request(
+        3,
+        "PATCH",
+        "/desk",
+        r#"{"catalog":[
+            {"id":19,"type":"book","title":"draft"},
+            {"id":19,"type":"film","title":"intro"}
+        ]}"#,
+        None,
+    );
+    assert!(!mixed.incomplete);
+    assert_eq!(mixed.targets.len(), 2);
+    assert_eq!(mixed.targets[0], edit.targets[1]);
+    assert_eq!(mixed.targets[1].object, edit.targets[0].object);
+    assert_eq!(mixed.targets[1].origin, "deny");
+    assert!(confirmed_denial(&mixed));
+}
+
+#[test]
+fn equal_subtypes_in_different_collections_keep_their_own_fields() {
+    let mut lab = Lab::new();
+    lab.fetch(
+        1,
+        "/desk",
+        r#"{"books":[{"id":19,"type":"draft","canEdit":true,"editableFields":["type","title"]}],
+            "films":[{"id":19,"type":"draft","canEdit":true,"editableFields":["type","length"]}]}"#,
+    );
+    let edit = lab.request(
+        2,
+        "PATCH",
+        "/desk",
+        r#"{"books":[{"id":19,"type":"draft","title":"intro"}],
+            "films":[{"id":19,"type":"draft","length":90}]}"#,
+        None,
+    );
+    assert!(!edit.incomplete);
+    assert_eq!(edit.targets.len(), 2);
+    assert_ne!(edit.targets[0].object, edit.targets[1].object);
+    assert!(edit.targets.iter().all(|t| t.origin == "allow"));
+    assert!(lab.valid(2));
+    let mixed = lab.request(
+        3,
+        "PATCH",
+        "/desk",
+        r#"{"books":[{"id":19,"type":"draft","length":40}],
+            "films":[{"id":19,"type":"draft","length":90}]}"#,
+        None,
+    );
+    assert_eq!(mixed.targets[0].origin, "deny");
+    assert_eq!(mixed.targets[1].origin, "allow");
+    assert!(confirmed_denial(&mixed));
+}
+
+#[test]
+fn named_batch_with_distinct_ids_preserves_shared_field_checks() {
+    let mut lab = Lab::new();
+    lab.fetch(1, "/catalog", r#"{"books":[{"id":19,"canEdit":true,"editableFields":["title"]}],"films":[{"id":23,"canEdit":true,"editableFields":["length"]}]}"#);
+    let edit = lab.request(
+        2,
+        "PATCH",
+        "/catalog",
+        r#"{"books":[{"id":19,"title":"draft"}],"films":[{"id":23,"length":24}]}"#,
+        None,
+    );
+    assert!(!edit.incomplete);
+    assert_eq!(edit.targets.len(), 2);
+    assert!(edit.targets.iter().all(|t| t.origin == "allow"));
+    let shared = lab.request(
+        3,
+        "PATCH",
+        "/catalog",
+        r#"{"books":[{"id":19,"title":"draft"}],"films":[{"id":23,"length":24}],"title":"shared"}"#,
+        None,
+    );
+    assert_eq!(shared.targets[0].origin, "allow");
+    assert_eq!(shared.targets[1].origin, "deny");
+}
+
 #[test]
 fn conflicting_type_parameters_cannot_choose_a_grant_or_hide_an_untyped_sibling() {
     let mut lab = Lab::new();
@@ -321,4 +493,55 @@ fn ordinary_foreign_keys_do_not_authorize_the_parent_collection() {
     );
     let visit = lab.request(2, "PATCH", "/visits/87", "{}", None);
     assert_eq!(visit.targets[0].origin, "absent");
+}
+
+#[test]
+fn a_business_number_identifies_the_row_and_not_its_page_or_contact_number() {
+    let mut lab = Lab::new();
+    lab.fetch(
+        1,
+        "/inbox",
+        r#"{"pageNumber":7,"invoices":[
+        {"invoiceNumber":311,"phoneNumber":"45678","controls":["read","modify"]},
+        {"invoice_number":412,"controls":["view"]}
+    ]}"#,
+    );
+    let edit = lab.request(2, "PATCH", "/invoices/311", "{}", None);
+    assert_eq!(edit.targets[0].origin, "allow");
+    let view = lab.request(3, "GET", "/invoices/412", "", None);
+    assert_eq!(view.targets[0].origin, "allow");
+    let other = lab.request(4, "PATCH", "/invoices/412", "{}", None);
+    assert_ne!(other.targets[0].origin, "allow");
+    let by_number = lab.request(5, "GET", "/detail?invoiceNumber=311", "", None);
+    assert_eq!(by_number.targets, edit.targets);
+    for (i, path) in ["/phones/45678", "/pages/7"].iter().enumerate() {
+        let query = lab.request(i as u128 + 6, "GET", path, "", None);
+        assert_eq!(query.targets[0].origin, "absent");
+    }
+}
+
+#[test]
+fn menu_actions_bind_to_their_row_and_only_the_named_operation() {
+    let mut lab = Lab::new();
+    lab.fetch(
+        1,
+        "/inbox",
+        r#"{"documents":[
+        {"draft_id":9,"menu":["inspect","revise"]},
+        {"draft_id":8,"menu":["inspect","sign off"]},
+        {"draft_id":7,"title":"revise","menu":["inspect"]}
+    ]}"#,
+    );
+    let view = lab.request(2, "GET", "/read?draft_id=9", "", None);
+    assert_eq!(view.targets[0].origin, "allow");
+    let edit = lab.request(3, "POST", "/work/revise", r#"{"draft_id":9}"#, None);
+    assert_eq!(edit.action, "edit");
+    assert_eq!(edit.targets[0].origin, "allow");
+    let approval = lab.request(4, "POST", "/work/sign-off", r#"{"draft_id":8}"#, None);
+    assert_eq!(approval.action, "approve");
+    assert_eq!(approval.targets[0].origin, "allow");
+    let other = lab.request(5, "POST", "/work/sign-off", r#"{"draft_id":9}"#, None);
+    assert_ne!(other.targets[0].origin, "allow");
+    let title = lab.request(6, "PATCH", "/drafts/7", "{}", None);
+    assert_ne!(title.targets[0].origin, "allow");
 }

@@ -101,12 +101,14 @@ impl Action {
 
     fn parse(text: &str) -> Option<Self> {
         match text {
-            "view" | "read" | "get" | "show" | "detail" | "details" | "open" => Some(Self::View),
-            "edit" | "update" | "save" | "modify" | "write" | "patch" | "put" | "change" => {
-                Some(Self::Edit)
+            "view" | "read" | "get" | "show" | "detail" | "details" | "open" | "inspect" => {
+                Some(Self::View)
             }
+            "edit" | "update" | "save" | "modify" | "write" | "patch" | "put" | "change"
+            | "revise" => Some(Self::Edit),
             "delete" | "remove" | "destroy" => Some(Self::Delete),
-            "approve" | "approval" | "authorize" => Some(Self::Approve),
+            "approve" | "approval" | "authorize" | "sign off" | "sign-off" | "sign_off"
+            | "signoff" => Some(Self::Approve),
             "export" | "download" => Some(Self::Export),
             "create" | "add" | "insert" | "new" => Some(Self::Create),
             _ => None,
@@ -131,6 +133,10 @@ impl Action {
 fn operation(text: &str) -> Option<Action> {
     if text.len() > 128 {
         return None;
+    }
+    // Resolve a complete compound operation before splitting RPC words.
+    if let Some(action) = Action::parse(&text.to_ascii_lowercase()) {
+        return Some(action);
     }
     let mut word = String::new();
     let mut lower = false;
@@ -233,11 +239,24 @@ fn id_field(name: &str) -> bool {
         single,
         "link" | "valid" | "invalid" | "paid" | "statuscode" | "zipcode" | "errorcode" | "method"
     ) && (crate::values::is_id_like(single)
+        || business_number(name)
         || single.ends_with("key")
         || matches!(
             single,
             "object" | "target" | "identifier" | "serial" | "number" | "record"
         ))
+}
+
+// Only a separate Number word can qualify a document reference. A page,
+// contact or position in a list is not the identity of the business row.
+fn business_number(name: &str) -> bool {
+    if !(name.ends_with("Number") || name.ends_with("_number") || name.ends_with("-number")) {
+        return false;
+    }
+    let words = kind_words(name);
+    matches!(words.as_slice(), [.., entity, suffix] if suffix == "number"
+        && !matches!(entity.as_str(), "page" | "phone" | "telephone" | "mobile" | "fax"
+            | "contact" | "line" | "row" | "sequence" | "street" | "house" | "card" | "account"))
 }
 
 fn secret(site: &SiteSpec, name: &str) -> bool {

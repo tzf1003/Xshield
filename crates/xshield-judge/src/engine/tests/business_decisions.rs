@@ -55,6 +55,70 @@ async fn source(judge: &Judge<FakeJev>, site: &SiteSpec, data: &[u8]) {
 }
 
 #[tokio::test]
+async fn sign_off_needs_both_a_prior_approval_and_a_matching_origin_receipt() {
+    let approved = br#"{"order_id":1001,"status":"approved"}"#.as_slice();
+    for (path, receipt, keep) in [
+        ("/desk/sign-off", approved, true),
+        (
+            "/desk/sign-off",
+            br#"{"order_id":1002,"status":"approved"}"#,
+            false,
+        ),
+        (
+            "/desk/sign-off",
+            br#"{"order_id":1001,"status":"queued"}"#,
+            false,
+        ),
+        (
+            "/desk/sign-off",
+            br#"{"order_id":1001,"status":"signed","signedOut":true}"#,
+            false,
+        ),
+        ("/desk/sign-off", b"{}", false),
+        ("/desk/sign-out", approved, false),
+    ] {
+        let model = FakeJev::new();
+        let judge = judge(&model);
+        let site = policy("deny", "deny");
+        source(
+            &judge,
+            &site,
+            br#"[{"order_id":1001,"canApprove":true,"canEdit":true}]"#,
+        )
+        .await;
+        let request = RequestFacts {
+            path,
+            ..save(B, br#"{"order_id":1001,"action":"approve"}"#)
+        };
+        let decision = judge.judge(&site, &request).await;
+        assert!(decision.forward, "{}", path);
+        judge.observe_bound(
+            &site,
+            &Observation {
+                request_id: B,
+                method: "POST",
+                path,
+                body: receipt,
+                ..list_response("desk-session", 151)
+            },
+            None,
+            false,
+            decision.bound,
+        );
+        let next = judge.judge(&site, &save(C, EDIT)).await;
+        assert_eq!(
+            next.forward,
+            keep,
+            "{path} {:?}",
+            std::str::from_utf8(receipt)
+        );
+        if !keep {
+            assert_eq!(next.refuse_status, 401);
+        }
+    }
+}
+
+#[tokio::test]
 async fn every_copy_calls_jev_and_late_allow_cannot_reopen_a_prohibition() {
     let model = FakeJev::new();
     let judge = judge(&model);

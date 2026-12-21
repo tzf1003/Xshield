@@ -13,6 +13,52 @@ impl Lab {
 }
 
 #[test]
+fn clearing_an_optional_field_is_an_edit_and_requires_write_permission() {
+    let mut lab = Lab::new();
+    lab.fetch(1, "/notes", FORM);
+    let input = lab.submit(2, "/dispatch", "noteId=28&summary=");
+    assert_eq!(input.action, "edit");
+    assert_eq!(input.fields, ["summary"]);
+    assert_eq!(input.targets[0].origin, "allow");
+    assert_eq!(input.targets[0].source, Some(rid(1)));
+    assert!(!input.incomplete);
+    assert!(lab.valid(2));
+
+    lab.fetch(3, "/notes", r#"[{"id":28,"writableFields":["priority"]}]"#);
+    assert!(!lab.valid(2));
+    let denied = lab.submit(4, "/dispatch", "summ%61ry=&noteId=28");
+    assert_eq!(denied.fields, ["summary"]);
+    assert!(confirmed_denial(&denied));
+}
+
+#[test]
+fn clearing_one_field_keeps_the_other_submitted_fields() {
+    let mut lab = Lab::new();
+    let form = FORM.replace("<button>", "<input name='title'><button>");
+    lab.fetch(1, "/notes", &form);
+    lab.fetch(2, "/notes", r#"[{"id":28,"writableFields":["title"]}]"#);
+    let input = lab.submit(3, "/dispatch", "noteId=28&title=draft&summary=");
+    assert_eq!(input.action, "edit");
+    assert_eq!(input.fields, ["title", "summary"]);
+    assert!(confirmed_denial(&input));
+}
+
+#[test]
+fn empty_controls_preserve_absence_and_privacy() {
+    let mut lab = Lab::new();
+    lab.fetch(1, "/notes", FORM);
+    let absent = lab.submit(2, "/dispatch", "noteId=28");
+    assert!(absent.fields.is_empty());
+    assert_eq!(absent.action, "unknown");
+    let missing_id = lab.submit(3, "/dispatch", "noteId=&summary=");
+    assert!(missing_id.targets.is_empty());
+    assert!(missing_id.incomplete);
+    let extra = lab.submit(4, "/dispatch", "noteId=28&summary=&privatefield=");
+    assert_eq!(extra.fields, ["summary"]);
+    assert_eq!(extra.action, "unknown");
+}
+
+#[test]
 fn only_a_corresponding_submit_can_use_form_evidence() {
     let mut lab = Lab::new();
     lab.fetch(1, "/notes", FORM);
@@ -36,7 +82,11 @@ fn only_a_corresponding_submit_can_use_form_evidence() {
         ("/dispatch", "noteId=28&summary=concept&rank=1"),
         ("/dispatch", "noteId=28&summary=concept&rank="),
         ("/dispatch", "noteId=28&summary=a&summary=b"),
+        ("/dispatch", "noteId=28&summary=&summary="),
+        ("/dispatch", "noteId=28&summary=a&summ%61ry="),
+        ("/dispatch", "noteId=28&noteId=&summary="),
         ("/dispatch", "noteId=28&noteId=28&summary=concept"),
+        ("/dispatch", "noteId=28&summary"),
         ("/dispatch", "noteId=28"),
     ]
     .into_iter()

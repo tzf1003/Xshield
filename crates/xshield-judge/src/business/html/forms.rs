@@ -1,9 +1,10 @@
 //! A submit control describes one form, never the object's other operations.
 //! Only the keyed shape and the observed submit state leave the HTML reader.
 use super::{Action, Reader, Tag, id_field, identifier, operation, percent_decode, secret};
+use crate::business::RequestEvidence;
 use crate::context::{ContextKey, Digest16};
 use crate::engine::RequestFacts;
-use crate::values::media_kind;
+use crate::values::{RequestValue, media_kind};
 
 const MEDIA: &str = "application/x-www-form-urlencoded";
 const MAX_FORMS: usize = 128;
@@ -52,14 +53,7 @@ fn signature(
     key.mac("business.form", shape.as_bytes())
 }
 
-/// Verify the entire wire shape, including duplicates and empty fields which
-/// the general value extractor can legitimately omit.
-pub(crate) fn submission(
-    key: &ContextKey,
-    req: &RequestFacts<'_>,
-    target: Digest16,
-    submitted: &[String],
-) -> Option<Digest16> {
+fn form_body<'a>(req: &RequestFacts<'a>) -> Option<&'a str> {
     if req.method != "POST"
         || req.query.is_some()
         || !path_ok(req.path)
@@ -68,9 +62,46 @@ pub(crate) fn submission(
     {
         return None;
     }
+    std::str::from_utf8(req.body).ok()
+}
+
+impl RequestEvidence<'_> {
+    // The shared extractor skips empty strings. Restore explicit clears only
+    // for business field checks, subject to the same privacy and ID rules.
+    pub(in crate::business) fn empty_form_fields(req: &RequestFacts<'_>) -> Vec<RequestValue> {
+        let Some(body) = form_body(req) else {
+            return Vec::new();
+        };
+        let mut empty = Vec::new();
+        for pair in body.split('&') {
+            let Some((name, "")) = pair.split_once('=') else {
+                continue;
+            };
+            let name = percent_decode(name, true);
+            if !name_ok(&name) || empty.len() == MAX_FIELDS {
+                return Vec::new();
+            }
+            empty.push(RequestValue {
+                at: format!("body.{name}"),
+                key: Some(name),
+                value: String::new(),
+                inert: true,
+            });
+        }
+        empty
+    }
+}
+
+/// Verify the entire wire shape, including duplicates and empty fields.
+pub(crate) fn submission(
+    key: &ContextKey,
+    req: &RequestFacts<'_>,
+    target: Digest16,
+    submitted: &[String],
+) -> Option<Digest16> {
     let mut object = None;
     let mut fields = Vec::new();
-    for pair in std::str::from_utf8(req.body).ok()?.split('&') {
+    for pair in form_body(req)?.split('&') {
         let (name, value) = pair.split_once('=')?;
         let name = percent_decode(name, true);
         if !name_ok(&name) {

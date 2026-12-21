@@ -2568,10 +2568,15 @@ impl<J: JevPort> Judge<J> {
                 .is_some()
         });
         let issuing_redirect = (300..400).contains(&observation.status) && issued.is_some();
+        let mut origin_evidence = site
+            .business_ai()
+            .map(|_| business::OriginEvidence::extract(&self.key, site, observation));
         if site.strict_entries()
             && !observation.would_block
             && (observation.status == 401
-                || (success || issuing_redirect) && is_logout_path(resolved.logical_path()))
+                || (success || issuing_redirect)
+                    && is_logout_path(resolved.logical_path())
+                    && !self.record_signoff(site, bound, observation, origin_evidence.as_ref()))
         {
             self.revoke_credential(site, observation.credential, observation.now_ms);
             summary.skip = Some(Skip::Status);
@@ -2744,9 +2749,6 @@ impl<J: JevPort> Judge<J> {
             };
         let updates =
             authorization::Updates::prepare(site, observation, resolved, &values, &value_digests);
-        let mut origin_evidence = site
-            .business_ai()
-            .map(|_| business::OriginEvidence::extract(&self.key, site, observation));
         let declared_user = prepared_claims
             .iter()
             .any(|claim| claim.role == IdentityRole::User);
