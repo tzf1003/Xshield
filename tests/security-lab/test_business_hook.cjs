@@ -145,6 +145,13 @@ async function standalone(browser) {
         '/list': [{id:4130}],
         '/query': [{id:4130}],
         '/catalog': [{id:4140,type:url.searchParams.get('category')}],
+        '/invoices': [{invoiceNumber:311},{invoice_number:412}],
+        '/invoices/311': {'invoice-number':311},
+        '/desk': {
+          tickets:[{work_no:71},{workNo:72}], visits:[{work_no:71},{workNum:73}],
+          drafts:[{guid:74},{id:75,invoiceNumber:76},{invoiceNumber:77,quoteNumber:78}],
+          pageNumber:79, notes:[{orderLineNumber:80},{mobile_number:81},{invoicenumber:82}],
+        },
       };
       const data = rows[url.pathname] || {ok:true};
       if (url.pathname === '/older') await new Promise(resolve => setTimeout(resolve, 80));
@@ -388,6 +395,42 @@ async function standalone(browser) {
   });
   compare(await collision.fetchPage('/two-types'), [
     [catalogOrder.id,'4140','edit','enabled'],[catalogLoan.id,'4140','approve','enabled'],
+  ]);
+  // The list supplies only references. The page alone offers editing on one row.
+  const invoices = await open();
+  await invoices.page.evaluate(async () => {
+    const [draft, issued] = await (await fetch('/invoices')).json();
+    const main = document.querySelector('main');
+    main.innerHTML =
+      '<article data-id="' + draft.invoiceNumber + '"><button>Edit</button></article>' +
+      '<article data-invoice-id="' + issued.invoice_number + '"><button>View</button></article>';
+    main.querySelector('button').onclick = () => fetch('/save', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(draft),
+    });
+  });
+  const invoiceList = invoices.traffic.at(-1);
+  const save = invoices.page.waitForResponse(r => r.url().endsWith('/save'));
+  await invoices.page.getByRole('button', {name:'Edit'}).click();
+  const saved = await save;
+  assert.equal(saved.status(), 200);
+  assert.deepEqual(saved.request().postDataJSON(), {invoiceNumber:311});
+  compare(invoices.traffic.at(-1), [
+    [invoiceList.id,'311','edit','enabled'],[invoiceList.id,'412','view','enabled'],
+  ]);
+  const invoiceDetail = await invoices.fetchPage('/invoices/311');
+  compare(await invoices.fetchPage('/refreshed'), [[invoiceDetail.id,'311','edit','enabled']]);
+  // A table's first cell needs a unique JSON row. The two lists share 71.
+  const desk = await invoices.fetchPage('/desk');
+  await invoices.page.evaluate(() => {
+    document.querySelector('main').innerHTML =
+      '<article data-ticket-id="72"><button>Edit</button></article>' +
+      '<article data-visit-id="73"><button>View</button></article>' +
+      '<table>' + [71,74,75,76,77,78,79,80,81,82].map(id =>
+        '<tr><td>' + id + '</td><td><button>View</button></td></tr>').join('') + '</table>';
+  });
+  compare(await invoices.fetchPage('/desk-view'), [
+    [desk.id,'72','edit','enabled'],[desk.id,'73','view','enabled'],
+    [desk.id,'74','view','enabled'],[desk.id,'75','view','enabled'],
   ]);
   const next = await open();
   assert.notEqual(next.documentId, documentId);

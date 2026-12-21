@@ -202,7 +202,9 @@ impl<'a> RequestEvidence<'a> {
                     });
                 }
             }
-            if data.input.action == "unknown"
+            // A native form can corroborate a known verb or supply a missing one.
+            // Site-declared operations require their own per-object evidence.
+            if data.candidate.is_none()
                 && !data.input.incomplete
                 && let [target] = data.targets.as_slice()
             {

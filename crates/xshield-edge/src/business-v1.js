@@ -15,6 +15,19 @@
   const sensitive = /pass(?:word|wd)?|pwd|secret|token|session|cookie|credential|auth|csrf|otp|answer|cvv|api[-_]?key|e-?mail|phone|account|user[-_]?id|tenant[-_]?id|owner[-_]?id|^(?:user|owner|identity|tenant|profile|sid)$/i;
   const idKey = key => !sensitive.test(key) &&
     /^(?:id|uuid|key|pk|object|record|target|identifier|[a-z][a-z0-9_-]{0,24}(?:Id|ID|Key|[-_]id|[-_]key))$/.test(key);
+  // Match business_number and kind_words on JSON keys only. A short serial
+  // (No/Num) needs the same word boundary and exclusions as Number here.
+  function numberKind(key) {
+    if (!/(?:Number|No|Num|[-_](?:number|no|num))$/.test(key)) return;
+    const words = key.replace(/([a-z])([A-Z])/g, '$1 $2').split(/[^a-zA-Z]+/);
+    if (!/^(?:number|no|num)$/i.test(words.pop())) return;
+    while (words.length) {
+      const word = words.pop().toLowerCase().replace(/s+$/, '');
+      if (word.length < 3 || /^(?:api|rest|data|value|service|get|set|save|query|list|update|delete|add|create|remove|find|search|fetch|load|put|post|submit)$/.test(word)) continue;
+      if (/^(?:page|phone|telephone|mobile|fax|contact|line|row|sequence|street|house|card|account)$/.test(word)) return;
+      return word;
+    }
+  }
   const identifier = value => {
     if (typeof value === 'number' && Number.isSafeInteger(value)) value = String(value);
     if (typeof value !== 'string' || value.length > 64 || sensitive.test(value)) return;
@@ -84,31 +97,63 @@
     // of each other. Skip dynamic paths and never retain query strings.
     const fallback = /^\/[a-z/_-]{0,96}$/i.test(url.pathname) && !sensitive.test(url.pathname) ?
       url.pathname : source;
+    function index(id, primary, type) {
+      const slot = (primary || fallback) + (type && type !== primary ? ':' + type : '');
+      if (!seen.has(id)) seen.set(id, new Map());
+      seen.get(id).set(slot, {kind:primary, type});
+    }
     let budget = 2048;
     for (let i = 0; i < work.length && budget > 0; i++) {
-      const [row, parent] = work[i];
+      const [row, parent, arrayKind] = work[i];
       if (!row || typeof row !== 'object') continue;
       const declared = collection(row.objectType);
       const kind = declared || parent;
+      let primary, serial;
       for (const key in row) {
         if (--budget < 0) break;
         if (!Object.hasOwn(row, key) || key.length > 48 || sensitive.test(key)) continue;
         const value = row[key];
         if (value && typeof value === 'object') {
-          if (work.length < 512) work.push([value, collection(key) || kind]);
+          if (work.length < 512) {
+            const child = collection(key);
+            const direct = Array.isArray(value) ? child : Array.isArray(row) ? arrayKind : undefined;
+            work.push([value, child || kind, direct]);
+          }
           continue;
         }
-        if (!idKey(key)) continue;
+        if (typeof value !== 'string' && typeof value !== 'number') continue;
+        // As in row_id, prefer a unique primary ID to a business serial.
+        if (/^(?:id|uuid|guid|pk)$/i.test(key)) {
+          primary = primary === undefined ? value : null;
+          continue;
+        }
+        if (!idKey(key)) {
+          const field = numberKind(key);
+          if (!field) continue;
+          serial = serial === undefined ? {field, key, value} : null;
+          continue;
+        }
+        serial = null;
         const id = identifier(value);
         if (!id) continue;
+        const field = collection(key);
+        index(id, field || kind, field || declared ? undefined : collection(row.type));
+      }
+      if (budget < 0) break;
+      if (primary !== undefined) {
         // A generic "type" can distinguish rows on a shared endpoint, but
         // must not merge different collections that share a value like "pending".
-        const field = collection(key);
-        const primary = field || kind;
-        const type = field || declared ? undefined : collection(row.type);
-        const slot = (primary || fallback) + (type && type !== primary ? ':' + type : '');
-        if (!seen.has(id)) seen.set(id, new Map());
-        seen.get(id).set(slot, {kind:primary, type});
+        const id = identifier(primary);
+        if (id) index(id, kind, declared ? undefined : collection(row.type));
+      } else if (serial) {
+        const id = identifier(serial.value);
+        if (!id) continue;
+        // Like resolve_row, qualify short serials by their direct named array.
+        if (arrayKind && !declared && !collection(row.type) && !/number$/i.test(serial.key)) {
+          index(id, arrayKind, serial.field);
+        } else {
+          index(id, serial.field);
+        }
       }
     }
     // The wire can identify only (source, object). A mixed response remains

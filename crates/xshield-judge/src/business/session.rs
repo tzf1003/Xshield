@@ -633,6 +633,7 @@ impl Evidence {
         if let Some(signature) = fields.form.take()
             && (req.report.is_none() || document.is_some())
             && let Some(bound) = self.form(signature, document, now)
+            && (req.input.action == "unknown" || req.input.action == bound.action().name())
         {
             req.input.action = bound.action().name().into();
             fields.form = Some(signature);
@@ -759,10 +760,18 @@ impl Evidence {
     }
 
     fn changed(&mut self, obs: &OriginEvidence, lease: Option<&Lease>) -> Option<bool> {
-        let values = obs
-            .identity
-            .0
-            .map(|claim| claim.filter(|id| !lease.is_some_and(|r| r.sent.contains(id))));
+        let detail = lease.is_some_and(|r| {
+            r.checks
+                .iter()
+                .any(|(target, _)| obs.envelope_ids.contains(&Some(target.id)))
+        });
+        let mut values = obs.identity.0;
+        for (slot, hint) in values.iter_mut().zip(obs.envelope.0) {
+            if slot.is_none() && !detail {
+                *slot = hint;
+            }
+            *slot = slot.filter(|id| !lease.is_some_and(|r| r.sent.contains(id)));
+        }
         // Check the complete envelope before mutating any claim. A late
         // contradictory identity cannot supply rows under today's identity.
         for (i, value) in values.iter().enumerate() {

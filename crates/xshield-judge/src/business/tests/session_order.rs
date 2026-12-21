@@ -100,11 +100,40 @@ fn colleague_details_preserve_the_pending_order_edit_and_its_source() {
 }
 
 #[test]
+fn a_requested_user_record_is_not_an_unwrapped_login_change() {
+    for (path, detail) in [
+        ("/users/22", r#"{"userId":22,"role":"reader"}"#),
+        (
+            "/lookup?user_id=22",
+            r#"{"user_id":"22","tenantId":8,"roles":["finance"]}"#,
+        ),
+        ("/roles/22", r#"{"roleId":22,"role":"reviewer"}"#),
+        ("/tenants/22", r#"{"tenant_id":22,"role":"owner"}"#),
+    ] {
+        let mut lab = pending_order_edit();
+        lab.fetch(4, "/users", r#"[{"userId":22,"canView":true}]"#);
+        let user = lab.request(5, "GET", path, "", None);
+        assert_eq!(user.targets.len(), 1, "{path}");
+        lab.response(5, path.split('?').next().unwrap(), detail);
+        assert!(lab.valid(3), "{path}");
+        let edit = lab.edit(6, 11);
+        assert_eq!(edit.targets[0].source, Some(rid(2)), "{path}");
+        assert_eq!(edit.targets[0].origin, "allow", "{path}");
+    }
+}
+
+#[test]
 fn unwrapped_and_explicit_identity_changes_retire_pending_edits() {
     for (path, change) in [
         ("/home", r#"{"userId":"two","tenantId":"office"}"#),
         ("/home", r#"{"userId":"one","tenantId":"other"}"#),
         ("/home", r#"{"current_user_id":"two"}"#),
+        (
+            "/users/22",
+            r#"{"userId":22,"principal":{"role":"reader"}}"#,
+        ),
+        ("/users/22", r#"{"userId":22,"currentRole":"reader"}"#),
+        ("/users/22", r#"{"userId":23,"role":"reader"}"#),
         ("/home", r#"{"organizationId":"other"}"#),
         ("/profile", r#"{"memberId":22,"role":"reader"}"#),
         (

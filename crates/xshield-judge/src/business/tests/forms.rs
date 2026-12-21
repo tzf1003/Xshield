@@ -13,6 +13,64 @@ impl Lab {
 }
 
 #[test]
+fn native_save_uses_the_form_only_for_the_matching_submission() {
+    let mut lab = Lab::new();
+    let path = "/notes/save";
+    lab.fetch(1, "/notes", &FORM.replace("/dispatch", path));
+    for (id, body) in [(2, BODY), (3, "summary=&noteId=28")] {
+        let input = lab.submit(id, path, body);
+        assert_eq!(input.action, "edit");
+        assert_eq!(input.fields, ["summary"]);
+        assert_eq!(input.targets[0].origin, "allow");
+        assert_eq!(input.targets[0].source, Some(rid(1)));
+        assert!(!input.incomplete);
+        assert!(lab.valid(id));
+    }
+    for (id, body) in [
+        (4, "noteId=29&summary=concept"),
+        (5, "noteId=28"),
+        (6, "noteId=28&summary=&title=draft"),
+    ] {
+        assert_ne!(lab.submit(id, path, body).targets[0].origin, "allow");
+    }
+    assert_ne!(
+        lab.submit(7, "/notes/update", BODY).targets[0].origin,
+        "allow"
+    );
+    lab.fetch(8, "/notes", r#"[{"id":28,"writableFields":["title"]}]"#);
+    assert!(!lab.valid(3));
+    assert!(confirmed_denial(&lab.submit(9, path, "noteId=28&summary=")));
+}
+
+#[test]
+fn native_save_preserves_the_request_action_when_the_button_disagrees() {
+    let mut lab = Lab::new();
+    let path = "/notes/save";
+    let form = FORM
+        .replace("/dispatch", path)
+        .replace("Save draft", "Approve");
+    lab.fetch(1, "/notes", &form);
+    let input = lab.submit(2, path, BODY);
+    assert_eq!(input.action, "edit");
+    assert_ne!(input.targets[0].origin, "allow");
+}
+
+#[test]
+fn native_save_keeps_explicit_and_declared_operations_separate() {
+    let mut lab = Lab::new();
+    let path = "/notes/save";
+    lab.fetch(1, "/notes", &FORM.replace("/dispatch", path));
+    let explicit = lab.submit(2, path, "noteId=28&summary=draft&action=approve");
+    assert_eq!(explicit.action, "approve");
+    assert_ne!(explicit.targets[0].origin, "allow");
+    lab.fetch(3, "/notes", r#"[{"id":28,"canArchive":true}]"#);
+    let declared = lab.submit(4, path, "noteId=28&summary=draft&action=archive");
+    assert_eq!(declared.action, "declared");
+    assert_eq!(declared.declared_operation.as_deref(), Some("archive"));
+    assert_eq!(declared.targets[0].source, Some(rid(3)));
+}
+
+#[test]
 fn clearing_an_optional_field_is_an_edit_and_requires_write_permission() {
     let mut lab = Lab::new();
     lab.fetch(1, "/notes", FORM);

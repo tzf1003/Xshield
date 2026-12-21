@@ -56,6 +56,10 @@ pub struct OriginEvidence {
     pub(super) document: Option<Digest16>,
     pub(super) forms: Vec<html::Binding>,
     pub(super) identity: Identity,
+    // Only unqualified root claims need the original request to distinguish
+    // a session envelope from a selected user, role or organisation.
+    pub(super) envelope: Identity,
+    pub(super) envelope_ids: [Option<Digest16>; 3],
 }
 
 impl OriginEvidence {
@@ -80,6 +84,8 @@ impl OriginEvidence {
             document: None,
             forms: Vec::new(),
             identity: Identity::default(),
+            envelope: Identity::default(),
+            envelope_ids: [None; 3],
         };
         if data.ttl == 0
             || data.id == 0
@@ -406,8 +412,11 @@ impl Reader<'_> {
         // Stage claims until every key has been checked. Even tied row IDs
         // distinguish a detail from an envelope, e.g. memberId plus userId.
         let mut claims = self.data.identity.clone();
+        let mut envelope = Identity::default();
+        let mut ids = [None; 3];
         for (name, value) in map {
-            let index = match compact(name).as_str() {
+            let field = compact(name);
+            let index = match field.as_str() {
                 "sub" | "subject" | "subjectid" | "userid" | "currentuserid" | "principalid" => 0,
                 "user" | "id" if identity => 0,
                 "tenant" | "tenantid" | "organizationid" | "organisationid" | "org" | "orgid" => 1,
@@ -430,12 +439,35 @@ impl Reader<'_> {
             };
             if let Some(text) = text {
                 let id = self.key.mac("value", text.as_bytes());
+                let explicit = identity
+                    || matches!(
+                        field.as_str(),
+                        "sub"
+                            | "subject"
+                            | "subjectid"
+                            | "currentuserid"
+                            | "principalid"
+                            | "currentrole"
+                    );
+                if !explicit && field.ends_with("id") {
+                    // Retain only a digest for comparison, even if the
+                    // requested reference is filtered out as an echo.
+                    ids[index] = Some(id);
+                }
                 if !self.echoes.contains(&id) && !self.sensitive(&text) {
-                    claims.0[index] = Some(id);
+                    if explicit {
+                        claims.0[index] = Some(id);
+                    } else {
+                        envelope.0[index] = Some(id);
+                    }
                 }
             }
         }
         self.data.identity = claims;
+        if !identity {
+            self.data.envelope = envelope;
+            self.data.envelope_ids = ids;
+        }
     }
 }
 
