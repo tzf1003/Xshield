@@ -44,6 +44,204 @@ fn extension(context: &BusinessInput) -> Value {
     })
 }
 
+fn state_edit(selected: SelectedState) -> BusinessInput {
+    let mut edit = operation(1);
+    edit.selected_state = Some(selected);
+    edit.fields = vec![
+        "title[0][value]".into(),
+        "moderation_state[0][state]".into(),
+    ];
+    edit
+}
+
+#[test]
+fn selected_state_is_a_closed_destination_on_the_same_edit() {
+    let legacy = operation(1);
+    let serialized = json!(legacy);
+    assert!(serialized.get("selected_state").is_none());
+    assert_eq!(
+        serde_json::from_value::<BusinessInput>(serialized).unwrap(),
+        legacy
+    );
+    for (selected, name) in [
+        (SelectedState::Draft, "draft"),
+        (SelectedState::Review, "review"),
+        (SelectedState::Published, "published"),
+    ] {
+        let edit = state_edit(selected);
+        let wire = batch(&edit);
+        let sent: Value = serde_json::from_str(&wire).unwrap();
+        let business = &sent["request"]["business_ai"];
+        assert_eq!(selected.name(), name);
+        assert_eq!(business["selected_state"], name);
+        assert_eq!(business["action"], "edit");
+        assert!(business.get("declared_operation").is_none());
+        assert_eq!(business["hook"], "missing");
+        assert_eq!(business["targets"][0]["page"], "missing");
+        let mut answer = extension(&edit);
+        assert_eq!(
+            parse_business_response(&allowed(), &wire)
+                .unwrap()
+                .conclusion,
+            Conclusion::Unknown
+        );
+        assert_eq!(parsed(&wire, &answer).conclusion, Conclusion::Unknown);
+        answer["selected_state"] = json!(selected);
+        let reply = parsed(&wire, &answer);
+        assert_eq!(reply.conclusion, Conclusion::Allow);
+        assert!(reply.references_complete && reply.reason_supported);
+        assert_eq!(reply.reason.as_deref(), Some("origin_allow"));
+    }
+}
+
+#[test]
+fn selected_state_needs_the_matching_source_choice_and_both_reasons() {
+    let edit = state_edit(SelectedState::Review);
+    let wire = batch(&edit);
+    let mut answer = extension(&edit);
+    answer["selected_state"] = json!("review");
+    for (pointer, replacement) in [
+        ("/selected_state", json!("draft")),
+        ("/selected_state", json!("Review")),
+        ("/selected_state", json!(3)),
+        ("/selected_state", Value::Null),
+        ("/reason", json!("page_enabled")),
+        ("/reason", Value::Null),
+        ("/targets/0/reason", Value::Null),
+        ("/targets/0/reason", json!("missing_action")),
+        ("/targets/0/choice", json!("UNKNOWN")),
+        (
+            "/targets/0/source",
+            json!("req_00000000000000000000000000000003"),
+        ),
+        (
+            "/targets/0/object",
+            json!("00000000000000000000000000000002"),
+        ),
+        ("/targets", json!([])),
+        ("/fields", json!(["title[0][value]"])),
+        ("/incomplete", json!(true)),
+    ] {
+        let mut changed = answer.clone();
+        *changed.pointer_mut(pointer).unwrap() = replacement;
+        let reply = parsed(&wire, &changed);
+        assert_eq!(reply.conclusion, Conclusion::Unknown, "{pointer}");
+        assert!(!reply.references_complete && reply.reason.is_none());
+    }
+    answer["predicted_action"] = json!("approve");
+    assert_eq!(parsed(&wire, &answer).conclusion, Conclusion::Unknown);
+    answer["targets"][0]["choice"] = json!("DENY");
+    assert_eq!(parsed(&wire, &answer).conclusion, Conclusion::Deny);
+    let denial = response(("DENY", [0.05, 0.9, 0.05]), ("BENIGN", [0.9, 0.05, 0.05]));
+    assert_eq!(
+        parse_business_response(&denial, &wire).unwrap().conclusion,
+        Conclusion::Deny
+    );
+}
+
+#[test]
+fn selected_state_is_withheld_when_the_form_binding_is_incomplete() {
+    let edit = state_edit(SelectedState::Published);
+    let mut declared = edit.clone();
+    declared.declared_operation = Some("archive".into());
+    let mut extra = edit.clone();
+    extra.targets.push(operation(2).targets[1].clone());
+    for unsafe_edit in [
+        declared,
+        extra,
+        BusinessInput {
+            action: "approve".into(),
+            ..edit.clone()
+        },
+        BusinessInput {
+            hook: "valid".into(),
+            ..edit.clone()
+        },
+        BusinessInput {
+            fields: vec![],
+            ..edit.clone()
+        },
+        BusinessInput {
+            fields: vec!["title".into()],
+            ..edit.clone()
+        },
+        BusinessInput {
+            fields: vec!["status".into(), "editor[0][state]".into()],
+            ..edit.clone()
+        },
+        BusinessInput {
+            fields: vec!["state".into(), "state".into()],
+            ..edit.clone()
+        },
+        BusinessInput {
+            fields: vec!["state".into(), "api_key".into()],
+            ..edit.clone()
+        },
+        BusinessInput {
+            incomplete: true,
+            ..edit.clone()
+        },
+    ] {
+        let wire = batch(&unsafe_edit);
+        assert!(!wire.contains("selected_state"));
+        assert_eq!(
+            parse_business_response(&allowed(), &wire)
+                .unwrap()
+                .conclusion,
+            Conclusion::Unknown
+        );
+    }
+    for (key, replacement) in [
+        ("source", Value::Null),
+        ("origin", json!("revoked")),
+        ("origin", json!("prefetch")),
+        ("origin", json!("unknown")),
+        ("page", json!("enabled")),
+        ("conflict", json!(true)),
+    ] {
+        let mut v = json!(edit);
+        v["targets"][0][key] = replacement;
+        let wire = batch(&serde_json::from_value(v).unwrap());
+        let sent: Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(sent["request"]["business_ai"]["incomplete"], true);
+        assert!(!wire.contains("selected_state"));
+    }
+}
+
+#[test]
+fn selected_state_is_bound_in_each_batch_and_an_omission_prevents_approval() {
+    let edit = state_edit(SelectedState::Draft);
+    let mut answer = extension(&edit);
+    answer["selected_state"] = json!("draft");
+    for (length, omitted) in [(25_000, false), (180_000, true)] {
+        let mut request = input(
+            vec![value("body.title", &"a".repeat(length), Some("title"), &[])],
+            None,
+            vec![],
+        );
+        request.method = "POST";
+        let batches = build_states_with_business(&request, Some(&edit)).unwrap();
+        assert!(batches.states.len() > 1);
+        assert_eq!(batches.left_out > 0, omitted);
+        for (state, _) in batches.states {
+            assert!(state.len() <= STATE_BYTES_MAX);
+            let sent: Value = serde_json::from_str(&state).unwrap();
+            assert_eq!(sent["request"]["business_ai"]["selected_state"], "draft");
+            assert_eq!(sent["request"]["business_ai"]["incomplete"], omitted);
+            let reply = parsed(&state, &answer);
+            assert_eq!(reply.references_complete, !omitted);
+            assert_eq!(
+                reply.conclusion,
+                if omitted {
+                    Conclusion::Unknown
+                } else {
+                    Conclusion::Allow
+                }
+            );
+        }
+    }
+}
+
 #[test]
 fn selected_options_require_a_real_action_and_a_matching_reason_for_every_source() {
     let mut context = operation(2);

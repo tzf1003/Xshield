@@ -56,6 +56,8 @@ pub struct OriginEvidence {
     pub(super) mixed_ids: HashSet<Digest16>,
     pub(super) document: Option<Digest16>,
     pub(super) forms: Vec<html::Binding>,
+    pub(super) links: HashSet<html::workflow::Link>,
+    pub(super) workflow: Option<html::workflow::Offer>,
     pub(super) identity: Identity,
     // Only unqualified root claims need the original request to distinguish
     // a session envelope from a selected user, role or organisation.
@@ -93,6 +95,8 @@ impl OriginEvidence {
             mixed_ids: HashSet::new(),
             document: None,
             forms: Vec::new(),
+            links: HashSet::new(),
+            workflow: None,
             identity: Identity::default(),
             envelope: Identity::default(),
             envelope_ids: [None; 3],
@@ -155,7 +159,12 @@ impl OriginEvidence {
         {
             reader.data.body = Body::Html;
             reader.data.document = Some(key.mac("business.document", obs.path.as_bytes()));
-            reader.data.forms = html::read(&mut reader, html, obs.path);
+            let (forms, editor) = html::read(&mut reader, html, obs.path);
+            reader.data.forms = forms;
+            if obs.method == "GET" && path == obs.path && media == "text/html" {
+                reader.data.workflow = editor.offer;
+                reader.data.links = editor.links;
+            }
         }
         // Page reports identify a source and ID only. A mixed response
         // stays ambiguous even after a different response refreshes one row.
@@ -205,7 +214,7 @@ impl Reader<'_> {
         };
     }
 
-    fn sensitive(&self, value: &str) -> bool {
+    pub(super) fn sensitive(&self, value: &str) -> bool {
         self.credentials
             .iter()
             .flatten()

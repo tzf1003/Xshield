@@ -6,9 +6,9 @@ use crate::context::{ContextKey, Digest16};
 use crate::engine::RequestFacts;
 use crate::values::{RequestValue, media_kind};
 
-const MEDIA: &str = "application/x-www-form-urlencoded";
+pub(super) const MEDIA: &str = "application/x-www-form-urlencoded";
 const MAX_FORMS: usize = 128;
-const MAX_FIELDS: usize = 32;
+pub(super) const MAX_FIELDS: usize = 32;
 
 pub(crate) fn is_form(req: &RequestFacts<'_>) -> bool {
     req.content_type.is_some_and(|ty| media_kind(ty) == MEDIA)
@@ -22,7 +22,7 @@ pub(crate) struct Binding {
     pub enabled: bool,
 }
 
-fn path_ok(path: &str) -> bool {
+pub(super) fn path_ok(path: &str) -> bool {
     path.starts_with('/')
         && path.len() <= 1024
         && !path.contains("//")
@@ -53,7 +53,7 @@ fn signature(
     key.mac("business.form", shape.as_bytes())
 }
 
-fn form_body<'a>(req: &RequestFacts<'a>) -> Option<&'a str> {
+pub(super) fn form_body<'a>(req: &RequestFacts<'a>) -> Option<&'a str> {
     if req.method != "POST"
         || req.query.is_some()
         || !path_ok(req.path)
@@ -138,7 +138,7 @@ struct Form<'a> {
     submit: Option<(Action, bool)>,
 }
 
-fn disabled(tag: &Tag<'_>) -> bool {
+pub(super) fn disabled(tag: &Tag<'_>) -> bool {
     tag.get("disabled").is_some()
         || tag.get("hidden").is_some()
         || ["aria-disabled", "aria-hidden"]

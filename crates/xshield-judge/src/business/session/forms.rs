@@ -1,10 +1,15 @@
 //! A document can explain a submission only while the same form is live.
 //! Replacing a document removes controls which have disappeared from it.
+use super::{Action, Object, RequestEvidence, Submitted, Target};
 use super::{
     Control, Digest16, Evidence, HashMap, Lease, OriginEvidence, Permission, Proof, Right, Source,
     Ui,
 };
-use crate::business::html::Binding;
+use crate::business::html::{
+    Binding,
+    workflow::{Link, Offer},
+};
+use xshield_core::context::business::BusinessInput;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Bound {
@@ -15,11 +20,250 @@ pub(super) struct Bound {
 
 #[derive(Debug)]
 pub(super) struct Page {
+    editor: Option<Editor>,
+    links: std::collections::HashSet<Link>,
     location: (Digest16, Option<Digest16>),
     controls: HashMap<Digest16, Bound>,
 }
 
+#[derive(Debug)]
+struct Editor {
+    offer: Offer,
+    link: u128,
+    grant: Right,
+    source: Source,
+}
+
+impl Object {
+    // The edit page must be downstream of an independent, live edit grant.
+    // Selecting a workflow state never relaxes a separate prohibition.
+    fn editor_grant(&self, document: u128, now: u64) -> Option<Right> {
+        let right = *self.rights.get(&Action::Edit)?;
+        if self.editor != document
+            || self.first_observed >= document
+            || self.latest.request > document
+            || self.latest.prefetch
+            || self.latest.mixed
+            || right.permission != Some(Permission::Allow)
+            || right.source.request >= document
+            || !right.source.live(now)
+            || right.source.prefetch
+            || right.source.mixed
+            || right.ui.is_some_and(|ui| ui.control != Control::Enabled)
+        {
+            return None;
+        }
+        Some(right)
+    }
+}
+
+impl Editor {
+    fn issued(obs: &OriginEvidence, lease: &Lease, source: Source, row: &Object) -> Option<Self> {
+        let offer = obs.workflow.as_ref()?;
+        let [(target, proof)] = lease.checks.as_slice() else {
+            return None;
+        };
+        if *target != offer.target
+            || lease.query.is_some()
+            || lease.action != Some(Action::Edit)
+            || lease.document.is_some()
+            || proof.ambiguous
+            || proof.expired
+            || source.prefetch
+            || obs.mixed_ids.contains(&target.id)
+        {
+            return None;
+        }
+        let grant = row.editor_grant(source.request, obs.now)?;
+        let link = lease.editor_link?;
+        (Some(grant) == proof.right).then(|| Self {
+            link,
+            offer: offer.clone(),
+            grant,
+            source,
+        })
+    }
+}
+
 impl Evidence {
+    fn single(&self, target: Target) -> Option<&Object> {
+        let [row] = self.objects.get(&target.id)?.as_slice() else {
+            return None;
+        };
+        (row.kind == target.kind).then_some(row)
+    }
+
+    // The independent grant must advertise the exact path. If its link has
+    // a return destination, require a subsequent bound detail page to have
+    // supplied the plain link before the editor GET started.
+    fn link_source(
+        &self,
+        grant: Right,
+        target: Target,
+        path: Digest16,
+        before: u128,
+        now: u64,
+    ) -> Option<u128> {
+        let id = grant.source.request;
+        let first = self.documents.get(&id)?;
+        let links = &first.forms.as_ref()?.links;
+        if now >= first.expires {
+            return None;
+        }
+        if links.contains(&Link::Exact(path)) {
+            return Some(id);
+        }
+        if id >= before || !links.contains(&Link::ReturnToPage(path)) {
+            return None;
+        }
+        self.documents
+            .range(id..before)
+            .rev()
+            .find_map(|(&source, doc)| {
+                (source > id
+                    && now < doc.expires
+                    && doc.details.get(&target) == Some(&source)
+                    && doc.forms.as_ref()?.links.contains(&Link::Exact(path)))
+                .then_some(source)
+            })
+    }
+
+    fn linked(&self, editor: &Editor, now: u64) -> bool {
+        self.link_source(
+            editor.grant,
+            editor.offer.target,
+            editor.offer.path,
+            editor.source.request,
+            now,
+        ) == Some(editor.link)
+    }
+
+    fn editor_for(&self, target: Target, now: u64) -> Option<(&Editor, &Object)> {
+        let row = self.single(target)?;
+        let doc = self.documents.get(&row.editor)?;
+        let editor = doc.forms.as_ref()?.editor.as_ref()?;
+        (editor.offer.target == target
+            && editor.source.request == row.editor
+            && now < doc.expires
+            && editor.source.live(now)
+            && self.linked(editor, now)
+            && row.editor_grant(row.editor, now)? == editor.grant)
+            .then_some((editor, row))
+    }
+
+    pub(super) fn dependency_source(
+        &self,
+        dep: super::super::html::Dependency,
+        now: u64,
+    ) -> Option<u128> {
+        self.documents.iter().rev().find_map(|(&id, doc)| {
+            let page = doc.forms.as_ref()?;
+            (now < doc.expires
+                && page.location == (dep.page, None)
+                && page.links.contains(&dep.link))
+            .then_some(id)
+        })
+    }
+
+    pub(super) fn prepare_editor(&mut self, req: &mut RequestEvidence<'_>) -> Option<u128> {
+        let Some((target, path)) = req.editor else {
+            self.submit_editor(req);
+            return None;
+        };
+        // Even a cancelled or unreadable refresh ends the previous form.
+        for row in self
+            .objects
+            .get_mut(&target.id)?
+            .iter_mut()
+            .filter(|row| row.kind == target.kind)
+        {
+            row.editor = row.editor.max(req.id);
+        }
+        if req.input.incomplete
+            || req.background
+            || req.prefetch
+            || req.query.is_some()
+            || req.report.is_some()
+        {
+            return None;
+        }
+        let grant = self.single(target)?.editor_grant(req.id, req.now)?;
+        self.link_source(grant, target, path, req.id, req.now)
+    }
+
+    fn submit_editor(&self, req: &mut RequestEvidence<'_>) {
+        let Some(target) = req.form_target else {
+            return;
+        };
+        let Some((editor, _)) = self.editor_for(target, req.now) else {
+            return;
+        };
+        req.input.incomplete = true;
+        let Some(post) = req.native.take() else {
+            return;
+        };
+        if req.id <= editor.source.request
+            || req.input.action != "edit"
+            || req.candidate.is_some()
+            || req.background
+            || req.prefetch
+            || req.input.hook != "missing"
+            || !req.targets.contains(&post.target)
+            || !editor.offer.covers(&post)
+            || post.metadata.iter().any(|id| self.objects.contains_key(id))
+            || req
+                .targets
+                .iter()
+                .any(|other| *other != target && !post.metadata.contains(&other.id))
+        {
+            return;
+        }
+        // Use the closed decoding of the complete body only after validating
+        // both ends. The general extractor's echo set remains in force.
+        req.fields =
+            Submitted::workflow(req.key, editor.source.request, post.selected, &post.fields);
+        req.targets = vec![post.target];
+        req.input = BusinessInput {
+            action: "edit".into(),
+            selected_state: Some(post.selected),
+            fields: post.fields,
+            ..BusinessInput::default()
+        };
+        req.suppress = true;
+    }
+
+    pub(super) fn workflow_proof(
+        &self,
+        workflow: &super::super::request::Workflow,
+        target: Target,
+        fields: &Submitted,
+        now: u64,
+    ) -> Option<Proof> {
+        let (editor, row) = self.editor_for(target, now)?;
+        let id = workflow.document;
+        if editor.source.request != id {
+            return None;
+        }
+        let mut proof = row.scoped_proof(target, Some(Action::Edit), fields, now, None);
+        let right = proof.right.as_mut()?;
+        if !right.prohibited() {
+            for action in &workflow.restrictions {
+                if let Some(limit) = row.rights.get(action) {
+                    if limit.prohibited() {
+                        return Some(row.proof(Some(*action), now));
+                    }
+                    if limit.ui.is_some_and(|ui| ui.control != Control::Enabled) {
+                        return None;
+                    }
+                }
+            }
+            right.source = editor.source;
+            right.interval = id;
+            right.ui = None;
+        }
+        Some(proof)
+    }
+
     pub(super) fn bind_forms(
         &mut self,
         obs: &OriginEvidence,
@@ -84,8 +328,23 @@ impl Evidence {
                 break;
             }
         }
+        let editor = obs
+            .workflow
+            .as_ref()
+            .filter(|_| !restrict)
+            .and_then(|offer| Editor::issued(obs, lease?, source, self.single(offer.target)?))
+            .filter(|editor| self.linked(editor, obs.now));
         if let Some(doc) = self.documents.get_mut(&obs.id) {
-            doc.forms = Some(Page { location, controls });
+            doc.forms = Some(Page {
+                editor,
+                links: if restrict || source.prefetch {
+                    std::collections::HashSet::new()
+                } else {
+                    obs.links.clone()
+                },
+                location,
+                controls,
+            });
         }
     }
 

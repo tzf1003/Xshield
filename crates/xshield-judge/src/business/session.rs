@@ -76,6 +76,7 @@ struct Object {
     kind: Option<Digest16>,
     scope: Option<Scope>,
     first_observed: u128,
+    editor: u128,
     withdrawn: BTreeMap<Action, u128>,
     latest: Source,
     offers: Option<super::local::Offers>,
@@ -407,6 +408,8 @@ struct Document {
 
 #[derive(Debug)]
 struct Lease {
+    editor_link: Option<u128>,
+    dependency: Option<(super::html::Dependency, u128)>,
     until: u64,
     action: Option<Action>,
     fields: Submitted,
@@ -576,6 +579,9 @@ impl Evidence {
         self.generation != 0
             && self.pending.get(&id).is_some_and(|lease| {
                 lease.until > now
+                    && lease.dependency.is_none_or(|(file, source)| {
+                        self.dependency_source(file, now) == Some(source)
+                    })
                     && lease.checks.iter().all(|(target, expected)| {
                         expected.current(
                             self.lookup(*target, lease.action, &lease.fields, lease.document, now),
@@ -607,6 +613,11 @@ impl Evidence {
                 ambiguous: true,
                 ..Proof::default()
             };
+        }
+        if let Some(workflow) = fields.workflow.as_deref() {
+            return self
+                .workflow_proof(workflow, target, fields, now)
+                .unwrap_or_default();
         }
         let form = fields.form.and_then(|s| self.form(s, document, now));
         if fields.form.is_some() && form.map(forms::Bound::action) != action {
@@ -670,6 +681,7 @@ impl Evidence {
         let now = req.now;
         self.pending.retain(|_, lease| lease.until > now);
         let document = self.observe_document(&mut req);
+        let editor_link = self.prepare_editor(&mut req);
         if req.targets.is_empty() {
             for &hint in &req.hints {
                 if self.objects.contains_key(&hint.id) && !req.targets.contains(&hint) {
@@ -686,6 +698,15 @@ impl Evidence {
                 }
                 .into();
             }
+        }
+        let dependency = req
+            .dependency
+            .filter(|_| req.targets.is_empty() && !req.input.incomplete)
+            .and_then(|file| Some((file, self.dependency_source(file, now)?)))
+            .filter(|(_, source)| *source < req.id);
+        if dependency.is_some() {
+            req.input.action = "list".into();
+            req.suppress = true;
         }
         let mut fields = req.fields;
         if let Some(signature) = fields.form.take()
@@ -733,6 +754,8 @@ impl Evidence {
             self.pending.insert(
                 req.id,
                 Lease {
+                    editor_link,
+                    dependency,
                     until: now.saturating_add(LEASE_MS),
                     checks,
                     action,
@@ -1000,6 +1023,7 @@ impl Evidence {
                 kind: target.kind,
                 scope,
                 first_observed: source.request,
+                editor: 0,
                 withdrawn: BTreeMap::new(),
                 latest: source,
                 offers: None,

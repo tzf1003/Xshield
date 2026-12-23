@@ -1,6 +1,9 @@
 //! Small, bounded reader for explicit local links, form and per-row controls.
 //! Script contents, text outside controls and external links are never evidence.
+mod dependency;
+pub(super) use dependency::Dependency;
 mod forms;
+pub(super) mod workflow;
 pub(super) use forms::{Binding, is_form, submission};
 
 use super::origin::Reader;
@@ -176,7 +179,12 @@ impl<'a> Tag<'a> {
     }
 }
 
-pub(super) fn read(reader: &mut Reader<'_>, html: &str, document: &str) -> Vec<Binding> {
+pub(super) fn read(
+    reader: &mut Reader<'_>,
+    html: &str,
+    document: &str,
+) -> (Vec<Binding>, workflow::EditorPage) {
+    let mut workflow = Some(workflow::Document::new(reader, document));
     let mut forms = forms::Forms::default();
     let mut rest = html;
     let mut rows = Vec::<(String, forms::Owner<'_>)>::new();
@@ -186,19 +194,20 @@ pub(super) fn read(reader: &mut Reader<'_>, html: &str, document: &str) -> Vec<B
         if let Some(comment) = tail.strip_prefix("!--") {
             let Some((_, after)) = comment.split_once("-->") else {
                 reader.incomplete();
-                return Vec::new();
+                return (Vec::new(), workflow::EditorPage::default());
             };
             rest = after;
             continue;
         }
         let Some((raw, after)) = tail.split_once('>') else {
+            workflow = None;
             break;
         };
         rest = after;
         tags += 1;
         if tags > 16_384 || raw.len() > 8192 {
             reader.incomplete();
-            return Vec::new();
+            return (Vec::new(), workflow::EditorPage::default());
         }
         if let Some(end) = &skip {
             if raw.trim().eq_ignore_ascii_case(end) {
@@ -207,6 +216,11 @@ pub(super) fn read(reader: &mut Reader<'_>, html: &str, document: &str) -> Vec<B
             continue;
         }
         if let Some(name) = raw.strip_prefix('/') {
+            if let Some(form) = &mut workflow
+                && !form.end(name)
+            {
+                workflow = None;
+            }
             forms.end(name.trim());
             if name.trim().eq_ignore_ascii_case("form") {
                 forms.close(reader.key);
@@ -224,8 +238,14 @@ pub(super) fn read(reader: &mut Reader<'_>, html: &str, document: &str) -> Vec<B
         }
         let Some(tag) = Tag::parse(raw) else {
             reader.incomplete();
-            return Vec::new();
+            return (Vec::new(), workflow::EditorPage::default());
         };
+        let caption = after.split('<').next().unwrap_or_default();
+        if let Some(form) = &mut workflow
+            && form.tag(reader, &tag, caption, document).is_none()
+        {
+            workflow = None;
+        }
         if matches!(tag.name.as_str(), "script" | "style" | "template") {
             skip = Some(format!("/{}", tag.name));
             continue;
@@ -240,12 +260,11 @@ pub(super) fn read(reader: &mut Reader<'_>, html: &str, document: &str) -> Vec<B
         {
             if rows.len() >= 16 {
                 reader.incomplete();
-                return Vec::new();
+                return (Vec::new(), workflow::EditorPage::default());
             }
             rows.push((tag.name.clone(), id));
         }
         let row = own.or_else(|| rows.last().map(|(_, id)| *id));
-        let caption = after.split('<').next().unwrap_or_default();
         if tag.name == "textarea" {
             skip = Some("/textarea".to_owned());
         }
@@ -259,5 +278,9 @@ pub(super) fn read(reader: &mut Reader<'_>, html: &str, document: &str) -> Vec<B
             tag.control(reader, row, caption);
         }
     }
-    forms.finish()
+    let page = workflow
+        .filter(|_| skip.is_none())
+        .and_then(|sheet| sheet.finish(reader.key))
+        .unwrap_or_default();
+    (forms.finish(), page)
 }

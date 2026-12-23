@@ -9,6 +9,20 @@ use super::{
 };
 use std::sync::atomic::{AtomicU32, AtomicU64};
 use xshield_core::context::log::BusinessAiEvent;
+use xshield_core::context::trace::{SafetyScope, SafetyVerdict, TraceAssessment};
+
+impl Turn<'_> {
+    pub(super) fn requires_checked_edit(&self) -> bool {
+        let Some(input) = self.business else {
+            return false;
+        };
+        // An editor refresh can invalidate the binding before the form is
+        // submitted. Retain the check on incomplete submissions without
+        // inferring the choice or serializing an unverified selection.
+        input.selected_state.is_some()
+            || (input.incomplete && business::incomplete_editor(self.request))
+    }
+}
 
 #[derive(Default)]
 pub(super) struct ReplyInfo {
@@ -342,7 +356,14 @@ impl<J: JevPort> Judge<J> {
         verdict: Verdict,
         row: Option<&JevRecord>,
     ) -> Verdict {
+        // Only the current checked call can authorize a native state edit.
+        // A transport success, fallback allow or a partial-body exception
+        // cannot replace the per-batch receipt checks in call_batches.
+        let selected = turn.requires_checked_edit();
         let Some(audit) = trace.business_ai.as_mut().filter(|a| a.mode == "sync") else {
+            if selected && matches!(verdict, Verdict::Safe(_) | Verdict::WouldRefuse) {
+                return Verdict::Unsafe(DecisionPath::AuthorizationDenied);
+            }
             return verdict;
         };
         if audit.attempts == 0 {
@@ -376,6 +397,23 @@ impl<J: JevPort> Judge<J> {
             )
         {
             audit.policy = "stale_evidence".into();
+            audit.reason_source = "gateway".into();
+            return Verdict::Unsafe(DecisionPath::AuthorizationDenied);
+        }
+        if selected
+            && matches!(verdict, Verdict::Safe(_) | Verdict::WouldRefuse)
+            && !(matches!(verdict, Verdict::Safe(DecisionPath::JevAllow))
+                && turn.session_id.is_some()
+                && row.is_some_and(|r| r.model == super::assessment::MODEL)
+                && audit.references_complete
+                && audit.assessment
+                    == Some(TraceAssessment {
+                        access: Conclusion::Allow,
+                        safety: SafetyVerdict::Benign,
+                        scope: SafetyScope::Request,
+                    }))
+        {
+            audit.policy = "missing_evidence".into();
             audit.reason_source = "gateway".into();
             return Verdict::Unsafe(DecisionPath::AuthorizationDenied);
         }

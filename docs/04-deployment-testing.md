@@ -431,6 +431,24 @@ rtk python3 -IB -m unittest discover -s tests/security-lab -p test_context_asses
 
 从仓库根目录运行。准备 Python 3.11+、仓库指定的 Rust 工具链和依赖缓存。浏览器用例另需 Node.js、`web/console` 依赖和 Playwright Chromium。自动化使用合成源站与 FakeJev，验证网关行为和实际交付。部署所用 Jev 的准确率、容量及延迟须独立实测。每次换用新的输出目录，保留首次失败。
 
+### 原生编辑表单
+
+在仓库根目录运行本机合成回归。判定服务使用替身。
+
+```sh
+rtk cargo test -p xshield-judge --locked --lib business::tests::workflow
+rtk cargo test -p xshield-judge --locked --lib state::business_tests::selected_state
+rtk cargo test -p xshield-judge --locked --lib engine::tests::business_decisions
+```
+
+对含动作词的脚本名，分别核对页面引用、版本变化、来源刷新、缺少独立检查时的结果。匹配的读取仍须有模型调用。普通发行进程未加载本机检查器时，不会据此改变动作。
+
+用同一份编辑许可分别检查作者保存草稿、提交审核和转为公开。单独禁止审批或归档时仍要核实其余选项可用，目标状态本身受限时核对拒绝依据。普通长文另测 64 KiB 两侧的提交和正文末尾追加的状态字段。
+
+再用自建站点的虚构公告做浏览器验收。用不同角色分别保存草稿、提交审核和转为公开。记录实际呈现的控件、提交前来源、选中项、真实请求号、逐批回执和写后读回，分别核对对象和状态。检查普通地址编辑、同号异类对象、字段清空、表单刷新、配置切换和缺少回执的对照。平台事先设定的职责、实际操作权限、页面路径、独立安全检查和写后结果分开评分。
+
+观察模式的拟拒绝仍可能写入成功。拦截模式需确认业务动作确实发出，页面依赖缺失导致未提交也要记录。公开资源的加载和辅助请求单列。重复流程、唯一训练输入、可验证状态迁移和能够确认完整权限的样本分别统计。已见站点的兼容性回归不计入陌生软件盲测。
+
 ### 业务流程与交付
 
 ```sh

@@ -29,6 +29,7 @@ mod forms;
 mod options;
 mod session_order;
 mod typed;
+mod workflow;
 
 const MINUTE: u64 = 60_000;
 

@@ -1279,7 +1279,7 @@ impl<J: JevPort> Judge<J> {
             .collect();
         let mut capture = None;
         let business = site.business_ai().map(|_| {
-            let (candidate, frame) = business::RequestEvidence::extract_for(
+            let (mut candidate, frame) = business::RequestEvidence::extract_for(
                 &self.key,
                 site,
                 request,
@@ -1288,6 +1288,18 @@ impl<J: JevPort> Judge<J> {
                 business::local::generation(&self.jev),
             );
             capture = frame;
+            if inspection == Some(SafetyVerdict::Benign)
+                && session_id.is_some()
+                && entry.is_none()
+                && page.is_none()
+                && hook == "missing"
+                && self.jev.model() == assessment::MODEL
+                && prepared_values
+                    .iter()
+                    .all(|p| p.request_object.is_none() && p.access.is_none())
+            {
+                candidate.check_dependency(request);
+            }
             let mut guard = site_entry.lock();
             let session = session_id.and_then(|id| guard.store.existing(id, request.now_ms));
             let mut input = candidate.apply_for(session, capture.as_mut());
@@ -1418,6 +1430,7 @@ impl<J: JevPort> Judge<J> {
             &mut record.trace,
             matches!(verdict, Verdict::Unjudged(_))
                 && (turn.inspection.is_some()
+                    || turn.requires_checked_edit()
                     || turn.local.is_some()
                     || (site.business_ai().is_some() && self.local_context())
                     || jev
