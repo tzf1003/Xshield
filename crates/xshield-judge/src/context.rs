@@ -586,6 +586,7 @@ pub struct SessionContext {
     started_ms: u64,
     last_ms: u64,
     pub(crate) assets: HashMap<Digest16, u128>,
+    pub(crate) styles: Option<Box<crate::engine::styles::Page>>,
     pub(crate) flows: crate::engine::flow::Flows,
     pub(crate) permissions: Option<Box<crate::engine::authorization::Permissions>>,
     /// Populated only for an authenticated session on a business AI site.
@@ -630,6 +631,7 @@ impl SessionContext {
             started_ms: now_ms,
             last_ms: now_ms,
             assets: HashMap::new(),
+            styles: None,
             flows: crate::engine::flow::Flows::default(),
             permissions: None,
             business: None,

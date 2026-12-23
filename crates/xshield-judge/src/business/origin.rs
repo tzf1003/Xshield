@@ -58,6 +58,7 @@ pub struct OriginEvidence {
     pub(super) forms: Vec<html::Binding>,
     pub(super) links: HashSet<html::workflow::Link>,
     pub(super) workflow: Option<html::workflow::Offer>,
+    pub(super) styles: Vec<Digest16>,
     pub(super) identity: Identity,
     // Only unqualified root claims need the original request to distinguish
     // a session envelope from a selected user, role or organisation.
@@ -97,6 +98,7 @@ impl OriginEvidence {
             forms: Vec::new(),
             links: HashSet::new(),
             workflow: None,
+            styles: Vec::new(),
             identity: Identity::default(),
             envelope: Identity::default(),
             envelope_ids: [None; 3],
@@ -164,6 +166,8 @@ impl OriginEvidence {
             if obs.method == "GET" && path == obs.path && media == "text/html" {
                 reader.data.workflow = editor.offer;
                 reader.data.links = editor.links;
+            } else {
+                reader.data.styles.clear();
             }
         }
         // Page reports identify a source and ID only. A mixed response
@@ -175,6 +179,14 @@ impl OriginEvidence {
             }
         }
         data
+    }
+
+    pub(crate) fn visitor_styles(&self) -> &[Digest16] {
+        if self.body == Body::Html && !self.prefetch && !self.background {
+            &self.styles
+        } else {
+            &[]
+        }
     }
 
     /// Apply after the engine has established the response's live recipient
@@ -212,6 +224,16 @@ impl Reader<'_> {
         self.data.body = Body::Gap {
             option_list: self.local,
         };
+    }
+
+    pub(super) fn record_styles(&mut self, styles: Vec<Digest16>) {
+        self.data.styles = styles;
+    }
+
+    pub(super) fn public_entry(&self, path: &str) -> bool {
+        self.credentials == [None, None]
+            && self.site.is_exact_entry(path)
+            && self.data.body == Body::Html
     }
 
     pub(super) fn sensitive(&self, value: &str) -> bool {

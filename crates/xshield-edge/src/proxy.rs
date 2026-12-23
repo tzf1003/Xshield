@@ -1331,7 +1331,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
                 self.recheck_operation(session.req_header(), &site, ctx)?;
             }
             if let Some(record) = ctx.record.as_mut() {
-                if action
+                if (action || business)
                     && !self.judging.judge.recheck_forwarding(
                         site.spec(),
                         ctx.visit.visitor,

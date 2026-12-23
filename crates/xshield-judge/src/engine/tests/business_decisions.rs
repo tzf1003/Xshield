@@ -91,6 +91,9 @@ impl JevPort for FormReader {
         data["model"] = json!(self.model());
         data["security"] = json!({"version":1, "request_id":id, "input_sha256":digest,
             "scope":"request", "choice":"BENIGN"});
+        if self.case == "partial_style" {
+            data["security"]["scope"] = json!("partial");
+        }
         if input.get("selected_state").is_some() {
             let target = &input["targets"][0];
             let result = json!({"version":1,"action":"edit","fields":input["fields"],
@@ -114,6 +117,8 @@ impl JevPort for FormReader {
         Ok(serde_json::to_vec(&data).unwrap())
     }
 }
+
+mod styles;
 
 const EDITOR: &str = "/orders/1001/edit";
 

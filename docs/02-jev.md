@@ -82,6 +82,8 @@
 
 逐次判定站点可以在独立网关进程上使用 `XSHIELD_JEV_MODEL=xshield-evidence-v1`。沿用 `XSHIELD_JEV_ROUTE=direct` 和 `XSHIELD_JEV_ENDPOINT=http://127.0.0.1:7610/v1/systemone`。指定端点后，实际路由记为 `custom`。端口可换成其他有效端口。沿用现有的服务认证方式。在该进程中只接入启用了 `business_ai` 的站点。普通 Jev 和 `xshield-context-v1` 保留各自的请求与响应格式。
 
+对[访客入口的样式表](01-request-flow.md#访客入口的样式表)，服务收到的动作是无对象读取 `list`，仍需确认本次请求对应的页面依赖。网关要求业务答复允许、整笔安全回执正常并且没有省略输入。没有独立检查器时，不启用这条访客读取路径。
+
 本机服务收到原有两道选择题和脱敏的业务输入。响应顶层须带同名 `model`、`answers` 和 `security`。下表列出 `security` 的全部字段。
 
 | 字段 | 取值 |
