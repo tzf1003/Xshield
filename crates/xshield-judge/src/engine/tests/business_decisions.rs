@@ -118,6 +118,7 @@ impl JevPort for FormReader {
     }
 }
 
+mod radio;
 mod styles;
 
 const EDITOR: &str = "/orders/1001/edit";

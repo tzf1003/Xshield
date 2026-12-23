@@ -1359,7 +1359,8 @@ impl<J: JevPort> Judge<J> {
             };
             let mut guard = site_entry.lock();
             let session = session_id.and_then(|id| guard.store.existing(id, request.now_ms));
-            let mut input = candidate.apply_for(session, capture.as_mut());
+            let mut choice = None;
+            let mut input = candidate.apply_for(session, capture.as_mut(), &mut choice);
             if let (Some(reference), Some(v)) = (reference, visitor) {
                 style = reference.issued(&mut guard, v, request.now_ms) && styles::is_read(&input);
             }
@@ -1372,7 +1373,11 @@ impl<J: JevPort> Judge<J> {
                 hook.clone_into(&mut input.hook);
             }
             input.incomplete |= extracted.truncated || request.body_over_limit;
-            record.trace.business_ai = Some(TraceBusinessAi::from_input(&input, "sync"));
+            let mut audit = TraceBusinessAi::from_input(&input, "sync");
+            if input.hook == "missing" {
+                audit.form_choice = choice;
+            }
+            record.trace.business_ai = Some(audit);
             input
         });
         let local = capture

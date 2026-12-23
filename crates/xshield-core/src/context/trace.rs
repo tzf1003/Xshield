@@ -2,9 +2,13 @@
 //! let the console follow it to the requests that supplied the evidence
 //! (docs/07 section 7.4.3).
 
+mod radio;
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+
+pub use radio::TraceFormChoice;
 
 use super::business::{BusinessInput, TargetEvidence};
 use super::log::Conclusion;
@@ -94,6 +98,9 @@ pub struct TraceBusinessAi {
     pub targets_omitted: usize,
     /// Correlation result of the page observation.
     pub hook: String,
+    /// Local positional evidence from a native radio form, independent of access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_choice: Option<TraceFormChoice>,
     /// Business context or model input was incomplete. The independent
     /// checker's coverage is recorded separately in assessment.scope.
     pub partial: bool,
@@ -146,6 +153,7 @@ impl Default for TraceBusinessAi {
             targets: Vec::new(),
             targets_omitted: 0,
             hook: "missing".into(),
+            form_choice: None,
             partial: false,
             status: "skipped".into(),
             attempts: 0,
@@ -241,7 +249,8 @@ impl TraceBusinessAi {
 
     /// Enforce the same boundary on emitted traces and imported JSON lines.
     pub fn sanitize(&mut self) {
-        // Check the original mode, failure and reference flags before filtering.
+        // Check the original action and target set before normalization or sampling.
+        self.sanitize_form_choice();
         self.sanitize_assessment();
         if !matches!(self.mode.as_str(), "sync" | "async" | "static") {
             self.mode = "sync".into();
@@ -368,6 +377,8 @@ impl TraceBusinessAi {
         {
             return false;
         }
+        // Deferred analysis cannot report a synchronous form observation.
+        self.form_choice = None;
         self.status.clone_from(&update.status);
         self.attempts = update.attempts;
         self.batches = self.batches.max(update.batches);
@@ -423,11 +434,7 @@ fn valid_target(target: &TargetEvidence) -> bool {
     let digest = target.object.strip_prefix("obj_").unwrap_or(&target.object);
     matches!(digest.len(), 16 | 32 | 64)
         && is_lower_hex(digest)
-        && target.source.as_deref().is_none_or(|source| {
-            source
-                .strip_prefix("req_")
-                .is_some_and(|id| id.len() == 32 && is_lower_hex(id))
-        })
+        && target.source.as_deref().is_none_or(valid_request_id)
         && matches!(
             target.origin.as_str(),
             "allow" | "deny" | "unknown" | "absent" | "prefetch" | "expired" | "revoked"
@@ -436,6 +443,12 @@ fn valid_target(target: &TargetEvidence) -> bool {
             target.page.as_str(),
             "enabled" | "disabled" | "hidden" | "unknown" | "missing"
         )
+}
+
+fn valid_request_id(source: &str) -> bool {
+    source
+        .strip_prefix("req_")
+        .is_some_and(|id| id.len() == 32 && is_lower_hex(id))
 }
 
 fn is_lower_hex(text: &str) -> bool {
@@ -1593,6 +1606,39 @@ mod tests {
 
     fn encoded(trace: &Trace) -> usize {
         serde_json::to_vec(trace).unwrap().len()
+    }
+
+    #[test]
+    fn fitting_a_partial_submission_keeps_the_position_and_independent_assessment() {
+        let audit = TraceBusinessAi {
+            targets: vec![TargetEvidence {
+                object: "0123456789abcdef".into(),
+                source: Some(format!("req_{:032x}", 1)),
+                origin: "unknown".into(),
+                page: "missing".into(),
+                conflict: false,
+            }],
+            form_choice: Some(TraceFormChoice {
+                source: format!("req_{:032x}", 2),
+                options: 3,
+                selected: 1,
+            }),
+            partial: true,
+            model: Some(Conclusion::Unknown),
+            failure: Some("JEV_UNKNOWN".into()),
+            policy: "unknown_deny".into(),
+            ..assessed()
+        };
+        let mut trace = Trace::new();
+        trace.business_ai = Some(audit.clone());
+        trace
+            .values
+            .push(value("path[0]", &"x".repeat(TRACE_BYTES_MAX), true, 0));
+        trace.fit();
+        assert!(trace.trimmed && trace.values.is_empty());
+        assert!(encoded(&trace) <= TRACE_BYTES_MAX);
+        let loaded: Trace = serde_json::from_slice(&serde_json::to_vec(&trace).unwrap()).unwrap();
+        assert_eq!(loaded.business_ai, Some(audit));
     }
 
     #[test]

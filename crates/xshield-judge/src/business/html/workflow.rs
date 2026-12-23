@@ -12,6 +12,7 @@ pub(in crate::business) enum Link {
 
 #[derive(Default)]
 pub(in crate::business) struct EditorPage {
+    pub radio: Option<super::radio::Menu>,
     pub links: std::collections::HashSet<Link>,
     pub offer: Option<Offer>,
 }
@@ -52,7 +53,11 @@ impl Offer {
 // A single canonical path segment supplies the object. The path including
 // its collection must also match the original form and its GET byte for byte.
 pub(in crate::business) fn editor(key: &ContextKey, path: &str) -> Option<Target> {
-    let (prefix, id) = path.strip_suffix("/edit")?.rsplit_once('/')?;
+    numbered(key, path.strip_suffix("/edit")?)
+}
+
+pub(super) fn numbered(key: &ContextKey, path: &str) -> Option<Target> {
+    let (prefix, id) = path.rsplit_once('/')?;
     let collection = prefix.strip_prefix('/')?;
     if !forms::path_ok(path)
         || collection.is_empty()
@@ -233,7 +238,7 @@ impl Controls {
     }
 }
 
-fn decode(raw: &str) -> Option<String> {
+pub(super) fn decode(raw: &str) -> Option<String> {
     let mut bytes = raw.bytes();
     while let Some(b) = bytes.next() {
         if b == b'%' {

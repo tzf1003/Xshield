@@ -77,6 +77,8 @@ struct Object {
     scope: Option<Scope>,
     first_observed: u128,
     editor: u128,
+    radio_request: u128,
+    preview: Option<Box<forms::Preview>>,
     withdrawn: BTreeMap<Action, u128>,
     latest: Source,
     offers: Option<super::local::Offers>,
@@ -398,6 +400,9 @@ impl Object {
 struct Document {
     seq: u32,
     expires: u64,
+    // A replaced form can still be open in a second tab. Keep only a
+    // keyed path/revision mark after discarding the old controls.
+    radio_revision: Option<[u8; 16]>,
     forms: Option<forms::Page>,
     // (fingerprint, first sequence of this uninterrupted selection).
     selections: HashMap<Digest16, (Digest16, u32)>,
@@ -463,6 +468,7 @@ pub(crate) struct Evidence {
     bootstrap: bool,
     gap: bool,
     evicted_before: u128,
+    radio_gap_until: u64,
     object_floor: u128,
     option_gap: u128,
 }
@@ -668,20 +674,7 @@ impl Evidence {
         Some(report.page)
     }
 
-    pub(super) fn prepare(
-        &mut self,
-        mut req: RequestEvidence<'_>,
-        capture: Option<&mut super::local::Capture>,
-    ) -> BusinessInput {
-        if self.generation == 0 {
-            self.pending.clear();
-            self.generation = req.id;
-        }
-        self.bootstrap = false;
-        let now = req.now;
-        self.pending.retain(|_, lease| lease.until > now);
-        let document = self.observe_document(&mut req);
-        let editor_link = self.prepare_editor(&mut req);
+    fn resolve_hints(&self, req: &mut RequestEvidence<'_>) {
         if req.targets.is_empty() {
             for &hint in &req.hints {
                 if self.objects.contains_key(&hint.id) && !req.targets.contains(&hint) {
@@ -699,6 +692,25 @@ impl Evidence {
                 .into();
             }
         }
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        mut req: RequestEvidence<'_>,
+        capture: Option<&mut super::local::Capture>,
+        choice: &mut Option<xshield_core::context::trace::TraceFormChoice>,
+    ) -> BusinessInput {
+        if self.generation == 0 {
+            self.pending.clear();
+            self.generation = req.id;
+        }
+        self.bootstrap = false;
+        let now = req.now;
+        self.pending.retain(|_, lease| lease.until > now);
+        let document = self.observe_document(&mut req);
+        let matched = self.take_radio(&req);
+        let editor_link = self.prepare_editor(&mut req);
+        self.resolve_hints(&mut req);
         let dependency = req
             .dependency
             .filter(|_| req.targets.is_empty() && !req.input.incomplete)
@@ -751,6 +763,9 @@ impl Evidence {
             req.input.incomplete = true;
             self.pending.remove(&req.id);
         } else {
+            if req.input.action == "unknown" && req.input.hook == "missing" {
+                *choice = matched;
+            }
             self.pending.insert(
                 req.id,
                 Lease {
@@ -854,13 +869,17 @@ impl Evidence {
         self.documents.entry(id).or_insert(Document {
             seq: 0,
             expires,
+            radio_revision: None,
             forms: None,
             selections: HashMap::new(),
             details: HashMap::new(),
         });
         if self.documents.len() > DOCUMENTS
-            && let Some((old, _)) = self.documents.pop_first()
+            && let Some((old, doc)) = self.documents.pop_first()
         {
+            if doc.radio_revision.is_some() {
+                self.radio_gap_until = self.radio_gap_until.max(doc.expires);
+            }
             self.evicted_before = old.max(self.evicted_before);
         }
     }
@@ -932,6 +951,13 @@ impl Evidence {
         let expires = obs.now.saturating_add(obs.ttl);
         if obs.body == Body::Html {
             self.document(obs.id, expires);
+            if let Some(menu) = &obs.radio {
+                if let Some(doc) = self.documents.get_mut(&obs.id) {
+                    doc.radio_revision = Some(menu.revision);
+                } else {
+                    self.radio_gap_until = self.radio_gap_until.max(expires);
+                }
+            }
         }
         let source = Source {
             request: obs.id,
@@ -1024,6 +1050,8 @@ impl Evidence {
                 scope,
                 first_observed: source.request,
                 editor: 0,
+                radio_request: 0,
+                preview: None,
                 withdrawn: BTreeMap::new(),
                 latest: source,
                 offers: None,
