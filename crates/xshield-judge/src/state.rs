@@ -158,8 +158,22 @@ pub struct StateInput<'a> {
 /// of the site's words appears in it.
 #[must_use]
 pub fn is_secret_name(name: &str, site_words: &[String]) -> bool {
+    // A form build identifier can be compared locally as an opaque object
+    // reference, but its value must never appear in a model call or trace.
+    name.split(['.', '[', ']'])
+        .any(|field| field.eq_ignore_ascii_case("form_build_id"))
+        || hidden_field(name, site_words)
+}
+
+pub(crate) fn pass_field(name: &str) -> bool {
+    name.split(['.', '[', ']'])
+        .any(|field| field.eq_ignore_ascii_case("pass"))
+}
+
+pub(crate) fn hidden_field(name: &str, site_words: &[String]) -> bool {
     let lower = name.to_ascii_lowercase();
-    SECRET_WORDS.iter().any(|word| lower.contains(word))
+    pass_field(name)
+        || SECRET_WORDS.iter().any(|word| lower.contains(word))
         || site_words.iter().any(|word| lower.contains(word.as_str()))
 }
 
@@ -1315,7 +1329,7 @@ pub fn parse_business_response(body: &[u8], state_json: &str) -> Result<Business
     })
 }
 
-fn top(probabilities: &BTreeMap<String, f64>) -> Option<&str> {
+pub(crate) fn top(probabilities: &BTreeMap<String, f64>) -> Option<&str> {
     let best = probabilities.values().copied().fold(f64::MIN, f64::max);
     let mut winners = probabilities
         .iter()

@@ -154,6 +154,7 @@ impl Fence {
 /// A request as the judge sees it, owned so that it can move to a judge thread. [`OwnedFacts::view`]
 /// gives the [`RequestFacts`] the judge takes.
 pub struct OwnedFacts {
+    pub inspection: Option<xshield_core::context::trace::SafetyVerdict>,
     pub page: Option<PageReport>,
     pub hook: &'static str,
     pub visitor_cookie: Option<String>,
@@ -328,12 +329,13 @@ impl<J: JevPort + 'static> Judging<J> {
                 .map(|v| facts.origin.bind(v));
             let wait = queued.elapsed();
             let mut decision = judge
-                .judge_with_page(
+                .judge_with_inspection(
                     site.spec(),
                     &request,
                     visitor,
                     facts.page.as_ref(),
                     facts.hook,
+                    facts.inspection,
                 )
                 .await;
             decision.record.trace.timing.queue_us = u64::try_from(wait.as_micros()).ok();

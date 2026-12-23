@@ -564,6 +564,14 @@ impl Evidence {
             && self.current(obs.id, obs.now)
     }
 
+    /// A response must still belong to the login that dispatched it. The
+    /// target rights themselves may have changed while the origin was busy.
+    pub(crate) fn awaiting_response(&self, id: u128, now: u64) -> bool {
+        self.generation != 0
+            && id >= self.generation
+            && self.pending.get(&id).is_some_and(|lease| lease.until > now)
+    }
+
     pub(super) fn current(&self, id: u128, now: u64) -> bool {
         self.generation != 0
             && self.pending.get(&id).is_some_and(|lease| {

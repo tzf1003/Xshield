@@ -184,6 +184,12 @@ v3 的 109 个 `XSHIELD_*` 变量逐个的去留见 [05.3](05-v3-removal.md#53-�
 
 ## 3.4 判定日志
 
+使用[本机独立安全回执](02-jev.md#213-本机独立安全回执)时，已完成的同步记录可带 `trace.business_ai.assessment`。其中 `access` 是访问选择，`safety` 是核对后的安全结论，`scope` 为整笔 `request`、局部 `partial` 或未验证 `unverified`。没有该字段时，不推断安全正常。导入会检查同步批次计数、服务信息、两项选择和处置的一致性。导入的记录只用于审计。
+
+`business_ai.partial` 表示业务输入或模型分批不完整。所有批次都有完整安全回执时，业务对象缺少来源仍可能出现 `partial=true`、`assessment.safety=benign` 和 `model=unknown`。此时观察模式记为拟拒，拦截模式拒绝。若存在未送出的批次或字段，就不能把已送部分的正常回执扩展到整笔请求。最终处置以 `decision_path` 和 `outcome` 为准。
+
+先升级控制面和日志读取程序，再启用新协议的网关。旧版严格读取器可能拒绝带新字段的记录。回滚时先恢复原模型与端点，待在途调用和日志处理完成后再切换旧程序。保留原日志，使用支持该字段的版本读取历史记录。站点配置与数据库结构保持兼容。
+
 逐次判定在请求详情查看 `trace.business_ai`。先看主记录的 `outcome`、状态码和 `policy`，再看 `mode`（同步 `sync`、后台分析 `async`、公开资源 `static`）、`hook`、目标及来源请求。`targets_omitted` 表示审计展示省略的目标数，`partial` 表示送判不完整。`reason_source` 区分网关、模型报告和推断。只有选择答复时，推断说明不能当作模型原话。
 
 后台分析通过原请求编号和时间更新状态，文件模式另写补充行。`queued` 仅表示排队，`attempts` 含分批和重试，`completed` 包含 `UNKNOWN`。排查丢失时核对 `dropped`、`failed`、仍在排队或执行中的请求及网关心跳。后续分析不改变主决定，也不会重发业务请求。

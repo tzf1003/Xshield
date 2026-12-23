@@ -1,13 +1,15 @@
 //! The decision flow of docs/01 section 1.4, and the row that describes each
 //! decision (docs/07 sections 7.4 and 7.5).
 
+mod assessment;
+pub use assessment::evidence_digest;
 pub(crate) mod authorization;
 mod business_ai;
 use crate::business;
 pub use business_ai::DeferredAnalysis;
 use business_ai::{CallScope, ReplyInfo};
 use xshield_core::context::business::{BusinessInput, PageReport};
-use xshield_core::context::trace::TraceBusinessAi;
+use xshield_core::context::trace::{SafetyVerdict, TraceBusinessAi};
 pub(crate) mod flow;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -475,6 +477,7 @@ impl PreparedValue<'_> {
 /// One request as the judge works on it: the facts, the entry it matched, the
 /// session it names and the parameters of its site.
 struct Turn<'a> {
+    inspection: Option<SafetyVerdict>,
     site: &'a SiteEntry,
     spec: &'a SiteSpec,
     started: Instant,
@@ -739,6 +742,13 @@ impl<J: JevPort> Judge<J> {
     #[must_use]
     pub fn local_context(&self) -> bool {
         business::local::generation(&self.jev).is_some()
+    }
+
+    /// The additional request inspector is specific to the checked model.
+    /// The route and revision are checked again for the actual model call.
+    #[must_use]
+    pub fn request_inspection_enabled(&self) -> bool {
+        self.jev.model() == assessment::MODEL
     }
 
     /// A judge with empty context.
@@ -1092,8 +1102,6 @@ impl<J: JevPort> Judge<J> {
     }
 
     /// Evaluate a request using only a page report validated by the edge.
-    // The steps for one request stay in one function, in the order they happen, as observe() does.
-    #[allow(clippy::too_many_lines)]
     pub async fn judge_with_page(
         &self,
         site: &SiteSpec,
@@ -1101,6 +1109,24 @@ impl<J: JevPort> Judge<J> {
         visitor: Option<Visitor>,
         page: Option<&PageReport>,
         hook: &str,
+    ) -> Judgement {
+        self.judge_with_inspection(site, request, visitor, page, hook, None)
+            .await
+    }
+
+    /// Evaluate the current request with an optional, additional edge-local
+    /// inspection. Only the gateway can supply this value. It never comes
+    /// from a header, page report, model answer, or prior decision.
+    // The steps for one request stay in one function, in the order they happen, as observe() does.
+    #[allow(clippy::too_many_lines)]
+    pub async fn judge_with_inspection(
+        &self,
+        site: &SiteSpec,
+        request: &RequestFacts<'_>,
+        visitor: Option<Visitor>,
+        page: Option<&PageReport>,
+        hook: &str,
+        inspection: Option<SafetyVerdict>,
     ) -> Judgement {
         let started = Instant::now();
         let routed = resolved_of(request);
@@ -1308,6 +1334,7 @@ impl<J: JevPort> Judge<J> {
         record.trace.body_bytes = request.body.len() as u64;
         record.trace.unrecognized_credential = unrecognized;
         let turn = Turn {
+            inspection,
             site: &site_entry,
             spec: site,
             started,
@@ -1335,7 +1362,12 @@ impl<J: JevPort> Judge<J> {
         let mut sent = Vec::new();
         let mut typed = Vec::new();
         let mut echo = Vec::new();
-        let verdict = match self.plan(&turn, &mut record, &mut sent, &mut typed, &mut echo) {
+        let plan = if business.is_some() && inspection == Some(SafetyVerdict::Attack) {
+            Plan::Done(Verdict::Unsafe(DecisionPath::AuthorizationDenied))
+        } else {
+            self.plan(&turn, &mut record, &mut sent, &mut typed, &mut echo)
+        };
+        let verdict = match plan {
             Plan::Done(verdict) => {
                 if let Some(input) = turn.business
                     && matches!(verdict, Verdict::Unsafe(_))
@@ -1384,7 +1416,14 @@ impl<J: JevPort> Judge<J> {
             site,
             verdict,
             &mut record.trace,
-            turn.local.is_some() || self.local_context(),
+            matches!(verdict, Verdict::Unjudged(_))
+                && (turn.inspection.is_some()
+                    || turn.local.is_some()
+                    || (site.business_ai().is_some() && self.local_context())
+                    || jev
+                        .as_ref()
+                        .is_some_and(|row| row.model == assessment::MODEL)
+                    || self.jev.model() == assessment::MODEL),
         );
         if !forward || outcome == Outcome::WouldBlock {
             authorization::cancel(&turn);
@@ -1942,6 +1981,9 @@ impl<J: JevPort> Judge<J> {
         let tuning = turn.tuning;
         let generation = self.jev.generation();
         let mut row = self.model_row(turn);
+        if turn.inspection.is_some() && row.model != assessment::MODEL {
+            return unjudged(row, "JEV_NOT_CONFIGURED");
+        }
         if turn.business.is_some() && row.model.is_empty() {
             return unjudged(row, "JEV_NOT_CONFIGURED");
         }
@@ -2005,6 +2047,7 @@ impl<J: JevPort> Judge<J> {
             generation,
         );
         scope.local = turn.local;
+        scope.inspection = turn.inspection;
         let (verdict, mut row) = self
             .call_batches(&scope, batched, trace.business_ai.as_mut())
             .await;
@@ -2059,12 +2102,35 @@ impl<J: JevPort> Judge<J> {
         let all_returned = answers.len() == total;
         let finished = answers.iter().filter(|a| a.kind != Kind::Failed).count();
         let complete = all_returned && answers.iter().all(|a| a.info.references_complete);
+        let assessment = if scope.template.model == assessment::MODEL {
+            assessment::aggregate(&answers, left_out > 0)
+        } else {
+            None
+        };
         let BatchAnswer {
             index,
-            kind,
+            mut kind,
             mut row,
-            info,
+            mut info,
         } = answers.swap_remove(position);
+        // A revision can change after the last transport check, including
+        // while parsing a reply or collecting the remaining parallel calls.
+        if assessment.is_some()
+            && matches!(kind, Kind::Allow | Kind::Unknown)
+            && !assessment::available(&self.jev, scope)
+        {
+            kind = Kind::Failed;
+            row.conclusion = None;
+            row.failure = Some("JEV_CHANGED".into());
+            info.reason = None;
+        } else if assessment.is_some() && left_out > 0 && kind == Kind::Allow {
+            // Omitted values were never presented. Keep the returned scores
+            // for audit, but do not turn the sent subset into a full allow.
+            kind = Kind::Unknown;
+            row.conclusion = Some(Conclusion::Unknown);
+            row.failure = Some("JEV_UNKNOWN".into());
+            info.reason = None;
+        }
         row.request_bytes = u32::try_from(scope.sent.load(Ordering::Relaxed)).ok();
         row.millis = elapsed_millis(started);
         if total > 1 {
@@ -2074,6 +2140,7 @@ impl<J: JevPort> Judge<J> {
         }
         row.left_out = (left_out > 0).then_some(left_out);
         if let Some(audit) = audit {
+            audit.assessment = assessment.filter(|_| kind != Kind::Failed);
             audit.finished_batches = u32::try_from(finished).unwrap_or(u32::MAX);
             audit.partial |= !all_returned || finished < total;
             scope.record(audit, &row, info, total, supported, complete);
@@ -2100,6 +2167,7 @@ impl<J: JevPort> Judge<J> {
         let mut attempts = 0;
         loop {
             attempts += 1;
+            let started = Instant::now();
             let started_call = || {
                 scope.sent.fetch_add(body_bytes, Ordering::Relaxed);
                 scope.attempt(attempts == 1);
@@ -2118,6 +2186,14 @@ impl<J: JevPort> Judge<J> {
                 started_call();
                 self.jev.ask(body.to_vec(), scope.timeout).await
             };
+            if scope.template.model == assessment::MODEL {
+                if self.jev.generation() != scope.generation {
+                    return Err(JevFailure::NotConfigured);
+                }
+                if result.is_ok() && started.elapsed() >= scope.timeout {
+                    return Err(JevFailure::Timeout);
+                }
+            }
             match result {
                 Err(JevFailure::Timeout) if attempts < JEV_TIMEOUT_ATTEMPTS => {}
                 reply => return reply,
@@ -2129,6 +2205,9 @@ impl<J: JevPort> Judge<J> {
     /// record, which fills the same fields a single call always filled.
     fn batch_body(&self, state: &str, scope: &CallScope<'_>) -> Option<Vec<u8>> {
         let template = scope.template;
+        if template.model == assessment::MODEL && !assessment::available(&self.jev, scope) {
+            return None;
+        }
         let prompt = if scope.request_id.is_some() {
             &self.business_prompt
         } else {
@@ -2152,7 +2231,6 @@ impl<J: JevPort> Judge<J> {
         trim: u8,
         scope: &CallScope<'_>,
     ) -> BatchAnswer {
-        let template = scope.template;
         let Some(body) = self.batch_body(&state, scope) else {
             return BatchAnswer {
                 index,
@@ -2160,7 +2238,7 @@ impl<J: JevPort> Judge<J> {
                 info: ReplyInfo::default(),
                 row: JevRecord {
                     failure: Some("JEV_CHANGED".into()),
-                    ..template.clone()
+                    ..scope.template.clone()
                 },
             };
         };
@@ -2168,7 +2246,7 @@ impl<J: JevPort> Judge<J> {
             trim: Some(trim),
             state: Some(state),
             request_bytes: u32::try_from(body.len()).ok(),
-            ..template.clone()
+            ..scope.template.clone()
         };
         let started = Instant::now();
         let reply = self.transmit_batch(&body, scope).await;
@@ -2192,10 +2270,13 @@ impl<J: JevPort> Judge<J> {
             }
         };
         row.http_status = Some(200);
-        let decoded = if scope.request_id.is_some() {
+        let decoded = if let Some(id) = scope.request_id {
             crate::state::parse_business_response(&reply, row.state.as_deref().unwrap_or_default())
-                .map(|parsed| {
+                .map(|mut parsed| {
                     let info = ReplyInfo {
+                        assessment: (scope.template.model == assessment::MODEL).then(|| {
+                            assessment::check(&mut parsed, &reply, id, &body, scope.inspection)
+                        }),
                         references_supported: parsed.references_supported,
                         references_complete: parsed.references_complete,
                         reason: parsed.reason,
@@ -2475,7 +2556,13 @@ impl<J: JevPort> Judge<J> {
     /// learned and nothing it declares is kept, as if the request had never
     /// reached the origin (docs/07 section 7.4.6).
     pub fn observe(&self, site: &SiteSpec, observation: &Observation<'_>) -> ObservationSummary {
-        self.observe_with_visitor(site, observation, None, false)
+        // Direct, synchronous observations predate dispatch bindings. A
+        // credential excludes visitor actions and anonymous asset learning.
+        if observation.credential.is_some() {
+            self.observe_context(site, observation, None, None, true)
+        } else {
+            self.observe_with_visitor(site, observation, None, false)
+        }
     }
 
     /// Anonymous entries learn into the visitor's own context. A bundle can
@@ -2522,7 +2609,7 @@ impl<J: JevPort> Judge<J> {
             summary.after_would_block = observation.would_block;
             summary
         } else {
-            self.observe_context(site, observation, visitor, bound)
+            self.observe_context(site, observation, visitor, bound, false)
         };
         if !(observation.would_block || site.strict_entries() && observation.skip_learning)
             && observation.status == 200
@@ -2572,6 +2659,30 @@ impl<J: JevPort> Judge<J> {
         summary
     }
 
+    // Called with the site lock held through publication or revocation. A
+    // cookie can name a later login even when its owner digest is unchanged.
+    fn response_matches(
+        store: &mut ContextStore,
+        site: &SiteSpec,
+        owner: Option<Digest16>,
+        bound: Option<Digest16>,
+        request_id: u128,
+        now: u64,
+    ) -> bool {
+        if site.business_ai().is_none() {
+            return bound.is_none() || bound == owner;
+        }
+        owner == bound
+            && bound.is_none_or(|id| {
+                store.existing(id, now).is_some_and(|session| {
+                    session
+                        .business
+                        .as_ref()
+                        .is_some_and(|state| state.awaiting_response(request_id, now))
+                })
+            })
+    }
+
     // The steps for one response stay in one function, in the order they happen: learning, then
     // the identity and the exposure alert that read what was just learned.
     #[allow(clippy::too_many_lines)]
@@ -2581,6 +2692,7 @@ impl<J: JevPort> Judge<J> {
         observation: &Observation<'_>,
         visitor: Option<Visitor>,
         bound: Option<Digest16>,
+        immediate: bool,
     ) -> ObservationSummary {
         let routed = routed_observation(observation);
         let resolved: &Resolved = &routed;
@@ -2617,7 +2729,14 @@ impl<J: JevPort> Judge<J> {
             site.matching_method_entry(observation.method, path)
                 .is_some()
         });
-        let issuing_redirect = (300..400).contains(&observation.status) && issued.is_some();
+        // Other 3xx responses (notably 304) can renew an existing login
+        // but cannot bootstrap one or contribute a representation.
+        let renewal_only = site.business_ai().is_some()
+            && (300..400).contains(&observation.status)
+            && !matches!(observation.status, 301 | 302 | 303 | 307 | 308);
+        let issuing_redirect = issued.is_some()
+            && (300..400).contains(&observation.status)
+            && (!renewal_only || bound.is_some());
         let mut origin_evidence = site.business_ai().map(|_| {
             business::OriginEvidence::extract_for(
                 &self.key,
@@ -2633,7 +2752,13 @@ impl<J: JevPort> Judge<J> {
                     && is_logout_path(resolved.logical_path())
                     && !self.record_signoff(site, bound, observation, origin_evidence.as_ref()))
         {
-            self.revoke_credential(site, observation.credential, observation.now_ms);
+            self.revoke_response(
+                site,
+                observation.credential,
+                bound,
+                observation.request_id,
+                observation.now_ms,
+            );
             summary.skip = Some(Skip::Status);
             return summary;
         }
@@ -2729,7 +2854,15 @@ impl<J: JevPort> Judge<J> {
         let request_credential = observation
             .credential
             .filter(|credential| !credential.is_empty());
-        let active_credential = request_credential.filter(|_| success);
+        // Only after the strict learning gate: an issuing login belongs to
+        // the new credential alone, never the submitted cookie or its address.
+        let login = issued_id.filter(|_| {
+            site.business_ai().is_some()
+                && entry
+                && observation.method == "POST"
+                && observation.password
+        });
+        let active_credential = request_credential.filter(|_| success && login.is_none());
         // The session key of the request's credential, whatever the status: a redirect that reissues
         // a credential continues the session too (docs/01 section 1.2).
         let raw_id = request_credential.map(|credential| self.session_key(scope, credential));
@@ -2750,12 +2883,13 @@ impl<J: JevPort> Judge<J> {
         );
         let budget_key =
             request_credential.map(|credential| self.key.mac("session", credential.as_bytes()));
-        let address_id = (success && entry && !observation.client.is_empty()).then(|| {
-            visitor.map_or_else(
-                || self.address_key(site.policy_scope(), observation.client),
-                |v| v.id,
-            )
-        });
+        let address_id = (success && entry && login.is_none() && !observation.client.is_empty())
+            .then(|| {
+                visitor.map_or_else(
+                    || self.address_key(site.policy_scope(), observation.client),
+                    |v| v.id,
+                )
+            });
         let shape_keys = shape.map(|shape| {
             let route = self.key.mac(
                 "shape-route",
@@ -2808,7 +2942,62 @@ impl<J: JevPort> Judge<J> {
             .iter()
             .any(|claim| claim.role == IdentityRole::User);
 
+        // Redirects and discarded replies have no body publication to
+        // consume their request reservations.
+        let finish_request = |session: &mut SessionContext| {
+            business::cancel(session, observation.request_id);
+            if let Some(rights) = &mut session.permissions {
+                rights.finish_failed(observation.request_id);
+            }
+        };
+        let accepts_response = |store: &mut ContextStore| {
+            let now = observation.now_ms;
+            let owner = raw_id.and_then(|id| store.owner_of(&id, now));
+            if (site.strict_entries() && !entry && owner.is_none())
+                || !Self::response_matches(store, site, owner, bound, request_id, now)
+            {
+                return false;
+            }
+            // Issuance can renew this login's own aliases, but a concurrent
+            // login may already hold the key by the time the reply arrives.
+            if site.business_ai().is_some()
+                && issued_id
+                    .and_then(|id| store.owner_of(&id, now))
+                    .is_some_and(|id| Some(id) != bound)
+            {
+                if let Some(session) = bound.and_then(|id| store.existing(id, now)) {
+                    finish_request(session);
+                }
+                return false;
+            }
+            true
+        };
         let mut guard = site_entry.lock();
+        // The synchronous API can renew an existing credential on a
+        // non-entry. Only dispatched requests can publish business data.
+        let direct_renewal = immediate && !entry && site.business_ai().is_some();
+        if !direct_renewal && !accepts_response(&mut guard.store) {
+            return summary;
+        }
+        if direct_renewal || renewal_only {
+            let now = observation.now_ms;
+            let before = guard.store.len();
+            if let Some(id) = raw_id.and_then(|key| guard.store.owner_of(&key, now)) {
+                if renewal_only && let Some(session) = guard.store.existing(id, now) {
+                    finish_request(session);
+                }
+                if rotation.cut.is_none()
+                    && let (Some(alias), Some(budget)) = (issued_id, budget_key)
+                    && (guard.store.owner_of(&alias, now) == Some(id)
+                        || rotation.may_continue(raw_id, issued_id)
+                            && guard.store.add_alias(id, alias, budget, now))
+                {
+                    summary.issued_session = None;
+                }
+            }
+            self.sync_store(before, &mut guard.store);
+            return summary;
+        }
         if self.total_sessions.load(Ordering::Acquire) + 2 > SESSIONS_MAX {
             let recognizes_credential =
                 entry && (declared_user || !site.objects().declares_user_identity());
@@ -2827,7 +3016,7 @@ impl<J: JevPort> Judge<J> {
             });
             let mut will_have_seeded = false;
             let mut needed = 0usize;
-            if success && raw_id.is_some() {
+            if credential_id.is_some() {
                 if known_now.is_some() {
                     will_have_seeded = true;
                 } else if recognizes_credential {
@@ -2858,30 +3047,39 @@ impl<J: JevPort> Judge<J> {
             }
             if needed > 0 {
                 guard = self.ensure_room_for(&site_entry, guard, needed, observation.now_ms);
+                // Global eviction may release the site lock.
+                if !accepts_response(&mut guard.store) {
+                    return summary;
+                }
             }
         }
         let before = guard.store.len();
-        // Which session the request's credential belongs to now (the lock may have been released
-        // above, and global eviction may have taken it).
         let mut known = raw_id.and_then(|id| guard.store.owner_of(&id, observation.now_ms));
-        if (site.strict_entries() && !entry && known.is_none())
-            || (bound.is_some() && bound != known)
-        {
-            self.sync_store(before, &mut guard.store);
-            return summary;
-        }
         if !updates.identity.is_empty()
             && let Some(session) =
                 known.and_then(|key| guard.store.existing(key, observation.now_ms))
             && !updates.current(session, request_id, observation.now_ms)
         {
-            if let Some(rights) = &mut session.permissions {
-                rights.finish_failed(observation.request_id);
-            }
+            finish_request(session);
             self.sync_store(before, &mut guard.store);
             return summary;
         }
+        if issuing_redirect
+            && site.business_ai().is_some()
+            && let Some(session) = bound.and_then(|id| guard.store.existing(id, observation.now_ms))
+        {
+            finish_request(session);
+        }
         let mut fresh = None;
+        if let Some(id) = login {
+            // Reauthentication can reissue the same key or one of its
+            // aliases. Retire the old login before publishing the response.
+            if let Some(context) = known.take() {
+                guard.store.remove_session(&context);
+                fresh = Some(rotation.cut.unwrap_or(Fresh::Login));
+            }
+            guard.store.remove_session(&id);
+        }
         // B1: a 2xx response that declares another user than the session's ends that session, with
         // every credential of it. The response is then judged for a credential no session holds.
         if success
@@ -3338,7 +3536,12 @@ fn carries_password(extracted: &ExtractedRequest) -> bool {
                     .iter()
                     .any(|word| lower.contains(word))
             };
-            named(&value.at) || value.key.as_deref().is_some_and(named)
+            crate::state::pass_field(&value.at)
+                || named(&value.at)
+                || value
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| crate::state::pass_field(key) || named(key))
         })
 }
 
@@ -3777,8 +3980,10 @@ fn apply_policy(site: &SiteSpec, verdict: Verdict) -> (DecisionPath, Outcome, bo
 
 #[cfg(test)]
 mod tests {
+    mod assessment_tests;
     mod authorization_tests;
     mod business_decisions;
+    mod formal_session;
     mod visitor_actions;
     use super::*;
     use crate::jev::JevFailure;

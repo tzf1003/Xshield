@@ -266,7 +266,7 @@ fn secret(site: &SiteSpec, name: &str) -> bool {
     let session = match site.session() {
         SessionCredential::Cookie(n) | SessionCredential::Header(n) => n,
     };
-    crate::state::is_secret_name(name, site.advanced().secret_fields())
+    crate::state::hidden_field(name, site.advanced().secret_fields())
         || name
             .split(['.', '[', ']'])
             .any(|field| field.eq_ignore_ascii_case(session))

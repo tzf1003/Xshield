@@ -24,7 +24,12 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use xshield_core::context::{Api, log::BusinessAiEvent, trace::TraceBusinessAi};
+use xshield_core::context::{
+    Api, Conclusion, JevRecord,
+    log::BusinessAiEvent,
+    trace::{SafetyScope, SafetyVerdict, TraceBusinessAi},
+};
+use xshield_judge::state::{ACCESS_OPTIONS, ATTACK_OPTIONS, JEV_BATCHES_MAX};
 use xshield_postgres::{
     decision_log_store::{
         self, ApiMatch, NewDecision, PathMatch, RequestDetail, RequestFilter, RequestSummary,
@@ -892,6 +897,12 @@ fn normalize_imported_audit(raw: &Value, audit: &mut TraceBusinessAi) -> bool {
     let Ok(clean) = serde_json::to_value(&*audit) else {
         return false;
     };
+    if raw.get("assessment").is_some()
+        && (audit.assessment.is_none() || raw.get("model") != clean.get("model"))
+    {
+        // In particular, a late analysis cannot claim synchronous coverage.
+        return false;
+    }
     if audit.version != 1
         || BUSINESS_AUDIT_REQUIRED
             .iter()
@@ -915,6 +926,164 @@ fn normalize_imported_audit(raw: &Value, audit: &mut TraceBusinessAi) -> bool {
         _ => {}
     }
     true
+}
+
+const EVIDENCE_MODEL: &str = "xshield-evidence-v1";
+
+// The log contains the decisive batch's probabilities, not the original
+// receipt. They can contradict a positive assessment, never supply one.
+fn recorded_choice(
+    scores: &BTreeMap<String, f64>,
+    options: [&'static str; 3],
+) -> Option<&'static str> {
+    if scores.len() != options.len()
+        || !options.iter().all(|key| scores.contains_key(*key))
+        || (scores.values().sum::<f64>() - 1.0).abs() > 1e-3
+        || !scores.values().all(|p| (0.0..=1.0).contains(p))
+    {
+        return None;
+    }
+    let best = scores.values().copied().fold(f64::MIN, f64::max);
+    let mut winners = options
+        .into_iter()
+        .filter(|key| scores.get(*key).is_some_and(|score| best - score < 1e-12));
+    let winner = winners.next()?;
+    Some(if winners.next().is_none() {
+        winner
+    } else {
+        "UNKNOWN"
+    })
+}
+
+fn consistent_call(row: &Value, audit: &TraceBusinessAi, call: &JevRecord) -> bool {
+    let trace = &row["trace"];
+    if call.conclusion != audit.model
+        || call.failure != audit.failure
+        || call.http_status != Some(200)
+        || audit.queue_ms.is_some()
+        || audit.finished_batches == 0
+    {
+        return false;
+    }
+    // Trace fitting may clear values after the model has seen them.
+    if audit.model == Some(Conclusion::Allow)
+        && (audit.action == "unknown"
+            || trace["body_over_limit"] == true
+            || (trace["values_truncated"] == true && trace["trimmed"] != true)
+            || !matches!(
+                row["decision_path"].as_str(),
+                Some("jev_allow" | "authorization_denied" | "no_session")
+            ))
+    {
+        return false;
+    }
+    let usable = call.failure.is_none()
+        || (call.failure.as_deref() == Some("JEV_UNKNOWN")
+            && audit.model == Some(Conclusion::Unknown));
+    usable
+        && match audit.policy.as_str() {
+            "model" => matches!(audit.model, Some(Conclusion::Allow | Conclusion::Deny)),
+            "unknown_deny" => audit.model == Some(Conclusion::Unknown),
+            "gateway_deny" | "stale_evidence" | "missing_evidence" | "release_changed"
+            | "response_denied" | "high_risk_deny" | "partial_deny" => true,
+            _ => false,
+        }
+}
+
+fn consistent_assessment(row: &Value, audit: &TraceBusinessAi) -> bool {
+    let jev = &row["jev"];
+    let allowed = row["outcome"] == "allowed";
+    if allowed != (row["decision_path"] == "jev_allow") || row["outcome"] == "unjudged" {
+        return false;
+    }
+    // Only an actual gateway allow must also pass the operation review.
+    // A later refusal can preserve both positive answers in the audit.
+    if allowed
+        && (audit.policy != "model"
+            || audit.model != Some(Conclusion::Allow)
+            || !row["trace"]["refused"].is_null()
+            || !row["trace"]["cache_source"].is_null()
+            || (audit.targets.is_empty()
+                && !matches!(audit.action.as_str(), "entry" | "list" | "create"))
+            || audit.targets.iter().any(|target| {
+                target.source.is_none()
+                    || matches!(
+                        target.origin.as_str(),
+                        "absent" | "expired" | "revoked" | "deny" | "prefetch"
+                    )
+                    || (target.origin == "unknown"
+                        && target.page != "enabled"
+                        && audit.action != "view")
+            }))
+    {
+        return false;
+    }
+    let Some(check) = audit.assessment else {
+        // An unsent or failed call has no assessment.
+        return audit.model != Some(Conclusion::Allow) && jev["conclusion"] != "allow";
+    };
+    if jev["model"] != EVIDENCE_MODEL
+        || jev["route"] != "custom"
+        || row["trace"]["v"] != 1
+        || row["request_id"]
+            .as_str()
+            .and_then(request_time_millis)
+            .is_none()
+    {
+        return false;
+    }
+    let Ok(call) = JevRecord::deserialize(jev) else {
+        return false;
+    };
+    // Omitted values are distinct from incomplete business context. Older
+    // traces may lack the redundant flag on the enclosing decision.
+    let omitted = call.left_out.is_some();
+    if call.left_out == Some(0)
+        || row["trace"]
+            .get("partly_judged")
+            .is_some_and(|v| v != omitted)
+        || (omitted
+            && (!audit.partial
+                || check.scope == SafetyScope::Request
+                || check.access == Conclusion::Allow))
+    {
+        return false;
+    }
+    if !consistent_call(row, audit, &call)
+        || ((check.access == Conclusion::Deny || check.safety == SafetyVerdict::Attack)
+            && audit.model != Some(Conclusion::Deny))
+    {
+        return false;
+    }
+
+    // JevRecord omits both batch fields for one batch.
+    let batches = match (call.batches, call.batch) {
+        (None, None) => 1,
+        (Some(total), Some(index)) if total > 1 && (1..=total).contains(&index) => u32::from(total),
+        _ => return false,
+    };
+    if batches != audit.batches || batches as usize > JEV_BATCHES_MAX {
+        return false;
+    }
+    let (Some(access), Some(attack)) = (
+        recorded_choice(&call.access, ACCESS_OPTIONS),
+        recorded_choice(&call.attack, ATTACK_OPTIONS),
+    ) else {
+        return false;
+    };
+    // The first denial stops collection. A target or an independent check
+    // can also deny, so the decisive choices need not themselves be negative.
+    let access_matches = match check.access {
+        Conclusion::Allow => access == "ALLOW",
+        Conclusion::Deny => access == "DENY",
+        // Another batch or omitted values can invalidate a local ALLOW.
+        Conclusion::Unknown => {
+            access == "UNKNOWN" || ((batches > 1 || omitted) && access == "ALLOW")
+        }
+    };
+    access_matches
+        && (check.safety != SafetyVerdict::Benign || attack == "BENIGN")
+        && (attack != "ATTACK" || check.safety == SafetyVerdict::Attack)
 }
 
 /// Reads one imported line, or returns `None` when it is not a decision row
@@ -961,12 +1130,23 @@ fn decision_from_json(value: &Value) -> Option<NewDecision> {
         .filter(|trace| !trace.is_null())
         .cloned()
         .unwrap_or_else(|| json!({ "v": 0 }));
+    let checked = value
+        .pointer("/jev/model")
+        .is_some_and(|m| m == EVIDENCE_MODEL);
     if let Some(doc) = trace.get_mut("business_ai") {
         let mut audit = TraceBusinessAi::deserialize(&*doc).ok()?;
-        if !normalize_imported_audit(doc, &mut audit) {
+        if !normalize_imported_audit(doc, &mut audit)
+            || ((checked || audit.assessment.is_some()) && !consistent_assessment(value, &audit))
+        {
             return None;
         }
         *doc = serde_json::to_value(audit).ok()?;
+    } else if checked
+        && (outcome == "allowed"
+            || decision_path == "jev_allow"
+            || value["jev"]["conclusion"] == "allow")
+    {
+        return None;
     }
     Some(NewDecision {
         at_millis: value.get("at_millis").and_then(Value::as_i64)?,
@@ -1256,6 +1436,325 @@ mod tests {
             finished_batches: 2,
             ..TraceBusinessAi::default()
         }
+    }
+
+    fn assessed_row() -> Value {
+        let mut row = business_row(
+            1,
+            "req_00000000000100000000000000000001",
+            &completed_audit(),
+        );
+        row["status"] = json!(200);
+        row["decision_path"] = json!("jev_allow");
+        row["outcome"] = json!("allowed");
+        let audit = &mut row["trace"]["business_ai"];
+        audit["action"] = json!("entry");
+        audit["model"] = json!("allow");
+        audit["assessment"] = json!({"access":"allow", "safety":"benign", "scope":"request"});
+        row["jev"] = json!({
+            "model":EVIDENCE_MODEL, "route":"custom", "http_status":200, "conclusion":"allow",
+            "batches":2, "batch":1, "failure":null,
+            "access":{"ALLOW":1,"DENY":0,"UNKNOWN":0}, "attack":{"BENIGN":1,"ATTACK":0,"UNKNOWN":0}
+        });
+        row
+    }
+
+    #[test]
+    fn assessment_import_requires_matching_synchronous_calls_and_consistent_decision() {
+        let row = assessed_row();
+        let saved = decision_from_json(&row).unwrap();
+        assert_eq!(saved.trace, row["trace"]);
+        for (field, value) in [
+            ("/trace/business_ai/mode", json!("async")),
+            ("/trace/business_ai/action", json!("unknown")),
+            ("/trace/business_ai/action", json!("edit")),
+            ("/trace/business_ai/references_supported", json!(true)),
+            ("/trace/business_ai/partial", json!(true)),
+            ("/trace/business_ai/status", json!("failed")),
+            ("/trace/business_ai/attempts", json!(1)),
+            ("/trace/business_ai/finished_batches", json!(1)),
+            ("/trace/business_ai/assessment/scope", json!("partial")),
+            ("/trace/business_ai/assessment/scope", json!("unverified")),
+            ("/trace/business_ai/assessment/access", json!("deny")),
+            ("/trace/business_ai/assessment/safety", json!("attack")),
+            ("/trace/business_ai/assessment/safety", json!("unknown")),
+            ("/trace/business_ai/policy", json!("unknown_allow")),
+            ("/trace/business_ai/model", json!("unknown")),
+            ("/jev/model", json!("other")),
+            ("/jev/route", json!("gateway")),
+            ("/jev/batches", json!(3)),
+            ("/jev/batch", json!(3)),
+            ("/jev/conclusion", json!("deny")),
+            ("/jev/failure", json!("JEV_TIMEOUT")),
+            ("/jev/http_status", json!(503)),
+            (
+                "/jev/attack",
+                json!({"BENIGN":0.5,"ATTACK":0.5,"UNKNOWN":0}),
+            ),
+            ("/jev/access", json!({"ALLOW":0,"DENY":0,"UNKNOWN":1})),
+            ("/decision_path", json!("cached_allow")),
+            ("/outcome", json!("would_block")),
+        ] {
+            let mut bad = row.clone();
+            *bad.pointer_mut(field).unwrap() = value;
+            assert!(decision_from_json(&bad).is_none(), "{field}");
+        }
+        for key in ["assessment", "started_batches", "finished_batches"] {
+            let mut bad = row.clone();
+            bad["trace"]["business_ai"]
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+            assert!(decision_from_json(&bad).is_none(), "{key}");
+        }
+        let mut bad = row.clone();
+        bad["trace"]["business_ai"]["failure"] = json!("JEV_CHANGED");
+        assert!(decision_from_json(&bad).is_none());
+        for (key, value) in [
+            ("partly_judged", json!(true)),
+            ("values_truncated", json!(true)),
+            ("body_over_limit", json!(true)),
+            ("refused", json!("forbidden")),
+            (
+                "cache_source",
+                json!("req_00000000000100000000000000000002"),
+            ),
+        ] {
+            let mut bad = row.clone();
+            bad["trace"][key] = value;
+            assert!(decision_from_json(&bad).is_none(), "{key}");
+        }
+        let mut bad = row.clone();
+        bad["jev"]["left_out"] = json!(1);
+        assert!(decision_from_json(&bad).is_none());
+        let mut bad = row;
+        bad["trace"]["business_ai"]["assessment"]["extra"] = json!(1);
+        assert!(decision_from_json(&bad).is_none());
+    }
+
+    #[test]
+    fn assessment_import_keeps_the_gateway_refusal_for_a_missing_order_source() {
+        let mut row = assessed_row();
+        let audit = &mut row["trace"]["business_ai"];
+        audit["action"] = json!("edit");
+        audit["targets"] = json!([{
+            "object":"obj_0123456789abcdef", "source":null, "origin":"absent",
+            "page":"enabled", "conflict":false
+        }]);
+        assert!(decision_from_json(&row).is_none());
+        row["outcome"] = json!("would_block");
+        row["decision_path"] = json!("authorization_denied");
+        row["trace"]["business_ai"]["policy"] = json!("missing_evidence");
+        let saved = decision_from_json(&row).unwrap();
+        assert_eq!(saved.outcome, "would_block");
+        assert_eq!(saved.trace, row["trace"]);
+    }
+
+    #[test]
+    fn assessment_import_preserves_refusals_and_downgrades_partial_positive_axes() {
+        let mut row = assessed_row();
+        row["outcome"] = json!("would_block");
+        row["decision_path"] = json!("authorization_denied");
+        row["trace"]["business_ai"]["policy"] = json!("stale_evidence");
+        let saved = decision_from_json(&row).unwrap();
+        assert_eq!(saved.outcome, "would_block");
+        assert_eq!(saved.decision_path, "authorization_denied");
+        row["decision_path"] = json!("jev_deny");
+        row["jev"]["conclusion"] = json!("deny");
+        row["jev"]["access"] = json!({"ALLOW":0,"DENY":1,"UNKNOWN":0});
+        let audit = &mut row["trace"]["business_ai"];
+        audit["policy"] = json!("model");
+        audit["model"] = json!("deny");
+        audit["assessment"]["access"] = json!("deny");
+        let saved = decision_from_json(&row).unwrap();
+        assert_eq!(saved.trace["business_ai"]["assessment"]["safety"], "benign");
+        row["trace"]["business_ai"]["finished_batches"] = json!(1);
+        let saved = decision_from_json(&row).unwrap();
+        let audit = &saved.trace["business_ai"];
+        assert_eq!(audit["partial"], true);
+        assert_eq!(audit["model"], "deny");
+        assert_eq!(
+            audit["assessment"],
+            json!({"access":"deny","safety":"unknown","scope":"partial"})
+        );
+        row["trace"]["business_ai"]["assessment"] =
+            json!({"access":"allow","safety":"attack","scope":"unverified"});
+        // The previous DENY choice would have ended collection on its own.
+        assert!(decision_from_json(&row).is_none());
+        row["jev"]["access"] = json!({"ALLOW":1,"DENY":0,"UNKNOWN":0});
+        let saved = decision_from_json(&row).unwrap();
+        assert_eq!(saved.trace["business_ai"]["assessment"]["safety"], "attack");
+        assert_eq!(
+            saved.trace["business_ai"]["assessment"]["access"],
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn assessment_import_checks_nonpositive_axes_before_accepting_batch_metadata() {
+        let mut row = assessed_row();
+        row["outcome"] = json!("blocked");
+        row["decision_path"] = json!("jev_deny");
+        row["jev"]["conclusion"] = json!("deny");
+        row["jev"]["access"] = json!({"ALLOW":0,"DENY":1,"UNKNOWN":0});
+        let audit = &mut row["trace"]["business_ai"];
+        audit["policy"] = json!("model");
+        audit["model"] = json!("deny");
+        audit["assessment"] = json!({"access":"deny", "safety":"unknown", "scope":"partial"});
+        assert!(decision_from_json(&row).is_some());
+
+        // A tied choice is a valid UNKNOWN when the receipt is unverified.
+        let mut tied = row.clone();
+        tied["jev"]["attack"] = json!({"BENIGN":0.5,"ATTACK":0.5,"UNKNOWN":0});
+        tied["trace"]["business_ai"]["assessment"]["scope"] = json!("unverified");
+        assert!(decision_from_json(&tied).is_some());
+        for (field, value) in [
+            ("/jev/batches", json!(3)),
+            ("/jev/batch", json!(3)),
+            ("/jev/access", json!({"ALLOW":0,"DENY":0,"UNKNOWN":1})),
+            ("/jev/attack", json!({"BENIGN":0,"ATTACK":1,"UNKNOWN":0})),
+            ("/jev/attack", json!({"BENIGN":1,"ATTACK":1,"UNKNOWN":0})),
+            ("/jev/http_status", json!(503)),
+            ("/jev/failure", json!("JEV_TIMEOUT")),
+        ] {
+            let mut invalid = row.clone();
+            *invalid.pointer_mut(field).unwrap() = value;
+            assert!(decision_from_json(&invalid).is_none(), "{field}");
+        }
+    }
+
+    fn unknown_row() -> Value {
+        let mut row = assessed_row();
+        row["outcome"] = json!("blocked");
+        row["status"] = json!(403);
+        row["decision_path"] = json!("jev_unavailable");
+        row["jev"]["conclusion"] = json!("unknown");
+        row["jev"]["failure"] = json!("JEV_UNKNOWN");
+        let audit = &mut row["trace"]["business_ai"];
+        audit["model"] = json!("unknown");
+        audit["failure"] = json!("JEV_UNKNOWN");
+        audit["policy"] = json!("unknown_deny");
+        row
+    }
+
+    fn single_batch(row: &mut Value) {
+        for key in ["batches", "batch"] {
+            row["jev"].as_object_mut().unwrap().remove(key);
+        }
+        for key in ["batches", "attempts", "started_batches", "finished_batches"] {
+            row["trace"]["business_ai"][key] = json!(1);
+        }
+    }
+
+    #[test]
+    fn assessment_import_distinguishes_decisive_choices_from_aggregate_unknowns() {
+        let mut row = unknown_row();
+        row["trace"]["business_ai"]["assessment"]["access"] = json!("unknown");
+        // The logged batch has ALLOW, another batch had unknown access.
+        assert_eq!(decision_from_json(&row).unwrap().trace, row["trace"]);
+        row["trace"]["business_ai"]["assessment"]["safety"] = json!("unknown");
+        assert_eq!(decision_from_json(&row).unwrap().trace, row["trace"]);
+        for (field, value) in [
+            ("/jev/batches", json!(3)),
+            ("/jev/batch", json!(0)),
+            ("/jev/access", json!({"ALLOW":0,"DENY":1,"UNKNOWN":0})),
+            ("/jev/attack", json!({"BENIGN":0,"ATTACK":1,"UNKNOWN":0})),
+            ("/jev/attack", json!({})),
+        ] {
+            let mut invalid = row.clone();
+            *invalid.pointer_mut(field).unwrap() = value;
+            assert!(decision_from_json(&invalid).is_none(), "{field}");
+        }
+        single_batch(&mut row);
+        assert!(decision_from_json(&row).is_none());
+    }
+
+    #[test]
+    fn assessment_import_keeps_omitted_values_unknown_even_with_positive_choices() {
+        for single in [false, true] {
+            let mut row = unknown_row();
+            if single {
+                single_batch(&mut row);
+            }
+            row["jev"]["left_out"] = json!(1);
+            let audit = &mut row["trace"]["business_ai"];
+            audit["partial"] = json!(true);
+            audit["assessment"] = json!({"access":"unknown","safety":"unknown","scope":"partial"});
+            assert_eq!(decision_from_json(&row).unwrap().trace, row["trace"]);
+            row["trace"]["partly_judged"] = json!(true);
+            let saved = decision_from_json(&row).unwrap();
+            assert_eq!(saved.trace, row["trace"]);
+            assert_eq!(saved.outcome, "blocked");
+            for (field, value) in [
+                ("/trace/business_ai/assessment/access", json!("allow")),
+                ("/trace/business_ai/assessment/scope", json!("request")),
+                ("/trace/business_ai/partial", json!(false)),
+                ("/jev/left_out", json!(0)),
+            ] {
+                let mut bad = row.clone();
+                *bad.pointer_mut(field).unwrap() = value;
+                assert!(decision_from_json(&bad).is_none(), "{field}");
+            }
+            row["decision_path"] = json!("jev_deny");
+            row["jev"]["conclusion"] = json!("deny");
+            row["jev"]["failure"] = Value::Null;
+            row["jev"]["access"] = json!({"ALLOW":0,"DENY":1,"UNKNOWN":0});
+            let audit = &mut row["trace"]["business_ai"];
+            audit.as_object_mut().unwrap().remove("failure");
+            audit["model"] = json!("deny");
+            audit["policy"] = json!("model");
+            audit["assessment"]["access"] = json!("deny");
+            assert_eq!(decision_from_json(&row).unwrap().trace, row["trace"]);
+        }
+    }
+
+    #[test]
+    fn assessment_import_handles_one_batch_unknown_and_legacy_logs_separately() {
+        let mut row = assessed_row();
+        single_batch(&mut row);
+        assert!(decision_from_json(&row).is_some());
+        let mut legacy = row.clone();
+        legacy["jev"]["model"] = json!("legacy");
+        legacy["trace"]["business_ai"]
+            .as_object_mut()
+            .unwrap()
+            .remove("assessment");
+        assert_eq!(decision_from_json(&legacy).unwrap().trace, legacy["trace"]);
+        legacy["jev"]["left_out"] = json!(1);
+        legacy["trace"]["partly_judged"] = json!(true);
+        legacy["trace"]["business_ai"]["partial"] = json!(true);
+        assert_eq!(decision_from_json(&legacy).unwrap().trace, legacy["trace"]);
+
+        let mut row = unknown_row();
+        single_batch(&mut row);
+        let audit = &mut row["trace"]["business_ai"];
+        audit["action"] = json!("edit");
+        audit["references_supported"] = json!(true);
+        let saved = decision_from_json(&row).unwrap();
+        assert_eq!(saved.trace["business_ai"]["assessment"]["safety"], "benign");
+        assert_eq!(saved.trace["business_ai"]["assessment"]["access"], "allow");
+        assert_eq!(saved.outcome, "blocked");
+
+        let mut partial = row.clone();
+        partial["trace"]["business_ai"]["partial"] = json!(true);
+        let saved = decision_from_json(&partial).unwrap();
+        assert_eq!(saved.trace["business_ai"]["model"], "unknown");
+        assert_eq!(
+            saved.trace["business_ai"]["assessment"],
+            json!({
+                "access":"allow", "safety":"benign", "scope":"request"
+            })
+        );
+
+        row["trace"]["business_ai"]["action"] = json!("unknown");
+        row["trace"]["business_ai"]["assessment"]["access"] = json!("unknown");
+        row["jev"]["access"] = json!({"ALLOW":0,"DENY":0,"UNKNOWN":1});
+        let saved = decision_from_json(&row).unwrap();
+        assert_eq!(saved.trace["business_ai"]["assessment"]["safety"], "benign");
+        assert_eq!(saved.trace["business_ai"]["model"], "unknown");
+        assert_eq!(saved.outcome, "blocked");
+        row["jev"]["failure"] = json!("JEV_TIMEOUT");
+        assert!(decision_from_json(&row).is_none());
     }
 
     #[test]

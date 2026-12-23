@@ -290,9 +290,13 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
                 .as_ref()
                 .is_some_and(|route| is_logout_path(route.logical_path()));
         if status == StatusCode::UNAUTHORIZED || logout {
-            self.judging
-                .judge
-                .revoke_credential(site.spec(), ctx.credential.as_deref(), now_ms());
+            self.judging.judge.revoke_response(
+                site.spec(),
+                ctx.credential.as_deref(),
+                ctx.learning.bound,
+                &ctx.request_id,
+                now_ms(),
+            );
         }
     }
 

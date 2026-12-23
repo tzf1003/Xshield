@@ -414,6 +414,21 @@ rtk python3 tests/security-lab/test_business_authorization.py --out target/autho
 
 ## 4.8 逐次判定验收
 
+### 正式会话与独立安全回执
+
+在仓库根目录运行以下合成回归。HTTP 测试在本机启动真实网关和虚构源站，模型由本机替身提供。
+
+```sh
+rtk cargo test -p xshield-judge --locked --lib formal_session
+rtk cargo test -p xshield-judge --locked --lib assessment_tests
+rtk cargo test -p xshield-edge --locked --test inspection
+rtk python3 -IB -m unittest discover -s tests/security-lab -p test_context_assessment.py
+```
+
+核对入口签发、当前登录、列表中的操作来源和源站实收请求。并发发送相同保存操作，让服务回执以相反顺序返回，按网关请求号核对各自的源站收件。拦截模式下，本次独立检查缺项或回执不完整的保存不能到达源站。普通模型与豁免的公开静态资源不调用附加检查器。
+
+单独统计登录成功数、后继请求与该登录关联数、完整同步评估数、服务调用数和实际拦截数。逐笔分开核对安全回执范围和业务证据完整性。观察模式拟拒、异步结果、部分检查及模拟安全选择都不能成为独立权限或整笔安全训练标签。
+
 从仓库根目录运行。准备 Python 3.11+、仓库指定的 Rust 工具链和依赖缓存。浏览器用例另需 Node.js、`web/console` 依赖和 Playwright Chromium。自动化使用合成源站与 FakeJev，验证网关行为和实际交付。部署所用 Jev 的准确率、容量及延迟须独立实测。每次换用新的输出目录，保留首次失败。
 
 ### 业务流程与交付
