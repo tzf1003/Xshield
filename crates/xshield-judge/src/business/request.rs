@@ -1,5 +1,5 @@
 //! Request-side structural hints. No candidate grants a right.
-mod login;
+pub(super) mod login;
 mod types;
 
 use std::collections::{HashMap, HashSet};
@@ -36,6 +36,7 @@ struct RowBinding {
 // locally so heterogeneous batches check each row's own writable fields.
 #[derive(Debug, Default)]
 pub(super) struct Submitted {
+    pub(super) workflow: Option<u128>,
     pub form: Option<Digest16>,
     pub(super) selection: Option<Box<super::local::Selection>>,
     names: Vec<Digest16>,
@@ -44,6 +45,20 @@ pub(super) struct Submitted {
 }
 
 impl Submitted {
+    pub(super) fn workflow(key: &ContextKey, document: u128, fields: &[String]) -> Self {
+        let mut selected = Self {
+            workflow: Some(document),
+            ..Self::default()
+        };
+        for (i, field) in fields.iter().enumerate() {
+            selected
+                .names
+                .push(key.mac("business.field", field.as_bytes()));
+            selected.shared |= 1 << i;
+        }
+        selected
+    }
+
     pub(super) fn permitted_since(
         &self,
         target: Target,
@@ -146,6 +161,10 @@ pub struct RequestEvidence<'a> {
     pub(super) ttl: u64,
     pub(super) targets: Vec<Target>,
     pub(super) hints: Vec<Target>,
+    pub(super) editor: Option<(Target, Digest16)>,
+    pub(super) native: Option<super::html::workflow::Submission>,
+    pub(super) form_target: Option<Target>,
+    pub(super) dependency: Option<super::html::Dependency>,
     pub(super) fields: Submitted,
     pub(super) input: BusinessInput,
     pub(super) candidate: Option<String>,
@@ -193,6 +212,10 @@ impl<'a> RequestEvidence<'a> {
                 .map_or(0, |c| u64::from(c.evidence_ttl_minutes) * 60_000),
             targets: Vec::new(),
             hints: Vec::new(),
+            editor: None,
+            native: None,
+            form_target: None,
+            dependency: None,
             fields: Submitted::default(),
             candidate: None,
             input: BusinessInput {
@@ -225,6 +248,7 @@ impl<'a> RequestEvidence<'a> {
         };
         let capture = local_generation.map(|gen_id| data.capture(gen_id, site, req, report));
         if data.ttl > 0 && data.fields.selection.is_none() {
+            data.read_editor(site, req, values, report);
             data.read(site, req, values);
             if !data.input.incomplete
                 && let Some((reference, prefix)) = landing_reference(site, req)
@@ -247,6 +271,38 @@ impl<'a> RequestEvidence<'a> {
             }
         }
         (data, capture)
+    }
+
+    fn read_editor(
+        &mut self,
+        site: &SiteSpec,
+        req: &RequestFacts<'_>,
+        values: &ExtractedRequest,
+        report: Option<&PageReport>,
+    ) {
+        use super::html::{is_form, workflow};
+        let Some(target) = workflow::editor(self.key, req.path) else {
+            return;
+        };
+        if req.method == "GET" {
+            self.editor = Some((
+                target,
+                self.key.mac("business.document", req.path.as_bytes()),
+            ));
+            return;
+        }
+        if req.method != "POST" || !is_form(req) {
+            return;
+        }
+        self.form_target = Some(target);
+        if !self.input.incomplete && !self.prefetch && report.is_none() {
+            self.native = workflow::submission(self.key, site, req, values);
+        }
+        // The generic classifier remains authoritative for prohibitions. It
+        // cannot prove a workflow change by the edit verb alone.
+        if self.native.is_some() || workflow::has_state(req.body) {
+            self.input.incomplete = true;
+        }
     }
 
     /// Register the request and return its owned model input. The caller can
@@ -677,7 +733,7 @@ fn leaf(field: &str) -> &str {
     name
 }
 
-fn selector(field: &str) -> bool {
+pub(super) fn selector(field: &str) -> bool {
     matches!(
         field.to_ascii_lowercase().as_str(),
         "action"
@@ -708,7 +764,7 @@ fn pagination(name: &str) -> bool {
     )
 }
 
-fn authority_field(name: &str) -> bool {
+pub(super) fn authority_field(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.starts_with("can")
         || matches!(

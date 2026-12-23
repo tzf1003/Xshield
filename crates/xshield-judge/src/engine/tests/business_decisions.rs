@@ -35,6 +35,473 @@ fn save<'a>(id: &'a str, body: &'a [u8]) -> RequestFacts<'a> {
 const EDIT: &[u8] = br#"{"id":1001,"action":"edit","title":"new"}"#;
 const OTHER: &[u8] = br#"{"id":1002,"action":"edit","title":"new"}"#;
 
+// Exercise the real state builder, receipt verifier and policy. The port
+// sees only the same serialized bytes as a business provider.
+struct FormReader {
+    fake: FakeJev,
+    case: &'static str,
+    generation: AtomicUsize,
+}
+
+#[async_trait]
+impl JevPort for FormReader {
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst) as u64
+    }
+
+    fn model(&self) -> String {
+        if self.case.starts_with("ordinary") {
+            self.fake.model()
+        } else {
+            assessment::MODEL.into()
+        }
+    }
+
+    fn route(&self) -> String {
+        "custom".into()
+    }
+
+    fn endpoint(&self) -> String {
+        "http://127.0.0.1:7610/v1/systemone".into()
+    }
+
+    fn endpoint_host(&self) -> String {
+        "127.0.0.1".into()
+    }
+
+    fn default_timeout(&self) -> Duration {
+        self.fake.default_timeout()
+    }
+
+    async fn ask(&self, body: Vec<u8>, timeout: Duration) -> Result<Vec<u8>, JevFailure> {
+        self.fake.ask(body, timeout).await
+    }
+
+    async fn ask_for(
+        &self,
+        body: Vec<u8>,
+        timeout: Duration,
+        id: &str,
+    ) -> Result<Vec<u8>, JevFailure> {
+        let sent: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let input = &sent["state"]["request"]["business_ai"];
+        let digest = evidence_digest(&body);
+        let reply = self.ask(body, timeout).await?;
+        let mut data: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        data["model"] = json!(self.model());
+        data["security"] = json!({"version":1, "request_id":id, "input_sha256":digest,
+            "scope":"request", "choice":"BENIGN"});
+        if input.get("selected_state").is_some() {
+            let target = &input["targets"][0];
+            let result = json!({"version":1,"action":"edit","fields":input["fields"],
+                "selected_state": input["selected_state"], "incomplete":false,"reason":"origin_allow",
+                "targets":[{"object":target["object"],"source":target["source"],
+                    "choice":"ALLOW","reason":"origin_allow"}]});
+            if self.case != "choices" && self.case != "ordinary_choices" {
+                data["answers"]["business_ai"] = result;
+            }
+            match self.case {
+                "missing" => data["security"] = json!(null),
+                "partial" => data["security"]["scope"] = json!("partial"),
+                "wrong_batch" => data["security"]["input_sha256"] = json!("0".repeat(64)),
+                "different" => data["answers"]["business_ai"]["selected_state"] = json!("draft"),
+                "ordinary_error" | "bad_protocol" => return Ok(b"{}".to_vec()),
+                "negative" => data["security"]["choice"] = json!("ATTACK"),
+                "denied" => data["answers"]["business_ai"]["targets"][0]["choice"] = json!("DENY"),
+                _ => {}
+            }
+        }
+        Ok(serde_json::to_vec(&data).unwrap())
+    }
+}
+
+const EDITOR: &str = "/orders/1001/edit";
+
+fn submit_editor(body: &[u8]) -> RequestFacts<'_> {
+    RequestFacts {
+        path: EDITOR,
+        content_type: Some("application/x-www-form-urlencoded"),
+        ..save(C, body)
+    }
+}
+
+fn form_body(state: &str) -> String {
+    format!(
+        "csrf_token=example-form-only&title%5B0%5D%5Bvalue%5D=privateEditText&\
+         moderation_state%5B0%5D%5Bstate%5D={state}&revision_log%5B0%5D%5Bvalue%5D=&op=Save"
+    )
+}
+
+async fn open_editor(case: &'static str, site: &SiteSpec) -> Judge<FormReader> {
+    let judge = Judge::new(
+        ContextKey::new(vec![1; 32]),
+        FormReader {
+            fake: FakeJev::new(),
+            case,
+            generation: AtomicUsize::new(1),
+        },
+    );
+    judge.observe(
+        site,
+        &Observation {
+            path: "/login",
+            body: b"{}",
+            ..list_response("desk-session", 0)
+        },
+    );
+    read_editor(&judge, site, A, B, 100).await;
+    judge
+}
+
+async fn read_editor(
+    judge: &Judge<FormReader>,
+    site: &SiteSpec,
+    list_id: &str,
+    editor_id: &str,
+    start: u64,
+) {
+    let html = br#"<form method="post" action="/orders/1001/edit">
+        <input type="hidden" name="csrf_token" value="example-form-only">
+        <input name="title[0][value]">
+        <select name="moderation_state[0][state]"><option value="draft">Draft</option>
+        <option value="review">In review</option><option value="published">Published</option></select>
+        <textarea name="revision_log[0][value]"></textarea>
+        <input type="submit" name="op" value="Save"></form>"#;
+    for (id, path, at, media, body) in [
+        (
+            list_id,
+            "/orders",
+            start,
+            "text/html",
+            br#"<a href="/orders/1001/edit">Edit</a>"#.as_slice(),
+        ),
+        (editor_id, EDITOR, start + 20, "text/html", html.as_slice()),
+    ] {
+        let decision = judge.judge(site, &read(id, path, at)).await;
+        assert_eq!(decision.record.outcome, Outcome::Allowed);
+        judge.observe_bound(
+            site,
+            &Observation {
+                request_id: id,
+                path,
+                content_type: Some(media),
+                body,
+                sent: &decision.sent,
+                typed: &decision.typed,
+                echo: &decision.echo,
+                ..list_response("desk-session", at + 1)
+            },
+            None,
+            false,
+            decision.bound,
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_edits_bind_each_destination_without_publishing_form_values() {
+    let site = policy("deny", "deny");
+    for state in ["draft", "review", "published"] {
+        let judge = open_editor("ok", &site).await;
+        let body = form_body(state);
+        let result = judge.judge(&site, &submit_editor(body.as_bytes())).await;
+        let sent = judge.jev.fake.sent();
+        let post: serde_json::Value = serde_json::from_str(sent.last().unwrap()).unwrap();
+        let input = &post["state"]["request"]["business_ai"];
+        assert_eq!(input["selected_state"], state);
+        assert_eq!(input["action"], "edit");
+        assert!(input.get("declared_operation").is_none());
+        assert_eq!(input["hook"], "missing");
+        assert_eq!(
+            input["fields"],
+            json!([
+                "title[0][value]",
+                "moderation_state[0][state]",
+                "revision_log[0][value]"
+            ])
+        );
+        assert_eq!(input["targets"].as_array().unwrap().len(), 1);
+        assert_eq!(input["targets"][0]["source"], B);
+        assert_eq!(input["targets"][0]["page"], "missing");
+        assert_eq!(input["targets"][0]["origin"], "allow");
+        assert!(result.forward);
+        assert_eq!(result.record.outcome, Outcome::Allowed);
+        let audit = result.record.trace.business_ai.as_ref().unwrap();
+        assert!(audit.references_supported && audit.references_complete);
+        assert_eq!(audit.reason.as_deref(), Some("origin_allow"));
+        assert_eq!(audit.assessment.unwrap().safety, SafetyVerdict::Benign);
+        let record = serde_json::to_string(&result.record).unwrap();
+        for marker in [
+            "example-form-only",
+            "privateEditText",
+            "desk-session",
+            "Save",
+        ] {
+            assert!(!record.contains(marker) && !sent.iter().any(|body| body.contains(marker)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_a_current_link_and_full_check_disambiguate_an_edit_script() {
+    let site = policy("allow", "allow");
+    let judge = open_editor("ok", &site).await;
+    let headers: Vec<_> = [
+        ("host", "desk.test"),
+        ("referer", "https://desk.test/orders"),
+        ("sec-fetch-site", "same-origin"),
+        ("sec-fetch-dest", "script"),
+        ("sec-fetch-mode", "no-cors"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    let inspection = Some(SafetyVerdict::Benign);
+    let mut n = 0x40;
+    for (markup, expected) in [
+        (
+            br#"<script src="/ui/edit.js?v=2026"></script>"#.as_slice(),
+            true,
+        ),
+        (b"<section>No scripts</section>".as_slice(), false),
+    ] {
+        let id = format!("req_{n:032x}");
+        let opened = judge.judge(&site, &read(&id, "/orders", 160)).await;
+        assert!(opened.forward);
+        judge.observe_bound(
+            &site,
+            &Observation {
+                path: "/orders",
+                request_id: &id,
+                content_type: Some("text/html"),
+                body: markup,
+                sent: &opened.sent,
+                typed: &opened.typed,
+                echo: &opened.echo,
+                ..list_response("desk-session", 161)
+            },
+            None,
+            false,
+            opened.bound,
+        );
+        for (query, local, permitted) in [
+            ("v=2026", inspection, expected),
+            ("v=2026", None, false),
+            ("v=2026", Some(SafetyVerdict::Unknown), false),
+            ("v=2027", inspection, false),
+        ] {
+            n += 1;
+            let next = format!("req_{n:032x}");
+            let req = RequestFacts {
+                headers: &headers,
+                query: Some(query),
+                ..read(&next, "/ui/edit.js", 170)
+            };
+            let decision = judge
+                .judge_with_inspection(&site, &req, None, None, "missing", local)
+                .await;
+            let audit = decision.record.trace.business_ai.unwrap();
+            assert_eq!(audit.mode, "sync");
+            assert_eq!(audit.attempts, 1);
+            assert_eq!(audit.action, if permitted { "list" } else { "edit" });
+            assert_eq!(decision.forward, permitted);
+        }
+        n += 1;
+    }
+}
+
+#[tokio::test]
+async fn a_site_revision_requires_a_new_login_and_fresh_editor_evidence() {
+    let site = policy("allow", "allow").with_policy_version(1);
+    let judge = open_editor("ok", &site).await;
+    let next = site.with_policy_version(2);
+    let body = form_body("review");
+    let save = submit_editor(body.as_bytes());
+    let expired = judge.judge(&next, &save).await;
+    assert!(!expired.forward);
+    assert_eq!(expired.record.decision_path, DecisionPath::NoSession);
+    assert_eq!(
+        expired.record.trace.business_ai.unwrap().policy,
+        "expired_session"
+    );
+
+    // Re-establishing the same login under the new release cannot restore
+    // the old list's grant or the form it issued.
+    judge.observe(
+        &next,
+        &Observation {
+            request_id: D,
+            path: "/login",
+            body: b"{}",
+            ..list_response("desk-session", 160)
+        },
+    );
+    let old_form = RequestFacts {
+        request_id: "req_00000000000000000000000000000035",
+        now_ms: 170,
+        ..save
+    };
+    let result = judge.judge(&next, &old_form).await;
+    assert_eq!(result.record.context, Some(ContextKind::Session));
+    assert!(!result.forward);
+    let audit = result.record.trace.business_ai.unwrap();
+    assert_eq!(audit.policy, "unknown_deny");
+    assert_eq!(audit.model, Some(Conclusion::Unknown));
+    assert_eq!(audit.assessment.unwrap().safety, SafetyVerdict::Benign);
+    assert!(audit.partial && !audit.references_complete);
+    assert!(!audit.targets.is_empty());
+    assert!(audit.targets.iter().all(|target| target.source.is_none()));
+    let state: serde_json::Value =
+        serde_json::from_str(&result.record.jev.unwrap().state.unwrap()).unwrap();
+    let input = &state["request"]["business_ai"];
+    assert_eq!(input["incomplete"], true);
+    assert!(input.get("selected_state").is_none());
+
+    assert_fresh_editor_save(&judge, &next, body.as_bytes()).await;
+}
+
+#[tokio::test]
+async fn changing_model_generation_while_saving_discards_the_checked_reply() {
+    let site = policy("allow", "allow");
+    let judge = open_editor("ok", &site).await;
+    let body = form_body("published");
+    let save = submit_editor(body.as_bytes());
+    // FakeJev yields after recording the POST and before returning its reply.
+    let (result, ()) = tokio::join!(biased; judge.judge(&site, &save), async {
+        assert_eq!(judge.jev.fake.in_flight.load(Ordering::SeqCst), 1);
+        let sent = judge.jev.fake.sent();
+        let post: serde_json::Value = serde_json::from_str(sent.last().unwrap()).unwrap();
+        let input = &post["state"]["request"]["business_ai"];
+        assert_eq!(input["selected_state"], "published");
+        assert_eq!(input["targets"][0]["source"], B);
+        judge.jev.generation.fetch_add(1, Ordering::SeqCst);
+    });
+    assert!(!result.forward);
+    assert_eq!(result.record.outcome, Outcome::Blocked);
+    assert_eq!(result.record.decision_path, DecisionPath::JevUnavailable);
+    let audit = result.record.trace.business_ai.unwrap();
+    assert_eq!(audit.policy, "unavailable_deny");
+    assert_eq!(audit.failure.as_deref(), Some("JEV_NOT_CONFIGURED"));
+    assert_eq!((audit.started_batches, audit.finished_batches), (1, 0));
+    assert!(audit.model.is_none() && audit.assessment.is_none());
+    assert!(!audit.references_complete);
+
+    assert_fresh_editor_save(&judge, &site, body.as_bytes()).await;
+}
+
+async fn assert_fresh_editor_save(judge: &Judge<FormReader>, site: &SiteSpec, body: &[u8]) {
+    let list = "req_00000000000000000000000000000036";
+    let editor = "req_00000000000000000000000000000037";
+    read_editor(judge, site, list, editor, 200).await;
+    let save = RequestFacts {
+        request_id: "req_00000000000000000000000000000038",
+        now_ms: 250,
+        ..submit_editor(body)
+    };
+    let result = judge.judge(site, &save).await;
+    assert!(result.forward);
+    assert_eq!(result.record.outcome, Outcome::Allowed);
+    let audit = result.record.trace.business_ai.unwrap();
+    assert!(audit.references_complete);
+    assert_eq!(audit.targets.len(), 1);
+    assert_eq!(audit.targets[0].source.as_deref(), Some(editor));
+    assert_eq!(audit.assessment.unwrap().safety, SafetyVerdict::Benign);
+}
+
+#[tokio::test]
+async fn refreshing_the_editor_during_a_checked_call_invalidates_the_binding() {
+    let site = policy("allow", "allow");
+    let judge = open_editor("ok", &site).await;
+    let body = form_body("published");
+    let save = submit_editor(body.as_bytes());
+    let refresh = read(D, EDITOR, 151);
+    // FakeJev yields after receiving each POST. The refresh replaces the
+    // lease before the first reply is merged, with both answers still valid.
+    let (result, _) = tokio::join!(biased; judge.judge(&site, &save), judge.judge(&site, &refresh));
+    let audit = result.record.trace.business_ai.unwrap();
+    assert!(audit.references_complete);
+    assert_eq!(audit.assessment.unwrap().safety, SafetyVerdict::Benign);
+    assert_eq!(audit.policy, "stale_evidence");
+    assert!(!result.forward);
+}
+
+#[tokio::test]
+async fn a_pending_editor_refresh_keeps_an_old_save_incomplete() {
+    let site = policy("allow", "allow");
+    for case in ["ok", "ordinary"] {
+        let judge = open_editor(case, &site).await;
+        let refresh = read(C, EDITOR, 145);
+        assert!(judge.judge(&site, &refresh).await.forward);
+        let body = form_body("draft");
+        let req = RequestFacts {
+            request_id: D,
+            ..submit_editor(body.as_bytes())
+        };
+        let result = judge.judge(&site, &req).await;
+        let replay = judge.jev.fake.sent();
+        let sent: serde_json::Value = serde_json::from_str(replay.last().unwrap()).unwrap();
+        let input = &sent["state"]["request"]["business_ai"];
+        assert_eq!(input["incomplete"], true);
+        assert!(input.get("selected_state").is_none());
+        let audit = result.record.trace.business_ai.unwrap();
+        assert!(!result.forward, "{case} {}", audit.policy);
+    }
+}
+
+#[tokio::test]
+async fn selected_state_needs_a_checked_edit_even_when_both_site_exceptions_allow() {
+    let site = policy("allow", "allow");
+    let body = form_body("review");
+    let req = submit_editor(body.as_bytes());
+    for case in [
+        "missing",
+        "partial",
+        "wrong_batch",
+        "different",
+        "choices",
+        "denied",
+        "access_unknown",
+        "negative",
+        "bad_protocol",
+        "ordinary",
+        "ordinary_choices",
+        "ordinary_error",
+        "ordinary_timeout",
+        "unverified",
+    ] {
+        let judge = open_editor(case, &site).await;
+        match case {
+            "access_unknown" => judge.jev.fake.answer("UNKNOWN", "BENIGN"),
+            "ordinary_timeout" => judge.jev.fake.fail(JevFailure::Timeout),
+            _ => {}
+        }
+        let check = (case == "unverified").then_some(SafetyVerdict::Unknown);
+        let result = judge
+            .judge_with_inspection(&site, &req, None, None, "missing", check)
+            .await;
+        let sent = judge.jev.fake.sent();
+        let post: serde_json::Value = serde_json::from_str(sent.last().unwrap()).unwrap();
+        let input = &post["state"]["request"]["business_ai"];
+        assert_eq!(input["selected_state"], "review", "{case}");
+        let audit = result.record.trace.business_ai.as_ref().unwrap();
+        assert!(!result.forward, "{case}: {audit:?}");
+        assert_eq!(result.record.outcome, Outcome::Blocked, "{case}");
+        match case {
+            "denied" | "negative" => assert_eq!(result.record.decision_path, DecisionPath::JevDeny),
+            "different" | "choices" | "access_unknown" => {
+                assert_eq!(audit.assessment.unwrap().safety, SafetyVerdict::Benign);
+                assert_eq!(audit.model, Some(Conclusion::Unknown));
+                assert!(!audit.references_complete);
+            }
+            "missing" | "partial" | "wrong_batch" | "unverified" => {
+                assert_eq!(audit.assessment.unwrap().safety, SafetyVerdict::Unknown);
+                assert_eq!(audit.model, Some(Conclusion::Unknown));
+            }
+            _ => assert!(audit.assessment.is_none(), "{case}"),
+        }
+    }
+}
+
 async fn source(judge: &Judge<FakeJev>, site: &SiteSpec, data: &[u8]) {
     confirm(judge, site, "desk-session");
     let req = read(A, "/orders", 100);

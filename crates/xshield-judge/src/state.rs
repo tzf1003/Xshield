@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use xshield_core::context::business::{BusinessInput, TargetEvidence};
+use xshield_core::context::business::{BusinessInput, SelectedState, TargetEvidence};
 use xshield_core::context::trace::is_business_reason;
 use xshield_core::context::{Attempt, Conclusion, PublicAccess};
 
@@ -259,6 +259,20 @@ fn business_context(input: &StateInput<'_>, business: &BusinessInput) -> Result<
         }
         safe.targets.push(target.clone());
     }
+    if let Some(selected) = business.selected_state {
+        // Bind the destination only after the form reader has matched the
+        // issuing document. Redacting a field cannot shrink the write set.
+        if !safe.incomplete
+            && safe.fields == business.fields
+            && bound_state_edit(business, input.method)
+            && !carries_credential(selected.name(), input.credential)
+            && !business_secret(selected.name(), input.secret_words)
+        {
+            safe.selected_state = Some(selected);
+        } else {
+            safe.incomplete = true;
+        }
+    }
     if safe.action == "declared" {
         if let Some(verb) = business.declared_operation.as_deref()
             && !safe.incomplete
@@ -281,6 +295,34 @@ fn business_context(input: &StateInput<'_>, business: &BusinessInput) -> Result<
         return Err(JudgeError::StateTooLarge);
     }
     Ok(context)
+}
+
+// A form selection belongs to one edit. A page observation, another
+// operation or a collection of records cannot supply the binding.
+fn bound_state_edit(input: &BusinessInput, method: &str) -> bool {
+    let [target] = input.targets.as_slice() else {
+        return false;
+    };
+    let mut fields = HashSet::new();
+    method == "POST"
+        && input.action == "edit"
+        && input.declared_operation.is_none()
+        && input.hook == "missing"
+        && input
+            .fields
+            .iter()
+            .filter(|f| SelectedState::is_field(f))
+            .count()
+            == 1
+        && input
+            .fields
+            .iter()
+            .all(|f| !f.is_empty() && fields.insert(f))
+        && target.origin == "allow"
+        && target.source.is_some()
+        && target.page == "missing"
+        && !target.conflict
+        && canonical_target(target, None)
 }
 
 fn canonical_target(target: &TargetEvidence, credential: Option<&str>) -> bool {
@@ -1120,6 +1162,8 @@ struct SentState {
 
 #[derive(Deserialize)]
 struct SentRequest {
+    #[serde(default)]
+    method: String,
     truncated: bool,
     business_ai: SentBusiness,
 }
@@ -1140,6 +1184,7 @@ struct OperationResult {
     predicted_action: Option<String>,
     action: String,
     declared_operation: Option<String>,
+    selected_state: Option<SelectedState>,
     fields: Vec<String>,
     targets: Vec<TargetResult>,
     incomplete: bool,
@@ -1161,6 +1206,7 @@ impl OperationResult {
             && self.version == input.version
             && self.action == input.action
             && self.declared_operation == input.declared_operation
+            && self.selected_state == input.selected_state
             && self.fields == input.fields
     }
 
@@ -1192,13 +1238,13 @@ impl OperationResult {
             })
     }
 
-    // The local contract is mandatory for option submissions. Check each
-    // ordered pair and the aggregate independently of the two Jev heads.
+    // A native state edit already has a bound verb. Only the order adapter
+    // needs to predict one. Both require matching row and aggregate reasons.
     fn matches_selection(&self, input: &BusinessInput, access: Option<&str>) -> bool {
-        let Some(action @ ("edit" | "approve" | "delete" | "export" | "unknown")) =
-            self.predicted_action.as_deref()
-        else {
-            return false;
+        let action = match (input.selected_state, self.predicted_action.as_deref()) {
+            (Some(_), None | Some("edit")) => "edit",
+            (None, Some(verb @ ("edit" | "approve" | "delete" | "export" | "unknown"))) => verb,
+            _ => return false,
         };
         if self.targets.is_empty()
             || !self.targets.iter().zip(&input.targets).all(|(r, t)| {
@@ -1281,6 +1327,7 @@ pub fn parse_business_response(body: &[u8], state_json: &str) -> Result<Business
     let sent: SentState =
         serde_json::from_str(state_json).map_err(|_| JudgeError::ResponseInvalid)?;
     let input = sent.request.business_ai.input;
+    let selection = input.action == "option" || input.selected_state.is_some();
     let references_supported = extension.is_some();
     let result = extension
         .and_then(|raw| serde_json::from_str::<OperationResult>(raw.get()).ok())
@@ -1288,12 +1335,13 @@ pub fn parse_business_response(body: &[u8], state_json: &str) -> Result<Business
     let denied_target = result.as_ref().is_some_and(|r| r.denies_target(&input));
     let result = result.filter(|r| {
         r.covers_targets(&input)
-            && (input.action != "option" || r.matches_selection(&input, top(&answers.access)))
+            && (!selection || r.matches_selection(&input, top(&answers.access)))
     });
     let complete = !sent.request.truncated
         && !input.incomplete
         && input.version == 1
         && input.action != "unknown"
+        && (input.selected_state.is_none() || bound_state_edit(&input, &sent.request.method))
         && (input.action != "declared" || input.declared_operation.is_some())
         && (!input.targets.is_empty()
             || matches!(input.action.as_str(), "entry" | "list" | "create"))
@@ -1309,7 +1357,7 @@ pub fn parse_business_response(body: &[u8], state_json: &str) -> Result<Business
     let conclusion = if raw == Conclusion::Deny || denied_target {
         Conclusion::Deny
     } else if !complete
-        || ((references_supported || input.action == "option") && !references_complete)
+        || ((references_supported || selection) && !references_complete)
         || result
             .as_ref()
             .is_some_and(|r| r.targets.iter().any(|target| target.choice == "UNKNOWN"))

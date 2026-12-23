@@ -99,7 +99,7 @@ fn matches(req: &RequestFacts<'_>, values: &ExtractedRequest, guard: &Privacy<'_
 }
 
 // For 32 bytes in unpadded base64url the final digit has two zero padding bits.
-fn valid_build_id(raw: &str) -> bool {
+pub(in crate::business) fn valid_build_id(raw: &str) -> bool {
     let Some(id) = raw.strip_prefix("form-") else {
         return false;
     };

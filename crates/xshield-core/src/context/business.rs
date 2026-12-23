@@ -75,6 +75,45 @@ impl std::fmt::Debug for PageReport {
     }
 }
 
+/// Requested destination of a single, origin-bound form selection.
+/// This says nothing about the submitter's duties or the result of the edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SelectedState {
+    /// Draft state.
+    Draft,
+    /// Awaiting review.
+    Review,
+    /// Published state.
+    Published,
+}
+
+impl SelectedState {
+    /// Canonical wire spelling, independent of the control's value or caption.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Review => "review",
+            Self::Published => "published",
+        }
+    }
+
+    /// Identify the state slot of a native edit, including indexed form
+    /// fields. A name alone cannot establish an offered or selected state.
+    #[must_use]
+    pub fn is_field(name: &str) -> bool {
+        matches!(
+            name,
+            "state" | "status" | "stage" | "workflow_state" | "moderation_state"
+        ) || name.split_once("[0][").is_some_and(|(parent, leaf)| {
+            !parent.is_empty()
+                && !parent.contains(['[', ']'])
+                && matches!(leaf, "state]" | "status]" | "stage]")
+        })
+    }
+}
+
 /// Minimal request-specific context passed to the decision model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,6 +126,9 @@ pub struct BusinessInput {
     /// advertised by the origin on every selected record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_operation: Option<String>,
+    /// This submission's closed choice, matched to the issuing form by the gateway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_state: Option<SelectedState>,
     /// Field names only, never submitted form contents.
     pub fields: Vec<String>,
     /// The relevant object observations from the same session.
@@ -103,6 +145,7 @@ impl Default for BusinessInput {
             version: 1,
             action: "unknown".into(),
             declared_operation: None,
+            selected_state: None,
             fields: Vec::new(),
             targets: Vec::new(),
             hook: "missing".into(),
