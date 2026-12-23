@@ -404,7 +404,16 @@ export interface TraceBusinessAi {
   targets_omitted: number;
   hook: string;
   /** Native positions in origin order. Neither field is a permission. */
-  form_choice?: { source: RequestId; options: number; selected: number };
+  form_choice?: {
+    source: RequestId;
+    options: number;
+    selected: number;
+    submission?: {
+      previewed: boolean;
+      hint?: "take_ownership" | "release_ownership" | "transfer" | "resolve_item" | "retain_state";
+      detail?: { options: number; selected: number };
+    };
+  };
   form_pair?: {
     view_source: RequestId;
     detail_source: RequestId;
