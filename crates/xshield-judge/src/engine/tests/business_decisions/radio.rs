@@ -67,9 +67,14 @@ async fn open_list() -> (SiteSpec, Judge<FormReader>) {
 }
 
 async fn listed(mode: &str) -> (SiteSpec, Judge<FormReader>) {
+    listed_with_words(mode, &[]).await
+}
+
+async fn listed_with_words(mode: &str, words: &[&str]) -> (SiteSpec, Judge<FormReader>) {
     let site = SiteSpec::from_value(&json!({
         "name":"desk", "hosts":["desk.test"], "origin":"http://o:1", "session":{"cookie":"SID"},
         "entries":["GET /login","GET /jobs"], "mode":mode,
+        "advanced":{"secret_fields":words},
         "business_ai":{"evidence_ttl_minutes":1,"on_unknown":"deny"}
     }))
     .unwrap();
@@ -327,13 +332,24 @@ async fn only_one_reportable_menu_in_the_selected_row_has_a_position() {
         (menu("reason"), "leave", false),
         (menu("token"), "resolve&action_resolve_token=done", false),
         (
+            menu("private-key-type"),
+            "resolve&action_resolve_private-key-type=done",
+            false,
+        ),
+        (
+            menu("cost_center"),
+            "resolve&action_resolve_cost_center=done",
+            false,
+        ),
+        (
             menu("reason") + &menu("step"),
             "resolve&action_resolve_reason=done&action_resolve_step=later",
             false,
         ),
     ] {
         let page = PAGE.replace(">Resolve", &format!(">Resolve{menus}"));
-        let (site, judge) = open_with(&page).await;
+        let (site, judge) = listed_with_words("enforce", &["costcenter"]).await;
+        fetch(&judge, &site, read(B, JOB, 120), &page).await;
         let body = POST.replace("ac%63ept", post);
         let result = judge.judge(&site, &submit(C, &body)).await;
         let evidence = unknown(&result)

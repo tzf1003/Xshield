@@ -1,7 +1,7 @@
 //! Join one same-document action group to an ordinary form submission for
 //! local observation. The join never supplies a right, verb or page report.
 use super::{Reader, Tag, dependency, forms, id_field, secret, workflow};
-use crate::business::Target;
+use crate::business::{Target, credential_name};
 use crate::context::ContextKey;
 use crate::engine::RequestFacts;
 use crate::trace::carries_credential;
@@ -427,7 +427,11 @@ impl Document {
                 self.select = Some(name.into());
                 Control::Options {
                     items: Vec::new(),
-                    reportable: !secret(reader.site, name),
+                    reportable: !credential_name(reader.site, name)
+                        && !crate::state::business_secret(
+                            name,
+                            reader.site.advanced().secret_fields(),
+                        ),
                 }
             }
             "submit" if row.is_none() && !value.is_empty() => Control::Button {
