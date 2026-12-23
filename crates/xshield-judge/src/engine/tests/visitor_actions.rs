@@ -220,6 +220,15 @@ async fn closed_objects_and_complete_judgement_are_required() {
     let result = judge.judge_with_visitor(&site, &post(), Some(v)).await;
     assert_eq!(result.record.outcome, Outcome::Unjudged);
     assert!(result.skip_learning);
+    assert!(result.forward);
+    // A site may forward an unavailable decision, but the selected page
+    // must still belong to this visitor when the origin connection is ready.
+    let mut pending = result.record;
+    assert!(judge.recheck_forwarding(&site, Some(v), &mut pending, 1100));
+    judge.forget_visitor(site.name(), v);
+    assert!(!judge.recheck_forwarding(&site, Some(v), &mut pending, 1200));
+    assert_eq!(pending.outcome, Outcome::Blocked);
+    assert_eq!(pending.trace.action.unwrap().reason, "visitor_missing");
 }
 
 #[tokio::test]

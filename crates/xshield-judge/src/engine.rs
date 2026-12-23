@@ -1081,7 +1081,9 @@ impl<J: JevPort> Judge<J> {
         record: &mut DecisionRecord,
         now: u64,
     ) -> bool {
-        if record.outcome != Outcome::Allowed {
+        // A forwarded Unjudged visitor action still has live page and flow
+        // prerequisites. Only an observation already marked WouldBlock skips them.
+        if record.outcome == Outcome::WouldBlock {
             return true;
         }
         if styles::checked(&record.trace) {
