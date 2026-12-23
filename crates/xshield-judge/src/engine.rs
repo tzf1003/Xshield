@@ -11,6 +11,7 @@ use business_ai::{CallScope, ReplyInfo};
 use xshield_core::context::business::{BusinessInput, PageReport};
 use xshield_core::context::trace::{SafetyVerdict, TraceBusinessAi};
 pub(crate) mod flow;
+pub(crate) mod styles;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
@@ -84,6 +85,19 @@ const TOKENS_MAX: usize = 5_000;
 /// Absolute lifetime of a visitor, in seconds. The edge uses the same cookie age.
 pub const VISITOR_SECONDS: u64 = 24 * 60 * 60;
 
+/// Fetch metadata observed by the edge. Neither metadata nor the visitor
+/// handle grants a page, file, or business permission.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum PageFetch {
+    /// Requests outside the selected browser fetch shapes.
+    #[default]
+    Other,
+    /// Foreground navigation to a document without additional inputs.
+    Document,
+    /// An exact same-origin style fetch with an explicit query string.
+    Stylesheet,
+}
+
 /// A visitor has a separate namespace and never supplies a business session id.
 #[derive(Clone, Copy)]
 pub struct Visitor {
@@ -91,6 +105,8 @@ pub struct Visitor {
     source: Option<u128>,
     authority: Option<Digest16>,
     eligible: bool,
+    fetch: PageFetch,
+    style_source: Option<u128>,
     minted: bool,
     shadow: bool,
 }
@@ -102,6 +118,8 @@ impl Visitor {
             source,
             authority: None,
             eligible: false,
+            fetch: PageFetch::Other,
+            style_source: None,
             minted,
             shadow: false,
         }
@@ -115,7 +133,19 @@ impl Visitor {
 
     /// Bind this request to the authority seen by the edge, including its port.
     #[must_use]
-    pub fn with_origin(mut self, authority: &str, eligible: bool) -> Self {
+    pub fn with_origin(self, authority: &str, eligible: bool) -> Self {
+        self.with_request_origin(authority, eligible, PageFetch::Other)
+    }
+
+    /// Bind the edge's exact authority and distinct request-shape checks.
+    #[must_use]
+    pub fn with_request_origin(
+        mut self,
+        authority: &str,
+        eligible: bool,
+        fetch: PageFetch,
+    ) -> Self {
+        self.fetch = fetch;
         let hash = Sha256::digest(authority.to_ascii_lowercase().as_bytes());
         self.authority = (!authority.is_empty())
             .then(|| hash.split_at(16).0.try_into().ok())
@@ -490,6 +520,7 @@ struct Turn<'a> {
     session_id: Option<Digest16>,
     /// Visitor evidence for this exact request, independent of the business credential.
     visitor: Option<Visitor>,
+    style: bool,
     /// Anonymous context of this visitor, falling back to the client address.
     address: Digest16,
     /// The source address group of the request, which a session it creates is recorded under
@@ -523,12 +554,13 @@ impl Turn<'_> {
     fn public_asset(&self) -> bool {
         // Only an exact dependency of this visitor can pass outside entries.
         // Requests with additional input or business policy stay protected.
-        self.visitor.is_some_and(Visitor::asset)
-            && !self.entry
-            && self
-                .function
-                .as_ref()
-                .is_none_or(|f| !f.attempt && !f.unknown)
+        self.visitor.is_some_and(Visitor::asset) && !self.entry && self.unconstrained_file()
+    }
+
+    fn unconstrained_file(&self) -> bool {
+        self.function
+            .as_ref()
+            .is_none_or(|f| !f.attempt && !f.unknown)
             && !self.extracted.truncated
             && self
                 .extracted
@@ -1033,6 +1065,9 @@ impl<J: JevPort> Judge<J> {
         });
         let mut visitor = Visitor::new(id, source, false);
         visitor.shadow = context.flows.shadow;
+        if request.credential.is_none() && request.query.is_some() && request.method == "GET" {
+            visitor.style_source = context.styles.as_ref().map(|page| page.source());
+        }
         Some(visitor)
     }
 
@@ -1046,26 +1081,43 @@ impl<J: JevPort> Judge<J> {
         record: &mut DecisionRecord,
         now: u64,
     ) -> bool {
-        let Some(action) = record
-            .trace
-            .action
-            .as_mut()
-            .filter(|a| a.mode == ActionMode::Active)
-        else {
-            return true;
-        };
+        // A forwarded Unjudged visitor action still has live page and flow
+        // prerequisites. Only an observation already marked WouldBlock skips them.
         if record.outcome == Outcome::WouldBlock {
             return true;
         }
-        let check = self.site(site.name()).lock().check_visitor_source(
-            visitor,
-            action,
-            now,
-            &record.request_id,
-            true,
-        );
-        let Err(reason) = check else { return true };
-        reason.clone_into(&mut action.reason);
+        if styles::checked(&record.trace) {
+            if styles::recheck(
+                &mut self.site(site.name()).lock(),
+                visitor,
+                &record.trace,
+                now,
+            ) {
+                return true;
+            }
+            if let Some(audit) = record.trace.business_ai.as_mut() {
+                audit.policy = "stale_evidence".into();
+                audit.reason_source = "gateway".into();
+            }
+        } else {
+            let Some(action) = record
+                .trace
+                .action
+                .as_mut()
+                .filter(|a| a.mode == ActionMode::Active)
+            else {
+                return true;
+            };
+            let check = self.site(site.name()).lock().check_visitor_source(
+                visitor,
+                action,
+                now,
+                &record.request_id,
+                true,
+            );
+            let Err(reason) = check else { return true };
+            reason.clone_into(&mut action.reason);
+        }
         let (path, outcome, forward, _) =
             apply_policy(site, Verdict::Unsafe(DecisionPath::NoSession));
         record.decision_path = path;
@@ -1135,7 +1187,6 @@ impl<J: JevPort> Judge<J> {
         let correlation = visitor.filter(|_| request.credential.is_none());
         let visitor = correlation.filter(|v| v.live());
         record.trace.visitor = visitor.map(Visitor::label);
-        record.trace.asset_source = visitor.and_then(|v| v.source).and_then(request_text);
         // Entries and bypass patterns see the logical path (URL path plus the
         // interface name). An unknown interface has no such path: it is never an
         // entry and never bypassed.
@@ -1149,6 +1200,7 @@ impl<J: JevPort> Judge<J> {
                     && request.body.is_empty()
                     && request.query.is_none()))
         {
+            record.trace.asset_source = visitor.and_then(|v| v.source).and_then(request_text);
             record.decision_path = DecisionPath::Bypass;
             record.outcome = Outcome::Allowed;
             record.trace.bypass = Some(pattern.to_owned());
@@ -1278,6 +1330,7 @@ impl<J: JevPort> Judge<J> {
             })
             .collect();
         let mut capture = None;
+        let mut style = false;
         let business = site.business_ai().map(|_| {
             let (mut candidate, frame) = business::RequestEvidence::extract_for(
                 &self.key,
@@ -1288,22 +1341,33 @@ impl<J: JevPort> Judge<J> {
                 business::local::generation(&self.jev),
             );
             capture = frame;
-            if inspection == Some(SafetyVerdict::Benign)
-                && session_id.is_some()
+            let may_read_file = inspection == Some(SafetyVerdict::Benign)
                 && entry.is_none()
                 && page.is_none()
                 && hook == "missing"
                 && self.jev.model() == assessment::MODEL
                 && prepared_values
                     .iter()
-                    .all(|p| p.request_object.is_none() && p.access.is_none())
-            {
+                    .all(|p| p.request_object.is_none() && p.access.is_none());
+            if may_read_file && session_id.is_some() {
                 candidate.check_dependency(request);
             }
+            let reference = if may_read_file && session_id.is_none() {
+                styles::Reference::read(&self.key, request, visitor)
+            } else {
+                None
+            };
             let mut guard = site_entry.lock();
             let session = session_id.and_then(|id| guard.store.existing(id, request.now_ms));
             let mut input = candidate.apply_for(session, capture.as_mut());
+            if let (Some(reference), Some(v)) = (reference, visitor) {
+                style = reference.issued(&mut guard, v, request.now_ms) && styles::is_read(&input);
+            }
             drop(guard);
+            if style {
+                // Only a verified dependency can disambiguate a verb in a filename.
+                input.action = "list".into();
+            }
             if page.is_none() {
                 hook.clone_into(&mut input.hook);
             }
@@ -1354,6 +1418,7 @@ impl<J: JevPort> Judge<J> {
             resolved,
             entry: entry.is_some(),
             visitor,
+            style,
             session_id,
             address,
             origin,
@@ -1424,6 +1489,7 @@ impl<J: JevPort> Judge<J> {
         let partial = jev.as_ref().is_some_and(|row| row.left_out.is_some());
         let verdict = authorization::resolve(&mut record.trace, verdict, partial);
         let verdict = self.review_business(&turn, &mut record.trace, verdict, jev.as_ref());
+        let verdict = styles::require_complete(&turn, &mut record.trace, verdict, jev.as_ref());
         let (decision_path, outcome, forward, refuse_status) = business_ai::policy(
             site,
             verdict,
@@ -1442,8 +1508,9 @@ impl<J: JevPort> Judge<J> {
             authorization::cancel(&turn);
             self.cancel_business(site, session_id, request.request_id, turn.current_ms());
         }
-        let mut skip_learning =
-            record.trace.action.is_some() || (site.strict_entries() && outcome != Outcome::Allowed);
+        let mut skip_learning = record.trace.action.is_some()
+            || styles::checked(&record.trace)
+            || (site.strict_entries() && outcome != Outcome::Allowed);
         if forward && extracted.truncated {
             // Values the extraction did not reach are echoed like any other, so
             // every token of the request is noted instead. When they do not fit,
@@ -1536,6 +1603,7 @@ impl<J: JevPort> Judge<J> {
             return Plan::Done(verdict);
         }
         if turn.public_asset() {
+            record.trace.asset_source = turn.visitor.and_then(|v| v.source).and_then(request_text);
             let path = if let Some(audit) = record.trace.business_ai.as_mut() {
                 audit.mode = "static".into();
                 audit.policy = "static".into();
@@ -1549,6 +1617,9 @@ impl<J: JevPort> Judge<J> {
             return Plan::Done(Verdict::Unsafe(DecisionPath::AuthorizationDenied));
         }
         if turn.visitor_operation() {
+            if let Some(plan) = self.plan_stylesheet(turn, &mut record.trace, sent, typed, echo) {
+                return plan;
+            }
             return self.plan_visitor(turn, &mut record.trace, sent, typed, echo);
         }
         let session_limit_key = turn.session_id.map(|_| self.budget_key(request, true));
@@ -2572,7 +2643,7 @@ impl<J: JevPort> Judge<J> {
         // Direct, synchronous observations predate dispatch bindings. A
         // credential excludes visitor actions and anonymous asset learning.
         if observation.credential.is_some() {
-            self.observe_context(site, observation, None, None, true)
+            self.observe_context(site, observation, None, None, true, None)
         } else {
             self.observe_with_visitor(site, observation, None, false)
         }
@@ -2610,6 +2681,15 @@ impl<J: JevPort> Judge<J> {
                         && a.successor(observation.method, observation.path)
                             .is_some_and(|(_, next)| next.mode == ActionMode::Active))
             });
+        let mut sheets = Vec::new();
+        let collect_styles = collect
+            && !bundle
+            && !visitor_action
+            && site.business_ai().is_some()
+            && site.is_exact_entry(observation.path)
+            && visitor.is_some_and(|v| {
+                v.eligible && v.live() && v.authority.is_some() && v.fetch == PageFetch::Document
+            });
         let summary = if bundle || visitor_action {
             let mut summary = ObservationSummary::new(
                 observation.content_type.map(str::to_owned),
@@ -2622,7 +2702,14 @@ impl<J: JevPort> Judge<J> {
             summary.after_would_block = observation.would_block;
             summary
         } else {
-            self.observe_context(site, observation, visitor, bound, false)
+            self.observe_context(
+                site,
+                observation,
+                visitor,
+                bound,
+                false,
+                collect_styles.then_some(&mut sheets),
+            )
         };
         if !(observation.would_block || site.strict_entries() && observation.skip_learning)
             && observation.status == 200
@@ -2649,13 +2736,16 @@ impl<J: JevPort> Judge<J> {
                 collect && v.eligible,
                 &paths,
             );
-            if (!paths.is_empty() || !evidence.is_empty())
+            if (collect_styles || !paths.is_empty() || !evidence.is_empty())
                 && let Some(context) = self
                     .site(site.name())
                     .lock()
                     .store
                     .existing(v.id, observation.now_ms)
             {
+                if collect_styles {
+                    context.styles = styles::Page::new(&self.key, observation, v, sheets);
+                }
                 for observation in &evidence {
                     context.pages.record(observation);
                 }
@@ -2706,6 +2796,7 @@ impl<J: JevPort> Judge<J> {
         visitor: Option<Visitor>,
         bound: Option<Digest16>,
         immediate: bool,
+        styles: Option<&mut Vec<Digest16>>,
     ) -> ObservationSummary {
         let routed = routed_observation(observation);
         let resolved: &Resolved = &routed;
@@ -2758,6 +2849,9 @@ impl<J: JevPort> Judge<J> {
                 self.local_context(),
             )
         });
+        if let (Some(sheets), Some(offer)) = (styles, &origin_evidence) {
+            sheets.extend_from_slice(offer.visitor_styles());
+        }
         if site.strict_entries()
             && !observation.would_block
             && (observation.status == 401

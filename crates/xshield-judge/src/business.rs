@@ -19,7 +19,7 @@ use xshield_core::context::SiteSpec;
 use xshield_core::context::business::{BusinessInput, PageReport};
 use xshield_core::kind::{kind_of, kind_words};
 
-pub(crate) use html::workflow::incomplete_editor;
+pub(crate) use html::{style_digest, workflow::incomplete_editor};
 pub use origin::OriginEvidence;
 pub use request::RequestEvidence;
 pub(crate) use session::Evidence;

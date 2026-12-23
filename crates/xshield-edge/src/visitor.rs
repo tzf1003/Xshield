@@ -6,7 +6,7 @@ use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::prelude::Session;
 use xshield_core::context::SessionCredential;
 use xshield_core::context::config::is_plain_path;
-use xshield_judge::engine::Visitor;
+use xshield_judge::engine::{PageFetch, Visitor};
 
 #[derive(Default, Clone, Copy)]
 pub struct Visit {
@@ -21,11 +21,12 @@ pub struct Visit {
 pub struct Origin {
     pub authority: String,
     pub eligible: bool,
+    fetch: PageFetch,
 }
 
 impl Origin {
     pub fn bind(&self, visitor: Visitor) -> Visitor {
-        visitor.with_origin(&self.authority, self.eligible)
+        visitor.with_request_origin(&self.authority, self.eligible, self.fetch)
     }
 
     /// Fetch and XHR may use query strings and methods outside the visitor
@@ -86,9 +87,7 @@ impl Origin {
         let headers = &header.headers;
         // Check duplicates before taking the reserved cookie. The diagnostic
         // header has already been removed and cannot change eligibility.
-        let eligible = header.raw_path() == path.as_bytes()
-            && header.uri.query().is_none()
-            && is_plain_path(path)
+        let regular = is_plain_path(path)
             && !path.contains('%')
             && header.uri.scheme_str().is_none_or(|s| s == scheme)
             && header
@@ -138,10 +137,68 @@ impl Origin {
                 }
                 _ => false,
             };
+        // Keep ordinary visitor operations query-free. Only a checked style
+        // read can use the second signal, and it is never a static exception.
+        let eligible =
+            regular && header.raw_path() == path.as_bytes() && header.uri.query().is_none();
+        let fetch = if regular {
+            page_fetch(header, eligible)
+        } else {
+            PageFetch::Other
+        };
         Self {
             authority: format!("{scheme}://{authority}"),
             eligible,
+            fetch,
         }
+    }
+}
+
+fn page_fetch(header: &RequestHeader, eligible: bool) -> PageFetch {
+    let headers = &header.headers;
+    let path = header.uri.path();
+    let foreground = header.method == http::Method::GET
+        && ![
+            "purpose",
+            "x-purpose",
+            "sec-purpose",
+            "authorization",
+            "transfer-encoding",
+        ]
+        .iter()
+        .any(|k| headers.contains_key(*k))
+        && headers.get("content-length").is_none_or(|s| s == "0");
+    if foreground
+        && eligible
+        && headers
+            .get("sec-fetch-dest")
+            .is_some_and(|v| v == "document")
+        && headers
+            .get("sec-fetch-mode")
+            .is_some_and(|v| v == "navigate")
+    {
+        PageFetch::Document
+    } else if foreground
+        && path
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("css"))
+        && header.uri.query().is_some()
+        && header
+            .uri
+            .path_and_query()
+            .is_some_and(|uri| uri.as_str().as_bytes() == header.raw_path())
+        && headers
+            .get("sec-fetch-site")
+            .is_some_and(|v| v == "same-origin")
+        && headers.get("sec-fetch-dest").is_some_and(|v| v == "style")
+        && headers
+            .get("sec-fetch-mode")
+            .is_some_and(|v| v == "no-cors")
+        && headers.contains_key("referer")
+    {
+        PageFetch::Stylesheet
+    } else {
+        PageFetch::Other
     }
 }
 
@@ -338,6 +395,43 @@ mod tests {
         ] {
             chat.set_raw_path(path.as_bytes()).unwrap();
             assert!(!origin(&chat).eligible, "{path}");
+        }
+    }
+
+    #[test]
+    fn public_style_fetch_distinguishes_a_navigation_from_its_resources() {
+        use super::PageFetch;
+        let resolve = |request: &RequestHeader| Origin::read(request, "app.test", true, false);
+        let mut page = RequestHeader::build("GET", b"/login", None).unwrap();
+        page.append_header("sec-fetch-mode", "navigate").unwrap();
+        page.append_header("sec-fetch-dest", "document").unwrap();
+        assert!(resolve(&page).eligible && resolve(&page).fetch == PageFetch::Document);
+        let mut file = RequestHeader::build("GET", b"/assets/site.css?release7", None).unwrap();
+        for (name, value) in [
+            ("sec-fetch-site", "same-origin"),
+            ("sec-fetch-mode", "no-cors"),
+            ("sec-fetch-dest", "style"),
+            ("referer", "https://app.test/login"),
+        ] {
+            file.append_header(name, value).unwrap();
+        }
+        assert!(!resolve(&file).eligible && resolve(&file).fetch == PageFetch::Stylesheet);
+        for name in ["purpose", "sec-purpose", "x-purpose"] {
+            for req in [&page, &file] {
+                let mut background = req.clone();
+                background.append_header(name, "prefetch").unwrap();
+                assert!(resolve(&background).fetch == PageFetch::Other);
+            }
+        }
+        for (name, value) in [
+            ("sec-fetch-dest", "image"),
+            ("sec-fetch-mode", "cors"),
+            ("referer", "https://docs.test/"),
+            ("content-length", "1"),
+        ] {
+            let mut other = file.clone();
+            other.insert_header(name, value).unwrap();
+            assert!(resolve(&other).fetch == PageFetch::Other);
         }
     }
 
