@@ -21,6 +21,7 @@ pub(super) struct ReplyInfo {
 /// decisive denial. Constructing a batch or parking a job is not an attempt.
 pub(super) struct CallScope<'a> {
     pub(super) template: &'a JevRecord,
+    pub(super) local: Option<&'a business::local::Frame>,
     pub(super) timeout: Duration,
     pub(super) request_id: Option<&'a str>,
     pub(super) sent: AtomicU64,
@@ -46,6 +47,7 @@ impl<'a> CallScope<'a> {
             attempts: AtomicU32::new(0),
             started_batches: AtomicU32::new(0),
             on_start: None,
+            local: None,
         }
     }
 
@@ -100,6 +102,7 @@ impl<'a> CallScope<'a> {
 /// Bounded, one-shot model input for a request already rejected by the gateway.
 #[derive(Clone, PartialEq)]
 pub struct DeferredAnalysis {
+    local: Option<business::local::Frame>,
     event: BusinessAiEvent,
     template: JevRecord,
     batches: Batched,
@@ -151,7 +154,8 @@ impl<J: JevPort> Judge<J> {
             // Do not copy a denied payload into a background job. Candidate
             // targets, fields, action, route and evidence all come from this turn.
             let path = display_path(Some(turn.spec), turn.resolved.logical_path(), turn.secret);
-            let batches = Self::model_batches(turn, &snapshot, Vec::new(), &path)
+            // A matching route does not certify a rule the gateway refused.
+            let batches = Self::model_batches(turn, &snapshot, Vec::new(), &path, None)
                 .map_err(|_| "JEV_STATE_TOO_LARGE")?;
             Ok(batches)
         };
@@ -164,6 +168,16 @@ impl<J: JevPort> Judge<J> {
             generation,
             result,
         )
+        .map(|mut job| {
+            job.local = turn.local.map(|frame| {
+                if input.action == "option" {
+                    frame.for_analysis()
+                } else {
+                    frame.clone()
+                }
+            });
+            job
+        })
     }
 
     /// A 413 must be returned without reading the body. The asynchronous
@@ -251,6 +265,7 @@ impl<J: JevPort> Judge<J> {
         audit.status = "queued".into();
         record.trace.business_ai = Some(audit.clone());
         Some(DeferredAnalysis {
+            local: None,
             event: BusinessAiEvent {
                 at_millis: record.at_millis,
                 request_id: record.request_id.clone(),
@@ -277,6 +292,7 @@ impl<J: JevPort> Judge<J> {
             timeout,
             generation,
             created,
+            local,
         } = job;
         let wait = elapsed_millis(created);
         event.business_ai.queue_ms = Some(wait);
@@ -302,6 +318,7 @@ impl<J: JevPort> Judge<J> {
         let notify = || started(first.clone());
         let mut scope = CallScope::new(&template, timeout, Some(&event.request_id), generation);
         scope.on_start = Some(&notify);
+        scope.local = local.as_ref();
         let _ = self
             .call_batches(&scope, batches, Some(&mut event.business_ai))
             .await;
@@ -367,8 +384,12 @@ impl<J: JevPort> Judge<J> {
                     target.source.is_none()
                         || matches!(
                             target.origin.as_str(),
-                            "absent" | "expired" | "revoked" | "prefetch" | "deny"
+                            "absent" | "expired" | "revoked" | "deny"
                         )
+                        || (target.origin == "prefetch"
+                            && !(input.action == "option"
+                                && turn.local.is_some()
+                                && target.page == "enabled"))
                         || (target.origin == "unknown"
                             && target.page != "enabled"
                             && input.action != "view")
@@ -467,16 +488,18 @@ pub(super) fn policy(
     site: &SiteSpec,
     verdict: Verdict,
     trace: &mut Trace,
+    local: bool,
 ) -> (DecisionPath, Outcome, bool, u16) {
     if let (Some(config), Some(audit), Verdict::Unjudged(path)) =
         (site.business_ai(), trace.business_ai.as_mut(), verdict)
     {
         let unknown = audit.model == Some(Conclusion::Unknown);
-        let allow = if unknown {
-            config.on_unknown
-        } else {
-            site.on_jev_unavailable()
-        } == OnJevUnavailable::Allow;
+        let allow = !local
+            && if unknown {
+                config.on_unknown
+            } else {
+                site.on_jev_unavailable()
+            } == OnJevUnavailable::Allow;
         audit.policy = match (unknown, allow) {
             (true, true) => "unknown_allow",
             (true, false) => "unknown_deny",
@@ -514,10 +537,10 @@ pub(super) fn display_path<'a>(
 /// no pasted form text, submitted user ID or cookie value becomes a label.
 /// The ordinal distinguishes repeated fields within a batch without enabling
 /// tracking across sessions. Object references are supplied by `BusinessInput`.
-pub(super) fn minimize(planned: &mut super::PlannedValues) {
+pub(super) fn minimize(planned: &mut super::PlannedValues, local: bool) {
     let mut inputs = planned.values.iter_mut();
     for (ordinal, value) in planned.shown.iter_mut().enumerate() {
-        mask_value(value, ordinal);
+        mask_value(value, ordinal, local);
         if !value.inert
             && let Some(input) = inputs.next()
         {
@@ -531,11 +554,14 @@ pub(super) fn minimize(planned: &mut super::PlannedValues) {
     }
 }
 
-fn mask_value(value: &mut super::TraceValue, ordinal: usize) {
+fn mask_value(value: &mut super::TraceValue, ordinal: usize, local: bool) {
     if value.value == crate::state::REDACTED {
         return;
     }
-    if value.kind == "privilege"
+    // The local protocol carries typed membership flags, not privilege
+    // assignments. It accepts only ordinal aliases, even for booleans.
+    if !local
+        && value.kind == "privilege"
         && matches!(
             value.value.as_str(),
             "admin" | "administrator" | "superuser" | "root" | "true" | "false" | "0" | "1"

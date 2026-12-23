@@ -176,6 +176,7 @@ impl TraceBusinessAi {
                 | "entry"
                 | "grant"
                 | "declared"
+                | "option"
                 | "unknown"
         ) {
             self.action = "unknown".into();

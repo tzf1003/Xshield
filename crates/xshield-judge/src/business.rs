@@ -3,6 +3,7 @@
 //! leaves the lock. Dispatch checks the same targets again by gateway request ID.
 mod html;
 mod kinds;
+pub(crate) mod local;
 mod origin;
 mod request;
 mod session;
@@ -39,7 +40,8 @@ pub fn prepare(
 /// A browser disagreement alone always goes to the model.
 #[must_use]
 pub fn confirmed_denial(input: &BusinessInput) -> bool {
-    (Action::parse(&input.action).is_some() || input.action == "declared")
+    (Action::parse(&input.action).is_some()
+        || matches!(input.action.as_str(), "declared" | "option"))
         && input.targets.iter().any(|target| {
             target.source.is_some() && matches!(target.origin.as_str(), "deny" | "revoked")
         })

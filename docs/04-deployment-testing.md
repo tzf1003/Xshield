@@ -467,6 +467,72 @@ rtk python3 scripts/measure_effectiveness.py business --labels target/business/m
 - 按 `case` 去重并保留最差结果。路径评分至少需要 10,000 个正常和 1,000 个违规独立样本，正确原因拦截率 ≥99%，正常误拦率 ≤0.1%，高风险必测零漏放。按业务、风险和阶段报告分母与 Wilson 95% 区间。原因、目标、阶段和交付都要相符。限流、故障和事后结论不能补作识别成功。
 - 首次接入另选未参与调试的业务，冻结版本、配置与独立标签。用空会话和四项基础信息分别测首次、后续及新会话，人工修正后另报。记录业务代码修改、额外配置、专用规则、人工确认及业务误归静态的数量，目标均为零。对象、动作和目标请求同时正确才算命中，准确率和召回率的分母分别为全部给出的映射和应识别映射。记录首次命中耗时与请求数、完整流程通过率、未知、误拦和漏放。保留缺报及未识别样本。
 
+### 本地上下文模型验收
+
+**仓库内可复跑的检查**。在仓库根目录运行以下命令。前两项仅使用 Python 标准库及仓库代码，最后一项需要控制台的 Playwright 和配套 Chromium。它们分别验证回环协议、计数逻辑和浏览器上报，均独立于训练语料和外部模型。
+
+```sh
+rtk python3 -B -m unittest discover -s tests/security-lab -p 'test_local_context_provider.py'
+rtk python3 -B -m unittest discover -s tests/security-lab -p 'test_context_bench.py'
+rtk node tests/security-lab/test_business_hook.cjs
+```
+
+**离线证据与动作训练**。以下检查使用内置合成样例。第一项仅用 Python 标准库。第二项在单独的训练环境里跑 CPU 小模型，验证损失、可重复训练、批量证据约束与推理门槛。本机使用 Python 3.14 和 PyTorch 2.12.1，PyTorch 用于自动求导与优化，主体为 [BSD-3-Clause](https://github.com/pytorch/pytorch/blob/main/LICENSE)，安装包内的其他组件各有许可。网关与常规 CI 不加载训练库。
+
+```sh
+rtk python3 -B -m unittest discover -s tests/security-lab -p 'test_context_proof.py'
+rtk python3 -B tests/security-lab/context_readout_check.py
+```
+
+- `scripts/context_proof.py` 的 `details(snapshot, bind)` 按提交顺序核对对象和来源，返回匿名选项证据。`present` 表示找到该项，仍须核对声明、时效及冲突。`not_listed` 仅表示本次有效、完整的匹配记录内未列出该选项。`unobserved` 表示没有充分记录。传入冻结包的 `bind` 时还会核对逐项引用与状态。此函数只用于离线复核。
+- `scripts/context_readout.py` 的 `checkpoints(features, actions, subtypes, weights, seed=817, auxiliary=0.32)` 每轮返回轮次和当前模型。保存候选时复制选中的参数。特征为 CPU 上的二维 float32 张量，只来自提交前的脱敏表单文案、字段和命令。其余三个参数都是逐行对齐的一维张量，动作和子类用 int64 对应模块中的枚举，无子类填 `IGNORE`，正权重用 float32。子类监督细分范围外操作，只参与计算训练损失。
+- 用独立业务答案对齐样本。把原表单及衍生行放在同一分区，按软件家族和时间分隔训练、开发与封存集。对输入、标签次序和编码器分别留存摘要。请求编号、角色真值、事后结果与已有处置不得作为输入。选参只用开发集。用 `combine` 同时检查所有目标的 15 维事实，避免单个目标的展示依据扩展到整批。最高分动作仍须通过置信度检查。授权和整请求安全另行核验。
+
+**冻结资产实验**。下文的推理、历史回归和性能命令需要另行持有对应的研究包。仓库提供适配器、测试和校验摘要。适配器逐项核对五个运行模块、模型、词表和选择参数，缺文件或摘要不匹配时终止加载。完整的适配器集成测试还要读取包内的 `results/examples.jsonl` 和 `data/audit_unseen_episodes.jsonl.gz`，历史回归需要封存样本与错误清单。运行回执、截图和样本分别保存在仓库外的受控目录，只有完整资产实验能报告该模型实际推理的成绩。
+
+[本地订单协议](02-jev.md#212-本地订单上下文模型)复用正式 `xshield-edge` 的模型端口。验收脚本启动隔离站点、回环订单源站与 `scripts/local_context.py`，只传入每次运行新生成的进程间凭据。使用独立的 Linux 容器，网络仅有 `lo`。把冻结的研究目录只读挂到 `/research`，把仓库脚本、测试目录及 Edge 源码只读挂到 `/lab` 下的对应路径，把 Linux 发行二进制只读挂到 `/lab/xshield-edge`，为回执单独挂载可写的 `/out`。以下命令在 `/lab` 下运行，每次使用新目录。验收脚本复用直连客户端，把模型端点指向本地回环地址，端点类型在网关内识别为 `custom`。
+
+本地模型服务需 Python 3.12、NumPy 和 ONNX Runtime 的 CPU 版。本机复验用 NumPy 2.4.6 构造输入张量，用 ONNX Runtime 1.26.0 执行冻结图。两者用于独立适配器进程，Rust 网关复用现有依赖。ONNX Runtime 使用 MIT 许可证。NumPy 主体使用 BSD-3-Clause，所用 wheel 还列出 0BSD、MIT、Zlib 和 CC0-1.0，分发时应保留各自许可说明。输入目录需有 `base.py`、`channels.py`、`context.py`、`textmodel.py`、`engine.py` 以及 `model/{context.onnx,vocab.json,selection.json}`。脚本在执行前逐一校验固定摘要。默认加载 FP32。只有 `--targeted` 使用同一目录内的 `supplemental/trial/targeted`，该组已接触过部分错题，必须单列。
+
+```sh
+rtk python3 -B tests/security-lab/context_boundaries.py --edge /lab/xshield-edge --research /research --out /out/boundaries
+rtk python3 -B tests/security-lab/context_lifecycle.py --edge /lab/xshield-edge --research /research --out /out/lifecycle
+rtk python3 -B tests/security-lab/context_campaign.py --edge /lab/xshield-edge --research /research --out /out/fp32
+rtk python3 -B tests/security-lab/context_campaign.py --edge /lab/xshield-edge --research /research --out /out/targeted --targeted
+```
+
+- `context_boundaries.py` 覆盖单项、批量上限、末项拒绝、授权规则、预取缺项与清单歧义。按真实请求号比较每个对象的短引用、预期来源和客户端交付。
+- `context_lifecycle.py` 实际等到会话证据过期。转发器模拟迟到、缺失回复字段、服务错误和超时。独立安全结论缺失的场景用第二个真实推理进程验证。
+- `context_campaign.py` 先冻结答案和提交。一次登录内多次动作同时给出全部动作及首次动作结果。观察模式统计拟拒绝，原请求仍到达源站。拦截模式按网关实际决定、客户端结果和源站收件共同计分。路径标签与业务权限标签保留分歧。模型无法给出动作导致的保守拒绝，不能计为原因正确。用 `input_diversity` 核对模型实际看到的不同输入。重复的输入张量不能作为独立语义样本。
+- `verified` 表示证据可核验，`passed` 表示效果达到门槛。覆盖率要同时报告动作提交、辅助业务请求和全部请求三种分母。按编号对齐 `client.jsonl`、`gateway.jsonl`、`audit-0.jsonl` 和 `origin.jsonl`，检查 `report.json`、`results.jsonl` 和 `failures.jsonl`。脚本返回 1 时检查失败项，保留错误样本。
+
+在每种模式的 `report.json` 和 `summary.json` 中，`invocation_coverage` 按 `submissions`、`auxiliary`、`all_http` 分列提交、辅助步骤和两类合计的 ONNX 调用。分母使用计划请求数，缺报仍在分母内。检查 `verified` 排除额外请求或重复回执。订单实验的 `gates.onnx_coverage` 只衡量提交，登录和列表的协议核验不计为推理。产品全量覆盖还要看 `all_http`。
+
+**浏览器**。真实 Chromium 需使用安装了项目 Playwright 依赖和匹配浏览器的另一个进程，共享同一隔离网络命名空间。先运行第一条命令，出现等待提示后，在浏览器容器的 `/lab` 中运行第二条。若浏览器位于其他路径，可在端口后传入可执行文件的绝对路径。浏览器访问真实网关，脚本比对注入内容、列表、按钮、选择及网关和模型引用。单独加 `--concurrent` 验证同页独立提交及控件变化。用 `--cases` 指定重新构造的封存题时，每组重新启动两端。
+
+```sh
+rtk python3 -B tests/security-lab/context_browser.py --edge /lab/xshield-edge --research /research --out /out/ui
+rtk node tests/security-lab/context_browser.cjs 18765
+```
+
+完整研究包还包含封存题和历史错题索引。`context_regression.py` 将可表示的当前文档和字段映射为合成页面，按题目保留正确答案和原模型预测。用 `--subset` 另选只含 `split`、`id` 的 JSONL，指定其他题目。两次投影须使用相同的模型版本。复核时比较实际 ORT 的三个输入张量、预测和引用。这里的匹配率衡量复现程度，准确率取决于独立答案。
+
+```sh
+rtk python3 -B tests/security-lab/context_regression.py --research /research --out /out/frozen
+rtk python3 -B tests/security-lab/context_browser.py --edge /lab/xshield-edge --research /research --out /out/replay --cases /out/frozen/cases.json
+# 在另一进程运行上面的 Chromium 命令，结束后复核。
+rtk python3 -B tests/security-lab/context_regression.py --compare /out/frozen /out/replay --out /out/comparison.json
+```
+
+**性能**。压力脚本每次在同一登录下交替选择“改期”和“审批”，每笔均使用真实 HTTP、实际网关和独立源站。先测正式模型，再以相同参数加 `--baseline` 单独测量传输和校验成本。容量对照只识别固定的两句话，不会执行 ONNX。两个进程组应串行运行，另做一轮持续负载。每次保存环境、预热和各轮用时、四方编号流及各阶段的耗时。汇总前校验模型实际执行记录与源站收件，任一丢失、重复或错误都会影响整轮验收。
+
+```sh
+rtk python3 -B tests/security-lab/context_bench.py --edge /lab/xshield-edge --research /research --out /out/load --mix --workers 10 --concurrency 12 --outlets 192 --users 10 --warmup 20 --direct-seconds 30 --rounds 3 --seconds 600
+rtk python3 -B tests/security-lab/context_bench.py --edge /lab/xshield-edge --research /research --out /out/control --mix --workers 10 --concurrency 12 --outlets 192 --users 10 --warmup 20 --direct-seconds 30 --rounds 3 --seconds 600 --baseline
+```
+
+单实例两阶段正常成功吞吐目标均为至少 5,000 次/秒。容量对照按同轮受保护与直连源站 P95、P99 之差检查 2、10 毫秒。正式模型同时列出上述差值和客户端完整时延，完整时延按 20、50 毫秒验收。该压测覆盖常见的单对象表单提交，浏览器、多对象、切换登录和故障场景另报。
+
 ### 并发与覆盖率
 
 在上述隔离 Linux 环境使用同一份网关。默认负载读取详情，`--mix` 每四次请求中有一次修改标题。先做短测，持续测量预留足够空间保存逐请求回执。

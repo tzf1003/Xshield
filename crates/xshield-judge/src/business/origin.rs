@@ -25,7 +25,7 @@ pub(super) struct Identity(pub [Option<Digest16>; 3]);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Body {
     Skip,
-    Gap,
+    Gap { option_list: bool },
     Json,
     Html,
 }
@@ -36,6 +36,7 @@ pub(super) struct Row {
     pub revoked: bool,
     pub write_fields: Option<Vec<Digest16>>,
     pub position: usize,
+    pub options: Option<super::local::Offers>,
     pub echoed: bool,
 }
 
@@ -67,6 +68,15 @@ impl OriginEvidence {
     /// the session lock. A partially parsed response never publishes its prefix.
     #[must_use]
     pub fn extract(key: &ContextKey, site: &SiteSpec, obs: &Observation<'_>) -> Self {
+        Self::extract_for(key, site, obs, false)
+    }
+
+    pub(crate) fn extract_for(
+        key: &ContextKey,
+        site: &SiteSpec,
+        obs: &Observation<'_>,
+        local: bool,
+    ) -> Self {
         let mut data = Self {
             policy: site.policy_digest().to_vec(),
             id: request_number(obs.request_id),
@@ -97,7 +107,8 @@ impl OriginEvidence {
         {
             return data;
         }
-        data.body = Body::Gap;
+        let option_list = local && obs.method == "GET" && obs.path == "/orders";
+        data.body = Body::Gap { option_list };
         if obs.unread.is_some() || obs.status == 206 || obs.body.len() > RESPONSE_PARSE_MAX {
             return data;
         }
@@ -105,6 +116,7 @@ impl OriginEvidence {
         let path = obs.route.map_or(obs.path, |r| r.logical_path());
         let collection = route_kind(key, path);
         let mut reader = Reader {
+            local: option_list,
             key,
             site,
             echoes: obs
@@ -120,6 +132,9 @@ impl OriginEvidence {
         };
         if is_json_media(&media) {
             if let Some(root) = business_document(obs.body) {
+                if reader.local && !root.get("orders").is_some_and(Value::is_array) {
+                    return data;
+                }
                 reader.data.body = Body::Json;
                 reader.data.signed_record = obs.method == "POST"
                     && obs.status == 200
@@ -174,6 +189,7 @@ impl OriginEvidence {
 }
 
 pub(super) struct Reader<'a> {
+    local: bool,
     pub key: &'a ContextKey,
     pub site: &'a SiteSpec,
     echoes: HashSet<Digest16>,
@@ -184,7 +200,9 @@ pub(super) struct Reader<'a> {
 
 impl Reader<'_> {
     pub(super) fn incomplete(&mut self) {
-        self.data.body = Body::Gap;
+        self.data.body = Body::Gap {
+            option_list: self.local,
+        };
     }
 
     fn sensitive(&self, value: &str) -> bool {
@@ -259,13 +277,14 @@ impl Reader<'_> {
                 revoked: false,
                 write_fields: None,
                 position,
+                options: None,
                 echoed: self.echoes.contains(&target.id),
             });
         }
     }
 
     fn walk(&mut self, value: &Value, collection: Option<Digest16>, named_array: bool) {
-        if self.data.body == Body::Gap {
+        if matches!(self.data.body, Body::Gap { .. }) {
             return;
         }
         match value {
@@ -288,7 +307,30 @@ impl Reader<'_> {
                     }
                     let mut rights = actions(row, &id);
                     self.declared_actions(row, &mut rights);
+                    let duplicate = self.local
+                        && self.positions.contains_key(&Target {
+                            id: self.key.mac("value", id.as_bytes()),
+                            kind: hint,
+                        });
                     self.add(&id, hint, rights);
+                    if self.local && name == "orderId" && named_array {
+                        if duplicate {
+                            self.incomplete();
+                            return;
+                        }
+                        let target = Target {
+                            id: self.key.mac("value", id.as_bytes()),
+                            kind: hint,
+                        };
+                        if let Some(found) = self
+                            .positions
+                            .get(&target)
+                            .and_then(|i| self.data.rows.get_mut(*i))
+                        {
+                            found.options =
+                                super::local::offers(self.key, self.site, row, self.credentials);
+                        }
+                    }
                     if row.iter().any(|(key, value)| {
                         compact(key) == "revoked" && value.as_bool() == Some(true)
                     }) {

@@ -221,6 +221,7 @@ async fn model_allow_is_scoped_to_the_presented_action_on_the_same_row() {
             object: "1001".into(),
             action: "edit".into(),
             state: "enabled".into(),
+            selection: None,
         }],
     };
     let a = judge

@@ -36,6 +36,7 @@ struct RowBinding {
 #[derive(Debug, Default)]
 pub(super) struct Submitted {
     pub form: Option<Digest16>,
+    pub(super) selection: Option<Box<super::local::Selection>>,
     names: Vec<Digest16>,
     shared: u32,
     rows: HashMap<Target, u32>,
@@ -78,6 +79,9 @@ pub(super) struct Report {
     pub page: u128,
     pub seq: u32,
     pub items: Vec<Item>,
+    // Only keyed comparisons survive extraction. A report never supplies an
+    // option grant, and the page cache stores no captions or field values.
+    pub selections: Vec<(Digest16, Digest16)>,
 }
 
 impl Report {
@@ -87,8 +91,23 @@ impl Report {
             return None;
         }
         let mut items = Vec::with_capacity(report.items.len());
+        let mut selections = Vec::new();
         for item in &report.items {
             let source = request_number(&item.source);
+            // A selected form option is scoped to the current submission.
+            // It never contributes an ordinary action to the page cache.
+            if item.action == "option" && item.selection.is_some() {
+                let id = key.mac("value", item.object.as_bytes());
+                if source == 0
+                    || !identifier(&item.object)
+                    || selections.iter().any(|(prior, _)| *prior == id)
+                {
+                    return None;
+                }
+                let digest = key.mac("local.display", &serde_json::to_vec(item).ok()?);
+                selections.push((id, digest));
+                continue;
+            }
             let action = Action::parse(&item.action)?;
             if source == 0 || item.action != action.name() || !identifier(&item.object) {
                 return None;
@@ -111,6 +130,7 @@ impl Report {
             page,
             seq: report.seq,
             items,
+            selections,
         })
     }
 }
@@ -148,6 +168,19 @@ impl<'a> RequestEvidence<'a> {
         values: &ExtractedRequest,
         report: Option<&PageReport>,
     ) -> Self {
+        Self::extract_for(key, site, req, values, report, None).0
+    }
+
+    // Decode a closed, typed form before the general ID heuristics: a
+    // membership flag such as fields.booking_ref=true is not an object ID.
+    pub(crate) fn extract_for(
+        key: &'a ContextKey,
+        site: &'a SiteSpec,
+        req: &RequestFacts<'_>,
+        values: &ExtractedRequest,
+        report: Option<&PageReport>,
+        local_generation: Option<u64>,
+    ) -> (Self, Option<super::local::Capture>) {
         let parsed = report.and_then(|r| Report::extract(key, r));
         let mut data = Self {
             key,
@@ -189,7 +222,8 @@ impl<'a> RequestEvidence<'a> {
             background: false,
             suppress: req.body_over_limit || values.truncated,
         };
-        if data.ttl > 0 {
+        let capture = local_generation.map(|gen_id| data.capture(gen_id, site, req, report));
+        if data.ttl > 0 && data.fields.selection.is_none() {
             data.read(site, req, values);
             if !data.input.incomplete
                 && let Some((reference, prefix)) = landing_reference(site, req)
@@ -211,13 +245,21 @@ impl<'a> RequestEvidence<'a> {
                 data.fields.form = super::html::submission(key, req, target.id, &data.input.fields);
             }
         }
-        data
+        (data, capture)
     }
 
     /// Register the request and return its owned model input. The caller can
     /// release the session lock as soon as this method returns.
     #[must_use]
-    pub fn apply(mut self, session: Option<&mut SessionContext>) -> BusinessInput {
+    pub fn apply(self, session: Option<&mut SessionContext>) -> BusinessInput {
+        self.apply_for(session, None)
+    }
+
+    pub(crate) fn apply_for(
+        mut self,
+        session: Option<&mut SessionContext>,
+        capture: Option<&mut super::local::Capture>,
+    ) -> BusinessInput {
         if self.ttl == 0 {
             return BusinessInput::default();
         }
@@ -234,7 +276,7 @@ impl<'a> RequestEvidence<'a> {
         let Some(session) = session else {
             return Evidence::unbound(self);
         };
-        Evidence::for_session(session, self.policy, self.id).prepare(self)
+        Evidence::for_session(session, self.policy, self.id).prepare(self, capture)
     }
 
     fn read(&mut self, site: &SiteSpec, req: &RequestFacts<'_>, values: &ExtractedRequest) {
@@ -442,7 +484,7 @@ impl<'a> RequestEvidence<'a> {
         }
     }
 
-    fn add_field(&mut self, field: &str, owner: Option<Target>) {
+    pub(super) fn add_field(&mut self, field: &str, owner: Option<Target>) {
         let index = self.input.fields.iter().position(|prior| prior == field);
         if field.is_empty()
             || field.len() > FIELD_BYTES

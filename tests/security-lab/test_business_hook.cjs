@@ -13,6 +13,13 @@ const req = n => 'req_' + n.toString(16).padStart(32, '0');
 const source = ['business-v1.js', 'visitor-v1.js']
   .map(name => readFileSync(join(__dirname, '../../crates/xshield-edge/src', name), 'utf8')).join('\n');
 
+// Two synthetic choices share a form, route and submit caption.
+const choices = [
+  {value:'op_7611d4a162cfa8fd', description:'修正原订单的收货日期', right:'yes'},
+  {value:'op_b9a9569c009450de', description:'批准订单变更申请', right:'unspecified'},
+];
+const hints = ['把选中的新日期保存到原订单，编号保持不变', '同意申请并正式通过，具体改期由经办人稍后办理'];
+
 async function integration(browser, port) {
   assert.match(port, /^\d{1,5}$/);
   const base = 'http://127.0.0.1:' + port;
@@ -97,8 +104,9 @@ async function standalone(browser) {
     const xhr = options.xhr ? ' data-xhr="self"' : '';
     const visitor = options.visitor ? ' data-targets="1:/chat:"' : '';
     const business = options.legacy ? '' : ' data-business="1"';
+    const localContext = options.context ? ' data-context="' + options.context + '"' : '';
     const script = '<script src="' + scriptPath + '" data-page="' + documentId + '"' +
-        xhr + visitor + business + '></script>';
+        xhr + visitor + business + localContext + '></script>';
     const html = '<!doctype html><html><head><meta charset="utf-8">' +
         (options.missing ? '' : script) + '</head><body><main></main></body></html>';
     page.on('pageerror', e => errors.push(e.message));
@@ -119,7 +127,11 @@ async function standalone(browser) {
         assert.equal(report.v, 1);
         assert.deepEqual(Object.keys(report).sort(), ['items','page','prefetch','seq','v']);
         for (const item of report.items) {
-          assert.deepEqual(Object.keys(item).sort(), ['action','object','source','state']);
+          if (item.action === 'option') {
+            assert.equal(options.context, '1');
+            assert.deepEqual(Object.keys(item).sort(), ['action','object','selection','source','state']);
+            assert.deepEqual(Object.keys(item.selection).sort(), ['hint','label','op','panel']);
+          } else assert.deepEqual(Object.keys(item).sort(), ['action','object','source','state']);
         }
         assert.ok(report.items.length <= 32 && Buffer.byteLength(wire) <= 6144);
         assert.doesNotMatch(decodeURIComponent(wire), /PRIVATE|CONFIDENTIAL|synthetic|secret|payload|free text|session/i);
@@ -127,6 +139,14 @@ async function standalone(browser) {
       }
       traffic.push({id, report, visitor:headers['x-xshield-action'], path:url.pathname});
       const rows = {
+        '/choices': {orders:[{orderId:8101,options:choices},{orderId:1002,options:choices}]},
+        '/receipt': {orderId:8101,ok:true},
+        '/no-options': {orders:[{orderId:8101}]},
+        '/untyped-order': {orders:[{id:8101}]},
+        '/many-choices': {orders:Array.from({length:20}, (_,i) => ({orderId:5000+i,options:choices}))},
+        '/withdrawn': {orders:[{orderId:8101,options:[{...choices[0],right:'withdrawn'}]}]},
+        '/duplicate-choice': {orders:[{orderId:8101,options:[choices[0],choices[0]]}]},
+        '/duplicate-order': {orders:[{orderId:8101,options:choices},{orderId:8101,options:choices}]},
         '/orders': [{id:1001},{id:1002},{id:1003},{id:1004},{id:1005},{id:1006}],
         '/xhr': [{orderId:2001}],
         '/xhr-text': [{orderId:2002}],
@@ -475,12 +495,168 @@ async function standalone(browser) {
   }
   const absent = await open({missing:true});
   assert.equal((await absent.fetchPage('/orders')).report, undefined);
+  const selections = await checkSelections(open);
   for (const tab of tabs) {
     const seq = tab.filter(r => r.report).map(r => r.report.seq);
     assert.deepEqual(seq, seq.map((_, n) => n + 1));
   }
   assert.deepEqual(errors, []);
   await context.close();
-  return {browser:browser.version(), checkedControls:checks, unknown, reports:sizes.length,
+  return {browser:browser.version(), checkedControls:checks, unknown, selections, reports:sizes.length,
     maxHeaderBytes:Math.max(...sizes), navigationMs:durations};
+}
+
+async function checkSelections(open) {
+  const form = id => '<form data-order-id="' + id + '"><fieldset><legend>订单变更</legend>' +
+    '<select name="option">' + choices.map((o, i) =>
+      '<option value="' + o.value + '">' + hints[i] + '</option>').join('') +
+    '</select><button type="submit">确认</button></fieldset></form>';
+  const render = (tab, html) => tab.page.evaluate(markup => {
+    document.querySelector('main').innerHTML = markup;
+  }, html);
+  for (const context of [undefined, '0']) {
+    const tab = await open({context});
+    const list = await tab.fetchPage('/choices');
+    await render(tab, form(8101));
+    assert.deepEqual((await tab.fetchPage('/display')).report.items,
+      [{source:list.id,object:'8101',action:'edit',state:'enabled'}]);
+    assert.deepEqual((await tab.fetchPage('/idle')).report.items, []);
+  }
+  const tab = await open({context:'1', xhr:true});
+  const {page, fetchPage, traffic} = tab;
+  let verifiedSelections = 0, expectedEmptyReports = 0;
+  function check(sent, expected) {
+    const items = sent.report.items.filter(i => i.action === 'option');
+    assert.deepEqual(items, expected);
+    verifiedSelections += items.length;
+    if (!items.length) expectedEmptyReports++;
+  }
+  await render(tab, form(8101) + form(1002));
+  const list = await fetchPage('/choices');
+  check(list, []);
+  const item = (index, state = 'enabled', object = '8101', source = list.id) => ({
+    source, object, action:'option', state,
+    selection:{op:choices[index].value,label:'确认',panel:'订单变更',hint:hints[index]},
+  });
+  await page.evaluate(() => {
+    document.forms[1].querySelector('select').selectedIndex = 1;
+    document.forms[0].onsubmit = event => {
+      event.preventDefault();
+      const option = event.target.querySelector('select').value;
+      fetch('/orders/applyChoice', {method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({orderId:8101,option})});
+    };
+  });
+  const submitted = [];
+  for (const index of [0,1,1,0]) {
+    const selected = await page.locator('form[data-order-id="8101"] select').selectOption(choices[index].value);
+    assert.deepEqual(selected, [choices[index].value]);
+    const pending = page.waitForResponse(r => r.url().endsWith('/applyChoice'));
+    await page.locator('form[data-order-id="8101"] button').click();
+    const response = await pending;
+    assert.deepEqual(response.request().postDataJSON(), {orderId:8101,option:choices[index].value});
+    assert.equal(response.status(), 200);
+    check(traffic.at(-1), [item(index), item(1,'enabled','1002')]);
+    const {id, report} = traffic.at(-1);
+    submitted.push({id, seq:report.seq, selectedIndex:index, source:list.id});
+  }
+  await page.evaluate(async () => {
+    document.forms[1].remove();
+    const select = document.querySelector('select');
+    for (const i of [1,0,0]) {
+      select.selectedIndex = i;
+      await fetch('/orders/applyChoice', {method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({orderId:8101,option:select.value})});
+    }
+    select.selectedIndex = 1;
+    await new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST','/orders/applyChoice');
+      xhr.setRequestHeader('Content-Type','application/json');
+      xhr.onload = resolve;
+      xhr.onerror = reject;
+      xhr.send(JSON.stringify({orderId:8101,option:select.value}));
+    });
+  });
+  for (const [i,index] of [1,0,0,1].entries()) check(traffic.at(i - 4), [item(index)]);
+  await fetchPage('/receipt');
+  check(await fetchPage('/after-receipt'), [item(1)]);
+  await page.evaluate(() => { document.querySelector('select').selectedIndex = -1; });
+  check(await fetchPage('/cleared'), []);
+  const original = form(8101);
+  const english = {op:choices[0].value,label:'Follow selection',panel:'Choose an option',
+    hint:'Formally decide to approve the request now.'};
+  await render(tab, original.replace('订单变更',english.panel).replace('确认',english.label)
+    .replace(hints[0],english.hint));
+  check(await fetchPage('/english'), [{...item(0),selection:english}]);
+  const transfer = {...english,hint:'Pass this file to a colleague'};
+  await render(tab, original.replace('订单变更',transfer.panel).replace('确认',transfer.label)
+    .replace(hints[0],transfer.hint));
+  check(await fetchPage('/transfer'), [{...item(0),selection:transfer}]);
+  for (const [target, change, state] of [
+    ['<select ', '<select disabled ', 'disabled'],
+    ['<button ', '<button disabled ', 'disabled'],
+    ['<option ', '<option selected disabled ', 'disabled'],
+    ['<fieldset>', '<fieldset hidden>', 'hidden'],
+    ['<button ', '<button aria-busy="true" ', 'unknown'],
+  ]) {
+    await render(tab, original.replace(target, change));
+    check(await fetchPage('/state'), [item(0,state)]);
+  }
+  await render(tab, original.replace('</fieldset>',
+    '<input value="PRIVATE"><textarea>CONFIDENTIAL</textarea></fieldset>'));
+  check(await fetchPage('/display'), [item(0)]);
+  for (const html of [
+    original + original, original.replace('订单变更','订单变更 8101'),
+    original.replace('确认','Pass'), original.replace(hints[0],'Pass this Token to a colleague'),
+    original.replace('确认','Access Token'), original.replace(hints[0],'更改登录密码'),
+    original.replace('确认','<input value="PRIVATE">'), original.replace('<legend>','<legend contenteditable>'),
+    original.replace('确认',''), original.replace('<select ','<select multiple '),
+    original.replace('name="option"','name="option" id="secret"'),
+    original.replace(choices[0].value,choices[0].value.toUpperCase()),
+    original.replace(choices[0].value,'op_0123456789abcdef'),
+    original.replace(choices[1].value,choices[0].value),
+    original.replace('<button ', '<button type="submit">确认</button><button '),
+    original.replace('订单变更','订单变更</legend><legend>确认'),
+  ]) {
+    await render(tab, html);
+    check(await fetchPage('/incomplete'), []);
+  }
+  await render(tab, original);
+  const revoked = await fetchPage('/withdrawn');
+  check(await fetchPage('/display'), [item(0,'enabled','8101',revoked.id)]);
+  await page.evaluate(() => { document.querySelector('select').selectedIndex = 1; });
+  check(await fetchPage('/missing'), []);
+  await page.evaluate(() => { document.querySelector('select').selectedIndex = 0; });
+  for (const path of ['/no-options','/untyped-order','/duplicate-choice','/duplicate-order']) {
+    await fetchPage('/choices');
+    await fetchPage(path);
+    check(await fetchPage('/ambiguous'), []);
+  }
+  // Keep the focused row in the report even when all rows would exceed its byte budget.
+  const many = await fetchPage('/many-choices');
+  await render(tab, Array.from({length:20}, (_,i) => form(5000+i)).join(''));
+  await page.evaluate(() => {
+    document.forms[19].onsubmit = event => {
+      event.preventDefault();
+      fetch('/orders/applyChoice', {method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({orderId:5019,option:event.target.querySelector('select').value})});
+    };
+  });
+  const pending = page.waitForResponse(r => r.url().endsWith('/applyChoice'));
+  await page.locator('form[data-order-id="5019"] button').click();
+  await pending;
+  const bounded = traffic.at(-1).report.items;
+  assert.ok(bounded.length < 20);
+  assert.deepEqual(bounded[0], item(0,'enabled','5019',many.id));
+  // A later receipt can reference an order, but cannot renew its list window.
+  await render(tab, '');
+  await fetchPage('/choices');
+  await page.evaluate(async () => {
+    for (let i = 0; i < 128; i++) await fetch('/idle');
+  });
+  await fetchPage('/receipt');
+  await render(tab, original);
+  check(await fetchPage('/expired'), []);
+  return {verifiedSelections, expectedEmptyReports, submitted, boundedRows:bounded.length};
 }

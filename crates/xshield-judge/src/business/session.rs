@@ -1,6 +1,7 @@
 //! All mutable state lives inside a single `SessionContext`, under its existing
 //! site lock. Request IDs are gateway-assigned UUIDs (docs/07 §7.3.1).
 mod forms;
+mod local;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -77,6 +78,7 @@ struct Object {
     first_observed: u128,
     withdrawn: BTreeMap<Action, u128>,
     latest: Source,
+    offers: Option<super::local::Offers>,
     observed_since: u128,
     rights: BTreeMap<Action, Right>,
     staged: Actions,
@@ -91,6 +93,7 @@ struct Proof {
     right: Option<Right>,
     ambiguous: bool,
     expired: bool,
+    option_missing: bool,
 }
 
 impl Proof {
@@ -98,6 +101,7 @@ impl Proof {
         if self.kind != next.kind
             || self.ambiguous != next.ambiguous
             || self.expired != next.expired
+            || self.option_missing != next.option_missing
         {
             return false;
         }
@@ -129,7 +133,7 @@ impl Proof {
             Some(Permission::Revoked) => "revoked",
             Some(Permission::Deny) => "deny",
             _ if self.expired => "expired",
-            _ if right.source.prefetch => "prefetch",
+            _ if right.source.prefetch && !self.option_missing => "prefetch",
             Some(Permission::Allow) => "allow",
             None => "unknown",
         };
@@ -223,11 +227,21 @@ impl Object {
             right: Some(right),
             expired: !right.prohibited() && !right.source.live(now),
             ambiguous: false,
+            option_missing: false,
         }
     }
 
     fn learn(&mut self, row: &Row, source: Source, restrict: bool) {
         let newest = source.request >= self.latest.request;
+        if newest && (!restrict || row.options.is_some() || row.revoked) {
+            // A later snapshot replaces all choices. A restricted observation
+            // can only invalidate, never introduce new grants.
+            self.offers = if restrict || row.revoked || source.mixed {
+                None
+            } else {
+                row.options.clone()
+            };
+        }
         if !restrict && newest {
             if !self.latest.live(source.acquired) || self.latest.prefetch != source.prefetch {
                 self.observed_since = source.request;
@@ -384,6 +398,8 @@ struct Document {
     seq: u32,
     expires: u64,
     forms: Option<forms::Page>,
+    // (fingerprint, first sequence of this uninterrupted selection).
+    selections: HashMap<Digest16, (Digest16, u32)>,
     // Only a view already bound to an independent row can link the most
     // recent detail response to this document. Indexed by exact collection.
     details: HashMap<Target, u128>,
@@ -445,6 +461,7 @@ pub(crate) struct Evidence {
     gap: bool,
     evicted_before: u128,
     object_floor: u128,
+    option_gap: u128,
 }
 
 // Only expose a structural verb after every row advertised its permission.
@@ -588,7 +605,11 @@ impl Evidence {
             return Proof::default();
         }
         object.map_or_else(Proof::default, |row| {
-            row.scoped_proof(target, action, fields, now, form)
+            if let Some(selection) = fields.selection.as_deref() {
+                self.option_proof(target, row, selection, document, now)
+            } else {
+                row.scoped_proof(target, action, fields, now, form)
+            }
         })
     }
 
@@ -607,7 +628,32 @@ impl Evidence {
         req.input
     }
 
-    pub(super) fn prepare(&mut self, mut req: RequestEvidence<'_>) -> BusinessInput {
+    fn observe_document(&mut self, req: &mut RequestEvidence<'_>) -> Option<u128> {
+        let report = req.report.as_ref()?;
+        let status = self.page(report, req.id, req.now, req.ttl);
+        req.input.hook = status.into();
+        if status != "valid" {
+            return None;
+        }
+        // A submission that disagrees with its own form also ends the old
+        // display interval. Do not retire a different object's pending form.
+        if let Some(selected) = req.fields.selection.as_deref()
+            && let Some(page) = self.documents.get_mut(&report.page)
+        {
+            for target in &req.targets {
+                if !selected.display.contains_key(&target.id) {
+                    page.selections.remove(&target.id);
+                }
+            }
+        }
+        Some(report.page)
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        mut req: RequestEvidence<'_>,
+        capture: Option<&mut super::local::Capture>,
+    ) -> BusinessInput {
         if self.generation == 0 {
             self.pending.clear();
             self.generation = req.id;
@@ -615,14 +661,7 @@ impl Evidence {
         self.bootstrap = false;
         let now = req.now;
         self.pending.retain(|_, lease| lease.until > now);
-        let mut document = None;
-        if let Some(report) = &req.report {
-            let status = self.page(report, req.id, now, req.ttl);
-            req.input.hook = status.into();
-            if status == "valid" {
-                document = Some(report.page);
-            }
-        }
+        let document = self.observe_document(&mut req);
         if req.targets.is_empty() {
             for &hint in &req.hints {
                 if self.objects.contains_key(&hint.id) && !req.targets.contains(&hint) {
@@ -673,6 +712,9 @@ impl Evidence {
             req.input.targets.push(evidence);
             checks.push((target, proof));
         }
+        if let (Some(capture), Some(selected)) = (capture, fields.selection.as_deref()) {
+            capture.input = Some(self.snapshot(req.key, selected, &checks, &req.input));
+        }
         if let Some(name) = req.candidate {
             bind_declared_operation(&mut req.input, name);
         }
@@ -719,6 +761,16 @@ impl Evidence {
             return "duplicate";
         }
         page.seq = report.seq;
+        for &(id, digest) in &report.selections {
+            if page.selections.len() >= OBJECTS && !page.selections.contains_key(&id) {
+                // At the bound a pending display may lose its proof, never regain it.
+                page.selections.clear();
+            }
+            let prior = page.selections.entry(id).or_insert((digest, report.seq));
+            if prior.0 != digest {
+                *prior = (digest, report.seq);
+            }
+        }
         let mut status = "valid";
         for item in &report.items {
             let Some(rows) = self.objects.get_mut(&item.id) else {
@@ -772,6 +824,7 @@ impl Evidence {
             seq: 0,
             expires,
             forms: None,
+            selections: HashMap::new(),
             details: HashMap::new(),
         });
         if self.documents.len() > DOCUMENTS
@@ -823,7 +876,12 @@ impl Evidence {
             return;
         }
         self.bootstrap = false;
-        if obs.body == Body::Gap {
+        if let Body::Gap { option_list } = obs.body {
+            if option_list {
+                // An unreadable newer list could contain a withdrawal. A stale
+                // or late list cannot restore permission across that gap.
+                self.option_gap = self.option_gap.max(obs.id);
+            }
             self.gap = true;
             return;
         }
@@ -936,6 +994,7 @@ impl Evidence {
                 first_observed: source.request,
                 withdrawn: BTreeMap::new(),
                 latest: source,
+                offers: None,
                 observed_since: source.request,
                 staged: Actions::new(),
                 staged_fields: None,

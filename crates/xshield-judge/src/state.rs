@@ -200,6 +200,7 @@ fn business_context(input: &StateInput<'_>, business: &BusinessInput) -> Result<
             | "entry"
             | "unknown"
             | "grant"
+            | "option"
             | "declared"
     ) {
         safe.action.clone_from(&business.action);
@@ -605,7 +606,11 @@ fn render(
     });
     if let Some(business) = &document.business {
         request["business_ai"] = business.clone();
-        request["business_ai"]["operation_scope"] = operation_scope(input, business);
+        // The local option classifier consumes the typed rows directly.
+        // Repeating their English explanation would split large selections.
+        if business["action"] != "option" {
+            request["business_ai"]["operation_scope"] = operation_scope(input, business);
+        }
     }
     if let Some(function) = input.function {
         request["function"] = function_json(function);
@@ -809,8 +814,40 @@ pub fn build_states_with_business(
     Ok(batches)
 }
 
+// A closed form is one atomic inference. Keep every submitted object alias
+// and its bound source together. The typed path and ordered field names are
+// already in the request, so their inert aliases need not be repeated. Keep
+// redactions and risk annotations visible to the adapter, even if it refuses.
+fn option_state(input: &Document<'_>, mut values: Vec<StateValue>) -> Result<Batched, JudgeError> {
+    values.retain_mut(|v| {
+        v.verified = false;
+        v.object = None;
+        !(v.at.starts_with("path[") || v.at.starts_with("body.fields."))
+            || !v.value.starts_with("field_")
+            || v.part.is_some()
+            || v.attempt.is_some()
+            || v.public_access.is_some()
+            || is_secret_value(input.input, v)
+    });
+    let text = render(input, &[], &values, COMPACT);
+    if text.len() > STATE_BYTES_MAX {
+        return Err(JudgeError::StateTooLarge);
+    }
+    Ok(Batched {
+        states: vec![(text, COMPACT_LEVEL)],
+        left_out: 0,
+    })
+}
+
 fn build_document(input: &Document<'_>) -> Result<Batched, JudgeError> {
     let values = state_values(input);
+    if input
+        .business
+        .as_ref()
+        .is_some_and(|b| b["action"] == "option")
+    {
+        return option_state(input, values);
+    }
     for (level, trim) in WHOLE_TRIMS.into_iter().enumerate() {
         let text = render(input, &[], &values, trim);
         if text.len() <= STATE_BYTES_MAX {
@@ -1086,6 +1123,7 @@ struct SentBusiness {
 #[derive(Deserialize)]
 struct OperationResult {
     version: u8,
+    predicted_action: Option<String>,
     action: String,
     declared_operation: Option<String>,
     fields: Vec<String>,
@@ -1097,6 +1135,7 @@ struct OperationResult {
 #[derive(Deserialize)]
 struct TargetResult {
     object: String,
+    reason: Option<String>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     source: Option<String>,
     choice: String,
@@ -1139,6 +1178,62 @@ impl OperationResult {
             })
     }
 
+    // The local contract is mandatory for option submissions. Check each
+    // ordered pair and the aggregate independently of the two Jev heads.
+    fn matches_selection(&self, input: &BusinessInput, access: Option<&str>) -> bool {
+        let Some(action @ ("edit" | "approve" | "delete" | "export" | "unknown")) =
+            self.predicted_action.as_deref()
+        else {
+            return false;
+        };
+        if self.targets.is_empty()
+            || !self.targets.iter().zip(&input.targets).all(|(r, t)| {
+                if r.object != t.object || r.source != t.source {
+                    return false;
+                }
+                match (r.choice.as_str(), r.reason.as_deref()) {
+                    ("ALLOW", Some(code @ ("origin_allow" | "page_enabled"))) => {
+                        action != "unknown"
+                            && t.source.is_some()
+                            && !t.conflict
+                            && !matches!(
+                                t.origin.as_str(),
+                                "absent" | "expired" | "deny" | "revoked"
+                            )
+                            && if code == "origin_allow" {
+                                t.origin == "allow"
+                            } else {
+                                t.page == "enabled"
+                            }
+                    }
+                    ("DENY", Some("origin_deny")) => t.origin == "deny",
+                    ("DENY", Some("absent" | "expired" | "revoked" | "prefetch")) => {
+                        r.reason.as_deref() == Some(t.origin.as_str())
+                    }
+                    ("DENY", Some("missing_action")) => t.source.is_some(),
+                    ("UNKNOWN", Some("incomplete" | "unknown_action")) => true,
+                    ("UNKNOWN", Some("conflict")) => t.conflict,
+                    _ => false,
+                }
+            })
+        {
+            return false;
+        }
+        let first = self
+            .targets
+            .iter()
+            .find(|t| t.choice == "DENY")
+            .or_else(|| self.targets.iter().find(|t| t.choice == "UNKNOWN"))
+            .unwrap_or(&self.targets[0]);
+        let reason =
+            if first.choice == "ALLOW" && self.targets.iter().any(|t| t.reason != first.reason) {
+                Some("mixed_allow")
+            } else {
+                first.reason.as_deref()
+            };
+        access == Some(first.choice.as_str()) && self.reason.as_deref() == reason
+    }
+
     fn reported_reason(self, conclusion: Conclusion) -> Option<String> {
         self.reason.filter(|code| {
             if !is_business_reason(code) {
@@ -1177,7 +1272,10 @@ pub fn parse_business_response(body: &[u8], state_json: &str) -> Result<Business
         .and_then(|raw| serde_json::from_str::<OperationResult>(raw.get()).ok())
         .filter(|result| result.matches_operation(&input));
     let denied_target = result.as_ref().is_some_and(|r| r.denies_target(&input));
-    let result = result.filter(|r| r.covers_targets(&input));
+    let result = result.filter(|r| {
+        r.covers_targets(&input)
+            && (input.action != "option" || r.matches_selection(&input, top(&answers.access)))
+    });
     let complete = !sent.request.truncated
         && !input.incomplete
         && input.version == 1
@@ -1197,7 +1295,7 @@ pub fn parse_business_response(body: &[u8], state_json: &str) -> Result<Business
     let conclusion = if raw == Conclusion::Deny || denied_target {
         Conclusion::Deny
     } else if !complete
-        || (references_supported && !references_complete)
+        || ((references_supported || input.action == "option") && !references_complete)
         || result
             .as_ref()
             .is_some_and(|r| r.targets.iter().any(|target| target.choice == "UNKNOWN"))
