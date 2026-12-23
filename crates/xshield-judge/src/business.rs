@@ -19,10 +19,17 @@ use xshield_core::context::SiteSpec;
 use xshield_core::context::business::{BusinessInput, PageReport};
 use xshield_core::kind::{kind_of, kind_words};
 
-pub(crate) use html::{style_digest, workflow::incomplete_editor};
+pub(crate) use html::{navigation::document_template, style_digest, workflow::incomplete_editor};
 pub use origin::OriginEvidence;
 pub use request::RequestEvidence;
 pub(crate) use session::Evidence;
+
+/// Native choices are audit output only. Never expose them to the model.
+#[derive(Default)]
+pub(crate) struct FormAudit {
+    pub choice: Option<xshield_core::context::trace::TraceFormChoice>,
+    pub pair: Option<xshield_core::context::trace::TraceFormPair>,
+}
 
 /// Convenience wrapper. Use [`RequestEvidence::extract`] before locking for large requests.
 #[must_use]
@@ -134,12 +141,17 @@ impl Action {
 // Keep camel-case and punctuation boundaries for RPC verbs. Substring matches
 // such as "credit" -> "edit" would mislabel both the request and its proof.
 fn operation(text: &str) -> Option<Action> {
+    checked_operation(text).ok().flatten()
+}
+
+// A neutral document title is different from an ambiguous action caption.
+fn checked_operation(text: &str) -> Result<Option<Action>, ()> {
     if text.len() > 128 {
-        return None;
+        return Err(());
     }
     // Resolve a complete compound operation before splitting RPC words.
     if let Some(action) = Action::parse(&text.to_ascii_lowercase()) {
-        return Some(action);
+        return Ok(Some(action));
     }
     let mut word = String::new();
     let mut lower = false;
@@ -148,7 +160,7 @@ fn operation(text: &str) -> Option<Action> {
         if !c.is_ascii_alphanumeric() || (c.is_ascii_uppercase() && lower) {
             if let Some(action) = Action::parse(&word) {
                 if found.is_some_and(|prior| prior != action) {
-                    return None;
+                    return Err(());
                 }
                 found = Some(action);
             }
@@ -159,7 +171,7 @@ fn operation(text: &str) -> Option<Action> {
         }
         lower = c.is_ascii_lowercase();
     }
-    found
+    Ok(found)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -263,14 +275,16 @@ fn business_number(name: &str) -> bool {
 }
 
 fn secret(site: &SiteSpec, name: &str) -> bool {
+    crate::state::hidden_field(name, site.advanced().secret_fields()) || credential_name(site, name)
+}
+
+fn credential_name(site: &SiteSpec, name: &str) -> bool {
     use xshield_core::context::SessionCredential;
     let session = match site.session() {
         SessionCredential::Cookie(n) | SessionCredential::Header(n) => n,
     };
-    crate::state::hidden_field(name, site.advanced().secret_fields())
-        || name
-            .split(['.', '[', ']'])
-            .any(|field| field.eq_ignore_ascii_case(session))
+    name.split(['.', '[', ']'])
+        .any(|field| field.eq_ignore_ascii_case(session))
         || matches!(
             name.to_ascii_lowercase().as_str(),
             "cookie" | "sessionid" | "session_id" | "apikey" | "api_key"

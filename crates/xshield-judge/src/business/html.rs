@@ -4,6 +4,8 @@ mod dependency;
 pub(super) use dependency::Dependency;
 pub(crate) use dependency::style_digest;
 mod forms;
+pub(super) mod navigation;
+pub(super) mod pair;
 pub(super) mod radio;
 pub(super) mod workflow;
 pub(super) use forms::{Binding, is_form, submission};
@@ -61,15 +63,25 @@ pub(super) fn link(url: &str) -> Option<(Option<Action>, Option<String>)> {
 
 struct Tag<'a> {
     name: String,
+    closed: bool,
     attrs: Vec<(String, &'a str)>,
 }
 
 impl<'a> Tag<'a> {
     fn parse(raw: &'a str) -> Option<Self> {
-        let raw = raw.trim().trim_end_matches('/');
+        let raw = raw.trim();
+        // In foreign content an explicit slash after a quoted attribute or
+        // whitespace closes an element. An unquoted value may end in '/'.
+        let closed = raw.strip_suffix('/').is_some_and(|s| {
+            s.ends_with(['"', '\''])
+                || s.ends_with(char::is_whitespace)
+                || !s.contains(char::is_whitespace)
+        });
+        let raw = raw.trim_end_matches('/');
         let end = raw.find(char::is_whitespace).unwrap_or(raw.len());
         let mut tag = Self {
             name: raw[..end].to_ascii_lowercase(),
+            closed,
             attrs: Vec::new(),
         };
         let mut rest = raw[end..].trim_start();

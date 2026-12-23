@@ -274,6 +274,8 @@ export interface TraceSession {
    * sites, docs/01 section 1.7). Absent otherwise.
    */
   login_request_id?: RequestId;
+  /** Registered POST that created this runtime context. Local audit only. */
+  context_start_ref?: RequestId;
   /**
    * Why the credential that set the session up took no login response's values (docs/01 section 1.7). Absent when
    * it took them, or when no credential set the session up.
@@ -401,6 +403,16 @@ export interface TraceBusinessAi {
   }>;
   targets_omitted: number;
   hook: string;
+  /** Native positions in origin order. Neither field is a permission. */
+  form_choice?: { source: RequestId; options: number; selected: number };
+  form_pair?: {
+    view_source: RequestId;
+    detail_source: RequestId;
+    source: RequestId;
+    options: number;
+    current: number;
+    selected: [number, number];
+  };
   partial: boolean;
   status: "queued" | "started" | "completed" | "failed" | "dropped" | "skipped";
   attempts: number;

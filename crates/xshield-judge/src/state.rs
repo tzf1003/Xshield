@@ -346,7 +346,7 @@ fn canonical_target(target: &TargetEvidence, credential: Option<&str>) -> bool {
         )
 }
 
-fn business_secret(name: &str, words: &[String]) -> bool {
+pub(crate) fn business_secret(name: &str, words: &[String]) -> bool {
     let normalized = name.to_ascii_lowercase().replace(['-', '_'], "");
     // The header extractor also produces individual, non-session cookie
     // values as cookie.<name>. Keep those available to the content question.

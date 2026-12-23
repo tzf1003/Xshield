@@ -1,0 +1,367 @@
+use super::*;
+
+const EAST: &str = "/catalog.php/room37/east/notes";
+const WEST: &str = "/catalog.php/room37/west/notes";
+const PLAIN: &str = r#"<a href="/catalog.php/room37/east/notes">Notes</a>"#;
+const NAMED: &str =
+    r#"<a href="/catalog.php/room37/east/notes" data-document-id="room37:east:notes">Notes</a>"#;
+
+fn headers() -> [(String, String); 3] {
+    [
+        ("sec-fetch-dest", "document"),
+        ("sec-fetch-mode", "navigate"),
+        ("sec-fetch-site", "same-origin"),
+    ]
+    .map(|(k, v)| (k.into(), v.into()))
+}
+
+async fn directory(index: &str) -> (SiteSpec, Judge<FormReader>) {
+    let site = SiteSpec::from_value(&json!({
+        "name":"desk", "hosts":["desk.test"], "origin":"http://o:1", "session":{"cookie":"SID"},
+        "entries":["GET /login","POST /login","GET /orders"], "mode":"enforce",
+        "business_ai":{"on_unknown":"deny"}, "on_jev_unavailable":"deny"
+    }))
+    .unwrap();
+    let judge = Judge::new(
+        ContextKey::new(vec![1; 32]),
+        FormReader {
+            fake: FakeJev::new(),
+            case: "ok",
+            generation: AtomicUsize::new(1),
+        },
+    );
+    let login = judge.observe(
+        &site,
+        &Observation {
+            path: "/login",
+            body: b"{}",
+            ..list_response("desk-session", 0)
+        },
+    );
+    assert!(login.entry_passed);
+    radio::fetch(
+        &judge,
+        &site,
+        RequestFacts {
+            headers: &headers(),
+            ..read(A, "/orders", 100)
+        },
+        index,
+    )
+    .await;
+    (site, judge)
+}
+
+async fn detail(
+    judge: &Judge<FormReader>,
+    site: &SiteSpec,
+    id: &str,
+    path: &str,
+    now: u64,
+) -> Judgement {
+    judge
+        .judge(
+            site,
+            &RequestFacts {
+                headers: &headers(),
+                ..read(id, path, now)
+            },
+        )
+        .await
+}
+
+fn reference(judge: &Judge<FormReader>, result: &Judgement, source: Option<&str>) -> String {
+    let audit = result.record.trace.business_ai.as_ref().unwrap();
+    assert_eq!(audit.targets.len(), 1);
+    assert!(audit.form_pair.is_none());
+    let target = &audit.targets[0];
+    assert_eq!(target.source.as_deref(), source);
+    assert_eq!(
+        target.origin,
+        if source.is_some() { "allow" } else { "absent" }
+    );
+    let sent = judge.jev.fake.sent();
+    let packet: serde_json::Value = serde_json::from_str(sent.last().unwrap()).unwrap();
+    let input = &packet["state"]["request"]["business_ai"];
+    assert_eq!(input["targets"], json!(audit.targets));
+    assert!(!target.object.is_empty());
+    target.object.clone()
+}
+
+#[tokio::test]
+async fn nested_document_names_are_private_but_an_order_keeps_its_route() {
+    let (site, judge) = directory(PLAIN).await;
+    for (id, path, expected) in [
+        (B, EAST, "/catalog.php/{id}/{id}"),
+        (C, WEST, "/catalog.php/{id}/{id}"),
+        (D, "/orders/731/summary", "/orders/{id}/summary"),
+    ] {
+        let out = detail(&judge, &site, id, path, 110).await;
+        assert_eq!(out.record.path, expected);
+        let sent = judge.jev.fake.sent();
+        let packet: serde_json::Value = serde_json::from_str(sent.last().unwrap()).unwrap();
+        assert_eq!(packet["state"]["request"]["path"], expected);
+        for text in [
+            serde_json::to_string(&out.record).unwrap(),
+            packet.to_string(),
+        ] {
+            assert!(!text.contains("room37"));
+            assert!(!text.contains("west/notes"));
+            assert!(!text.contains("east/notes"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_links_do_not_resolve_a_directory_as_a_named_document() {
+    let peer = NAMED.replace("east", "west");
+    for index in [
+        format!("{PLAIN}{NAMED}{peer}"),
+        format!("{NAMED}{peer}{PLAIN}"),
+    ] {
+        let (site, judge) = directory(&index).await;
+        for (id, path, now) in [(B, EAST, 110), (C, WEST, 120)] {
+            let outcome = detail(&judge, &site, id, path, now).await;
+            assert_eq!(outcome.record.outcome, Outcome::Blocked);
+            reference(&judge, &outcome, None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn ordinary_documents_with_distinct_names_require_the_same_complete_index() {
+    let chapter = "/catalog.php/room37/east/chapter";
+    let peer = PLAIN.replace(EAST, chapter);
+    for index in [format!("{PLAIN}{peer}"), format!("{peer}{PLAIN}")] {
+        let (site, judge) = directory(&index).await;
+        let first = detail(&judge, &site, B, EAST, 110).await;
+        let second = detail(&judge, &site, C, chapter, 120).await;
+        assert_eq!(first.record.outcome, Outcome::Allowed);
+        assert_eq!(second.record.outcome, Outcome::Allowed);
+        let other = reference(&judge, &second, Some(A));
+        assert_ne!(
+            first.record.trace.business_ai.unwrap().targets[0].object,
+            other
+        );
+        assert!(judge.recheck_business(&site, second.bound, Some("desk-session"), C, 121));
+        radio::fetch(
+            &judge,
+            &site,
+            RequestFacts {
+                headers: &headers(),
+                ..read(D, "/orders", 130)
+            },
+            &peer,
+        )
+        .await;
+        assert!(!judge.recheck_business(&site, second.bound, Some("desk-session"), C, 132));
+    }
+    for sibling in [
+        peer.replace("<a ", r#"<a data-can-view="false" "#),
+        peer.replace("<a ", "<a hidden "),
+    ] {
+        let (site, judge) = directory(&format!("{PLAIN}{sibling}")).await;
+        let outcome = detail(&judge, &site, B, chapter, 110).await;
+        assert_eq!(outcome.record.outcome, Outcome::Blocked);
+    }
+}
+
+#[tokio::test]
+async fn a_named_document_can_have_a_read_caption_but_no_write_claim() {
+    for (caption, expected) in [
+        ("Read article", Outcome::Allowed),
+        ("Edit article", Outcome::Blocked),
+        ("Delete article", Outcome::Blocked),
+        ("Read and edit article", Outcome::Blocked),
+    ] {
+        let (site, judge) = directory(&NAMED.replace(">Notes<", &format!(">{caption}<"))).await;
+        let result = detail(&judge, &site, B, EAST, 110).await;
+        assert_eq!(result.record.outcome, expected);
+        reference(&judge, &result, (expected == Outcome::Allowed).then_some(A));
+    }
+}
+
+#[tokio::test]
+async fn ordinary_links_cannot_identify_two_documents_by_one_folder_and_leaf() {
+    let peer = PLAIN.replace(EAST, WEST);
+    for index in [
+        format!("{PLAIN}{peer}"),
+        format!("{peer}{PLAIN}"),
+        "<p>Empty index</p>".to_owned(),
+    ] {
+        let (site, judge) = directory(&index).await;
+        let mut objects = Vec::new();
+        for (id, path, now) in [(B, EAST, 110), (C, WEST, 120), (D, EAST, 130)] {
+            let outcome = detail(&judge, &site, id, path, now).await;
+            assert_eq!(outcome.record.outcome, Outcome::Blocked);
+            objects.push(reference(&judge, &outcome, None));
+        }
+        assert_ne!(objects[0], objects[1]);
+        assert_eq!(objects[0], objects[2]);
+    }
+}
+
+#[tokio::test]
+async fn separate_index_refreshes_keep_document_references_and_sources_distinct() {
+    let (site, judge) = directory(PLAIN).await;
+    let first = detail(&judge, &site, B, EAST, 110).await;
+    assert_eq!(first.record.outcome, Outcome::Allowed);
+    let east = reference(&judge, &first, Some(A));
+    assert!(judge.recheck_business(&site, first.bound, Some("desk-session"), B, 115));
+    radio::fetch(
+        &judge,
+        &site,
+        RequestFacts {
+            headers: &headers(),
+            ..read(C, "/orders", 120)
+        },
+        &PLAIN.replace(EAST, WEST),
+    )
+    .await;
+    assert!(!judge.recheck_business(&site, first.bound, Some("desk-session"), B, 125));
+    let second = detail(&judge, &site, D, WEST, 130).await;
+    assert_eq!(second.record.outcome, Outcome::Allowed);
+    assert_ne!(east, reference(&judge, &second, Some(C)));
+}
+
+#[tokio::test]
+async fn a_relogin_retires_old_navigation_and_starts_a_new_reference_scope() {
+    let (site, judge) = directory(NAMED).await;
+    let old = detail(&judge, &site, B, EAST, 110).await;
+    assert_eq!(old.record.outcome, Outcome::Allowed);
+    let old_reference = reference(&judge, &old, Some(A));
+
+    let login = RequestFacts {
+        method: "POST",
+        content_type: Some("application/x-www-form-urlencoded"),
+        body: b"user=reader&passwd=example",
+        ..read(C, "/login", 200)
+    };
+    let accepted = judge.judge(&site, &login).await;
+    assert_eq!(accepted.record.outcome, Outcome::Allowed);
+    let issued = judge.observe_bound(
+        &site,
+        &Observation {
+            request_id: login.request_id,
+            issued_credential: login.credential,
+            method: login.method,
+            path: login.path,
+            client: login.client,
+            password: accepted.password,
+            sent: &accepted.sent,
+            typed: &accepted.typed,
+            echo: &accepted.echo,
+            skip_learning: accepted.skip_learning,
+            body: b"",
+            ..list_response("desk-session", 201)
+        },
+        None,
+        false,
+        accepted.bound,
+    );
+    assert!(issued.entry_passed);
+    assert!(issued.issued_session.is_some());
+
+    assert!(!judge.recheck_business(&site, old.bound, Some("desk-session"), B, 205));
+    let stale = detail(&judge, &site, D, EAST, 210).await;
+    assert_eq!(stale.record.outcome, Outcome::Blocked);
+    reference(&judge, &stale, None);
+
+    let index_id = crate::context::request_text(0x35).unwrap();
+    let detail_id = crate::context::request_text(0x36).unwrap();
+    radio::fetch(
+        &judge,
+        &site,
+        RequestFacts {
+            headers: &headers(),
+            ..read(&index_id, "/orders", 220)
+        },
+        NAMED,
+    )
+    .await;
+    let fresh = detail(&judge, &site, &detail_id, EAST, 230).await;
+    assert_eq!(fresh.record.outcome, Outcome::Allowed);
+    let fresh_reference = reference(&judge, &fresh, Some(&index_id));
+    assert_ne!(old_reference, fresh_reference);
+}
+
+#[tokio::test]
+async fn named_documents_in_two_directories_keep_distinct_session_references() {
+    let peer = NAMED.replace("east", "west");
+    let (site, judge) = directory(&format!("{}{peer}", NAMED.repeat(80))).await;
+    let mut objects = Vec::new();
+    for (id, path, now) in [(B, EAST, 110), (C, WEST, 120)] {
+        let outcome = detail(&judge, &site, id, path, now).await;
+        assert_eq!(outcome.record.outcome, Outcome::Allowed);
+        objects.push(reference(&judge, &outcome, Some(A)));
+        let sent = judge.jev.fake.sent();
+        let packet = sent.last().unwrap();
+        let audit = json!(outcome.record);
+        let key = ContextKey::new(vec![1; 32]);
+        let document = crate::context::label(&key.mac("business.document", path.as_bytes()));
+        let name = path
+            .strip_prefix("/catalog.php/")
+            .unwrap()
+            .replace('/', ":");
+        let owner = crate::context::label(&key.mac("value", name.as_bytes()));
+        for text in [
+            EAST,
+            WEST,
+            "room37:east:notes",
+            "room37:west:notes",
+            "room37",
+            &document,
+            &owner,
+        ] {
+            assert!(!packet.contains(text));
+            for (name, value) in audit.as_object().unwrap() {
+                assert!(!value.to_string().contains(text), "audit field {name}");
+            }
+        }
+    }
+    assert_ne!(objects[0], objects[1]);
+}
+
+#[tokio::test]
+async fn later_conflicts_in_a_full_index_only_disqualify_the_affected_document() {
+    use std::fmt::Write as _;
+
+    let mut links = String::new();
+    for n in 0u8..62 {
+        let a = char::from(b'a' + n / 26);
+        let b = char::from(b'a' + n % 26);
+        write!(links, r#"<a href="/help/{a}{b}">Help</a>"#).unwrap();
+    }
+    let separate = NAMED.replace("room37", "room52");
+    let conflict = NAMED.replace("data-document-id", "data-article-id");
+    for (first, last) in [
+        (NAMED, conflict),
+        (PLAIN, PLAIN.replace(EAST, WEST)),
+        (PLAIN, NAMED.to_owned()),
+    ] {
+        let (site, judge) = directory(&format!("{first}{links}{separate}{last}{first}")).await;
+        let ambiguous = detail(&judge, &site, B, EAST, 110).await;
+        assert_eq!(ambiguous.record.outcome, Outcome::Blocked);
+        reference(&judge, &ambiguous, None);
+        let other = detail(&judge, &site, C, &EAST.replace("room37", "room52"), 120).await;
+        assert_eq!(other.record.outcome, Outcome::Allowed);
+        reference(&judge, &other, Some(A));
+    }
+}
+
+#[tokio::test]
+async fn a_conflicting_declaration_cannot_be_hidden_by_repeating_a_link() {
+    for other in [
+        NAMED.replace("room37:east:", "room37:west:"),
+        NAMED.replace("data-document-id", "data-article-id"),
+        NAMED.replace("<a ", r#"<a data-can-view="false" "#),
+        NAMED.replace("<a ", r#"<a data-project-id="18" "#),
+    ] {
+        for index in [format!("{NAMED}{other}"), format!("{other}{NAMED}")] {
+            let (site, judge) = directory(&index).await;
+            let outcome = detail(&judge, &site, B, EAST, 110).await;
+            assert_eq!(outcome.record.outcome, Outcome::Blocked);
+            reference(&judge, &outcome, None);
+        }
+    }
+}

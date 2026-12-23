@@ -462,6 +462,17 @@ rtk cargo test -p xshield-core --locked --lib trace::radio
 
 在开启自动预览的站点，分别登记选择前状态、预览显示、独立写前状态和写后回读。预览与保存按两笔请求核对。一次相同选择的预览可以保留原表单引用，改选或第二次预览应省略。还要覆盖预取与前台打开的两种顺序、撤销、站点换代和文档淘汰。仅凭位置不能确认预览响应、写入结果或操作职责。
 
+### 同文档版本比较
+
+```sh
+rtk cargo test -p xshield-judge --locked --lib business_decisions::pairs
+rtk cargo test -p xshield-judge --locked --lib business_decisions::dir_pair
+rtk cargo test -p xshield-judge --locked --lib business::html::pair
+rtk cargo test -p xshield-core --locked --lib context::trace::pair
+```
+
+用合成文档库验证同一登录的索引、详情、历史和比较。分别核对已登记入口创建上下文、页面有效期、版本回链和本次提交的两项位置。加入同目录不同文档、同名不同目录、历史页刷新、过期、预取、撤回、会话变更和表单来源不明确的对照。独立记录浏览器选择、源站实收和比较结果。只有本地审计可带位置，未知操作仍按原站点策略处置。受控检查器的结果仅适用于其实际核验范围。
+
 ### 业务流程与交付
 
 ```sh

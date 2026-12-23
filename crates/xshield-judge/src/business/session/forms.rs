@@ -29,6 +29,7 @@ pub(super) struct Bound {
 
 #[derive(Debug)]
 pub(super) struct Page {
+    pub(super) navigation: Option<Box<crate::business::html::navigation::Page>>,
     radio: Option<Box<Menu>>,
     editor: Option<Editor>,
     links: std::collections::HashSet<Link>,
@@ -47,18 +48,23 @@ struct Editor {
 impl Object {
     // A form is meaningful only after an independently readable link. A
     // replacement or withdrawal ends the join even within the same grant.
-    fn read_before(&self, document: u128, now: u64) -> Option<Right> {
+    pub(super) fn read_before(&self, document: u128, now: u64) -> Option<Right> {
+        let view = self.live_view(document, now)?;
+        (!self.latest.mixed && !view.source.mixed).then_some(view)
+    }
+
+    // Links can carry more information than a page report. Their caller
+    // must still disambiguate every typed row against the exact index.
+    pub(super) fn live_view(&self, document: u128, now: u64) -> Option<Right> {
         let view = *self.rights.get(&Action::View)?;
         (self.latest.request < document
             && self.latest.live(now)
             && !self.latest.prefetch
-            && !self.latest.mixed
             && self.rights.values().all(|right| !right.prohibited())
             && view.permission == Some(Permission::Allow)
             && view.source.request < document
             && view.source.live(now)
             && !view.source.prefetch
-            && !view.source.mixed
             && view.ui.is_none_or(|u| u.control == Control::Enabled))
         .then_some(view)
     }
@@ -449,6 +455,16 @@ impl Evidence {
             .and_then(|l| self.radio_menu(obs, l));
         if let Some(doc) = self.documents.get_mut(&obs.id) {
             doc.forms = Some(Page {
+                navigation: lease
+                    .filter(|l| {
+                        l.navigation
+                            .as_ref()
+                            .is_some_and(|n| (n.location.path, n.location.query) == location)
+                            && !restrict
+                            && !source.prefetch
+                            && obs.navigation.complete
+                    })
+                    .map(|_| Box::new(obs.navigation.clone())),
                 radio,
                 editor,
                 links: if restrict || source.prefetch {

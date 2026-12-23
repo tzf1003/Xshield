@@ -253,6 +253,7 @@ GET /api/patients ──响应里出现 id=7──┐
 | `session` | 判定记录才有。`recent` 和 `entries_passed` 只在 Jev 记录里写（与 `state` 对应，最多 10 条和 16 条），其中的请求路径超过 256 字节时截到 256 字节（`TRACE_PATH_BYTES_MAX`）；`known_values` 是会话已见值数量 |
 | `session.identity` | 站点声明了身份位置且会话已见身份时才有：`user`、`org` 为键控哈希标签，`role` 为角色标签，规则见 [7.9.15](#7915-对象表的身份位置w1)。没有身份位置的站点不写这一段 |
 | `session.login_request_id` | JSON 凭证站点的会话由哪次登录建立时，那次登录请求的 ID。登录响应暂存的标量在那次绑定时记入会话（[01 1.7](01-request-flow.md#17-网关对请求和响应的处理边界)）。没有时不写 |
+| `session.context_start_ref` | 逐次判定站点的已登记 POST 响应签发并实际创建当前运行会话时，后继请求可回指这次创建。续签不改写。单凭该引用无法确认用户身份、业务权限或操作结果 |
 | `session.continued` | 这次请求是第一个带着某个换发凭证来的：该凭证是源站在答复本会话的请求时下发的，已记为本会话的别名（`issued`，[01 1.2](01-request-flow.md#12-会话与上下文)）。同一个别名只写一次，没有时不写 |
 | `session.login_unbound` | 凭证建立会话时没有绑定到登录响应，原因为 `login_ambiguous`（对上多份暂存）、`login_expired`（暂存已过期）或 `login_unmatched`（没有对上）。没有时不写 |
 | `unrecognized_credential` | 请求带了凭证，而源站没有认过它（没有活会话），为真；没有凭证或凭证已被认可时不写。这种请求按没有凭证处理：非入口请求 401，不调用 Jev；入口请求按来源地址判定（[01 1.2](01-request-flow.md#12-会话与上下文)）。`session` 为空串时用它数“带了凭证却没有会话”的请求 |
