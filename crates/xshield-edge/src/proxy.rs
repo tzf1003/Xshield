@@ -732,7 +732,21 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         let Some(record) = ctx.record.as_mut() else {
             return Ok(());
         };
-        let (mode, reason) = if let Some(mode) = self.changed_release(header, Some(site)) {
+        let changed = self.changed_release(header, Some(site));
+        if let Some(audit) = record.trace.business_ai.as_mut()
+            && audit.form_pair.is_some()
+            && (changed.is_some()
+                || !self.judging.judge.recheck_form_pair(
+                    site.spec(),
+                    ctx.learning.bound,
+                    ctx.credential.as_deref(),
+                    &ctx.request_id,
+                    now_ms(),
+                ))
+        {
+            audit.form_pair = None;
+        }
+        let (mode, reason) = if let Some(mode) = changed {
             (mode, "release_changed")
         } else if record.outcome != Outcome::WouldBlock
             && !self.judging.judge.recheck_business(

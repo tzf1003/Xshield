@@ -473,6 +473,28 @@ impl<J: JevPort> Judge<J> {
         })
     }
 
+    /// Check the owner and the one-use annotation independently of the model
+    /// and of any permission lease already cancelled in observation mode.
+    pub fn recheck_form_pair(
+        &self,
+        site: &SiteSpec,
+        bound: Option<Digest16>,
+        credential: Option<&str>,
+        request_id: &str,
+        now: u64,
+    ) -> bool {
+        let (Some(id), Some(value)) = (bound, credential) else {
+            return false;
+        };
+        let request = crate::context::request_number(request_id);
+        self.with_business_owner(site, id, value, now, |session| {
+            session
+                .business
+                .as_ref()
+                .is_some_and(|state| state.pair_current(site.policy_digest(), request, now))
+        })
+    }
+
     fn with_business_owner(
         &self,
         site: &SiteSpec,
@@ -573,20 +595,43 @@ pub(super) fn display_path<'a>(
     if site.and_then(SiteSpec::business_ai).is_none() {
         return path;
     }
-    xshield_core::path_template::function_template(&path).map_or(
-        std::borrow::Cow::Borrowed("/[redacted]"),
-        std::borrow::Cow::Owned,
-    )
+    business::document_template(&path)
+        .or_else(|| xshield_core::path_template::function_template(&path))
+        .map_or(
+            std::borrow::Cow::Borrowed("/[redacted]"),
+            std::borrow::Cow::Owned,
+        )
 }
 
 /// Retain structure and a closed set of privilege indicators. In particular,
 /// no pasted form text, submitted user ID or cookie value becomes a label.
 /// The ordinal distinguishes repeated fields within a batch without enabling
 /// tracking across sessions. Object references are supplied by `BusinessInput`.
-pub(super) fn minimize(planned: &mut super::PlannedValues, local: bool) {
+pub(super) fn minimize(planned: &mut super::PlannedValues, turn: &Turn<'_>) {
+    let private = turn.tuning.secret_words;
+    let document = business::document_template(turn.resolved.logical_path()).is_some();
     let mut inputs = planned.values.iter_mut();
     for (ordinal, value) in planned.shown.iter_mut().enumerate() {
-        mask_value(value, ordinal, local);
+        mask_value(value, ordinal, turn.local.is_some());
+        // An extra site-private body key may name an opaque form control.
+        // Apply the same projection with or without any matching audit.
+        let hide_key = !private.is_empty()
+            && value.value == crate::state::REDACTED
+            && value.at.starts_with("body.")
+            && value.key.as_ref().is_some_and(|key| {
+                let key = key.to_ascii_lowercase();
+                private.iter().any(|word| key.contains(word.as_str()))
+            });
+        if hide_key {
+            value.at = format!("body.[private-{ordinal}]");
+            value.at_len = None;
+            value.key = None;
+            value.sources.clear();
+        }
+        // The slot is computed before masking and can repeat the full path.
+        if hide_key || document {
+            value.slot = None;
+        }
         if !value.inert
             && let Some(input) = inputs.next()
         {
@@ -596,6 +641,11 @@ pub(super) fn minimize(planned: &mut super::PlannedValues, local: bool) {
                 &input.value,
             ));
             input.value.clone_from(&value.value);
+            if hide_key {
+                input.at.clone_from(&value.at);
+                input.key = None;
+                input.seen_as.clear();
+            }
         }
     }
 }

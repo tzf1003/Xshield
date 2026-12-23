@@ -1359,8 +1359,8 @@ impl<J: JevPort> Judge<J> {
             };
             let mut guard = site_entry.lock();
             let session = session_id.and_then(|id| guard.store.existing(id, request.now_ms));
-            let mut choice = None;
-            let mut input = candidate.apply_for(session, capture.as_mut(), &mut choice);
+            let mut form = business::FormAudit::default();
+            let mut input = candidate.apply_for(session, capture.as_mut(), &mut form);
             if let (Some(reference), Some(v)) = (reference, visitor) {
                 style = reference.issued(&mut guard, v, request.now_ms) && styles::is_read(&input);
             }
@@ -1375,7 +1375,8 @@ impl<J: JevPort> Judge<J> {
             input.incomplete |= extracted.truncated || request.body_over_limit;
             let mut audit = TraceBusinessAi::from_input(&input, "sync");
             if input.hook == "missing" {
-                audit.form_choice = choice;
+                audit.form_choice = form.choice;
+                audit.form_pair = form.pair;
             }
             record.trace.business_ai = Some(audit);
             input
@@ -1493,6 +1494,18 @@ impl<J: JevPort> Judge<J> {
         };
         let partial = jev.as_ref().is_some_and(|row| row.left_out.is_some());
         let verdict = authorization::resolve(&mut record.trace, verdict, partial);
+        if let Some(audit) = record.trace.business_ai.as_mut()
+            && audit.form_pair.is_some()
+            && !self.recheck_form_pair(
+                site,
+                session_id,
+                request.credential,
+                request.request_id,
+                turn.current_ms(),
+            )
+        {
+            audit.form_pair = None;
+        }
         let verdict = self.review_business(&turn, &mut record.trace, verdict, jev.as_ref());
         let verdict = styles::require_complete(&turn, &mut record.trace, verdict, jev.as_ref());
         let (decision_path, outcome, forward, refuse_status) = business_ai::policy(
@@ -1810,7 +1823,7 @@ impl<J: JevPort> Judge<J> {
         let tuning = turn.tuning;
         let mut planned = Self::plan_values(turn, session, sent, typed, echo);
         if turn.business.is_some() {
-            business_ai::minimize(&mut planned, turn.local.is_some());
+            business_ai::minimize(&mut planned, turn);
         }
         let PlannedValues {
             values,
@@ -1827,6 +1840,10 @@ impl<J: JevPort> Judge<J> {
             recent: None,
             identity: session.identity().tag(),
             login_request_id: session.login_request().and_then(request_text),
+            context_start_ref: turn
+                .session_id
+                .and(session.context_start)
+                .and_then(request_text),
             // A credential no session holds was judged in its address; the reason its login did not bind
             // is still the one the entry records (docs/01 section 1.7).
             login_unbound: session.login_unbound().or(turn.unbound),
@@ -3309,7 +3326,19 @@ impl<J: JevPort> Judge<J> {
             .into_iter()
             .flatten()
         {
+            // A Set-Cookie or a matching path is insufficient. Record an
+            // originating POST only at insertion of a new context, after all
+            // response gates, under the same site lock. Alias renewal does
+            // not reach this branch as a newly issued owner.
+            let created = entry
+                && observation.method == "POST"
+                && site.business_ai().is_some()
+                && issued_learn == Some(id)
+                && !guard.store.contains(&id, observation.now_ms);
             let session = guard.store.session(id, origin, observation.now_ms);
+            if created {
+                session.context_start = Some(request_id);
+            }
             let added = session.remember_digests(&source, &values, &value_digests);
             let changed = if site.authorization().is_some() {
                 session.refresh_identity(&prepared_claims, &updates.identity)

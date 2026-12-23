@@ -1,8 +1,8 @@
 //! Collect one closed native form during the existing bounded HTML walk.
 use super::Link;
 use super::{Controls, Field, Offer, SelectedState, Target, editor, field, forms, state};
-use crate::business::html::radio;
 use crate::business::html::{Reader, Tag};
+use crate::business::html::{navigation, pair, radio};
 use crate::context::ContextKey;
 
 #[derive(PartialEq, Eq)]
@@ -56,6 +56,8 @@ impl Ancestor {
 /// The editor link and its destination are different responses. Track enclosing
 /// restrictions on both, without treating a link as proof of a submitted form.
 pub(in crate::business::html) struct Document {
+    pair: Option<pair::Document>,
+    destinations: navigation::Destinations,
     radio: Option<radio::Document>,
     sheet: Option<Sheet>,
     links: std::collections::HashSet<Link>,
@@ -66,6 +68,8 @@ impl Document {
     pub(in crate::business::html) fn new(reader: &Reader<'_>, path: &str) -> Self {
         Self {
             sheet: Sheet::new(reader, path),
+            pair: pair::Document::new(path),
+            destinations: navigation::Destinations::default(),
             radio: radio::Document::new(reader, path),
             links: std::collections::HashSet::new(),
             stack: Vec::new(),
@@ -89,7 +93,47 @@ impl Document {
         if let Some(radio) = &mut self.radio {
             radio.end(name, self.stack.len());
         }
+        if let Some(pair) = &mut self.pair {
+            pair.end(name, self.stack.len());
+        }
         true
+    }
+
+    fn navigation(
+        &mut self,
+        reader: &Reader<'_>,
+        tag: &Tag<'_>,
+        path: &str,
+        caption: &str,
+        here: &Ancestor,
+    ) {
+        if tag.name == "a"
+            && !unavailable(tag)
+            && self
+                .stack
+                .last()
+                .is_none_or(|a| !a.blocked && a.object.is_none())
+        {
+            // An invalid or multiple owner declaration must still be seen
+            // when another anchor claims this same document.
+            let declared = here.blocked || here.object.is_some();
+            if !declared || !self.stack.iter().any(|a| a.name == "form") {
+                self.destinations.observe(reader, tag, caption, declared);
+            }
+        }
+        if let Some(pair) = &mut self.pair
+            && pair
+                .tag(
+                    reader,
+                    tag,
+                    path,
+                    self.stack.len(),
+                    here.unavailable || here.object.is_some(),
+                )
+                .is_none()
+        {
+            self.pair = None;
+        }
     }
 
     pub(in crate::business::html) fn tag(
@@ -103,9 +147,10 @@ impl Document {
         if self.stack.len() >= 64 || name == "base" {
             return None;
         }
-        let parent = self.stack.last();
-        let here = Ancestor::new(reader, tag, parent);
+        let here = Ancestor::new(reader, tag, self.stack.last());
         let blocked = here.blocked;
+        self.navigation(reader, tag, path, caption, &here);
+        let parent = self.stack.last();
         if let Some(radio) = &mut self.radio
             && radio
                 .tag(
@@ -165,6 +210,11 @@ impl Document {
             }
         }
         // The outer reader consumes the matching end tag for raw text.
+        // A self-closing drawing under an inert SVG has no HTML end tag.
+        // Never apply this to ordinary HTML elements or their children.
+        if tag.closed && name == "path" && parent.is_some_and(|p| p.name == "svg") {
+            return Some(());
+        }
         if !matches!(
             name,
             "area"
@@ -196,6 +246,11 @@ impl Document {
             return None;
         }
         Some(super::EditorPage {
+            navigation: navigation::Page {
+                complete: true,
+                menu: self.pair.and_then(pair::Document::finish).map(Box::new),
+                ..self.destinations.finish()
+            },
             radio: self.radio.and_then(|form| form.finish(key)),
             links: self.links,
             offer: self.sheet.and_then(|form| form.finish(key)),

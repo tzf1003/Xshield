@@ -12,6 +12,7 @@ pub(in crate::business) enum Link {
 
 #[derive(Default)]
 pub(in crate::business) struct EditorPage {
+    pub navigation: super::navigation::Page,
     pub radio: Option<super::radio::Menu>,
     pub links: std::collections::HashSet<Link>,
     pub offer: Option<Offer>,

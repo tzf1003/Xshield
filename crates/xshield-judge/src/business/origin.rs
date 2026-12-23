@@ -59,6 +59,7 @@ pub struct OriginEvidence {
     pub(super) links: HashSet<html::workflow::Link>,
     pub(super) workflow: Option<html::workflow::Offer>,
     pub(super) radio: Option<html::radio::Menu>,
+    pub(super) navigation: html::navigation::Page,
     pub(super) styles: Vec<Digest16>,
     pub(super) identity: Identity,
     // Only unqualified root claims need the original request to distinguish
@@ -100,6 +101,7 @@ impl OriginEvidence {
             links: HashSet::new(),
             workflow: None,
             radio: None,
+            navigation: html::navigation::Page::default(),
             styles: Vec::new(),
             identity: Identity::default(),
             envelope: Identity::default(),
@@ -161,17 +163,11 @@ impl OriginEvidence {
             && let Ok(html) = std::str::from_utf8(obs.body)
             && !html.is_empty()
         {
-            reader.data.body = Body::Html;
-            reader.data.document = Some(key.mac("business.document", obs.path.as_bytes()));
-            let (forms, editor) = html::read(&mut reader, html, obs.path);
-            reader.data.forms = forms;
-            if obs.method == "GET" && path == obs.path && media == "text/html" {
-                reader.data.workflow = editor.offer;
-                reader.data.radio = editor.radio;
-                reader.data.links = editor.links;
-            } else {
-                reader.data.styles.clear();
-            }
+            reader.read_html(
+                html,
+                obs,
+                obs.method == "GET" && path == obs.path && media == "text/html",
+            );
         }
         // Page reports identify a source and ID only. A mixed response
         // stays ambiguous even after a different response refreshes one row.
@@ -233,6 +229,31 @@ impl Reader<'_> {
         self.data.styles = styles;
     }
 
+    fn read_html(&mut self, html: &str, obs: &Observation<'_>, canonical: bool) {
+        self.data.body = Body::Html;
+        self.data.document = Some(self.key.mac("business.document", obs.path.as_bytes()));
+        let (forms, editor) = html::read(self, html, obs.path);
+        self.data.forms = forms;
+        if canonical {
+            // A qualified link supplies a view only at this exact document.
+            // Neither its parent nor the bare declared name receives a right.
+            for named in &editor.navigation.named {
+                if !self.echoes.contains(&named.name) && !self.echoes.contains(&named.parent) {
+                    self.add_target(
+                        named.target,
+                        Actions::from([(Action::View, Permission::Allow)]),
+                    );
+                }
+            }
+            self.data.workflow = editor.offer;
+            self.data.radio = editor.radio;
+            self.data.navigation = editor.navigation;
+            self.data.links = editor.links;
+        } else {
+            self.data.styles.clear();
+        }
+    }
+
     pub(super) fn public_entry(&self, path: &str) -> bool {
         self.credentials == [None, None]
             && self.site.is_exact_entry(path)
@@ -290,6 +311,10 @@ impl Reader<'_> {
             id: self.key.mac("value", id.as_bytes()),
             kind: hint,
         };
+        self.add_target(target, actions);
+    }
+
+    fn add_target(&mut self, target: Target, actions: Actions) {
         if let Some(index) = self.positions.get(&target) {
             if let Some(row) = self.data.rows.get_mut(*index) {
                 for (action, permission) in actions {

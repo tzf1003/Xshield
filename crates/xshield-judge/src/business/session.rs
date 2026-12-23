@@ -2,6 +2,7 @@
 //! site lock. Request IDs are gateway-assigned UUIDs (docs/07 §7.3.1).
 mod forms;
 mod local;
+mod pairs;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -403,6 +404,7 @@ struct Document {
     // A replaced form can still be open in a second tab. Keep only a
     // keyed path/revision mark after discarding the old controls.
     radio_revision: Option<[u8; 16]>,
+    history: Option<[u8; 16]>,
     forms: Option<forms::Page>,
     // (fingerprint, first sequence of this uninterrupted selection).
     selections: HashMap<Digest16, (Digest16, u32)>,
@@ -413,6 +415,7 @@ struct Document {
 
 #[derive(Debug)]
 struct Lease {
+    navigation: Option<pairs::Reading>,
     editor_link: Option<u128>,
     dependency: Option<(super::html::Dependency, u128)>,
     until: u64,
@@ -469,6 +472,7 @@ pub(crate) struct Evidence {
     gap: bool,
     evicted_before: u128,
     radio_gap_until: u64,
+    comparison: pairs::Comparison,
     object_floor: u128,
     option_gap: u128,
 }
@@ -585,6 +589,10 @@ impl Evidence {
         self.generation != 0
             && self.pending.get(&id).is_some_and(|lease| {
                 lease.until > now
+                    && lease
+                        .navigation
+                        .as_ref()
+                        .is_none_or(|reading| self.reading_current(reading, now))
                     && lease.dependency.is_none_or(|(file, source)| {
                         self.dependency_source(file, now) == Some(source)
                     })
@@ -646,8 +654,9 @@ impl Evidence {
         if req.report.is_some() {
             req.input.hook = "mismatch".into();
         }
+        let display = req.visit.as_ref().and_then(|v| v.display(&req.targets));
         for target in &req.targets {
-            let object = opaque(req.key, req.id, *target);
+            let object = opaque(req.key, req.id, display.unwrap_or(*target));
             req.input.targets.push(Proof::default().describe(object));
         }
         req.input
@@ -698,7 +707,7 @@ impl Evidence {
         &mut self,
         mut req: RequestEvidence<'_>,
         capture: Option<&mut super::local::Capture>,
-        choice: &mut Option<xshield_core::context::trace::TraceFormChoice>,
+        audit: &mut super::FormAudit,
     ) -> BusinessInput {
         if self.generation == 0 {
             self.pending.clear();
@@ -711,6 +720,7 @@ impl Evidence {
         let matched = self.take_radio(&req);
         let editor_link = self.prepare_editor(&mut req);
         self.resolve_hints(&mut req);
+        let navigation = self.navigate(&mut req, audit);
         let dependency = req
             .dependency
             .filter(|_| req.targets.is_empty() && !req.input.incomplete)
@@ -735,16 +745,17 @@ impl Evidence {
             .map(|name| Action::declared(req.key, name))
             .or_else(|| Action::parse(&req.input.action));
         let mut checks = Vec::with_capacity(req.targets.len());
+        let display = req.visit.as_ref().and_then(|v| v.display(&req.targets));
         for target in req.targets {
             let proof = self.lookup(target, action, &fields, document, now);
             req.input.incomplete |= proof.ambiguous || (self.gap && proof.right.is_none());
             let object = opaque(
                 req.key,
                 self.generation,
-                Target {
+                display.unwrap_or(Target {
                     kind: proof.kind.or(target.kind),
                     ..target
-                },
+                }),
             );
             let evidence = proof.describe(object);
             if evidence.conflict {
@@ -761,14 +772,18 @@ impl Evidence {
         }
         if req.id == 0 || self.pending.len() >= IN_FLIGHT || self.pending.contains_key(&req.id) {
             req.input.incomplete = true;
+            audit.pair = None;
             self.pending.remove(&req.id);
         } else {
             if req.input.action == "unknown" && req.input.hook == "missing" {
-                *choice = matched;
+                audit.choice = matched;
+            } else {
+                audit.pair = None;
             }
             self.pending.insert(
                 req.id,
                 Lease {
+                    navigation,
                     editor_link,
                     dependency,
                     until: now.saturating_add(LEASE_MS),
@@ -870,6 +885,7 @@ impl Evidence {
             seq: 0,
             expires,
             radio_revision: None,
+            history: None,
             forms: None,
             selections: HashMap::new(),
             details: HashMap::new(),
@@ -879,6 +895,9 @@ impl Evidence {
         {
             if doc.radio_revision.is_some() {
                 self.radio_gap_until = self.radio_gap_until.max(doc.expires);
+            }
+            if doc.history.is_some() {
+                self.comparison.lost(doc.expires);
             }
             self.evicted_before = old.max(self.evicted_before);
         }
@@ -951,6 +970,13 @@ impl Evidence {
         let expires = obs.now.saturating_add(obs.ttl);
         if obs.body == Body::Html {
             self.document(obs.id, expires);
+            if obs.navigation.menu.is_some() {
+                if let Some(doc) = self.documents.get_mut(&obs.id) {
+                    doc.history = obs.document;
+                } else {
+                    self.comparison.lost(expires);
+                }
+            }
             if let Some(menu) = &obs.radio {
                 if let Some(doc) = self.documents.get_mut(&obs.id) {
                     doc.radio_revision = Some(menu.revision);

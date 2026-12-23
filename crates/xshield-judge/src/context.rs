@@ -601,6 +601,9 @@ pub struct SessionContext {
     identity: SessionIdentity,
     /// The login response this session took its values from, when its credential set it up.
     login: Option<u128>,
+    /// Registered POST response that created this specific runtime context.
+    /// This is a local audit reference, independent of JSON login learning.
+    pub(crate) context_start: Option<u128>,
     /// Why the credential that set this session up took no login response's values.
     login_unbound: Option<LoginUnbound>,
     /// The source address group of the request or response that created the session, as a keyed
@@ -643,6 +646,7 @@ impl SessionContext {
             cache: HashMap::new(),
             identity: SessionIdentity::default(),
             login: None,
+            context_start: None,
             login_unbound: None,
             origin: Digest16::default(),
             aliases: Vec::new(),

@@ -2,12 +2,14 @@
 //! let the console follow it to the requests that supplied the evidence
 //! (docs/07 section 7.4.3).
 
+mod pair;
 mod radio;
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
+pub use pair::TraceFormPair;
 pub use radio::TraceFormChoice;
 
 use super::business::{BusinessInput, TargetEvidence};
@@ -101,6 +103,9 @@ pub struct TraceBusinessAi {
     /// Local positional evidence from a native radio form, independent of access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form_choice: Option<TraceFormChoice>,
+    /// Local positions in a version comparison, independent of action and access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_pair: Option<TraceFormPair>,
     /// Business context or model input was incomplete. The independent
     /// checker's coverage is recorded separately in assessment.scope.
     pub partial: bool,
@@ -154,6 +159,7 @@ impl Default for TraceBusinessAi {
             targets_omitted: 0,
             hook: "missing".into(),
             form_choice: None,
+            form_pair: None,
             partial: false,
             status: "skipped".into(),
             attempts: 0,
@@ -247,10 +253,55 @@ impl TraceBusinessAi {
         }
     }
 
+    // Only the original, unsampled target may corroborate a form source.
+    // Its digest alone cannot identify a document or establish permission.
+    fn form_target_source(&self) -> Option<&str> {
+        let [target] = self.targets.as_slice() else {
+            return None;
+        };
+        if self.version != 1
+            || self.mode != "sync"
+            || self.action != "unknown"
+            || self.hook != "missing"
+            || self.targets_omitted != 0
+            || matches!(
+                self.policy.as_str(),
+                "expired_session" | "stale_evidence" | "release_changed" | "body_not_inspectable"
+            )
+            || !valid_target(target)
+            || !matches!(target.origin.as_str(), "allow" | "unknown")
+            || target.page != "missing"
+            || target.conflict
+        {
+            return None;
+        }
+        target.source.as_deref().filter(|source| issued(source))
+    }
+
+    fn sanitize_forms(&mut self) {
+        let keep = match (&self.form_choice, &self.form_pair) {
+            (None, None) => return,
+            (Some(choice), None) => {
+                choice.valid()
+                    && self
+                        .form_target_source()
+                        .is_some_and(|source| source < choice.source.as_str())
+            }
+            (None, Some(pair)) => {
+                pair.valid() && self.form_target_source() == Some(pair.view_source.as_str())
+            }
+            (Some(_), Some(_)) => false,
+        };
+        if !keep {
+            self.form_choice = None;
+            self.form_pair = None;
+        }
+    }
+
     /// Enforce the same boundary on emitted traces and imported JSON lines.
     pub fn sanitize(&mut self) {
         // Check the original action and target set before normalization or sampling.
-        self.sanitize_form_choice();
+        self.sanitize_forms();
         self.sanitize_assessment();
         if !matches!(self.mode.as_str(), "sync" | "async" | "static") {
             self.mode = "sync".into();
@@ -379,6 +430,7 @@ impl TraceBusinessAi {
         }
         // Deferred analysis cannot report a synchronous form observation.
         self.form_choice = None;
+        self.form_pair = None;
         self.status.clone_from(&update.status);
         self.attempts = update.attempts;
         self.batches = self.batches.max(update.batches);
@@ -449,6 +501,35 @@ fn valid_request_id(source: &str) -> bool {
     source
         .strip_prefix("req_")
         .is_some_and(|id| id.len() == 32 && is_lower_hex(id))
+}
+
+// The judge uses zero for a missing request, even when its text would fit.
+fn issued(source: &str) -> bool {
+    valid_request_id(source) && source != "req_00000000000000000000000000000000"
+}
+
+fn read_start<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.filter(|value| issued(value)))
+}
+
+// Derived struct readers also accept positional arrays. Require a map while
+// preserving duplicate keys for the derived reader to reject.
+fn form_fields<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+    struct Object<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a form evidence object")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    d.deserialize_map(Object(std::marker::PhantomData))
 }
 
 fn is_lower_hex(text: &str) -> bool {
@@ -891,6 +972,14 @@ pub struct TraceSession {
     /// (docs/01 section 1.7, JSON-credential sites). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_request_id: Option<String>,
+    /// Entry POST that actually created the current business session. Local
+    /// audit only. Does not assert that the entry was an authentication step.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_start"
+    )]
+    pub context_start_ref: Option<String>,
     /// Why the credential that set this session up took no login response's values
     /// (docs/01 section 1.7). Absent when it took them, or when a response set the session up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1212,6 +1301,119 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn request(n: u8) -> String {
+        format!("req_{n:032x}")
+    }
+
+    #[test]
+    fn a_session_creation_reference_is_optional_and_must_identify_an_issued_request() {
+        let old = serde_json::json!({"age_seconds": 1, "known_values": 0});
+        let mut record: TraceSession = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(record.context_start_ref, None);
+        for invalid in [
+            request(0),
+            "unrelated".to_owned(),
+            request(31).to_uppercase(),
+        ] {
+            let mut wire = old.clone();
+            wire["context_start_ref"] = serde_json::json!(invalid);
+            let parsed: TraceSession = serde_json::from_value(wire).unwrap();
+            assert_eq!(parsed.context_start_ref, None);
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), old);
+        }
+        record.context_start_ref = Some(request(31));
+        let wire = serde_json::to_value(&record).unwrap();
+        assert_eq!(wire["context_start_ref"], request(31));
+        assert_eq!(
+            serde_json::from_value::<TraceSession>(wire).unwrap(),
+            record
+        );
+    }
+
+    pub(super) fn native_submission(index: u8) -> TraceBusinessAi {
+        let input = BusinessInput {
+            targets: vec![TargetEvidence {
+                object: "obj_0123456789abcdef".into(),
+                source: Some(request(index)),
+                origin: "unknown".into(),
+                page: "missing".into(),
+                conflict: false,
+            }],
+            incomplete: true,
+            ..BusinessInput::default()
+        };
+        TraceBusinessAi::from_input(&input, "sync")
+    }
+
+    pub(super) fn emitted(audit: &TraceBusinessAi) -> serde_json::Value {
+        let mut trace = Trace::new();
+        trace.business_ai = Some(audit.clone());
+        serde_json::to_value(&trace).unwrap()["business_ai"].take()
+    }
+
+    // Exercise the same pre-normalization checks for radio and comparison forms.
+    pub(super) fn check_form_context(mut submission: TraceBusinessAi, wrong_sources: [u8; 2]) {
+        use serde_json::{Value, json};
+
+        let baseline = emitted(&submission);
+        for (path, value) in [
+            ("/version", json!(2)),
+            ("/mode", json!("static")),
+            ("/mode", json!("async")),
+            ("/mode", json!("invalid")),
+            ("/action", json!("edit")),
+            ("/action", json!("unrecognized")),
+            ("/hook", json!("valid")),
+            ("/hook", json!("conflict")),
+            ("/targets", json!([])),
+            ("/targets_omitted", json!(1)),
+            ("/targets/0/source", Value::Null),
+            ("/targets/0/source", json!(request(wrong_sources[0]))),
+            ("/targets/0/source", json!(request(wrong_sources[1]))),
+            ("/targets/0/object", json!("synthetic_object")),
+            ("/targets/0/conflict", json!(true)),
+            ("/targets/0/page", json!("disabled")),
+            ("/targets/0/page", json!("hidden")),
+            ("/targets/0/page", json!("enabled")),
+            ("/targets/0/origin", json!("deny")),
+            ("/targets/0/origin", json!("expired")),
+            ("/targets/0/origin", json!("prefetch")),
+            ("/targets/0/origin", json!("revoked")),
+            ("/targets/0/origin", json!("absent")),
+            ("/policy", json!("stale_evidence")),
+            ("/policy", json!("expired_session")),
+            ("/policy", json!("release_changed")),
+            ("/policy", json!("body_not_inspectable")),
+        ] {
+            let mut raw = baseline.clone();
+            *raw.pointer_mut(path).unwrap() = value;
+            let mut audit: TraceBusinessAi = serde_json::from_value(raw).unwrap();
+            let mut expected = audit.clone();
+            expected.form_choice = None;
+            expected.form_pair = None;
+            expected.sanitize();
+            assert_eq!(emitted(&audit), emitted(&expected), "{path}");
+            audit.sanitize();
+            assert_eq!(audit, expected, "{path}");
+        }
+
+        submission.targets.push(submission.targets[0].clone());
+        let multiple = emitted(&submission);
+        assert!(multiple.get("form_choice").is_none());
+        assert!(multiple.get("form_pair").is_none());
+        submission.targets[1] = TargetEvidence::default();
+        submission
+            .targets
+            .resize(BUSINESS_TARGETS_MAX + 1, TargetEvidence::default());
+        let mut trace = Trace::new();
+        trace.business_ai = Some(submission);
+        trace.fit();
+        let fitted = trace.business_ai.unwrap();
+        assert_eq!(fitted.targets.len(), 1);
+        assert_eq!(fitted.targets_omitted, BUSINESS_TARGETS_MAX);
+        assert!(fitted.form_choice.is_none() && fitted.form_pair.is_none());
+    }
 
     fn pending_analysis() -> TraceBusinessAi {
         TraceBusinessAi {
@@ -1613,13 +1815,13 @@ mod tests {
         let audit = TraceBusinessAi {
             targets: vec![TargetEvidence {
                 object: "0123456789abcdef".into(),
-                source: Some(format!("req_{:032x}", 1)),
+                source: Some(request(1)),
                 origin: "unknown".into(),
                 page: "missing".into(),
                 conflict: false,
             }],
             form_choice: Some(TraceFormChoice {
-                source: format!("req_{:032x}", 2),
+                source: request(2),
                 options: 3,
                 selected: 1,
             }),
@@ -1629,16 +1831,31 @@ mod tests {
             policy: "unknown_deny".into(),
             ..assessed()
         };
-        let mut trace = Trace::new();
-        trace.business_ai = Some(audit.clone());
-        trace
-            .values
-            .push(value("path[0]", &"x".repeat(TRACE_BYTES_MAX), true, 0));
-        trace.fit();
-        assert!(trace.trimmed && trace.values.is_empty());
-        assert!(encoded(&trace) <= TRACE_BYTES_MAX);
-        let loaded: Trace = serde_json::from_slice(&serde_json::to_vec(&trace).unwrap()).unwrap();
-        assert_eq!(loaded.business_ai, Some(audit));
+        let comparison = TraceBusinessAi {
+            form_choice: None,
+            form_pair: Some(TraceFormPair {
+                view_source: request(1),
+                detail_source: request(2),
+                source: request(3),
+                options: 4,
+                selected: [1, 3],
+                current: 0,
+            }),
+            ..audit.clone()
+        };
+        for submission in [audit, comparison] {
+            let mut trace = Trace::new();
+            trace.business_ai = Some(submission.clone());
+            trace
+                .values
+                .push(value("path[0]", &"x".repeat(TRACE_BYTES_MAX), true, 0));
+            trace.fit();
+            assert!(trace.trimmed && trace.values.is_empty());
+            assert!(encoded(&trace) <= TRACE_BYTES_MAX);
+            let loaded: Trace =
+                serde_json::from_slice(&serde_json::to_vec(&trace).unwrap()).unwrap();
+            assert_eq!(loaded.business_ai, Some(submission));
+        }
     }
 
     #[test]
@@ -1774,6 +1991,7 @@ mod tests {
             known_values: 1,
             identity: None,
             login_request_id: None,
+            context_start_ref: None,
             login_unbound: None,
             continued: None,
             entries_passed: None,
@@ -1802,6 +2020,7 @@ mod tests {
             known_values: 1,
             identity: None,
             login_request_id: None,
+            context_start_ref: None,
             login_unbound: None,
             continued: None,
             entries_passed: Some(
@@ -1881,6 +2100,7 @@ mod tests {
                 role: Some("r".repeat(32)),
             }),
             login_request_id: Some(format!("req_{:032x}", u128::MAX)),
+            context_start_ref: Some(format!("req_{:032x}", u128::MAX)),
             login_unbound: Some(LoginUnbound::Ambiguous),
             continued: Some(Continued::Issued),
             entries_passed: Some(
@@ -2089,6 +2309,7 @@ mod tests {
             known_values: 0,
             identity: None,
             login_request_id: None,
+            context_start_ref: None,
             login_unbound: None,
             continued: None,
             entries_passed: None,

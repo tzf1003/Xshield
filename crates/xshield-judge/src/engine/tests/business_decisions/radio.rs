@@ -15,11 +15,16 @@ const PAGE: &str = r#"<form method="post" action="/jobs/7#work">
 const POST: &str = "start_time=1766643201&view_time=1766643201&revision=sampleRevision\
                     &action=ac%63ept&submit=Save";
 
-async fn fetch(judge: &Judge<FormReader>, site: &SiteSpec, req: RequestFacts<'_>, html: &str) {
+pub(super) async fn fetch(
+    judge: &Judge<FormReader>,
+    site: &SiteSpec,
+    req: RequestFacts<'_>,
+    html: &str,
+) {
     fetch_as(judge, site, req, "text/html", html).await;
 }
 
-async fn fetch_as(
+pub(super) async fn fetch_as(
     judge: &Judge<FormReader>,
     site: &SiteSpec,
     req: RequestFacts<'_>,
