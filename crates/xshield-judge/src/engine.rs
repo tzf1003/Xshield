@@ -501,6 +501,7 @@ struct Turn<'a> {
     extracted: &'a ExtractedRequest,
     prepared_values: &'a [PreparedValue<'a>],
     business: Option<&'a BusinessInput>,
+    local: Option<&'a business::local::Frame>,
     unplaceable: bool,
     cache_key: &'a Digest16,
     tuning: &'a Tuning<'a>,
@@ -734,6 +735,12 @@ fn override_methods(
 }
 
 impl<J: JevPort> Judge<J> {
+    /// Only the explicit IPv4 loopback context adapter accepts option text.
+    #[must_use]
+    pub fn local_context(&self) -> bool {
+        business::local::generation(&self.jev).is_some()
+    }
+
     /// A judge with empty context.
     #[must_use]
     pub fn new(key: ContextKey, jev: J) -> Self {
@@ -1244,12 +1251,20 @@ impl<J: JevPort> Judge<J> {
                 }
             })
             .collect();
+        let mut capture = None;
         let business = site.business_ai().map(|_| {
-            let candidate =
-                business::RequestEvidence::extract(&self.key, site, request, &extracted, page);
+            let (candidate, frame) = business::RequestEvidence::extract_for(
+                &self.key,
+                site,
+                request,
+                &extracted,
+                page,
+                business::local::generation(&self.jev),
+            );
+            capture = frame;
             let mut guard = site_entry.lock();
             let session = session_id.and_then(|id| guard.store.existing(id, request.now_ms));
-            let mut input = candidate.apply(session);
+            let mut input = candidate.apply_for(session, capture.as_mut());
             drop(guard);
             if page.is_none() {
                 hook.clone_into(&mut input.hook);
@@ -1258,6 +1273,9 @@ impl<J: JevPort> Judge<J> {
             record.trace.business_ai = Some(TraceBusinessAi::from_input(&input, "sync"));
             input
         });
+        let local = capture
+            .zip(business.as_ref())
+            .and_then(|(c, b)| c.freeze(b));
         let cache_key = if business.is_some() {
             [0; 16]
         } else {
@@ -1305,6 +1323,7 @@ impl<J: JevPort> Judge<J> {
             extracted: &extracted,
             prepared_values: &prepared_values,
             business: business.as_ref(),
+            local: local.as_ref(),
             unplaceable,
             cache_key: &cache_key,
             tuning: &tuning,
@@ -1361,8 +1380,12 @@ impl<J: JevPort> Judge<J> {
         let partial = jev.as_ref().is_some_and(|row| row.left_out.is_some());
         let verdict = authorization::resolve(&mut record.trace, verdict, partial);
         let verdict = self.review_business(&turn, &mut record.trace, verdict, jev.as_ref());
-        let (decision_path, outcome, forward, refuse_status) =
-            business_ai::policy(site, verdict, &mut record.trace);
+        let (decision_path, outcome, forward, refuse_status) = business_ai::policy(
+            site,
+            verdict,
+            &mut record.trace,
+            turn.local.is_some() || self.local_context(),
+        );
         if !forward || outcome == Outcome::WouldBlock {
             authorization::cancel(&turn);
             self.cancel_business(site, session_id, request.request_id, turn.current_ms());
@@ -1659,7 +1682,7 @@ impl<J: JevPort> Judge<J> {
         let tuning = turn.tuning;
         let mut planned = Self::plan_values(turn, session, sent, typed, echo);
         if turn.business.is_some() {
-            business_ai::minimize(&mut planned);
+            business_ai::minimize(&mut planned, turn.local.is_some());
         }
         let PlannedValues {
             values,
@@ -1879,6 +1902,7 @@ impl<J: JevPort> Judge<J> {
         snapshot: &Snapshot,
         values: Vec<StateValue>,
         logical: &str,
+        verified_rule: Option<&xshield_core::context::authorization::Rule>,
     ) -> Result<Batched, JudgeError> {
         let request = turn.request;
         let tuning = turn.tuning;
@@ -1899,7 +1923,7 @@ impl<J: JevPort> Judge<J> {
             credential: turn.secret,
             secret_words: tuning.secret_words,
             function: turn.function.as_ref().and_then(FunctionView::state),
-            authorization: authorization::rule(turn),
+            authorization: verified_rule,
         };
         build_states_with_business(&input, turn.business)
     }
@@ -1942,21 +1966,23 @@ impl<J: JevPort> Judge<J> {
         }
         let logical =
             business_ai::display_path(Some(turn.spec), turn.resolved.logical_path(), turn.secret);
-        let batched = match Self::model_batches(turn, &snapshot, values, &logical) {
-            Ok(batched) if turn.visitor_operation() && batched.left_out > 0 => {
-                row.left_out = Some(batched.left_out);
-                return incomplete(trace, row);
-            }
-            Ok(batched) => batched,
-            Err(_) if turn.visitor_operation() => return incomplete(trace, row),
-            // A state that does not fit even in batches is refused with 403 whatever the site
-            // allows. No call is made, and `on_jev_unavailable` does not apply (docs/02 section 2.4).
-            Err(error @ JudgeError::StateTooLarge) => {
-                row.failure = Some(error.to_string());
-                return (Verdict::Unsafe(DecisionPath::JevUnavailable), row);
-            }
-            Err(error) => return unjudged(row, &error.to_string()),
-        };
+        let batched =
+            match Self::model_batches(turn, &snapshot, values, &logical, authorization::rule(turn))
+            {
+                Ok(batched) if turn.visitor_operation() && batched.left_out > 0 => {
+                    row.left_out = Some(batched.left_out);
+                    return incomplete(trace, row);
+                }
+                Ok(batched) => batched,
+                Err(_) if turn.visitor_operation() => return incomplete(trace, row),
+                // A state that does not fit even in batches is refused with 403 whatever the site
+                // allows. No call is made, and `on_jev_unavailable` does not apply (docs/02 section 2.4).
+                Err(error @ JudgeError::StateTooLarge) => {
+                    row.failure = Some(error.to_string());
+                    return (Verdict::Unsafe(DecisionPath::JevUnavailable), row);
+                }
+                Err(error) => return unjudged(row, &error.to_string()),
+            };
         // The values do not fit the 16-batch budget, and the route usually carries small request
         // bodies (learned by the learning pass, docs/02 section 2.4). With `over_budget_bodies`
         // at `refuse`, the request is refused whatever `on_jev_unavailable` says (403 in enforce
@@ -1972,12 +1998,13 @@ impl<J: JevPort> Judge<J> {
             row.failure = Some(JudgeError::StateTooLarge.to_string());
             return (Verdict::Unsafe(DecisionPath::JevUnavailable), row);
         }
-        let scope = CallScope::new(
+        let mut scope = CallScope::new(
             &row,
             tuning.jev_timeout,
             turn.business.map(|_| request.request_id),
             generation,
         );
+        scope.local = turn.local;
         let (verdict, mut row) = self
             .call_batches(&scope, batched, trace.business_ai.as_mut())
             .await;
@@ -2100,6 +2127,24 @@ impl<J: JevPort> Judge<J> {
 
     /// One call for one batch: its state goes to Jev, and the reply is read into the batch's
     /// record, which fills the same fields a single call always filled.
+    fn batch_body(&self, state: &str, scope: &CallScope<'_>) -> Option<Vec<u8>> {
+        let template = scope.template;
+        let prompt = if scope.request_id.is_some() {
+            &self.business_prompt
+        } else {
+            &self.prompt
+        };
+        let mut body = request_body(&template.model, state, prompt);
+        if let Some(local) = scope.local
+            && (business::local::generation(&self.jev) != Some(scope.generation)
+                || template.model != business::local::MODEL
+                || !local.attach(scope.generation, &mut body))
+        {
+            return None;
+        }
+        Some(body)
+    }
+
     async fn call_batch(
         &self,
         index: usize,
@@ -2108,12 +2153,17 @@ impl<J: JevPort> Judge<J> {
         scope: &CallScope<'_>,
     ) -> BatchAnswer {
         let template = scope.template;
-        let prompt = if scope.request_id.is_some() {
-            &self.business_prompt
-        } else {
-            &self.prompt
+        let Some(body) = self.batch_body(&state, scope) else {
+            return BatchAnswer {
+                index,
+                kind: Kind::Failed,
+                info: ReplyInfo::default(),
+                row: JevRecord {
+                    failure: Some("JEV_CHANGED".into()),
+                    ..template.clone()
+                },
+            };
         };
-        let body = request_body(&template.model, &state, prompt);
         let mut row = JevRecord {
             trim: Some(trim),
             state: Some(state),
@@ -2568,9 +2618,14 @@ impl<J: JevPort> Judge<J> {
                 .is_some()
         });
         let issuing_redirect = (300..400).contains(&observation.status) && issued.is_some();
-        let mut origin_evidence = site
-            .business_ai()
-            .map(|_| business::OriginEvidence::extract(&self.key, site, observation));
+        let mut origin_evidence = site.business_ai().map(|_| {
+            business::OriginEvidence::extract_for(
+                &self.key,
+                site,
+                observation,
+                self.local_context(),
+            )
+        });
         if site.strict_entries()
             && !observation.would_block
             && (observation.status == 401

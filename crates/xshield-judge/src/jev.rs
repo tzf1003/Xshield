@@ -14,7 +14,9 @@ use http::{HeaderValue, Method, Request, Uri, Version, header};
 use http_body_util::{BodyExt, Full};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
-    client::legacy::Client, client::legacy::connect::HttpConnector, rt::TokioExecutor,
+    client::legacy::Client,
+    client::legacy::connect::HttpConnector,
+    rt::{TokioExecutor, TokioTimer},
 };
 use xshield_core::model::{
     ApiKey, ConfigError, GATEWAY_JEV_MODEL, JEV_TIMEOUT_MS, JevRoute, JevSpec,
@@ -179,13 +181,23 @@ impl Transport {
     /// Builds the client with the bundled web PKI roots.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_pool_idle(None)
+    }
+
+    fn with_pool_idle(timeout: Option<Duration>) -> Self {
         let connector = HttpsConnectorBuilder::new()
             .with_webpki_roots()
             .https_or_http()
             .enable_http1()
             .build();
+        let mut builder = Client::builder(TokioExecutor::new());
+        if let Some(idle) = timeout {
+            builder
+                .pool_timer(TokioTimer::new())
+                .pool_idle_timeout(idle);
+        }
         Self {
-            client: Client::builder(TokioExecutor::new()).build(connector),
+            client: builder.build(connector),
         }
     }
 
@@ -317,8 +329,13 @@ impl JevClient {
         {
             return Err(JevConfigError::Endpoint);
         }
+        // The loopback adapter ends idle HTTP/1 connections after 30 s.
+        // Retire them on the client first. Never replay a submitted request
+        // on a new connection just because a stale connection failed.
+        let local =
+            model == crate::business::local::MODEL && crate::business::local::endpoint(&uri);
         Ok(Self {
-            transport: Transport::new(),
+            transport: Transport::with_pool_idle(local.then_some(Duration::from_secs(10))),
             host: host.to_owned(),
             endpoint_text: endpoint.to_owned(),
             endpoint: uri,
@@ -576,6 +593,44 @@ mod tests {
 
     fn client(url: &str, timeout: Duration) -> JevClient {
         JevClient::new(url, "secret-key", "m", timeout).unwrap()
+    }
+
+    #[tokio::test]
+    async fn local_idle_connection_retires_before_the_next_submission() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut wire = Vec::new();
+                let mut chunk = [0; 512];
+                while !wire.ends_with(b"\r\n\r\n{}") {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    assert!(n > 0 && wire.len() < 4096);
+                    wire.extend_from_slice(&chunk[..n]);
+                }
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await
+                    .unwrap();
+                // Peer shutdown, not a second request on an idle socket.
+                assert_eq!(socket.read(&mut chunk).await.unwrap(), 0);
+            }
+        });
+        let endpoint = format!("http://{address}/judge").parse().unwrap();
+        let transport = Transport::with_pool_idle(Some(Duration::from_millis(20)));
+        tokio::time::timeout(Duration::from_secs(3), async move {
+            for _ in 0..2 {
+                transport
+                    .post(&endpoint, "fixture", b"{}".to_vec())
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

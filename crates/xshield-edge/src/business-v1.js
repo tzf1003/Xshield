@@ -9,6 +9,7 @@
       tag.src !== location.origin + '/_xshield/visitor-v1.js' || window.top !== window) return;
 
   const header = 'X-Xshield-Page';
+  const localContext = tag.getAttribute('data-context') === '1';
   const maxBytes = 6144, maxItems = 32, maxControls = 256;
   const sourceWindow = 96; // Leave room in the edge's 128-request ring.
   const sources = new Map();
@@ -65,6 +66,11 @@
       candidates.clear();
       candidates.set(null, null);
     } else {
+      // A save receipt may repeat the ID. Only an order list supplies a
+      // fresh set of choices, with its own source and sequence window.
+      if (source && previous?.source && previous.offer && !Object.hasOwn(hints, 'offer')) {
+        hints.offer = previous.offer;
+      }
       candidates.set(slot, {...hints, source, seq:stamp.seq, shown:false});
     }
     sources.delete(id);
@@ -87,20 +93,42 @@
     return match;
   }
 
+  // Keep only the closed set of references. Descriptions and permissions
+  // belong to the gateway's origin evidence.
+  function optionRefs(options) {
+    if (!Array.isArray(options) || !options.length || options.length > 8) return;
+    const refs = new Set();
+    for (const option of options) {
+      const op = option?.value;
+      if (typeof op !== 'string' || !/^op_[0-9a-f]{16}$/.test(op) || refs.has(op)) return;
+      refs.add(op);
+    }
+    return refs;
+  }
+
   // Inspect only the structured JSON result already requested by the app.
   // The hook does not clone or consume streams. Sequence order beats arrival
   // order, and preloading cannot rebind a control already shown on this page.
   function remember(json, source, stamp, url) {
     if (seq - stamp.seq >= sourceWindow) return;
     const work = [[json, routeKind(url)]], seen = new Map();
+    const orderList = localContext && Array.isArray(json.orders);
+    const orders = orderList && json.orders.length <= maxControls ? new Set(json.orders) : undefined;
     // Distinct generic endpoints (e.g. /list and /query) are not refreshes
     // of each other. Skip dynamic paths and never retain query strings.
     const fallback = /^\/[a-z/_-]{0,96}$/i.test(url.pathname) && !sensitive.test(url.pathname) ?
       url.pathname : source;
-    function index(id, primary, type) {
+    function index(id, primary, type, order) {
       const slot = (primary || fallback) + (type && type !== primary ? ':' + type : '');
       if (!seen.has(id)) seen.set(id, new Map());
-      seen.get(id).set(slot, {kind:primary, type});
+      const rows = seen.get(id);
+      const hints = {kind:primary, type};
+      if (localContext && (rows.has(slot) || (orderList && !order && primary === 'order'))) hints.offer = null;
+      else if (order) {
+        const refs = optionRefs(order.options);
+        hints.offer = refs ? {source, seq:stamp.seq, refs} : null;
+      }
+      rows.set(slot, hints);
     }
     let budget = 2048;
     for (let i = 0; i < work.length && budget > 0; i++) {
@@ -137,7 +165,8 @@
         const id = identifier(value);
         if (!id) continue;
         const field = collection(key);
-        index(id, field || kind, field || declared ? undefined : collection(row.type));
+        index(id, field || kind, field || declared ? undefined : collection(row.type),
+          key === 'orderId' && orders?.has(row) ? row : undefined);
       }
       if (budget < 0) break;
       if (primary !== undefined) {
@@ -254,8 +283,78 @@
     }
     return pending ? 'unknown' : disabled ? 'disabled' : 'enabled';
   }
+
+  const privatePhrase = /private|confidential|密码|口令|密钥|令牌|凭证|验证码|手机号|电话|邮箱|身份证|银行卡|账号|账户/i;
+  function phrase(el, limit) {
+    if (el.childNodes.length !== 1 || el.firstChild.nodeType !== Node.TEXT_NODE ||
+        el.closest('[contenteditable],[role=textbox]') || el.isContentEditable) return;
+    if (el.firstChild.length > limit) return;
+    const text = el.firstChild.data.trim();
+    if (!/[a-z\u3400-\u9fff]/i.test(text) || /[a-z]{25}|[^a-z\u3400-\u9fff ,.\-:;!?()，。、：；！？（）《》·]/i.test(text)) return;
+    // A transfer verb in a sentence is not a field name. Keep the
+    // sensitivity checks on the noun, and on every other occurrence.
+    const letters = text.replace(/\bpass(?= (?:the|this|an?) [a-z]+ to )/gi, '')
+      .replace(/[^a-z\u3400-\u9fff]/gi, '');
+    if (!sensitive.test(letters) && !privatePhrase.test(letters)) return text;
+  }
+
+  function selectionFor(form, object, data) {
+    if (form.elements.length > maxControls) return;
+    const select = form.elements.namedItem('option');
+    if (!(select instanceof HTMLSelectElement) || select.name !== 'option' || select.multiple ||
+        select.closest('form') !== form || select.options.length > 8) return;
+    const group = select.closest('fieldset');
+    const legends = group?.querySelectorAll(':scope > legend');
+    const buttons = [...form.elements].filter(el => el.type === 'submit');
+    const button = buttons[0], option = select.options[select.selectedIndex];
+    if (legends?.length !== 1 || group.closest('form') !== form || buttons.length !== 1 ||
+        !(button instanceof HTMLButtonElement) || button.closest('fieldset') !== group || !option) return;
+    const op = option.getAttribute('value');
+    if (!data.offer.refs.has(op) || [...select.options].some(o => o !== option && o.getAttribute('value') === op)) return;
+    for (const node of [form, group, legends[0], select, option, button]) {
+      const ref = objectIn(node);
+      if (ref?.id !== object || ref.kind !== 'order') return;
+      for (const key of ['id','name','autocomplete']) {
+        const attr = node.getAttribute(key);
+        if (attr && (sensitive.test(attr) || privatePhrase.test(attr))) return;
+      }
+    }
+    const label = phrase(button, 32), panel = phrase(legends[0], 48), hint = phrase(option, 96);
+    if (!label || !panel || !hint || (option.hasAttribute('label') && option.label !== hint)) return;
+    const states = [availability(select), availability(button)];
+    if (option.matches(':disabled,[aria-disabled=true]')) states.push('disabled');
+    if (option.matches('[hidden],[aria-hidden=true]')) states.push('hidden');
+    const state = ['hidden','disabled','unknown','enabled'].find(s => states.includes(s));
+    if (state === 'enabled' || state === 'disabled') data.shown = true;
+    return {source:data.offer.source, object, action:'option', state, selection:{op, label, panel, hint}};
+  }
+
+  // selectedIndex can change silently between two requests, even in the
+  // same task. Read live controls each time and keep choices out of sent.
+  function selections() {
+    const forms = new Map(), entries = [];
+    if (!sources.size || document.forms.length > maxControls) return entries;
+    const active = document.activeElement?.closest('form');
+    for (const form of document.forms) {
+      const object = identifier(form.getAttribute('data-order-id'));
+      if (object) forms.set(object, forms.has(object) ? null : form);
+    }
+    for (const [object, form] of forms) {
+      if (!form || (entries.length >= maxItems && form !== active)) continue;
+      const data = resolve(object, 'order');
+      if (!data?.offer || seq - data.offer.seq >= sourceWindow) continue;
+      const item = selectionFor(form, object, data);
+      if (!item) continue;
+      const entry = [object + ':option', item];
+      if (form === active) entries.unshift(entry);
+      else entries.push(entry);
+    }
+    return entries;
+  }
+
   const controls = 'button,a[href],input,textarea,select,[contenteditable=true],[role=button],[role=link],[role=menuitem],[role=textbox],[data-action],[data-operation]';
   function itemFor(el, menus) {
+    if (localContext && el.matches('form[data-order-id] select[name=option]')) return;
     const target = link(el);
     if (el.matches('a[href]') && !target) return;
     const verb = controlAction(el, target);
@@ -362,6 +461,7 @@
     const encode = value => encodeURIComponent(JSON.stringify(value));
     let size = encode(stamp).length;
     const entries = dirty ? [] : [...snapshot];
+    if (localContext) entries.unshift(...selections());
     const preferred = current && current.object + ':' + current.action;
     if (preferred) {
       const observed = snapshot.get(preferred);
@@ -370,15 +470,17 @@
     for (const [key, item] of entries) {
       if (key === preferred && stamp.items.length) continue;
       const bindings = sources.get(item.object);
-      if (item.source !== page && (!bindings || ![...bindings.values()].some(binding =>
-        binding?.source === item.source && seq - binding.seq < sourceWindow))) continue;
+      if (item.source !== page && (!bindings || ![...bindings.values()].some(binding => {
+        const ref = item.selection ? binding?.offer : binding;
+        return ref?.source === item.source && seq - ref.seq < sourceWindow;
+      }))) continue;
       const signature = item.source + ':' + item.state;
-      if (sent.get(key) === signature && key !== preferred) continue;
+      if (!item.selection && sent.get(key) === signature && key !== preferred) continue;
       if (stamp.items.length >= maxItems) break;
       size += encode(item).length + (stamp.items.length ? 3 : 0); // %2C
       if (size > maxBytes) break;
       stamp.items.push(item);
-      if (snapshot.has(key)) sent.set(key, signature);
+      if (!item.selection && snapshot.has(key)) sent.set(key, signature);
     }
     return {encoded:encode(stamp), stamp:{seq, prefetch}};
   }

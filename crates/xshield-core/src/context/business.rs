@@ -33,6 +33,29 @@ pub struct PageItem {
     pub action: String,
     /// Availability at observation time.
     pub state: String,
+    /// Current closed choice on an opted-in page, bound to this response and object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<PageSelection>,
+}
+
+/// Untrusted page text and the opaque option reference for a single request.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageSelection {
+    /// Opaque option identifier returned by the origin.
+    pub op: String,
+    /// Submit button caption.
+    pub label: String,
+    /// Legend of the enclosing fieldset.
+    pub panel: String,
+    /// Text of the selected option.
+    pub hint: String,
+}
+
+impl std::fmt::Debug for PageSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageSelection").finish_non_exhaustive()
+    }
 }
 
 // Debug assertions on parsed transport types must not print raw observations.

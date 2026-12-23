@@ -170,7 +170,84 @@ fn canonical_id(id: &str) -> bool {
         })
 }
 
-fn parse_page(encoded: &str) -> Option<PageReport> {
+// Keep the standalone abbreviation private. In a sentence, distinguish
+// the transfer verb from a field name without suppressing any other word.
+fn sensitive_pass(text: &str, letters: &str) -> bool {
+    if !letters.contains("pass") {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    let parts: Vec<_> = lower.split(' ').collect();
+    let verbs = parts
+        .windows(5)
+        .filter(|w| {
+            w[0] == "pass"
+                && matches!(w[1], "the" | "this" | "a" | "an")
+                && !w[2].is_empty()
+                && w[2].bytes().all(|b| b.is_ascii_alphabetic())
+                && w[3] == "to"
+        })
+        .count();
+    verbs != letters.matches("pass").count()
+}
+
+// Match the hook's restricted captions even when a client builds its own header.
+fn page_phrase(text: &str, limit: usize, site_words: &[String]) -> bool {
+    let letter = |c: char| c.is_ascii_alphabetic() || ('\u{3400}'..='\u{9fff}').contains(&c);
+    if text.trim() != text
+        || text.chars().count() > limit
+        || !text.chars().any(letter)
+        || !text
+            .chars()
+            .all(|c| letter(c) || " ,.-:;!?()，。、：；！？（）《》·".contains(c))
+        || text
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|word| word.len() > 24)
+    {
+        return false;
+    }
+    let words = text
+        .chars()
+        .filter(|&c| letter(c))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    !xshield_judge::state::is_secret_name(text, site_words)
+        && !xshield_judge::state::is_secret_name(&words, site_words)
+        && !sensitive_pass(text, &words)
+        && ![
+            "cookie",
+            "session",
+            "auth",
+            "csrf",
+            "apikey",
+            "email",
+            "phone",
+            "account",
+            "userid",
+            "tenantid",
+            "ownerid",
+            "answer",
+            "private",
+            "confidential",
+            "密码",
+            "口令",
+            "密钥",
+            "令牌",
+            "凭证",
+            "验证码",
+            "手机号",
+            "电话",
+            "邮箱",
+            "身份证",
+            "银行卡",
+            "账号",
+            "账户",
+        ]
+        .iter()
+        .any(|word| words.contains(word))
+}
+
+fn parse_page(encoded: &str, site_words: &[String]) -> Option<PageReport> {
     if encoded.len() > REPORT_BYTES
         || !encoded
             .bytes()
@@ -199,16 +276,27 @@ fn parse_page(encoded: &str) -> Option<PageReport> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             || !matches!(
-                item.action.as_str(),
-                "view" | "edit" | "delete" | "approve" | "export" | "create"
-            )
-            || !matches!(
                 item.state.as_str(),
                 "enabled" | "disabled" | "hidden" | "unknown"
             )
             || !controls.insert((&item.object, &item.action))
         {
             return None;
+        }
+        match (item.action.as_str(), &item.selection) {
+            ("view" | "edit" | "delete" | "approve" | "export" | "create", None) => {}
+            ("option", Some(choice))
+                if item.source != report.page
+                    && choice.op.strip_prefix("op_").is_some_and(|op| {
+                        op.len() == 16
+                            && op
+                                .bytes()
+                                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    })
+                    && page_phrase(&choice.label, 32, site_words)
+                    && page_phrase(&choice.panel, 48, site_words)
+                    && page_phrase(&choice.hint, 96, site_words) => {}
+            _ => return None,
         }
     }
     Some(report)
@@ -306,7 +394,7 @@ impl Reports {
         };
         let Some(report) = value
             .filter(|_| !repeated)
-            .and_then(|v| v.to_str().ok().and_then(parse_page))
+            .and_then(|v| parse_page(v.to_str().ok()?, site.spec().advanced().secret_fields()))
         else {
             return (None, "invalid");
         };
@@ -437,6 +525,7 @@ pub struct Rewrite {
     targets: String,
     xhr: bool,
     business: bool,
+    local_context: bool,
 }
 
 fn transformable(headers: &http::HeaderMap) -> bool {
@@ -580,11 +669,19 @@ impl Rewrite {
             targets: String::new(),
             xhr: rewrite_policy(request, headers, true)?,
             business: true,
+            local_context: false,
         })
     }
 
     pub fn is_business(&self) -> bool {
         self.business
+    }
+
+    /// Opt eligible business documents into closed-choice observations.
+    #[must_use]
+    pub fn with_local_context(mut self, enabled: bool) -> Self {
+        self.local_context = self.business && enabled;
+        self
     }
 
     pub fn candidate(
@@ -619,6 +716,7 @@ impl Rewrite {
             targets,
             xhr,
             business: Self::business(site, request, response).is_some(),
+            local_context: false,
         })
     }
 
@@ -705,7 +803,9 @@ impl Rewrite {
             return None;
         };
         let xhr = if self.xhr { " data-xhr=\"self\"" } else { "" };
-        let mode = if self.business {
+        let mode = if self.local_context {
+            r#" data-business="1" data-context="1""#
+        } else if self.business {
             r#" data-business="1""#
         } else {
             " defer"
@@ -886,6 +986,57 @@ mod tests {
     }
 
     #[test]
+    fn closed_option_requires_a_source_and_bounded_static_captions() {
+        let choice = json!({"op":"op_0123456789abcdef","label":"确认","panel":"订单变更",
+            "hint":"把选中的新日期保存到《原订单》，编号保持不变"});
+        let item = json!({"source":id(2),"object":"8101","action":"option","state":"enabled",
+            "selection":choice});
+        let report = json!({"page":id(1),"v":1,"seq":2,"prefetch":false,"items":[item]});
+        let parsed = parse_page(&encoded(&report), &[]).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), report);
+        let selected = parsed.items[0].selection.as_ref().unwrap();
+        let debug = format!("{parsed:?} {:?} {selected:?}", parsed.items[0]);
+        for field in [
+            &selected.op,
+            &selected.label,
+            &selected.panel,
+            &selected.hint,
+        ] {
+            assert!(!debug.contains(field));
+        }
+        assert!(parse_page(&encoded(&report), &["订单".into()]).is_none());
+        for (field, value) in [
+            ("/source", json!(id(1))),
+            ("/action", json!("edit")),
+            ("/selection", json!(null)),
+            ("/selection/op", json!("op_0123456789abcdeF")),
+            ("/selection/op", json!("op_0123456789abcde")),
+            ("/selection/panel", json!("订单变更 8101")),
+            ("/selection/label", json!("")),
+            ("/selection/hint", json!("更改登录密码")),
+            ("/selection/hint", json!("Access Token")),
+            ("/selection/hint", json!("查看<订单>")),
+            ("/selection/hint", json!("Change\norder")),
+            ("/selection/hint", json!("改".repeat(97))),
+        ] {
+            let mut bad = report.clone();
+            *bad["items"][0].pointer_mut(field).unwrap() = value;
+            assert!(parse_page(&encoded(&bad), &[]).is_none(), "{field}");
+        }
+        let mut extra = report.clone();
+        extra["items"][0]["selection"]["right"] = json!("yes");
+        assert!(parse_page(&encoded(&extra), &[]).is_none());
+        let mut regular = report;
+        regular["items"][0]["action"] = json!("edit");
+        regular["items"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("selection");
+        let parsed = parse_page(&encoded(&regular), &[]).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), regular);
+    }
+
+    #[test]
     fn opt_in_injects_before_initial_script_and_keeps_http_framing() {
         let site = app();
         let request = RequestHeader::build("GET", b"/home?page=1", None).unwrap();
@@ -921,9 +1072,24 @@ mod tests {
             let output = rewrite.render(html, &id(1)).unwrap();
             let output = std::str::from_utf8(&output).unwrap();
             assert!(output.contains(r#"data-business="1""#));
+            assert!(!output.contains("data-context"));
             assert!(output.contains(r#"data-xhr="self""#));
             assert!(output.find(SCRIPT).unwrap() < output.find("/app.js").unwrap());
             assert!(rewrite.render(output.as_bytes(), &id(2)).is_none());
+            let enabled = rewrite.with_local_context(true);
+            let opted_in = enabled.render(html, &id(1)).unwrap();
+            assert!(
+                std::str::from_utf8(&opted_in)
+                    .unwrap()
+                    .contains(r#"data-business="1" data-context="1""#)
+            );
+            assert_eq!(
+                enabled
+                    .with_local_context(false)
+                    .render(html, &id(1))
+                    .unwrap(),
+                output.as_bytes()
+            );
         }
     }
 

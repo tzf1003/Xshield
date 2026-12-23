@@ -44,6 +44,42 @@ fn extension(context: &BusinessInput) -> Value {
     })
 }
 
+#[test]
+fn selected_options_require_a_real_action_and_a_matching_reason_for_every_source() {
+    let mut context = operation(2);
+    context.action = "option".into();
+    let wire = batch(&context);
+    let mut answer = extension(&context);
+    let incomplete = parse_business_response(&allowed(), &wire).unwrap();
+    assert_eq!(incomplete.conclusion, Conclusion::Unknown);
+    assert_eq!(parsed(&wire, &answer).conclusion, Conclusion::Unknown);
+    answer["predicted_action"] = json!("edit");
+    assert_eq!(parsed(&wire, &answer).conclusion, Conclusion::Allow);
+    for (path, replacement) in [
+        ("/reason", json!("page_enabled")),
+        ("/targets/0/source", answer["targets"][1]["source"].clone()),
+        ("/targets/1/reason", json!("page_enabled")),
+        ("/targets/1/reason", Value::Null),
+        ("/predicted_action", json!("unknown")),
+    ] {
+        let mut changed = answer.clone();
+        *changed.pointer_mut(path).unwrap() = replacement;
+        let read = parsed(&wire, &changed);
+        assert_eq!(read.conclusion, Conclusion::Unknown);
+        assert!(!read.references_complete);
+    }
+    context.targets[1].page = "disabled".into();
+    context.targets[1].conflict = true;
+    assert_eq!(
+        parsed(&batch(&context), &answer).conclusion,
+        Conclusion::Unknown
+    );
+    let mut missing: Value = serde_json::from_slice(&allowed()).unwrap();
+    missing["answers"]["business_ai"] = answer;
+    missing["answers"].as_object_mut().unwrap().remove("attack");
+    assert!(parse_business_response(&serde_json::to_vec(&missing).unwrap(), &wire).is_err());
+}
+
 fn parsed(state: &str, result: &Value) -> BusinessReply {
     let mut reply: Value = serde_json::from_slice(&allowed()).unwrap();
     reply["answers"]["business_ai"] = result.clone();
@@ -358,4 +394,48 @@ fn an_extended_reply_identifies_the_particular_declared_operation() {
             .conclusion,
         Conclusion::Allow
     );
+}
+
+#[test]
+fn a_full_local_selection_and_its_ordinals_are_never_split() {
+    let mut context = operation(32);
+    context.action = "option".into();
+    context.fields = (0..8)
+        .map(|i| format!("{}_{}", "x".repeat(61), (b'a' + i) as char))
+        .collect();
+    let mut submitted = vec![value("body.option", "field_1", Some("option"), &[])];
+    for (n, target) in context.targets.iter_mut().enumerate() {
+        target.object = format!("{n:016x}");
+        target.origin = "prefetch".into();
+        target.page = "disabled".into();
+        let mut item = value(
+            "body.orderIds[]",
+            &format!("field_{}", n + 2),
+            Some("orderIds"),
+            &["prior"],
+        );
+        item.verified = true;
+        item.object = Some("order".into());
+        item.whole_kind = Some("reference");
+        submitted.push(item);
+    }
+    for (i, name) in context.fields.iter().enumerate() {
+        submitted.push(value(
+            &format!("body.fields.{name}"),
+            &format!("field_{}", i + 34),
+            Some(name),
+            &[],
+        ));
+    }
+    let mut request = input(submitted, None, Vec::new());
+    request.method = "POST";
+    request.path = "/orders/form/reassign";
+    let batches = build_states_with_business(&request, Some(&context)).unwrap();
+    assert_eq!((batches.states.len(), batches.left_out), (1, 0));
+    let text = &batches.states[0].0;
+    assert!(text.len() <= STATE_BYTES_MAX);
+    let sent: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(sent["request"]["business_ai"], json!(context));
+    assert_eq!(sent["request"]["values"].as_array().unwrap().len(), 33);
+    assert!(!text.contains("prior"));
 }

@@ -191,6 +191,17 @@ struct Capture {
 }
 
 impl Capture {
+    fn new(limit: usize, expected: Option<usize>, hold: bool, rewrite: Option<Rewrite>) -> Self {
+        Self {
+            bytes: Vec::new(),
+            overflow: false,
+            limit,
+            hold: hold || rewrite.is_some(),
+            expected,
+            rewrite,
+        }
+    }
+
     fn complete(&self) -> bool {
         !self.overflow
             && !self.bytes.is_empty()
@@ -1437,18 +1448,18 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             visitor::private_cache(response)?;
         }
         if readable || ctx.visit.collect {
-            let rewrite = ctx.rewrite(site.spec(), request, response, readable, asset, sized);
+            let rewrite = ctx
+                .rewrite(site.spec(), request, response, readable, asset, sized)
+                .map(|r| r.with_local_context(self.judging.judge.local_context()));
             if rewrite.is_some() {
                 Rewrite::prepare(response, request.version)?;
             }
-            ctx.capture = Some(Capture {
-                bytes: Vec::new(),
-                overflow: false,
+            ctx.capture = Some(Capture::new(
                 limit,
-                hold: ctx.visit.collect || ctx.visit.flow || rewrite.is_some(),
-                expected: sized,
+                sized,
+                ctx.visit.collect || ctx.visit.flow,
                 rewrite,
-            });
+            ));
         }
         // A response with no body may never reach the body filter, so it is
         // observed here, before its header is written: the client's next request

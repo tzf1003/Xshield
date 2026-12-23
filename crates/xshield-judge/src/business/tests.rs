@@ -26,6 +26,7 @@ use xshield_core::context::business::PageItem;
 
 mod entries;
 mod forms;
+mod options;
 mod session_order;
 mod typed;
 
@@ -46,6 +47,7 @@ fn report(document: u128, seq: u32, source: u128, id: &str, state: &str) -> Page
             object: id.into(),
             action: "edit".into(),
             state: state.into(),
+            selection: None,
         }],
     }
 }
@@ -123,6 +125,10 @@ impl Lab {
     }
 
     fn response(&mut self, id: u128, path: &str, text: &str) {
+        self.response_with_model(id, path, text, false);
+    }
+
+    fn response_with_model(&mut self, id: u128, path: &str, text: &str, local: bool) {
         let obs = Observation {
             request_id: &rid(id),
             credential: None,
@@ -147,7 +153,7 @@ impl Lab {
             skip_learning: false,
             password: false,
         };
-        let evidence = OriginEvidence::extract(&self.key, &self.site, &obs);
+        let evidence = OriginEvidence::extract_for(&self.key, &self.site, &obs, local);
         evidence.publish(self.session());
     }
 
