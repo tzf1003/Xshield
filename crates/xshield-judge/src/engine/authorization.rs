@@ -681,19 +681,54 @@ impl<J: JevPort> Judge<J> {
             })
     }
 
-    /// An origin authentication failure invalidates every alias even when the
-    /// response body cannot be delivered or learned.
+    /// Explicitly invalidate the current owner and all its aliases.
     pub fn revoke_credential(&self, site: &SiteSpec, credential: Option<&str>, now_ms: u64) {
+        self.revoke_matching(site, credential, None, now_ms);
+    }
+
+    /// Revoke only the login that sent this request, including when a
+    /// protected response cannot be delivered or learned.
+    pub fn revoke_response(
+        &self,
+        site: &SiteSpec,
+        credential: Option<&str>,
+        bound: Option<Digest16>,
+        request_id: &str,
+        now_ms: u64,
+    ) {
+        self.revoke_matching(site, credential, Some((bound, request_id)), now_ms);
+    }
+
+    fn revoke_matching(
+        &self,
+        site: &SiteSpec,
+        credential: Option<&str>,
+        dispatch: Option<(Option<Digest16>, &str)>,
+        now_ms: u64,
+    ) {
         let Some(credential) = credential else {
             return;
         };
         let key = self.session_key(site.policy_scope(), credential);
         let entry = self.site(site.name());
         let mut guard = entry.lock();
-        if let Some(id) = guard.store.owner_of(&key, now_ms) {
-            let before = guard.store.len();
-            guard.store.remove_session(&id);
-            self.sync_store(before, &mut guard.store);
+        let Some(id) = guard.store.owner_of(&key, now_ms) else {
+            return;
+        };
+        if let Some((bound, request_id)) = dispatch
+            && !Self::response_matches(
+                &mut guard.store,
+                site,
+                Some(id),
+                bound,
+                request_number(request_id),
+                now_ms,
+            )
+        {
+            return;
         }
+        let before = guard.store.len();
+        guard.store.remove_session(&id);
+        self.sync_store(before, &mut guard.store);
     }
 }

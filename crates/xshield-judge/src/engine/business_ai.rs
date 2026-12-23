@@ -12,6 +12,7 @@ use xshield_core::context::log::BusinessAiEvent;
 
 #[derive(Default)]
 pub(super) struct ReplyInfo {
+    pub(super) assessment: Option<xshield_core::context::trace::TraceAssessment>,
     pub(super) references_supported: bool,
     pub(super) references_complete: bool,
     pub(super) reason: Option<String>,
@@ -20,6 +21,7 @@ pub(super) struct ReplyInfo {
 /// Per-request counters survive the cancellation of outstanding batches on a
 /// decisive denial. Constructing a batch or parking a job is not an attempt.
 pub(super) struct CallScope<'a> {
+    pub(super) inspection: Option<xshield_core::context::trace::SafetyVerdict>,
     pub(super) template: &'a JevRecord,
     pub(super) local: Option<&'a business::local::Frame>,
     pub(super) timeout: Duration,
@@ -39,6 +41,7 @@ impl<'a> CallScope<'a> {
         generation: u64,
     ) -> Self {
         Self {
+            inspection: None,
             template,
             timeout,
             request_id,
@@ -511,6 +514,11 @@ pub(super) fn policy(
         if allow {
             return (path, Outcome::Unjudged, true, 0);
         }
+        return apply_policy(site, Verdict::Unsafe(path));
+    }
+    // The checked wire cannot answer a legacy call without a business input.
+    // The local route's unavailable policy must also hold in that case.
+    if local && let Verdict::Unjudged(path) = verdict {
         return apply_policy(site, Verdict::Unsafe(path));
     }
     apply_policy(site, verdict)

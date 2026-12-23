@@ -1,4 +1,5 @@
 //! Request-side structural hints. No candidate grants a right.
+mod login;
 mod types;
 
 use std::collections::{HashMap, HashSet};
@@ -293,22 +294,18 @@ impl<'a> RequestEvidence<'a> {
             route.to_ascii_lowercase().as_str(),
             "poll" | "polling" | "heartbeat" | "keepalive"
         );
-        let guard = Privacy {
-            site,
-            credential: req
-                .credential
-                .and_then(|s| s.split_ascii_whitespace().next_back()),
-        };
+        let guard = Privacy::new(site, req.credential);
+        let login =
+            registered && route == "login" && req.method == "POST" && super::html::is_form(req);
+        let controls = login && self.login_controls(req, values, &guard);
         let mut verbs = Verbs::from_route(req, route, &guard);
         // A resolved custom verb is an operation, not an object type.
-        let collection = route_kind(
-            self.key,
-            if verbs.candidate.is_some() {
-                req.path
-            } else {
-                path
-            },
-        );
+        let collection_path = if verbs.candidate.is_some() {
+            req.path
+        } else {
+            path
+        };
+        let collection = route_kind(self.key, collection_path);
         let mut rows = Vec::new();
         let (json, document) = self.read_document(req.body, &guard, collection, &mut rows);
         let rpc = document
@@ -318,6 +315,9 @@ impl<'a> RequestEvidence<'a> {
         let mut possible_path_target = None;
         for value in values.values.iter().chain(&Self::empty_form_fields(req)) {
             if is_header_at(&value.at) || value.at.ends_with("#name") {
+                continue;
+            }
+            if login && self.read_login_field(value, controls) {
                 continue;
             }
             if !guard.visible(&value.at) || carries_credential(&value.value, guard.credential) {
@@ -653,7 +653,14 @@ struct Privacy<'a> {
     credential: Option<&'a str>,
 }
 
-impl Privacy<'_> {
+impl<'a> Privacy<'a> {
+    fn new(site: &'a SiteSpec, credential: Option<&'a str>) -> Self {
+        Self {
+            site,
+            credential: credential.and_then(|s| s.split_ascii_whitespace().next_back()),
+        }
+    }
+
     fn visible(&self, name: &str) -> bool {
         !secret(self.site, name) && !carries_credential(name, self.credential)
     }

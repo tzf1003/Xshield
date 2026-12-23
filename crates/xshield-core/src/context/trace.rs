@@ -40,6 +40,43 @@ pub const BUSINESS_TARGETS_MAX: usize = 16;
 /// a queued analysis finishes after the main trace was fitted and stored.
 const ANALYSIS_RESERVE: usize = 384;
 
+/// What the configured checker reported for this request, independent of access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyVerdict {
+    /// All required checks covered this request.
+    Benign,
+    /// A check or the provider explicitly refused this request.
+    Attack,
+    /// No conclusive assessment.
+    Unknown,
+}
+
+/// Coverage of the checked provider's receipts across synchronous batches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyScope {
+    /// Every batch had a matching whole-request receipt.
+    Request,
+    /// Limited inspection or incomplete input.
+    Partial,
+    /// A receipt was missing, inconsistent or not bound to this call.
+    Unverified,
+}
+
+/// Audit of the two separate questions, before site policy and origin processing.
+/// This record is never an input to a later decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraceAssessment {
+    /// The provider's access choice, not an assertion about actual ownership.
+    pub access: Conclusion,
+    /// Independent safety result after binding and coverage checks.
+    pub safety: SafetyVerdict,
+    /// Scope asserted by the trusted service, limited by gateway coverage.
+    pub scope: SafetyScope,
+}
+
 /// Request-scoped business judgement. The decision and HTTP outcome stay on
 /// the enclosing record, including when a background analysis finishes later.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,7 +94,8 @@ pub struct TraceBusinessAi {
     pub targets_omitted: usize,
     /// Correlation result of the page observation.
     pub hook: String,
-    /// Some input could not be inspected or sent to the model.
+    /// Business context or model input was incomplete. The independent
+    /// checker's coverage is recorded separately in assessment.scope.
     pub partial: bool,
     /// `queued`, `started`, `completed`, `failed`, `dropped` or `skipped`.
     pub status: String,
@@ -74,6 +112,9 @@ pub struct TraceBusinessAi {
     /// A usable answer, including an explicit UNKNOWN.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<Conclusion>,
+    /// Present only for synchronous calls using the checked local protocol.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assessment: Option<TraceAssessment>,
     /// Stable error code only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
@@ -112,6 +153,7 @@ impl Default for TraceBusinessAi {
             started_batches: 0,
             finished_batches: 0,
             model: None,
+            assessment: None,
             failure: None,
             reason_source: "gateway".into(),
             reason: None,
@@ -147,8 +189,60 @@ impl TraceBusinessAi {
         audit
     }
 
+    // CallScope records the counters and answer before the gateway chooses a
+    // policy. A later gateway refusal cannot change the provider's two answers.
+    fn sanitize_assessment(&mut self) {
+        let Some(check) = &mut self.assessment else {
+            return;
+        };
+        if self.version != 1
+            || self.mode != "sync"
+            || self.status != "completed"
+            || self.model.is_none()
+        {
+            self.assessment = None;
+            return;
+        }
+
+        let all_replied = self.queue_ms.is_none()
+            && self.batches > 0
+            && self.attempts >= self.batches
+            && self.started_batches == self.batches
+            && self.finished_batches == self.batches;
+        if !all_replied && check.access == Conclusion::Allow {
+            check.access = Conclusion::Unknown;
+        }
+        if !all_replied && check.scope == SafetyScope::Request {
+            check.scope = SafetyScope::Partial;
+        }
+
+        // JEV_UNKNOWN records a parsed reply. One unanswered question does
+        // not invalidate the independent answer to the other question.
+        let usable = self.failure.is_none()
+            || (self.failure.as_deref() == Some("JEV_UNKNOWN")
+                && self.model == Some(Conclusion::Unknown));
+        if check.safety == SafetyVerdict::Benign && (!usable || check.scope != SafetyScope::Request)
+        {
+            check.safety = SafetyVerdict::Unknown;
+        }
+        // A choice-only reply is supported except for option submissions.
+        // Missing business evidence can invalidate the combined conclusion
+        // without changing what the independent checker actually covered.
+        if self.model == Some(Conclusion::Allow)
+            && (self.partial
+                || self.references_supported != self.references_complete
+                || (self.action == "option" && !self.references_complete)
+                || check.access != Conclusion::Allow
+                || check.safety != SafetyVerdict::Benign)
+        {
+            self.model = Some(Conclusion::Unknown);
+        }
+    }
+
     /// Enforce the same boundary on emitted traces and imported JSON lines.
     pub fn sanitize(&mut self) {
+        // Check the original mode, failure and reference flags before filtering.
+        self.sanitize_assessment();
         if !matches!(self.mode.as_str(), "sync" | "async" | "static") {
             self.mode = "sync".into();
         }
@@ -1113,6 +1207,175 @@ mod tests {
             policy: "gateway_deny".into(),
             ..TraceBusinessAi::default()
         }
+    }
+
+    fn assessed() -> TraceBusinessAi {
+        TraceBusinessAi {
+            status: "completed".into(),
+            attempts: 3,
+            batches: 2,
+            started_batches: 2,
+            finished_batches: 2,
+            model: Some(Conclusion::Allow),
+            assessment: Some(TraceAssessment {
+                access: Conclusion::Allow,
+                safety: SafetyVerdict::Benign,
+                scope: SafetyScope::Request,
+            }),
+            ..TraceBusinessAi::default()
+        }
+    }
+
+    #[test]
+    fn assessment_survives_record_before_policy_and_trace_fit_after_policy() {
+        let mut audit = assessed();
+        let original = audit.clone();
+        audit.sanitize();
+        assert_eq!(audit, original);
+        audit.policy = "missing_evidence".into();
+        let mut trace = Trace::new();
+        trace.business_ai = Some(audit.clone());
+        trace.fit();
+        let encoded = serde_json::to_value(&trace).unwrap();
+        assert_eq!(encoded["business_ai"], serde_json::to_value(audit).unwrap());
+        assert_eq!(encoded["business_ai"]["assessment"]["safety"], "benign");
+    }
+
+    #[test]
+    fn assessment_requires_complete_synchronous_coverage_before_retaining_positive_answers() {
+        use serde_json::json;
+        let baseline = serde_json::to_value(assessed()).unwrap();
+        for (key, value, expected_access) in [
+            ("batches", json!(0), Conclusion::Unknown),
+            ("attempts", json!(1), Conclusion::Unknown),
+            ("started_batches", json!(1), Conclusion::Unknown),
+            ("finished_batches", json!(1), Conclusion::Unknown),
+            ("queue_ms", json!(0), Conclusion::Unknown),
+            ("failure", json!("JEV_TIMEOUT"), Conclusion::Allow),
+            ("failure", json!("invalid"), Conclusion::Allow),
+        ] {
+            let mut raw = baseline.clone();
+            raw[key] = value;
+            let mut audit = TraceBusinessAi::deserialize(raw).unwrap();
+            audit.sanitize();
+            let check = audit.assessment.unwrap();
+            assert_eq!(check.access, expected_access, "{key}");
+            assert_eq!(check.safety, SafetyVerdict::Unknown, "{key}");
+            assert_ne!(audit.model, Some(Conclusion::Allow), "{key}");
+            let first = audit.clone();
+            audit.sanitize();
+            assert_eq!(audit, first);
+        }
+        for (key, value) in [
+            ("mode", json!("async")),
+            ("mode", json!("static")),
+            ("mode", json!("invalid")),
+            ("status", json!("failed")),
+            ("model", json!(null)),
+        ] {
+            let mut raw = baseline.clone();
+            raw[key] = value;
+            let mut audit = TraceBusinessAi::deserialize(raw).unwrap();
+            audit.sanitize();
+            assert!(audit.assessment.is_none());
+        }
+    }
+
+    #[test]
+    fn assessment_keeps_complete_safety_when_business_context_is_missing() {
+        for (action, partial, supported, complete) in [
+            ("edit", true, false, false),
+            ("edit", false, true, false),
+            ("edit", false, false, true),
+            ("option", false, false, false),
+        ] {
+            let mut audit = assessed();
+            audit.action = action.into();
+            audit.partial = partial;
+            audit.references_supported = supported;
+            audit.references_complete = complete;
+            let receipt = audit.assessment;
+            audit.sanitize();
+            assert_eq!(audit.model, Some(Conclusion::Unknown));
+            assert_eq!(audit.assessment, receipt);
+            audit.failure = Some("JEV_UNKNOWN".into());
+            let mut trace = Trace::new();
+            trace.business_ai = Some(audit.clone());
+            trace.fit();
+            assert_eq!(trace.business_ai, Some(audit));
+        }
+
+        // A matched target denial can override the access choice alone.
+        let mut denied = assessed();
+        denied.references_supported = true;
+        denied.model = Some(Conclusion::Deny);
+        denied.sanitize();
+        assert_eq!(denied.assessment, assessed().assessment);
+        assert_eq!(denied.model, Some(Conclusion::Deny));
+    }
+
+    #[test]
+    fn assessment_preserves_the_other_answer_when_one_question_is_unknown() {
+        for scope in [
+            SafetyScope::Partial,
+            SafetyScope::Unverified,
+            SafetyScope::Request,
+        ] {
+            let mut audit = assessed();
+            audit.model = Some(Conclusion::Unknown);
+            audit.failure = Some("JEV_UNKNOWN".into());
+            audit.assessment.as_mut().unwrap().scope = scope;
+            audit.sanitize();
+            assert_eq!(audit.model, Some(Conclusion::Unknown));
+            assert_eq!(audit.assessment.unwrap().access, Conclusion::Allow);
+            assert_eq!(
+                audit.assessment.unwrap().safety,
+                if scope == SafetyScope::Request {
+                    SafetyVerdict::Benign
+                } else {
+                    SafetyVerdict::Unknown
+                }
+            );
+        }
+        let mut audit = assessed();
+        audit.model = Some(Conclusion::Unknown);
+        audit.failure = Some("JEV_UNKNOWN".into());
+        audit.assessment.as_mut().unwrap().access = Conclusion::Unknown;
+        audit.references_supported = true;
+        audit.sanitize();
+        assert_eq!(audit.assessment.unwrap().safety, SafetyVerdict::Benign);
+        assert_eq!(audit.model, Some(Conclusion::Unknown));
+        audit.failure = Some("JEV_TIMEOUT".into());
+        audit.sanitize();
+        assert_eq!(audit.assessment.unwrap().safety, SafetyVerdict::Unknown);
+    }
+
+    #[test]
+    fn assessment_keeps_decisive_refusals_and_separates_access_from_safety() {
+        let mut audit = assessed();
+        audit.model = Some(Conclusion::Deny);
+        audit.assessment.as_mut().unwrap().access = Conclusion::Deny;
+        audit.sanitize();
+        assert_eq!(audit.assessment.unwrap().safety, SafetyVerdict::Benign);
+        audit.finished_batches = 1;
+        audit.sanitize();
+        assert_eq!(
+            audit.assessment.unwrap(),
+            TraceAssessment {
+                access: Conclusion::Deny,
+                safety: SafetyVerdict::Unknown,
+                scope: SafetyScope::Partial,
+            }
+        );
+        let mut early = assessed();
+        early.model = Some(Conclusion::Deny);
+        early.assessment.as_mut().unwrap().safety = SafetyVerdict::Attack;
+        early.partial = true;
+        early.finished_batches = 1;
+        early.sanitize();
+        assert_eq!(early.model, Some(Conclusion::Deny));
+        assert_eq!(early.assessment.unwrap().safety, SafetyVerdict::Attack);
+        assert_eq!(early.assessment.unwrap().access, Conclusion::Unknown);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use pingora::prelude::{HttpPeer, ProxyHttp, Session};
 use pingora::proxy::FailToProxy;
 use pingora::{Error, ErrorSource, ErrorType, Result};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, oneshot};
-use xshield_core::context::trace::TraceBusinessAi;
+use xshield_core::context::trace::{SafetyVerdict, TraceBusinessAi};
 use xshield_core::context::{
     Body, DecisionPath, DecisionRecord, Mode, ObservationSummary, OnBodyOverLimit, Outcome,
     RequestView, Resolved, SessionCredential, SiteSpec, Skip, header_names,
@@ -48,6 +48,7 @@ const HOST_CHARS_MAX: usize = 253;
 
 /// The proxy: one per process, shared by all listeners.
 pub struct EdgeProxy<J: JevPort + 'static> {
+    inspector: Option<Arc<Inspector>>,
     sites: Arc<SiteTable>,
     judging: Judging<J>,
     sink: DecisionSink,
@@ -55,6 +56,8 @@ pub struct EdgeProxy<J: JevPort + 'static> {
     preread: Preread,
     reports: Reports,
 }
+
+type Inspector = dyn Fn(&str, &RequestHeader, &[u8]) -> SafetyVerdict + Send + Sync;
 
 /// How many large request bodies are read at once, and for how long.
 struct Preread {
@@ -76,6 +79,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         edge: String,
     ) -> std::io::Result<Self> {
         Ok(Self {
+            inspector: None,
             sites,
             judging: Judging::new(judge)?,
             sink,
@@ -86,6 +90,22 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
                 window: PREREAD_WINDOW,
             },
         })
+    }
+
+    /// Install a trusted extra veto for per-request business decisions using
+    /// the checked protocol. The callback receives the gateway-generated request
+    /// ID used for the model call, then the parsed header and buffered body
+    /// before origin header rewrites. It cannot create an allow, supply a
+    /// missing provider receipt or prove object ownership.
+    /// It runs on a proxy worker and must be bounded, nonblocking and keep no
+    /// secrets. Return Unknown for any unsupported content or coverage gap.
+    #[must_use]
+    pub fn with_request_inspector(
+        mut self,
+        inspect: impl Fn(&str, &RequestHeader, &[u8]) -> SafetyVerdict + Send + Sync + 'static,
+    ) -> Self {
+        self.inspector = Some(Arc::new(inspect));
+        self
     }
 
     /// Replaces the pre-read limits (64 slots, 30 seconds): a test that must reach them cannot wait
@@ -527,6 +547,7 @@ impl RequestContext {
         route: &Resolved,
     ) -> OwnedFacts {
         OwnedFacts {
+            inspection: None,
             page: self.page.take(),
             hook: self.hook,
             visitor_cookie,
@@ -592,7 +613,18 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             && resolved.logical_path() == header.uri.path()
             && !over_limit
             && (header.method != http::Method::GET || bodyless);
-        let facts = ctx.request_facts(header, visitor_cookie, &buffered, &resolved);
+        let mut facts = ctx.request_facts(header, visitor_cookie, &buffered, &resolved);
+        if !bypass
+            && spec.business_ai().is_some()
+            && let Some(inspect) = &self.inspector
+            && self.judging.judge.request_inspection_enabled()
+        {
+            facts.inspection = Some(if over_limit {
+                SafetyVerdict::Unknown
+            } else {
+                inspect(&facts.request_id, header, body)
+            });
+        }
         let queued = Instant::now();
         let Some((judgement, visitor, permit)) = self.judging.judge(Arc::clone(site), facts).await
         else {

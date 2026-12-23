@@ -314,3 +314,164 @@ fn matching_form_checks_field_limits_and_ignores_older_html_responses() {
     assert!(!lab.valid(6));
     assert!(confirmed_denial(&lab.submit(8, "/dispatch", BODY)));
 }
+
+const LOGIN: &str = concat!(
+    "name=sample+reader&pass=sample%21input&",
+    "form_build_id=form-abcdefghijklmnopqrstuvwxyz0123456789abcdefg&",
+    "form_id=user_login_form&op=Log+in"
+);
+
+#[test]
+fn login_controls_describe_one_registered_entry_before_a_session_exists() {
+    use xshield_core::context::trace::TraceBusinessAi;
+
+    let mut lab = Lab::new();
+    lab.site = SiteSpec::from_json(
+        r#"{"name":"forms","hosts":["local.test"],"origin":"http://local.test",
+            "session":{"cookie":"SID"},"entries":["POST /account/login"],"business_ai":{}}"#,
+    )
+    .unwrap();
+    let route = xshield_core::context::Resolved::plain("/account/login");
+    let mut req = RequestFacts {
+        request_id: &rid(1),
+        method: "POST",
+        path: "/account/login",
+        query: None,
+        content_type: Some(MEDIA),
+        body: LOGIN.as_bytes(),
+        credential: None,
+        client: "",
+        now_ms: lab.now,
+        route: Some(&route),
+        request_headers: &[],
+        headers: &[],
+        method_overrides: &[],
+        body_over_limit: false,
+    };
+    let values = extract_request(req.path, None, req.content_type, req.body);
+    let input = prepare(&lab.key, &lab.site, None, &req, &values, None);
+    let trace = TraceBusinessAi::from_input(&input, "sync");
+    assert_eq!(trace.hook, "missing");
+    assert_eq!(
+        (trace.action.as_str(), trace.targets.len(), trace.partial),
+        ("entry", 0, false)
+    );
+    assert!(input.fields.is_empty());
+    assert!(input.declared_operation.is_none());
+
+    // The order-specific adapter has no independent safety result for this form.
+    let (_, capture) =
+        RequestEvidence::extract_for(&lab.key, &lab.site, &req, &values, None, Some(1));
+    let frame = capture.unwrap().freeze(&input).unwrap();
+    let mut wire = br#"{"model":"fixture"}"#.to_vec();
+    assert!(frame.attach(1, &mut wire));
+    let sent: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(sent["local_context"]["inspection"], "unverified");
+    assert!(sent["local_context"]["input"].is_null());
+
+    let overrides = ["POST".to_owned()];
+    req.method_overrides = &overrides;
+    let changed = prepare(&lab.key, &lab.site, None, &req, &values, None);
+    assert!(changed.incomplete);
+    assert_eq!(changed.targets.len(), 2);
+    assert!(
+        changed
+            .targets
+            .iter()
+            .all(|target| target.origin == "absent")
+    );
+    req.method_overrides = &[];
+    let mut partial = extract_request(req.path, None, req.content_type, req.body);
+    partial.values.pop();
+    assert!(prepare(&lab.key, &lab.site, None, &req, &partial, None).incomplete);
+    req.body_over_limit = true;
+    assert!(prepare(&lab.key, &lab.site, None, &req, &values, None).incomplete);
+}
+
+#[test]
+fn login_form_requires_the_complete_unambiguous_control_set() {
+    let mut lab = Lab::new();
+    let reordered = LOGIN
+        .split('&')
+        .rev()
+        .collect::<Vec<_>>()
+        .join("&")
+        .replace("Log+in", "Log%20in");
+    let input = lab.submit(1, "/login", &reordered);
+    assert_eq!(input.action, "entry");
+    assert!(!input.incomplete);
+    let mut variations = vec![
+        LOGIN.replace("user_login_form", "contact_form"),
+        LOGIN.replace("form-abc", "form-ab"),
+        LOGIN.replace("abcdefg&", "abcdefh&"),
+        LOGIN.replace("sample%21input", "sample%input"),
+        LOGIN.replace("Log+in", "Save"),
+        LOGIN.replace("Log+in", "Log++in"),
+        LOGIN.replace("op=", "o%70="),
+        LOGIN.replace("pass=", "pass=&pass="),
+        LOGIN.replace("sample%21input", ""),
+        LOGIN.replace("sample+reader", ""),
+        format!("{LOGIN}&option=standard"),
+        format!("{LOGIN}&title="),
+        format!("{LOGIN}&_method=POST"),
+        format!("{LOGIN}&"),
+    ];
+    for field in LOGIN.split('&') {
+        variations.push(format!("{LOGIN}&{field}"));
+        variations.push(
+            LOGIN
+                .split('&')
+                .filter(|v| *v != field)
+                .collect::<Vec<_>>()
+                .join("&"),
+        );
+    }
+    for (index, body) in variations.iter().enumerate() {
+        let input = lab.submit(2 + index as u128, "/login", body);
+        assert!(input.incomplete, "case {index}");
+        assert!(!input.fields.iter().any(|name| name == "pass"));
+    }
+}
+
+#[test]
+fn login_metadata_stays_bound_to_the_exact_post_and_preserves_business_targets() {
+    let mut lab = Lab::new();
+    lab.site = SiteSpec::from_json(
+        r#"{"name":"forms","hosts":["local.test"],"origin":"http://local.test",
+            "session":{"cookie":"SID"},"entries":["POST /login","POST /forms","POST /tenant/{id}/login","GET /other/login"],"business_ai":{}}"#,
+    ).unwrap();
+    for (index, (method, path)) in [
+        ("POST", "/forms"),
+        ("POST", "/other/login"),
+        ("GET", "/other/login"),
+        ("POST", "/tenant/demo/login"),
+        ("POST", "/login?"),
+        ("POST", "/login?limit=1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input = lab.send(1 + index as u128, method, path, LOGIN, MEDIA, None);
+        assert_ne!(input.action, "entry");
+        assert_eq!(input.targets.len(), 2);
+        assert!(input.incomplete);
+    }
+    let page = report(1, 1, 1, "28", "enabled");
+    let observed = lab.send(8, "POST", "/login", LOGIN, MEDIA, Some(&page));
+    assert!(observed.incomplete);
+    assert_eq!(observed.targets.len(), 2);
+    let with_object = lab.submit(10, "/login", &format!("{LOGIN}&note_id=28"));
+    assert_eq!(with_object.targets.len(), 3);
+    assert!(with_object.incomplete);
+    let form = lab.submit(11, "/forms", "form_id=28&op=edit");
+    assert_eq!(form.action, "edit");
+    assert_eq!(form.targets.len(), 1);
+    lab.fetch(
+        12,
+        "/forms",
+        r#"[{"form_id":"user_login_form","canEdit":true}]"#,
+    );
+    let known = lab.submit(13, "/login", LOGIN);
+    assert_eq!(known.action, "unknown");
+    assert_eq!(known.targets.len(), 1);
+}

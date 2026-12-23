@@ -233,6 +233,40 @@ def check_site_versions(schema: dict, sample: dict) -> None:
         check(f'decision_log:file_version_{label}', valid(file_schema, row) == file_ok)
 
 
+def check_assessment(schema: dict, sample: dict) -> None:
+    """A complete safety check may accompany an unresolved business decision."""
+    receipt = dict(access='allow', safety='benign', scope='request')
+    audit = dict(version=1, mode='sync', status='completed', action='entry', hook='missing',
+                 targets=[], targets_omitted=0, partial=False, attempts=1, batches=1,
+                 started_batches=1, finished_batches=1, policy='model', reason_source='inferred',
+                 references_supported=False, references_complete=False, model='allow', assessment=receipt)
+    jev = dict(sample['jev'], model='xshield-evidence-v1', route='custom', response=None)
+    trace = dict(v=1, timing={'judge_ms': 0}, business_ai=audit)
+    allowed = dict(sample, jev=jev, trace=trace)
+    check('decision_log:checked_allow', valid(schema, allowed))
+    for reason, change in (
+        ('missing', dict(assessment=None)),
+        ('unverified', dict(assessment=dict(receipt, scope='unverified'))),
+        ('unanswered', dict(assessment=dict(receipt, safety='unknown'))),
+        ('no_batches', dict(finished_batches=0)),
+        ('incomplete', dict(partial=True)),
+        ('missing_ref', dict(references_supported=True)),
+    ):
+        altered = dict(audit, **change)
+        if reason == 'missing':
+            del altered['assessment']
+        row = dict(allowed, trace=dict(trace, business_ai=altered))
+        check(f'negative:checked_allow_{reason}', not valid(schema, row))
+
+    incomplete = dict(audit, partial=True, model='unknown', failure='JEV_UNKNOWN', policy='unknown_deny')
+    refused = dict(allowed, decision_path='jev_unavailable', outcome='would_block',
+                   jev=dict(jev, conclusion='unknown', failure='JEV_UNKNOWN'),
+                   trace=dict(trace, business_ai=incomplete))
+    check('decision_log:independent_safety', valid(schema, refused))
+    incomplete['assessment'] = dict(receipt, scope='partial')
+    check('negative:partial_safety_reported_benign', not valid(schema, refused))
+
+
 def check_decision_log(schema: dict, site_names: list[str]) -> None:
     paths = set(schema['properties']['decision_path']['enum'])
     check('decision_log:outcome_paths_match_schema', paths == OUTCOMES_BY_PATH.keys(),
@@ -265,6 +299,7 @@ def check_decision_log(schema: dict, site_names: list[str]) -> None:
                   trace={'v': 1, 'timing': {'judge_ms': 0},
                          'authorization': {'reason': 'role_denied', 'high_risk': True}})
     check_site_versions(schema, denied)
+    check_assessment(schema, next(row for row in rows if row['decision_path'] == 'jev_allow'))
     for outcome in schema['properties']['outcome']['enum']:
         check(f'decision_log:authorization_denied_{outcome}',
               path_outcome_ok(dict(denied, outcome=outcome)) == (outcome in {'blocked', 'would_block'}))

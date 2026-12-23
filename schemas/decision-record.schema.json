@@ -32,6 +32,23 @@
     "trace": {"$ref": "#/$defs/trace"},
     "jev": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/jev"}], "description": "调用了 Jev，或因限额跳过调用时才有。"}
   },
+  "allOf": [
+    {
+      "if": {"properties": {"trace": {"required": ["business_ai"], "properties": {"business_ai": {"required": ["assessment"]}}}}},
+      "then": {"properties": {"jev": {"type": "object", "properties": {"model": {"const": "xshield-evidence-v1"}, "route": {"const": "custom"}}}}}
+    },
+    {
+      "if": {"properties": {"jev": {"type": "object", "properties": {"model": {"const": "xshield-evidence-v1"}}}, "outcome": {"const": "allowed"}}},
+      "then": {"properties": {
+        "decision_path": {"const": "jev_allow"},
+        "jev": {"properties": {"conclusion": {"const": "allow"}, "failure": {"type": "null"}}, "not": {"required": ["left_out"]}},
+        "trace": {"required": ["business_ai"], "properties": {
+          "partly_judged": {"const": false},
+          "business_ai": {"required": ["assessment"], "properties": {"policy": {"const": "model"}, "model": {"const": "allow"}}}
+        }}
+      }}
+    }
+  ],
   "$defs": {
     "file_site_version": {
       "type": ["integer", "null"], "minimum": -9223372036854775808, "maximum": 9223372036854775807,
@@ -126,7 +143,7 @@
       "properties": {
         "version": {"const": 1},
         "mode": {"enum": ["sync", "async", "static"]},
-        "action": {"enum": ["view", "edit", "delete", "approve", "export", "create", "list", "entry", "grant", "declared", "unknown"]},
+        "action": {"enum": ["view", "edit", "delete", "approve", "export", "create", "list", "entry", "grant", "declared", "option", "unknown"]},
         "targets": {
           "type": "array", "maxItems": 16,
           "items": {
@@ -149,6 +166,15 @@
         "batches": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "计划发送的批次数。"},
         "started_batches": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "至少实际调用一次的批次数，重试只计一批。零值省略，旧记录可能缺失。"},
         "finished_batches": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "收到可解析回答的批次数，包含 UNKNOWN。零值省略，旧记录可能缺失。"},
+        "assessment": {
+          "type": "object", "additionalProperties": false, "required": ["access", "safety", "scope"],
+          "properties": {
+            "access": {"enum": ["allow", "deny", "unknown"]},
+            "safety": {"enum": ["benign", "attack", "unknown"]},
+            "scope": {"enum": ["request", "partial", "unverified"]}
+          },
+          "description": "独立核验协议的同步访问、安全及回执范围。仅完整匹配的全部批次可以记为 benign。缺省表示没有该类记录。"
+        },
         "model": {"enum": ["allow", "deny", "unknown"]},
         "failure": {"enum": ["JEV_CALL_LIMIT", "JEV_HTTP_ERROR", "JEV_NOT_CONFIGURED", "JEV_RATE_LIMITED", "JEV_RESPONSE_INVALID", "JEV_RESPONSE_TOO_LARGE", "JEV_STATE_TOO_LARGE", "JEV_TIMEOUT", "JEV_TRANSPORT", "JEV_UNKNOWN", "JEV_NOT_SENT", "JEV_QUEUE_FULL", "JEV_QUEUE_TIMEOUT", "JEV_QUEUE_CLOSED", "JEV_CHANGED"]},
         "reason_source": {"enum": ["gateway", "reported", "inferred"]},
@@ -160,6 +186,58 @@
         "model_ms": {"type": "integer", "minimum": 0, "maximum": 4294967295}
       },
       "allOf": [
+        {
+          "if": {"required": ["assessment"]},
+          "then": {
+            "properties": {"mode": {"const": "sync"}, "status": {"const": "completed"}},
+            "allOf": [
+              {
+                "if": {"properties": {"model": {"const": "allow"}}},
+                "then": {
+                  "properties": {
+                    "partial": {"const": false}, "failure": false, "action": {"not": {"const": "unknown"}},
+                    "assessment": {"properties": {"access": {"const": "allow"}, "safety": {"const": "benign"}}}
+                  },
+                  "if": {"anyOf": [
+                    {"properties": {"references_supported": {"const": true}}},
+                    {"properties": {"action": {"const": "option"}}}
+                  ]},
+                  "then": {"properties": {"references_complete": {"const": true}}}
+                }
+              },
+              {
+                "if": {"properties": {"assessment": {"anyOf": [
+                  {"properties": {"access": {"const": "deny"}}},
+                  {"properties": {"safety": {"const": "attack"}}}
+                ]}}},
+                "then": {"properties": {"model": {"const": "deny"}}}
+              },
+              {
+                "if": {"properties": {"assessment": {"anyOf": [
+                  {"properties": {"access": {"const": "allow"}}},
+                  {"properties": {"safety": {"const": "benign"}}}
+                ]}}},
+                "then": {
+                  "required": ["started_batches", "finished_batches"],
+                  "properties": {
+                    "batches": {"minimum": 1},
+                    "started_batches": {"minimum": 1}, "finished_batches": {"minimum": 1},
+                    "queue_ms": false
+                  }
+                }
+              },
+              {
+                "if": {"properties": {"assessment": {"properties": {"safety": {"const": "benign"}}}}},
+                "then": {
+                  "properties": {
+                    "assessment": {"properties": {"scope": {"const": "request"}}},
+                    "failure": {"const": "JEV_UNKNOWN"}
+                  }
+                }
+              }
+            ]
+          }
+        },
         {"if": {"properties": {"status": {"const": "completed"}}}, "then": {"required": ["model"], "properties": {"attempts": {"minimum": 1}}}},
         {"if": {"properties": {"status": {"const": "started"}}}, "then": {"properties": {"attempts": {"minimum": 1}}}},
         {"if": {"properties": {"references_complete": {"const": true}}}, "then": {"properties": {"references_supported": {"const": true}}}}
