@@ -395,7 +395,7 @@ impl Document {
             }
             "submit" if row.is_none() && !value.is_empty() => Control::Button {
                 value: v,
-                preview: name == "preview" && value.eq_ignore_ascii_case("preview"),
+                preview: name == "preview",
             },
             _ => return None,
         };

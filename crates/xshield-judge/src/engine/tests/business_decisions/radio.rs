@@ -284,10 +284,6 @@ async fn a_head_fallback_is_distinct_from_unavailable_controls_in_the_form() {
 
 #[tokio::test]
 async fn a_preview_can_only_narrow_the_original_observation() {
-    let page = PAGE.replace(
-        "</form>",
-        r#"<input type="submit" name="preview" value="Preview"></form>"#,
-    );
     let preview = POST.replace("submit=Save", "preview=1");
     let headers = [
         ("Host".into(), "desk.test".into()),
@@ -297,18 +293,32 @@ async fn a_preview_can_only_narrow_the_original_observation() {
         ("Sec-Fetch-Dest".into(), "empty".into()),
         ("X-Requested-With".into(), "XMLHttpRequest".into()),
     ];
-    for (same_page, twice, submitted, matched) in [
-        (true, false, POST.to_owned(), true),
-        (false, false, POST.to_owned(), false),
-        (true, true, POST.to_owned(), false),
-        (true, false, POST.replace("ac%63ept", "resolve"), false),
+    for (caption, same_page, twice, submitted, matched) in [
+        ("Preview", true, false, POST.to_owned(), true),
+        ("1", true, false, POST.to_owned(), true),
+        ("预览", true, false, POST.to_owned(), true),
+        ("", true, false, POST.to_owned(), false),
+        ("1", false, false, POST.to_owned(), false),
+        ("预览", true, true, POST.to_owned(), false),
         (
+            "Preview",
+            true,
+            false,
+            POST.replace("ac%63ept", "resolve"),
+            false,
+        ),
+        (
+            "Preview",
             true,
             false,
             POST.replace("sampleRevision", "nextRevision"),
             false,
         ),
     ] {
+        let page = PAGE.replace(
+            "</form>",
+            &format!(r#"<input type="submit" name="preview" value="{caption}"></form>"#),
+        );
         let (site, judge) = listed("observe").await;
         fetch(&judge, &site, read(B, JOB, 120), &page).await;
         for id in if twice { &[C, D][..] } else { &[C][..] } {
@@ -338,7 +348,8 @@ async fn a_preview_can_only_narrow_the_original_observation() {
                 .form_choice
                 .as_ref()
                 .map(|choice| choice.source.as_str()),
-            matched.then_some(B)
+            matched.then_some(B),
+            "preview caption {caption:?}"
         );
     }
 }
