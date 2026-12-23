@@ -469,13 +469,24 @@ rtk python3 scripts/measure_effectiveness.py business --labels target/business/m
 
 ### 本地上下文模型验收
 
-**仓库内可复跑的检查**。在仓库根目录运行以下命令。前两项仅使用 Python 标准库及仓库代码，最后一项需要控制台的 Playwright 和配套 Chromium。它们分别验证回环协议、计数逻辑和浏览器上报，均不依赖训练语料或外部模型。
+**仓库内可复跑的检查**。在仓库根目录运行以下命令。前两项仅使用 Python 标准库及仓库代码，最后一项需要控制台的 Playwright 和配套 Chromium。它们分别验证回环协议、计数逻辑和浏览器上报，均独立于训练语料和外部模型。
 
 ```sh
 rtk python3 -B -m unittest discover -s tests/security-lab -p 'test_local_context_provider.py'
 rtk python3 -B -m unittest discover -s tests/security-lab -p 'test_context_bench.py'
 rtk node tests/security-lab/test_business_hook.cjs
 ```
+
+**离线证据与动作训练**。以下检查使用内置合成样例。第一项仅用 Python 标准库。第二项在单独的训练环境里跑 CPU 小模型，验证损失、可重复训练、批量证据约束与推理门槛。本机使用 Python 3.14 和 PyTorch 2.12.1，PyTorch 用于自动求导与优化，主体为 [BSD-3-Clause](https://github.com/pytorch/pytorch/blob/main/LICENSE)，安装包内的其他组件各有许可。网关与常规 CI 不加载训练库。
+
+```sh
+rtk python3 -B -m unittest discover -s tests/security-lab -p 'test_context_proof.py'
+rtk python3 -B tests/security-lab/context_readout_check.py
+```
+
+- `scripts/context_proof.py` 的 `details(snapshot, bind)` 按提交顺序核对对象和来源，返回匿名选项证据。`present` 表示找到该项，仍须核对声明、时效及冲突。`not_listed` 仅表示本次有效、完整的匹配记录内未列出该选项。`unobserved` 表示没有充分记录。传入冻结包的 `bind` 时还会核对逐项引用与状态。此函数只用于离线复核。
+- `scripts/context_readout.py` 的 `checkpoints(features, actions, subtypes, weights, seed=817, auxiliary=0.32)` 每轮返回轮次和当前模型。保存候选时复制选中的参数。特征为 CPU 上的二维 float32 张量，只来自提交前的脱敏表单文案、字段和命令。其余三个参数都是逐行对齐的一维张量，动作和子类用 int64 对应模块中的枚举，无子类填 `IGNORE`，正权重用 float32。子类监督细分范围外操作，只参与计算训练损失。
+- 用独立业务答案对齐样本。把原表单及衍生行放在同一分区，按软件家族和时间分隔训练、开发与封存集。对输入、标签次序和编码器分别留存摘要。请求编号、角色真值、事后结果与已有处置不得作为输入。选参只用开发集。用 `combine` 同时检查所有目标的 15 维事实，避免单个目标的展示依据扩展到整批。最高分动作仍须通过置信度检查。授权和整请求安全另行核验。
 
 **冻结资产实验**。下文的推理、历史回归和性能命令需要另行持有对应的研究包。仓库提供适配器、测试和校验摘要。适配器逐项核对五个运行模块、模型、词表和选择参数，缺文件或摘要不匹配时终止加载。完整的适配器集成测试还要读取包内的 `results/examples.jsonl` 和 `data/audit_unseen_episodes.jsonl.gz`，历史回归需要封存样本与错误清单。运行回执、截图和样本分别保存在仓库外的受控目录，只有完整资产实验能报告该模型实际推理的成绩。
 
