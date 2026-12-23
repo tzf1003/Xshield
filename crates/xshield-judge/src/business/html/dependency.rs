@@ -171,7 +171,7 @@ fn visitor_style(reader: &Reader<'_>, tag: &Tag<'_>) -> Option<Digest16> {
     style_digest(reader.key, path, query)
 }
 
-fn single<'a>(req: &'a RequestFacts<'_>, name: &str) -> Option<&'a str> {
+pub(super) fn single<'a>(req: &'a RequestFacts<'_>, name: &str) -> Option<&'a str> {
     let mut matching = req
         .headers
         .iter()
@@ -211,26 +211,31 @@ impl Dependency {
             return None;
         }
         let link = file(key, req.path, req.query, single(req, "sec-fetch-dest")?)?;
-        let raw = single(req, "referer")?;
-        let origin = raw
-            .strip_prefix("https://")
-            .or_else(|| raw.strip_prefix("http://"))?;
-        let host = single(req, "host")?;
-        let path = origin.strip_prefix(host)?;
-        if host.is_empty()
-            || host.contains(['/', '@', '?', '#'])
-            || !forms::path_ok(path)
-            || carries_credential(raw, req.credential)
-            || carries_credential(req.path, req.credential)
-            || req
-                .query
-                .is_some_and(|q| carries_credential(q, req.credential))
-        {
-            return None;
-        }
+        let path = referring_path(req)?;
         Some(Self {
             page: key.mac("business.document", path.as_bytes()),
             link,
         })
     }
+}
+
+pub(super) fn referring_path<'a>(req: &'a RequestFacts<'_>) -> Option<&'a str> {
+    let raw = single(req, "referer")?;
+    let origin = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))?;
+    let host = single(req, "host")?;
+    let path = origin.strip_prefix(host)?;
+    if host.is_empty()
+        || host.contains(['/', '@', '?', '#'])
+        || !forms::path_ok(path)
+        || carries_credential(raw, req.credential)
+        || carries_credential(req.path, req.credential)
+        || req
+            .query
+            .is_some_and(|q| carries_credential(q, req.credential))
+    {
+        return None;
+    }
+    Some(path)
 }

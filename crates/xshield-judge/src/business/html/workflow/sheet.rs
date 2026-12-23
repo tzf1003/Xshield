@@ -1,6 +1,7 @@
 //! Collect one closed native form during the existing bounded HTML walk.
 use super::Link;
 use super::{Controls, Field, Offer, SelectedState, Target, editor, field, forms, state};
+use crate::business::html::radio;
 use crate::business::html::{Reader, Tag};
 use crate::context::ContextKey;
 
@@ -14,10 +15,37 @@ enum Position {
 struct Ancestor {
     name: String,
     blocked: bool,
+    unavailable: bool,
     object: Option<Target>,
 }
 
 impl Ancestor {
+    fn new(reader: &Reader<'_>, tag: &Tag<'_>, parent: Option<&Self>) -> Self {
+        let name = tag.name.as_str();
+        let declared = tag
+            .attrs
+            .iter()
+            .any(|(name, _)| name.strip_prefix("data-").is_some_and(super::id_field));
+        let object = tag.id(reader).map(|owner| Target {
+            id: reader.key.mac("value", owner.id.as_bytes()),
+            kind: owner.kind,
+        });
+        let unavailable = unavailable(tag)
+            || (declared && object.is_none())
+            || parent.is_some_and(|p| p.unavailable || object.is_some_and(|t| !p.contains(t)))
+            || matches!(
+                name,
+                "noscript" | "iframe" | "object" | "svg" | "math" | "datalist"
+            )
+            || name == "details" && tag.get("open").is_none();
+        Self {
+            name: name.to_owned(),
+            blocked: unavailable || name == "fieldset" || parent.is_some_and(|p| p.blocked),
+            unavailable,
+            object: object.or_else(|| parent.and_then(|p| p.object)),
+        }
+    }
+
     fn contains(&self, target: Target) -> bool {
         self.object.is_none_or(|owner| {
             owner.id == target.id && owner.kind.is_none_or(|kind| target.kind == Some(kind))
@@ -28,6 +56,7 @@ impl Ancestor {
 /// The editor link and its destination are different responses. Track enclosing
 /// restrictions on both, without treating a link as proof of a submitted form.
 pub(in crate::business::html) struct Document {
+    radio: Option<radio::Document>,
     sheet: Option<Sheet>,
     links: std::collections::HashSet<Link>,
     stack: Vec<Ancestor>,
@@ -37,6 +66,7 @@ impl Document {
     pub(in crate::business::html) fn new(reader: &Reader<'_>, path: &str) -> Self {
         Self {
             sheet: Sheet::new(reader, path),
+            radio: radio::Document::new(reader, path),
             links: std::collections::HashSet::new(),
             stack: Vec::new(),
         }
@@ -56,6 +86,9 @@ impl Document {
         {
             sheet.position = Position::After;
         }
+        if let Some(radio) = &mut self.radio {
+            radio.end(name, self.stack.len());
+        }
         true
     }
 
@@ -71,27 +104,22 @@ impl Document {
             return None;
         }
         let parent = self.stack.last();
-        let declared = tag
-            .attrs
-            .iter()
-            .any(|(name, _)| name.strip_prefix("data-").is_some_and(super::id_field));
-        let object = tag.id(reader).map(|owner| Target {
-            id: reader.key.mac("value", owner.id.as_bytes()),
-            kind: owner.kind,
-        });
-        let blocked = unavailable(tag)
-            || (declared && object.is_none())
-            || parent.is_some_and(|p| p.blocked || object.is_some_and(|t| !p.contains(t)))
-            || matches!(
-                name,
-                "noscript" | "iframe" | "object" | "svg" | "math" | "fieldset" | "datalist"
-            )
-            || name == "details" && tag.get("open").is_none();
-        let here = Ancestor {
-            name: name.to_owned(),
-            blocked,
-            object: object.or_else(|| parent.and_then(|p| p.object)),
-        };
+        let here = Ancestor::new(reader, tag, parent);
+        let blocked = here.blocked;
+        if let Some(radio) = &mut self.radio
+            && radio
+                .tag(
+                    reader,
+                    tag,
+                    caption,
+                    path,
+                    self.stack.len(),
+                    here.unavailable || !here.contains(radio.target()),
+                )
+                .is_none()
+        {
+            self.radio = None;
+        }
         if let Some(form) = &mut self.sheet {
             if name == "form" && !here.contains(form.target) {
                 return None;
@@ -168,6 +196,7 @@ impl Document {
             return None;
         }
         Some(super::EditorPage {
+            radio: self.radio.and_then(|form| form.finish(key)),
             links: self.links,
             offer: self.sheet.and_then(|form| form.finish(key)),
         })

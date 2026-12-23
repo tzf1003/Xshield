@@ -7,9 +7,18 @@ use super::{
 };
 use crate::business::html::{
     Binding,
+    radio::{Menu, Selection},
     workflow::{Link, Offer},
 };
+use crate::context::request_text;
 use xshield_core::context::business::BusinessInput;
+use xshield_core::context::trace::TraceFormChoice;
+
+#[derive(Debug)]
+pub(super) struct Preview {
+    source: u128,
+    selection: Selection,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Bound {
@@ -20,6 +29,7 @@ pub(super) struct Bound {
 
 #[derive(Debug)]
 pub(super) struct Page {
+    radio: Option<Box<Menu>>,
     editor: Option<Editor>,
     links: std::collections::HashSet<Link>,
     location: (Digest16, Option<Digest16>),
@@ -35,6 +45,24 @@ struct Editor {
 }
 
 impl Object {
+    // A form is meaningful only after an independently readable link. A
+    // replacement or withdrawal ends the join even within the same grant.
+    fn read_before(&self, document: u128, now: u64) -> Option<Right> {
+        let view = *self.rights.get(&Action::View)?;
+        (self.latest.request < document
+            && self.latest.live(now)
+            && !self.latest.prefetch
+            && !self.latest.mixed
+            && self.rights.values().all(|right| !right.prohibited())
+            && view.permission == Some(Permission::Allow)
+            && view.source.request < document
+            && view.source.live(now)
+            && !view.source.prefetch
+            && !view.source.mixed
+            && view.ui.is_none_or(|u| u.control == Control::Enabled))
+        .then_some(view)
+    }
+
     // The edit page must be downstream of an independent, live edit grant.
     // Selecting a workflow state never relaxes a separate prohibition.
     fn editor_grant(&self, document: u128, now: u64) -> Option<Right> {
@@ -86,6 +114,88 @@ impl Editor {
 }
 
 impl Evidence {
+    // The observation has no path into the rights map or model input. One
+    // visit can explain at most one submission, even when it was incomplete.
+    pub(super) fn take_radio(&mut self, req: &RequestEvidence<'_>) -> Option<TraceFormChoice> {
+        let route = req.radio?;
+        let target = route.target;
+        let [row] = self.objects.get_mut(&target.id)?.as_mut_slice() else {
+            return None;
+        };
+        if row.kind != target.kind || req.id <= row.radio_request {
+            return None;
+        }
+        let prior = std::mem::replace(&mut row.radio_request, req.id);
+        let preview = row.preview.take();
+        let page = preview.as_ref().map_or(prior, |p| p.source);
+        let post = req.posted.as_ref()?;
+        if page <= self.evicted_before
+            || req.targets.as_slice() != [target]
+            || req.query.is_some()
+            || req.background
+            || req.prefetch
+            || req.report.is_some()
+        {
+            return None;
+        }
+        row.read_before(page, req.now)?;
+        let doc = self.documents.get(&page)?;
+        if req.now >= doc.expires {
+            return None;
+        }
+        let menu = doc.forms.as_ref()?.radio.as_ref()?;
+        // Two current pages with the same revision cannot be distinguished
+        // by a native POST. Do not attribute either one to the latest tab.
+        if menu.route != route
+            || req.now < self.radio_gap_until
+            || self.documents.iter().any(|(&id, other)| {
+                id != page && req.now < other.expires && other.radio_revision == Some(menu.revision)
+            })
+        {
+            return None;
+        }
+        let selection = menu.selected(post)?;
+        if post.preview {
+            // A single background preview constrains the next submit. It
+            // never supplies a menu, renews one, or proves a successful write.
+            if preview.is_none() {
+                row.preview = Some(Box::new(Preview {
+                    source: page,
+                    selection,
+                }));
+            }
+            return None;
+        }
+        if preview.is_some_and(|p| p.selection != selection || self.pending.contains_key(&prior)) {
+            return None;
+        }
+        Some(TraceFormChoice {
+            source: request_text(page)?,
+            options: selection.count,
+            selected: selection.index,
+        })
+    }
+
+    fn radio_menu(&self, obs: &OriginEvidence, lease: &Lease) -> Option<Box<Menu>> {
+        let menu = obs.radio.as_ref()?;
+        let [(target, proof)] = lease.checks.as_slice() else {
+            return None;
+        };
+        if menu.route.target != *target
+            || lease.action != Some(Action::View)
+            || lease.query.is_some()
+            || lease.document.is_some()
+            || proof.ambiguous
+            || proof.expired
+            || obs.mixed_ids.contains(&target.id)
+        {
+            return None;
+        }
+        let row = self.single(*target)?;
+        (row.radio_request == obs.id && row.read_before(obs.id, obs.now)? == proof.right?)
+            .then(|| Box::new(menu.clone()))
+    }
+
     fn single(&self, target: Target) -> Option<&Object> {
         let [row] = self.objects.get(&target.id)?.as_slice() else {
             return None;
@@ -334,8 +444,12 @@ impl Evidence {
             .filter(|_| !restrict)
             .and_then(|offer| Editor::issued(obs, lease?, source, self.single(offer.target)?))
             .filter(|editor| self.linked(editor, obs.now));
+        let radio = lease
+            .filter(|_| !restrict && !source.prefetch)
+            .and_then(|l| self.radio_menu(obs, l));
         if let Some(doc) = self.documents.get_mut(&obs.id) {
             doc.forms = Some(Page {
+                radio,
                 editor,
                 links: if restrict || source.prefetch {
                     std::collections::HashSet::new()

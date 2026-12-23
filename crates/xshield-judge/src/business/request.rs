@@ -199,6 +199,8 @@ pub struct RequestEvidence<'a> {
     pub(super) hints: Vec<Target>,
     pub(super) editor: Option<(Target, Digest16)>,
     pub(super) native: Option<super::html::workflow::Submission>,
+    pub(super) radio: Option<super::html::radio::Route>,
+    pub(super) posted: Option<super::html::radio::Submission>,
     pub(super) form_target: Option<Target>,
     pub(super) dependency: Option<super::html::Dependency>,
     pub(super) fields: Submitted,
@@ -250,6 +252,8 @@ impl<'a> RequestEvidence<'a> {
             hints: Vec::new(),
             editor: None,
             native: None,
+            radio: None,
+            posted: None,
             form_target: None,
             dependency: None,
             fields: Submitted::default(),
@@ -286,6 +290,22 @@ impl<'a> RequestEvidence<'a> {
         if data.ttl > 0 && data.fields.selection.is_none() {
             data.read_editor(site, req, values, report);
             data.read(site, req, values);
+            if req
+                .route
+                .is_none_or(|route| route.logical_path() == req.path)
+            {
+                data.radio = super::html::radio::route(key, req.path);
+                if data.radio.is_some()
+                    && matches!(data.input.action.as_str(), "unknown" | "declared")
+                    && report.is_none()
+                    && !req.body_over_limit
+                    && !values.truncated
+                    && !values.method_field_unread
+                    && req.method_overrides.is_empty()
+                {
+                    data.posted = super::html::radio::submission(key, site, req);
+                }
+            }
             if !data.input.incomplete
                 && let Some((reference, prefix)) = landing_reference(site, req)
             {
@@ -345,13 +365,14 @@ impl<'a> RequestEvidence<'a> {
     /// release the session lock as soon as this method returns.
     #[must_use]
     pub fn apply(self, session: Option<&mut SessionContext>) -> BusinessInput {
-        self.apply_for(session, None)
+        self.apply_for(session, None, &mut None)
     }
 
     pub(crate) fn apply_for(
         mut self,
         session: Option<&mut SessionContext>,
         capture: Option<&mut super::local::Capture>,
+        choice: &mut Option<xshield_core::context::trace::TraceFormChoice>,
     ) -> BusinessInput {
         if self.ttl == 0 {
             return BusinessInput::default();
@@ -369,7 +390,7 @@ impl<'a> RequestEvidence<'a> {
         let Some(session) = session else {
             return Evidence::unbound(self);
         };
-        Evidence::for_session(session, self.policy, self.id).prepare(self, capture)
+        Evidence::for_session(session, self.policy, self.id).prepare(self, capture, choice)
     }
 
     fn read(&mut self, site: &SiteSpec, req: &RequestFacts<'_>, values: &ExtractedRequest) {

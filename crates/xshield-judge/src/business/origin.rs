@@ -58,6 +58,7 @@ pub struct OriginEvidence {
     pub(super) forms: Vec<html::Binding>,
     pub(super) links: HashSet<html::workflow::Link>,
     pub(super) workflow: Option<html::workflow::Offer>,
+    pub(super) radio: Option<html::radio::Menu>,
     pub(super) styles: Vec<Digest16>,
     pub(super) identity: Identity,
     // Only unqualified root claims need the original request to distinguish
@@ -98,6 +99,7 @@ impl OriginEvidence {
             forms: Vec::new(),
             links: HashSet::new(),
             workflow: None,
+            radio: None,
             styles: Vec::new(),
             identity: Identity::default(),
             envelope: Identity::default(),
@@ -165,6 +167,7 @@ impl OriginEvidence {
             reader.data.forms = forms;
             if obs.method == "GET" && path == obs.path && media == "text/html" {
                 reader.data.workflow = editor.offer;
+                reader.data.radio = editor.radio;
                 reader.data.links = editor.links;
             } else {
                 reader.data.styles.clear();

@@ -4,6 +4,7 @@ mod dependency;
 pub(super) use dependency::Dependency;
 pub(crate) use dependency::style_digest;
 mod forms;
+pub(super) mod radio;
 pub(super) mod workflow;
 pub(super) use forms::{Binding, is_form, submission};
 
