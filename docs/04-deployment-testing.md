@@ -506,6 +506,8 @@ rtk python3 -B tests/security-lab/context_campaign.py --edge /lab/xshield-edge -
 - `context_campaign.py` 先冻结答案和提交。一次登录内多次动作同时给出全部动作及首次动作结果。观察模式统计拟拒绝，原请求仍到达源站。拦截模式按网关实际决定、客户端结果和源站收件共同计分。路径标签与业务权限标签保留分歧。模型无法给出动作导致的保守拒绝，不能计为原因正确。用 `input_diversity` 核对模型实际看到的不同输入。重复的输入张量不能作为独立语义样本。
 - `verified` 表示证据可核验，`passed` 表示效果达到门槛。覆盖率要同时报告动作提交、辅助业务请求和全部请求三种分母。按编号对齐 `client.jsonl`、`gateway.jsonl`、`audit-0.jsonl` 和 `origin.jsonl`，检查 `report.json`、`results.jsonl` 和 `failures.jsonl`。脚本返回 1 时检查失败项，保留错误样本。
 
+在每种模式的 `report.json` 和 `summary.json` 中，`invocation_coverage` 按 `submissions`、`auxiliary`、`all_http` 分列提交、辅助步骤和两类合计的 ONNX 调用。分母使用计划请求数，缺报仍在分母内。检查 `verified` 排除额外请求或重复回执。订单实验的 `gates.onnx_coverage` 只衡量提交，登录和列表的协议核验不计为推理。产品全量覆盖还要看 `all_http`。
+
 **浏览器**。真实 Chromium 需使用安装了项目 Playwright 依赖和匹配浏览器的另一个进程，共享同一隔离网络命名空间。先运行第一条命令，出现等待提示后，在浏览器容器的 `/lab` 中运行第二条。若浏览器位于其他路径，可在端口后传入可执行文件的绝对路径。浏览器访问真实网关，脚本比对注入内容、列表、按钮、选择及网关和模型引用。单独加 `--concurrent` 验证同页独立提交及控件变化。用 `--cases` 指定重新构造的封存题时，每组重新启动两端。
 
 ```sh

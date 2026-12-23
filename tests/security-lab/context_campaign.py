@@ -640,6 +640,17 @@ def diversity(feeds, requests):
                 max_frequency=max(feeds.values(), default=None))
 
 
+def invocation_coverage(totals, auxiliary):
+    """Count ONNX invocations against every planned step, including missing replies."""
+    actions, invoked = totals["actions"], totals["invoked"]
+    setup, setup_invoked = auxiliary["planned"], auxiliary["onnx"]
+    return {
+        "submissions": wilson_rate(invoked, actions),
+        "auxiliary": wilson_rate(setup_invoked, setup),
+        "all_http": wilson_rate(invoked + setup_invoked, actions + setup),
+    }
+
+
 def acceptance_gates(totals, first, verified):
     gates = dict(evidence=verified, onnx_coverage=totals["invoked"] == totals["actions"] > 0)
     for axis in ("path", "permission"):
@@ -745,6 +756,7 @@ def score(folder, cases, model_sha, mode, output=None):
     gates = acceptance_gates(totals, first, verified)
     return dict(mode=mode, actual_enforcement=not observing, gates=gates, verified=verified,
                 unmatched=extras, inconsistent_forms=bad_forms, auxiliary=auxiliary,
+                invocation_coverage=invocation_coverage(totals, auxiliary),
                 input_diversity=diversity(feeds, totals["actions"]), strict_reason_examples=strict_examples,
                 first_action_per_login=summary(first), **summary(totals),
                 groups={k: dict(summary(v), input_diversity=diversity(group_feeds[k], v["actions"]))
@@ -774,15 +786,18 @@ def write_summary(folder, manifest, reports):
         report = reports[mode]
         groups = report["groups"]
         compact[mode] = {k: report[k] for k in ("verified", "passed", "gates", "counts", "rates", "auxiliary",
-                                                "input_diversity", "strict_reason_examples")}
+                                                "invocation_coverage", "input_diversity", "strict_reason_examples")}
         compact[mode]["groups"] = {key: dict(counts=g["counts"], input_diversity=g["input_diversity"])
                                     for key, g in groups.items()}
         c, aux = report["counts"], report["auxiliary"]
+        http = report["invocation_coverage"]["all_http"]
+        percent = f"{http['value']:.3%}" if http["den"] else "缺少样本"
         decision = "拟拦" if mode == "observe" else "实拦"
         lines.extend([
             "", f"## [{title}]({mode}/report.json)", "",
             f"提交调用 ONNX {c['invoked']}/{c['actions']}，其中异步分析完成 {c['late']} 笔。"
             f"辅助请求调用 ONNX {aux['onnx']}/{aux['planned']}。"
+            f"全部计划 HTTP 请求调用 ONNX {http['num']}/{http['den']}（{percent}）。"
             f"逐对象引用匹配 {c['matched_objects']}/{c['objects']}，结论和原因匹配 {c['explained_objects']}/{c['objects']}。",
             f"模型返回 UNKNOWN {c['unknown']} 笔，独立安全结论为 UNKNOWN {c['attack_unknown']} 笔。", "",
         ])

@@ -11,6 +11,20 @@ import unittest
 from unittest.mock import patch
 
 import context_bench as cb
+from context_campaign import invocation_coverage
+
+
+class InvocationCoverage(unittest.TestCase):
+    def test_entry_checks_and_missing_submissions_keep_their_denominators(self):
+        submissions = Counter(actions=4, invoked=3)
+        entries = Counter(planned=6, service=6, onnx=0)
+        coverage = invocation_coverage(submissions, entries)
+        self.assertEqual(coverage["submissions"]["value"], 0.75)
+        self.assertEqual(coverage["auxiliary"]["value"], 0.0)
+        self.assertEqual(coverage["all_http"]["value"], 0.3)
+        entries.update(onnx=2)
+        self.assertEqual(invocation_coverage(submissions, entries)["all_http"]["num"], 5)
+        self.assertIsNone(invocation_coverage(Counter(), Counter())["all_http"]["value"])
 
 
 def request_id(n):
