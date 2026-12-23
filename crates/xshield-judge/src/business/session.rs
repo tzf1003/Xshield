@@ -614,9 +614,9 @@ impl Evidence {
                 ..Proof::default()
             };
         }
-        if let Some(id) = fields.workflow {
+        if let Some(workflow) = fields.workflow.as_deref() {
             return self
-                .workflow_proof(id, target, fields, now)
+                .workflow_proof(workflow, target, fields, now)
                 .unwrap_or_default();
         }
         let form = fields.form.and_then(|s| self.form(s, document, now));

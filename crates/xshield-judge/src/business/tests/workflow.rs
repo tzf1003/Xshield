@@ -257,12 +257,57 @@ fn explicit_owners_and_visible_ancestors_constrain_the_offer() {
 }
 
 #[test]
+fn other_roles_do_not_block_an_authors_edits_but_destination_limits_still_apply() {
+    let page = PAGE.replace(
+        "</select>",
+        r#"<option value="published">Published</option></select>"#,
+    );
+    for (flag, denied) in [
+        ("canArchive", None),
+        ("canApprove", Some("published")),
+        ("canPublish", Some("published")),
+        ("canSubmitForReview", Some("review")),
+        ("canSaveDraft", Some("draft")),
+    ] {
+        for state in ["draft", "review", "published"] {
+            let mut lab = Lab::new();
+            let other = format!(r#"[{{"id":28,"{flag}":false,"canEdit":true}}]"#);
+            lab.fetch(1, "/articles", &other);
+            lab.fetch(2, "/index", LIST);
+            lab.fetch(3, EDIT, &page);
+            let body = POST.replace("=review", &format!("={state}"));
+            let input = select(&mut lab, 4, &body);
+            let blocked = denied == Some(state);
+            assert_eq!(
+                input.selected_state.map(SelectedState::name),
+                Some(state),
+                "{flag}"
+            );
+            assert_eq!(confirmed_denial(&input), blocked, "{flag} {state}");
+            let row = &input.targets[0];
+            assert_eq!(row.origin, if blocked { "deny" } else { "allow" });
+            assert_eq!(row.source, Some(rid(if blocked { 1 } else { 3 })));
+            if !blocked {
+                assert!(lab.valid(4));
+            }
+        }
+    }
+}
+
+#[test]
 fn ordinary_text_and_unresolved_status_are_distinct() {
     let mut lab = Lab::new();
     lab.fetch(1, "/articles", LIST);
     let address = select(&mut lab, 2, "billing_state=Florida");
     assert!(!address.incomplete);
     assert!(address.selected_state.is_none());
+    let mut article = String::from("body=");
+    article.extend(std::iter::repeat_n('x', 64 * 1024 - article.len()));
+    for (i, suffix) in ["", "x", "&state=", "&status=review"].iter().enumerate() {
+        let input = select(&mut lab, 20 + i as u128, &format!("{article}{suffix}"));
+        assert_eq!(input.incomplete, i >= 2, "{suffix}");
+        assert!(input.selected_state.is_none());
+    }
     for (i, form) in ["state=", "status=published", "editor%5B0%5D%5Bstage%5D="]
         .iter()
         .enumerate()

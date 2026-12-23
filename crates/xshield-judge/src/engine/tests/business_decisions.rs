@@ -449,6 +449,24 @@ async fn a_pending_editor_refresh_keeps_an_old_save_incomplete() {
 }
 
 #[tokio::test]
+async fn long_article_edits_keep_their_normal_path_and_check_a_trailing_state() {
+    let site = policy("deny", "deny");
+    let article = format!("body={}", "x".repeat(64 * 1024 - 5));
+    for (suffix, expected) in [("", true), ("x", true), ("x&state=published", false)] {
+        let judge = Judge::new(ContextKey::new(vec![1; 32]), FakeJev::new());
+        source(&judge, &site, br#"[{"order_id":1001,"canEdit":true}]"#).await;
+        let body = format!("{article}{suffix}");
+        let result = judge.judge(&site, &submit_editor(body.as_bytes())).await;
+        assert_eq!(result.forward, expected, "{suffix}");
+        let sent = judge.jev.sent();
+        let post: serde_json::Value = serde_json::from_str(sent.last().unwrap()).unwrap();
+        let input = &post["state"]["request"]["business_ai"];
+        assert_eq!(input["incomplete"], !expected);
+        assert!(input.get("selected_state").is_none());
+    }
+}
+
+#[tokio::test]
 async fn selected_state_needs_a_checked_edit_even_when_both_site_exceptions_allow() {
     let site = policy("allow", "allow");
     let body = form_body("review");

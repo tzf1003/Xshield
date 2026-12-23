@@ -251,13 +251,14 @@ fn decode(raw: &str) -> Option<String> {
 // The common extractor intentionally omits empty strings and can stop at
 // its limit. A present state slot must still prevent generic edit fallback.
 pub(in crate::business) fn has_state(body: &[u8]) -> bool {
-    body.len() > 64 * 1024
-        || body.split(|&b| b == b'&').any(|pair| {
-            let name = pair.split(|&b| b == b'=').next().unwrap_or_default();
-            name.len() <= 3 * 64
-                && std::str::from_utf8(name)
-                    .is_ok_and(|raw| SelectedState::is_field(&percent_decode(raw, true)))
-        })
+    // The 64 KiB limit applies to proving a closed workflow, not to regular
+    // text edits. Inspect only the bounded key of each submitted pair here.
+    body.split(|&b| b == b'&').any(|pair| {
+        let name = pair.split(|&b| b == b'=').next().unwrap_or_default();
+        name.len() <= 3 * 64
+            && std::str::from_utf8(name)
+                .is_ok_and(|raw| SelectedState::is_field(&percent_decode(raw, true)))
+    })
 }
 
 // Keep the same fail-closed policy when the choice is absent, including a

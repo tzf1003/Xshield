@@ -50,10 +50,6 @@ impl Object {
             || right.source.prefetch
             || right.source.mixed
             || right.ui.is_some_and(|ui| ui.control != Control::Enabled)
-            || self.rights.iter().any(|(action, r)| {
-                matches!(action, Action::Approve | Action::Declared(_))
-                    && (r.prohibited() || r.ui.is_some_and(|ui| ui.control != Control::Enabled))
-            })
         {
             return None;
         }
@@ -224,7 +220,8 @@ impl Evidence {
         }
         // Use the closed decoding of the complete body only after validating
         // both ends. The general extractor's echo set remains in force.
-        req.fields = Submitted::workflow(req.key, editor.source.request, &post.fields);
+        req.fields =
+            Submitted::workflow(req.key, editor.source.request, post.selected, &post.fields);
         req.targets = vec![post.target];
         req.input = BusinessInput {
             action: "edit".into(),
@@ -237,18 +234,29 @@ impl Evidence {
 
     pub(super) fn workflow_proof(
         &self,
-        id: u128,
+        workflow: &super::super::request::Workflow,
         target: Target,
         fields: &Submitted,
         now: u64,
     ) -> Option<Proof> {
         let (editor, row) = self.editor_for(target, now)?;
+        let id = workflow.document;
         if editor.source.request != id {
             return None;
         }
         let mut proof = row.scoped_proof(target, Some(Action::Edit), fields, now, None);
         let right = proof.right.as_mut()?;
         if !right.prohibited() {
+            for action in &workflow.restrictions {
+                if let Some(limit) = row.rights.get(action) {
+                    if limit.prohibited() {
+                        return Some(row.proof(Some(*action), now));
+                    }
+                    if limit.ui.is_some_and(|ui| ui.control != Control::Enabled) {
+                        return None;
+                    }
+                }
+            }
             right.source = editor.source;
             right.interval = id;
             right.ui = None;
