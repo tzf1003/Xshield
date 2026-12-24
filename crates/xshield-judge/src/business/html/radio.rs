@@ -1,11 +1,12 @@
 //! Join one same-document action group to an ordinary form submission for
 //! local observation. The join never supplies a right, verb or page report.
 use super::{Reader, Tag, dependency, forms, id_field, secret, workflow};
-use crate::business::Target;
+use crate::business::{Target, credential_name};
 use crate::context::ContextKey;
 use crate::engine::RequestFacts;
 use crate::trace::carries_credential;
 use xshield_core::context::SiteSpec;
+use xshield_core::context::trace::{TraceFormDetail, TraceFormHint};
 
 type Mark = [u8; 16];
 
@@ -45,7 +46,7 @@ fn value_mark(key: &ContextKey, name: &str, value: &str) -> Mark {
 #[derive(Debug, Clone)]
 enum Control {
     Value(Mark),
-    Options(Vec<Mark>),
+    Options { items: Vec<Mark>, reportable: bool },
     Button { value: Mark, preview: bool },
     Unchecked,
 }
@@ -62,7 +63,7 @@ pub(in crate::business) struct Menu {
     pub route: Route,
     pub revision: Mark,
     group: Mark,
-    ordered: Vec<Mark>,
+    ordered: Vec<(Mark, Option<TraceFormHint>)>,
     fields: Vec<Field>,
 }
 
@@ -79,7 +80,22 @@ pub(in crate::business) struct Submission {
 pub(in crate::business) struct Selection {
     pub count: u8,
     pub index: u8,
+    pub hint: Option<TraceFormHint>,
+    pub detail: Option<TraceFormDetail>,
     values: Vec<Mark>,
+}
+
+// Only exact codes on the issued control carry hints. A matching caption
+// or submitted string alone cannot provide one.
+fn operation_hint(code: &str) -> Option<TraceFormHint> {
+    Some(match code {
+        "accept" => TraceFormHint::TakeOwnership,
+        "unassign" => TraceFormHint::ReleaseOwnership,
+        "reassign" => TraceFormHint::Transfer,
+        "resolve" => TraceFormHint::ResolveItem,
+        "leave" => TraceFormHint::RetainState,
+        _ => return None,
+    })
 }
 
 impl Menu {
@@ -87,10 +103,12 @@ impl Menu {
         if self.group != post.group {
             return None;
         }
-        let index = self.ordered.iter().position(|v| *v == post.choice)?;
+        let index = self.ordered.iter().position(|(v, _)| *v == post.choice)?;
         let mut button = false;
         let mut matched = 0;
         let mut values = Vec::new();
+        let mut detail = None;
+        let mut seen_submenu = false;
         for field in &self.fields {
             let actual = post.fields.iter().find(|(name, _)| *name == field.name);
             if field.row.is_some_and(|i| i != index) {
@@ -103,7 +121,20 @@ impl Menu {
                 {
                     button = true;
                 }
-                (Control::Options(options), Some((_, got))) if options.contains(got) => {
+                (Control::Options { items, reportable }, Some((_, got))) => {
+                    let pos = items.iter().position(|v| v == got)?;
+                    if field.row.is_some() {
+                        // Several child controls have no single unambiguous position.
+                        detail = if !seen_submenu && *reportable && items.len() >= 2 {
+                            Some(TraceFormDetail {
+                                options: u8::try_from(items.len()).ok()?,
+                                selected: u8::try_from(pos).ok()?,
+                            })
+                        } else {
+                            None
+                        };
+                        seen_submenu = true;
+                    }
                     values.push(*got);
                 }
                 (Control::Value(v), Some((_, got))) if got == v => {}
@@ -114,6 +145,8 @@ impl Menu {
         (button && matched == post.fields.len()).then_some(Selection {
             count: u8::try_from(self.ordered.len()).ok()?,
             index: u8::try_from(index).ok()?,
+            hint: self.ordered.get(index)?.1,
+            detail,
             values,
         })
     }
@@ -277,7 +310,8 @@ impl Document {
                 return None;
             }
             let value = tag.get("value").unwrap_or_else(|| caption.trim());
-            let Control::Options(options) = &mut self.menu.fields.last_mut()?.control else {
+            let Control::Options { items: options, .. } = &mut self.menu.fields.last_mut()?.control
+            else {
                 return None;
             };
             let v = value_mark(reader.key, name, value);
@@ -346,7 +380,7 @@ impl Document {
                     .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
                 || self.group.as_deref().is_some_and(|n| n != name)
                 || self.menu.ordered.len() >= 8
-                || self.menu.ordered.contains(&v)
+                || self.menu.ordered.iter().any(|(mark, _)| *mark == v)
             {
                 return None;
             }
@@ -355,7 +389,7 @@ impl Document {
             }
             self.group = Some(name.into());
             self.menu.group = mark;
-            self.menu.ordered.push(v);
+            self.menu.ordered.push((v, operation_hint(value)));
             self.row = Some((depth, format!("{name}_{value}_")));
             return Some(());
         }
@@ -391,7 +425,14 @@ impl Document {
             "checkbox" if tag.get("checked").is_none() => Control::Unchecked,
             "select" => {
                 self.select = Some(name.into());
-                Control::Options(Vec::new())
+                Control::Options {
+                    items: Vec::new(),
+                    reportable: !credential_name(reader.site, name)
+                        && !crate::state::business_secret(
+                            name,
+                            reader.site.advanced().secret_fields(),
+                        ),
+                }
             }
             "submit" if row.is_none() && !value.is_empty() => Control::Button {
                 value: v,

@@ -12,7 +12,7 @@ use crate::business::html::{
 };
 use crate::context::request_text;
 use xshield_core::context::business::BusinessInput;
-use xshield_core::context::trace::TraceFormChoice;
+use xshield_core::context::trace::{TraceFormChoice, TraceFormSubmission};
 
 #[derive(Debug)]
 pub(super) struct Preview {
@@ -172,13 +172,21 @@ impl Evidence {
             }
             return None;
         }
-        if preview.is_some_and(|p| p.selection != selection || self.pending.contains_key(&prior)) {
+        if preview
+            .as_ref()
+            .is_some_and(|p| p.selection != selection || self.pending.contains_key(&prior))
+        {
             return None;
         }
         Some(TraceFormChoice {
             source: request_text(page)?,
             options: selection.count,
             selected: selection.index,
+            submission: Some(TraceFormSubmission {
+                previewed: preview.is_some(),
+                hint: selection.hint,
+                detail: selection.detail,
+            }),
         })
     }
 

@@ -67,9 +67,14 @@ async fn open_list() -> (SiteSpec, Judge<FormReader>) {
 }
 
 async fn listed(mode: &str) -> (SiteSpec, Judge<FormReader>) {
+    listed_with_words(mode, &[]).await
+}
+
+async fn listed_with_words(mode: &str, words: &[&str]) -> (SiteSpec, Judge<FormReader>) {
     let site = SiteSpec::from_value(&json!({
         "name":"desk", "hosts":["desk.test"], "origin":"http://o:1", "session":{"cookie":"SID"},
         "entries":["GET /login","GET /jobs"], "mode":mode,
+        "advanced":{"secret_fields":words},
         "business_ai":{"evidence_ttl_minutes":1,"on_unknown":"deny"}
     }))
     .unwrap();
@@ -126,7 +131,8 @@ async fn submitted_position_is_audited_separately_from_the_list_permission() {
     assert_eq!(audit.targets[0].origin, "unknown");
     assert_eq!(
         json!(audit.form_choice),
-        json!({"source":B,"options":3,"selected":1})
+        json!({"source":B,"options":3,"selected":1,
+            "submission":{"previewed":false,"hint":"take_ownership"}})
     );
     assert_eq!(
         audit.assessment,
@@ -146,6 +152,10 @@ async fn submitted_position_is_audited_separately_from_the_list_permission() {
     assert_eq!(input["targets"], json!(audit.targets));
     for key in [
         "form_choice",
+        "submission",
+        "hint",
+        "detail",
+        "previewed",
         "options",
         "selected",
         "selected_state",
@@ -216,6 +226,26 @@ async fn the_choice_requires_the_issued_controls_and_one_target() {
 }
 
 #[tokio::test]
+async fn issued_codes_distinguish_identical_positions_and_captions() {
+    for (code, hint) in [
+        ("accept", Some("take_ownership")),
+        ("unassign", Some("release_ownership")),
+        ("reassign", Some("transfer")),
+        ("accept_later", None),
+    ] {
+        let (site, judge) = open_with(&PAGE.replace("accept", code)).await;
+        let body = POST.replace("ac%63ept", code);
+        let result = judge.judge(&site, &submit(C, &body)).await;
+        let choice = unknown(&result).form_choice.as_ref().unwrap();
+        assert_eq!((choice.options, choice.selected), (3, 1));
+        let evidence = json!(choice.submission.unwrap());
+        assert_eq!(evidence.get("hint"), hint.map(|h| json!(h)).as_ref());
+        assert_eq!(evidence["previewed"], false);
+        assert!(evidence.get("detail").is_none());
+    }
+}
+
+#[tokio::test]
 async fn a_refreshed_form_accounts_for_only_its_first_submission() {
     let page = PAGE.replace("sampleRevision", "nextRevision");
     let fresh = POST
@@ -234,7 +264,8 @@ async fn a_refreshed_form_accounts_for_only_its_first_submission() {
     let first = judge.judge(&site, &submit(D, &fresh)).await;
     assert_eq!(
         json!(unknown(&first).form_choice),
-        json!({"source":C,"options":3,"selected":2})
+        json!({"source":C,"options":3,"selected":2,
+            "submission":{"previewed":false,"hint":"resolve_item"}})
     );
 }
 
@@ -263,7 +294,9 @@ async fn a_head_fallback_is_distinct_from_unavailable_controls_in_the_form() {
     let result = judge.judge(&site, &submit(C, body)).await;
     assert_eq!(
         json!(unknown(&result).form_choice),
-        json!({"source":B,"options":3,"selected":1})
+        json!({"source":B,"options":3,"selected":1,
+            "submission":{"previewed":false,"hint":"resolve_item",
+                "detail":{"options":2,"selected":0}}})
     );
     for html in [
         form.replace("<fieldset>", "<fieldset disabled>"),
@@ -284,6 +317,51 @@ async fn a_head_fallback_is_distinct_from_unavailable_controls_in_the_form() {
         let (site, judge) = open_with(form).await;
         let result = judge.judge(&site, &submit(C, &changed)).await;
         assert!(unknown(&result).form_choice.is_none());
+    }
+}
+
+#[tokio::test]
+async fn only_one_reportable_menu_in_the_selected_row_has_a_position() {
+    let menu = |name: &str| {
+        format!(
+            r#"<select name="action_resolve_{name}"><option value="later">Later</option><option value="done">Done</option></select>"#
+        )
+    };
+    for (menus, post, detail) in [
+        (menu("reason"), "resolve&action_resolve_reason=done", true),
+        (menu("reason"), "leave", false),
+        (menu("token"), "resolve&action_resolve_token=done", false),
+        (
+            menu("private-key-type"),
+            "resolve&action_resolve_private-key-type=done",
+            false,
+        ),
+        (
+            menu("cost_center"),
+            "resolve&action_resolve_cost_center=done",
+            false,
+        ),
+        (
+            menu("reason") + &menu("step"),
+            "resolve&action_resolve_reason=done&action_resolve_step=later",
+            false,
+        ),
+    ] {
+        let page = PAGE.replace(">Resolve", &format!(">Resolve{menus}"));
+        let (site, judge) = listed_with_words("enforce", &["costcenter"]).await;
+        fetch(&judge, &site, read(B, JOB, 120), &page).await;
+        let body = POST.replace("ac%63ept", post);
+        let result = judge.judge(&site, &submit(C, &body)).await;
+        let evidence = unknown(&result)
+            .form_choice
+            .as_ref()
+            .unwrap()
+            .submission
+            .unwrap();
+        assert_eq!(
+            evidence.detail.map(|d| (d.options, d.selected)),
+            detail.then_some((2, 1))
+        );
     }
 }
 
@@ -356,6 +434,13 @@ async fn a_preview_can_only_narrow_the_original_observation() {
             matched.then_some(B),
             "preview caption {caption:?}"
         );
+        assert_eq!(
+            audit
+                .form_choice
+                .and_then(|c| c.submission)
+                .map(|s| s.previewed),
+            matched.then_some(true)
+        );
     }
 }
 
@@ -389,7 +474,10 @@ fn check_job(result: &Judgement, list: &str, page: Option<&str>) {
     assert_eq!(check.safety, SafetyVerdict::Benign);
     assert_eq!(
         json!(audit.form_choice),
-        json!(page.map(|source| json!({"source":source,"options":3,"selected":1})))
+        json!(
+            page.map(|source| json!({"source":source,"options":3,"selected":1,
+            "submission":{"previewed":false,"hint":"take_ownership"}}))
+        )
     );
 }
 

@@ -220,6 +220,7 @@ mod tests {
             source: request(16),
             options: 2,
             selected: 1,
+            submission: None,
         });
         let mut expected = comparison();
         expected.form_pair = None;

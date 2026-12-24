@@ -218,6 +218,10 @@ v3 的封存 journal、ClickHouse 索引、加密证据库、outbox 发布、案
 
 同步判定遇到未知操作且缺少页面上报时，可以查看 `trace.business_ai.form_choice`。例如 `options=4`、`selected=3` 表示按源站提供的顺序提交了第四项，序号从零开始。`form_choice.source` 指向提供表单的详情请求，`targets[0].source` 指向对象的读取依据。两个来源要分别核对。
 
+新记录在最终提交时附带 `form_choice.submission`。`previewed` 表示网关是否核对过与此次保存一致的预览。旧记录缺少整个对象，预览情况未知。选中行内只有一个下拉框、字段名不涉及敏感内容且有 2 至 64 个选项时，`detail.options` 与 `detail.selected` 记录它的总项数和从零开始的位置。网关同时检查原字段名和去掉连字符、下划线后的名称。命中内置敏感词或站点的 `advanced.secret_fields` 时省略 `detail`。单独的预览没有这条记录。
+
+相同位置可能对应不同操作。`hint` 仅按表单签发的操作码精确匹配。`accept`、`unassign`、`reassign`、`resolve`、`leave` 依次对应 `take_ownership`、`release_ownership`、`transfer`、`resolve_item`、`retain_state`。其他代码省略该字段。核对业务含义时还须查看实际流程。例如某站点的 `accept` 仅表示确认，不能据此断定负责人已变更。
+
 版本比较用 `trace.business_ai.form_pair`。其中 `view_source`、`detail_source` 和 `source` 依次指向索引、文档、历史页。例子中 `options=5`、`selected=[1,3]`、`current=0` 表示原表单有五项，提交了第二和第四项，第一项是当时的当前版本。位置按源站顺序计，无法推断点击先后、用户实际看见的内容或最终比较结果。单选和双选记录互斥。
 
 同一登录内，符合条件的文档按完整路径生成对象引用。不同目录的同名文档可以显示相同的[脱敏路径模板](02-jev.md)，应按对象引用和三次读取来源分别核对。只有引用、没有有效读取来源时，保留证据缺失。

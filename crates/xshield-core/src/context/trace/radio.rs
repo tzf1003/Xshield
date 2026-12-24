@@ -5,6 +5,69 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use super::{form_fields, issued};
 
+/// A closed vocabulary for public workflow codes, independent of policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceFormHint {
+    /// Issued code `accept`.
+    TakeOwnership,
+    /// Issued code `unassign`.
+    ReleaseOwnership,
+    /// Issued code `reassign`.
+    Transfer,
+    /// Issued code `resolve`.
+    ResolveItem,
+    /// Issued code `leave`.
+    RetainState,
+}
+
+/// Position in the only subordinate menu of the selected radio option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraceFormDetail {
+    /// Number of options in the origin menu, from two through 64.
+    pub options: u8,
+    /// Zero-based index in that menu.
+    pub selected: u8,
+}
+
+/// Require a JSON object when present, as for the enclosing choice.
+fn optional_form<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    form_fields(deserializer).map(Some)
+}
+
+// Unit enums can otherwise also be supplied as a single-key map.
+fn optional_hint<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<TraceFormHint>, D::Error> {
+    let code = String::deserialize(deserializer)?;
+    TraceFormHint::deserialize(de::value::StringDeserializer::new(code)).map(Some)
+}
+
+/// Only the final submission carries this evidence. Old logs omit it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraceFormSubmission {
+    /// Whether an earlier preview matched this final selection.
+    pub previewed: bool,
+    /// Optional vocabulary hint, never a confirmed business action.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_hint"
+    )]
+    pub hint: Option<TraceFormHint>,
+    /// Optional unique subordinate menu of the selected row.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_form"
+    )]
+    pub detail: Option<TraceFormDetail>,
+}
+
 /// Position submitted from one origin form. This carries no permission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceFormChoice {
@@ -14,11 +77,19 @@ pub struct TraceFormChoice {
     pub options: u8,
     /// Zero-based index in origin order.
     pub selected: u8,
+    /// Final submission evidence, absent in earlier records.
+    pub submission: Option<TraceFormSubmission>,
 }
 
 impl TraceFormChoice {
     pub(super) fn valid(&self) -> bool {
-        issued(&self.source) && (2..=8).contains(&self.options) && self.selected < self.options
+        issued(&self.source)
+            && (2..=8).contains(&self.options)
+            && self.selected < self.options
+            && self
+                .submission
+                .and_then(|s| s.detail)
+                .is_none_or(|d| (2..=64).contains(&d.options) && d.selected < d.options)
     }
 }
 
@@ -29,6 +100,12 @@ struct ChoiceFields<S> {
     source: S,
     options: u8,
     selected: u8,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_form"
+    )]
+    submission: Option<TraceFormSubmission>,
 }
 
 impl Serialize for TraceFormChoice {
@@ -40,6 +117,7 @@ impl Serialize for TraceFormChoice {
             source: &self.source,
             options: self.options,
             selected: self.selected,
+            submission: self.submission,
         }
         .serialize(serializer)
     }
@@ -52,6 +130,7 @@ impl<'de> Deserialize<'de> for TraceFormChoice {
             source: fields.source,
             options: fields.options,
             selected: fields.selected,
+            submission: fields.submission,
         };
         if choice.valid() {
             Ok(choice)
@@ -76,6 +155,7 @@ mod tests {
             source: request(2),
             options: 2,
             selected: 0,
+            submission: None,
         });
         audit
     }
@@ -111,6 +191,39 @@ mod tests {
         let mut input = serde_json::to_value(BusinessInput::default()).unwrap();
         input["form_choice"] = emitted(&audit)["form_choice"].take();
         assert!(serde_json::from_value::<BusinessInput>(input).is_err());
+    }
+
+    #[test]
+    fn final_selection_is_optional_and_only_accepts_bounded_origin_metadata() {
+        let legacy = emitted(&submission());
+        assert!(legacy["form_choice"].get("submission").is_none());
+        for evidence in [
+            json!({"previewed":false}),
+            json!({"previewed":true,"hint":"release_ownership"}),
+            json!({"previewed":false,"hint":"resolve_item","detail":{"options":64,"selected":63}}),
+        ] {
+            let mut raw = legacy.clone();
+            raw["form_choice"]["submission"] = evidence;
+            let loaded: TraceBusinessAi = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(emitted(&loaded), raw);
+        }
+        for evidence in [
+            json!(null),
+            json!([true]),
+            json!({}),
+            json!({"previewed":true,"hint":"unrecognized"}),
+            json!({"previewed":true,"hint":{"transfer":null}}),
+            json!({"previewed":true,"hint":null}),
+            json!({"previewed":true,"caption":"sample"}),
+            json!({"previewed":false,"detail":[2,0]}),
+            json!({"previewed":false,"detail":{"options":1,"selected":0}}),
+            json!({"previewed":false,"detail":{"options":65,"selected":1}}),
+            json!({"previewed":false,"detail":{"options":3,"selected":3}}),
+        ] {
+            let mut raw = legacy.clone();
+            raw["form_choice"]["submission"] = evidence;
+            assert!(serde_json::from_value::<TraceBusinessAi>(raw).is_err());
+        }
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 pub use pair::TraceFormPair;
-pub use radio::TraceFormChoice;
+pub use radio::{TraceFormChoice, TraceFormDetail, TraceFormHint, TraceFormSubmission};
 
 use super::business::{BusinessInput, TargetEvidence};
 use super::log::Conclusion;
@@ -1824,6 +1824,7 @@ mod tests {
                 source: request(2),
                 options: 3,
                 selected: 1,
+                submission: None,
             }),
             partial: true,
             model: Some(Conclusion::Unknown),
