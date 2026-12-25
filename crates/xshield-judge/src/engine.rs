@@ -2961,7 +2961,20 @@ impl<J: JevPort> Judge<J> {
         } else {
             ResponseFacts::default()
         };
-        self.count_values(site, observation, resolved, &values, &mut summary);
+        // Match on the origin's path. Session history and alerts only show its public form.
+        let secret = observation
+            .credential
+            .map(|credential| credential_token(site, credential))
+            .filter(|secret| !secret.is_empty());
+        let path = resolved.logical_path();
+        let shown_path = business_ai::display_path(Some(site), path, secret);
+        self.count_values(
+            site,
+            observation.method,
+            (path, &shown_path),
+            &values,
+            &mut summary,
+        );
         // The exposure alert reads the response as the origin sent it, echo included: an origin
         // that returns another user's contact details with the id the client asked for still
         // discloses them. Learning, held logins, identity claims, and address contexts read the
@@ -2977,14 +2990,6 @@ impl<J: JevPort> Judge<J> {
             credentials.retain(|candidate| filter.keep(candidate));
         }
 
-        // The recent requests are only ever shown (to Jev and in the log), so a path that carries
-        // the credential is remembered redacted. An origin keeps its request as it was: positions
-        // are matched on it, and it is scrubbed where it is shown.
-        let secret = observation
-            .credential
-            .map(|credential| credential_token(site, credential))
-            .filter(|secret| !secret.is_empty());
-        let shown_path = business_ai::display_path(Some(site), resolved.logical_path(), secret);
         // A sighting is displayed by this text, not by `request`: the session holds the credential
         // only as a digest, so once the credential is reissued under another one (an alias), a text
         // built from the raw path could no longer be scrubbed of it.
@@ -3412,7 +3417,8 @@ impl<J: JevPort> Judge<J> {
             summary.exposure = exposure::exposure(
                 site.objects(),
                 observation.method,
-                resolved.logical_path(),
+                path,
+                &shown_path,
                 &as_sent,
                 |value| SessionIdentity::is_other_user_digest(user_digest, &self.key, value),
             );
@@ -3429,14 +3435,18 @@ impl<J: JevPort> Judge<J> {
     fn count_values(
         &self,
         site: &SiteSpec,
-        observation: &Observation<'_>,
-        resolved: &Resolved,
+        method: &str,
+        (path, shown_path): (&str, &str),
         values: &[ResponseValue],
         summary: &mut ObservationSummary,
     ) {
         summary.values = values.len();
         summary.fields = field_counts(values);
-        summary.fingerprints = fingerprints(&self.key, site, observation, resolved, values);
+        // Fingerprints teach the control plane about a specific position. A display-only
+        // template could merge unrelated positions, while the original would reveal the path.
+        if path == shown_path || route_template(path) == shown_path {
+            summary.fingerprints = fingerprints(&self.key, site, method, path, values);
+        }
     }
 
     /// The digests of every token of a request's path, query and body, for a
@@ -4077,11 +4087,10 @@ fn field_counts(values: &[ResponseValue]) -> Vec<FieldCount> {
 fn fingerprints(
     key: &ContextKey,
     site: &SiteSpec,
-    observation: &Observation<'_>,
-    resolved: &Resolved,
+    method: &str,
+    path: &str,
     values: &[ResponseValue],
 ) -> BTreeMap<String, Vec<String>> {
-    let (method, path) = (observation.method, resolved.logical_path());
     let mut kept: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for value in values {
         let Some(slot) = response_slot(method, path, &value.at) else {
@@ -10174,6 +10183,59 @@ mod tests {
             body,
             ..list_response(credential, 0)
         }
+    }
+
+    #[test]
+    fn private_response_paths_keep_alerts_without_merging_learned_positions() {
+        let judge = judge(&FakeJev::new());
+        let site = SiteSpec::from_json(
+            r#"{"name":"desk","hosts":["desk.test"],"origin":"http://o:1","session":{"cookie":"SID"},
+            "entries":["GET /news/EastBay"],"mode":"enforce","business_ai":{"on_unknown":"deny"},"objects":{
+                "classes":[{"id":"doctor","name":"医生"}],
+                "slots":[
+                    {"key":"GET /news/EastBay viewer.id","class":"doctor","source":"admin","identity":"user"},
+                    {"key":"GET /news/EastBay comments[].author.id","class":"doctor","source":"admin"}
+                ]}}"#,
+        ).unwrap();
+        let detail = judge.observe(
+            &site,
+            &Observation {
+                path: "/news/EastBay",
+                body: br#"{"viewer":{"id":"DR-A"},"comments":[{"author":{"id":"DR-B","email":"example"}}]}"#,
+                ..list_response("alice", 0)
+            },
+        );
+        let alert = detail
+            .exposure
+            .as_ref()
+            .expect("original slot still matches");
+        assert_eq!(alert.users, ["GET /news/{id} comments[].author.id"]);
+        assert_eq!(
+            alert.attributes[0].slot,
+            "GET /news/{id} comments[].author.email"
+        );
+        assert!(!serde_json::to_string(&detail).unwrap().contains("EastBay"));
+        assert!(detail.fingerprints.is_empty());
+
+        let nested = judge.observe(
+            &site,
+            &Observation {
+                path: "/library.php/room37/east/notes",
+                ..list_response("alice", 1)
+            },
+        );
+        assert!(nested.values > 0 && nested.fingerprints.is_empty());
+        let ordinary = judge.observe(
+            &site,
+            &Observation {
+                path: "/orders/731/summary",
+                ..list_response("alice", 2)
+            },
+        );
+        assert_eq!(
+            ordinary.fingerprints["GET /orders/{id}/summary items[].id"].len(),
+            2
+        );
     }
 
     #[tokio::test]

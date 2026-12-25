@@ -34,7 +34,7 @@ const INDEX: &str = r#"<!doctype html><html><head>
 <a href="/news/EastBay" rel="bookmark">Read</a></article></body></html>"#;
 const STYLE: &str = "article { color: navy; }\n";
 const SCRIPT: &str = "document.documentElement.dataset.ready = 'yes';\n";
-const DETAIL: &str = "<main>East Bay ferry timetable</main>";
+const DETAIL: &str = r#"<main>East Bay ferry timetable<a href="/orders/731">Trip</a></main>"#;
 const HTML: &str = "text/html; charset=UTF-8";
 const CSS: &str = "text/css; charset=UTF-8";
 const JS: &str = "text/javascript";
@@ -652,6 +652,10 @@ fn loading_order_page_assets_preserves_the_card_read_source() {
 
     let (body, detail) = fixture.browser_get("/news/EastBay", HTML);
     assert!(body.contains(DETAIL));
+    let response = detail.trace.response.as_ref().unwrap();
+    assert!(response.values > 0);
+    assert!(!serde_json::to_string(&detail).unwrap().contains("EastBay"));
+    assert!(response.fingerprints.is_empty());
     assert!(ids.insert(detail.request_id));
     assert_eq!(detail.session, orders.session);
     assert_eq!(detail.path, "/news/{id}");
