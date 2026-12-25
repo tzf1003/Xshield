@@ -222,7 +222,7 @@ impl Evidence {
         let mut owner = None;
         let mut source = None;
         for &id in self.documents.keys().rev() {
-            if self.gap.is_some_and(|last| id <= last) {
+            if id < self.object_floor || self.gap.is_some_and(|last| id <= last) {
                 break;
             }
             let Some(page) = self.navigation(id, now) else {

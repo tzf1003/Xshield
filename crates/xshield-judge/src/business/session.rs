@@ -476,6 +476,8 @@ pub(crate) struct Evidence {
     evicted_before: u128,
     radio_gap_until: u64,
     comparison: pairs::Comparison,
+    // Eviction retires earlier indexes. The response which successfully
+    // replaced an older object can still be a complete index itself.
     object_floor: u128,
     option_gap: u128,
 }
@@ -775,8 +777,8 @@ impl Evidence {
             if let Some(owner) = self.card_echo(&fields, target, proof, now) {
                 req.sent.insert(owner.id);
             }
-            req.input.incomplete |=
-                proof.ambiguous || (self.gap.is_some() && proof.right.is_none());
+            req.input.incomplete |= proof.ambiguous
+                || ((self.gap.is_some() || self.object_floor != 0) && proof.right.is_none());
             let object = opaque(
                 req.key,
                 self.generation,
@@ -1095,15 +1097,18 @@ impl Evidence {
                 return;
             }
             if self.objects.len() == OBJECTS {
-                // Prefer losing a grant to losing a confirmed prohibition.
+                // Never displace a prohibition, another row of this page or
+                // a row already refreshed by a newer response.
                 let removable = self.order.iter().position(|id| {
                     self.objects.get(id).is_some_and(|rows| {
-                        rows.iter()
-                            .all(|r| !r.rights.values().any(|a| a.prohibited()))
+                        rows.iter().all(|r| {
+                            r.latest.request < source.request
+                                && !r.rights.values().any(|a| a.prohibited())
+                        })
                     })
                 });
-                self.gap = self.gap.max(Some(source.request));
                 let Some(old) = removable.and_then(|i| self.order.remove(i)) else {
+                    self.gap = self.gap.max(Some(source.request));
                     return;
                 };
                 self.objects.remove(&old);

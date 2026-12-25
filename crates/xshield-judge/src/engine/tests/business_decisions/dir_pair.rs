@@ -33,7 +33,7 @@ async fn directory_with_table(
 ) -> (SiteSpec, Judge<FormReader>) {
     let site = SiteSpec::from_value(&json!({
         "name":"desk", "hosts":["desk.test"], "origin":"http://o:1", "session":{"cookie":"SID"},
-        "entries":["GET /login","POST /login","GET /orders"], "mode":"enforce",
+        "entries":["GET /login","POST /login","GET /orders","GET /archive"], "mode":"enforce",
         "objects":objects,
         "business_ai":{"on_unknown":"deny"}, "on_jev_unavailable":"deny"
     }))
@@ -323,6 +323,106 @@ async fn collection_queries_preserve_list_semantics_alongside_a_permalink() {
     let page = detail(&judge, &site, C, "/news/EastBay", 112).await;
     assert_eq!(page.record.outcome, Outcome::Allowed);
     reference(&judge, &page, Some(A));
+}
+
+#[tokio::test]
+async fn a_fresh_numbered_page_remains_readable_after_older_objects_are_evicted() {
+    fn page(index: usize) -> String {
+        (0..64)
+            .map(|offset| {
+                let number = 1000 + index * 64 + offset;
+                CARD.replace("EastBay", &format!("Item{number}"))
+                    .replace("data-id=\"72\"", &format!("data-id=\"{number}\""))
+            })
+            .collect()
+    }
+    let (site, judge) = directory(&page(0)).await;
+    for index in 1..16 {
+        let id = format!("req_{:032x}", 0x40 + index);
+        radio::fetch(
+            &judge,
+            &site,
+            RequestFacts {
+                headers: &headers(),
+                ..read(&id, "/orders", 110 + index as u64)
+            },
+            &page(index),
+        )
+        .await;
+    }
+    let prior = "req_00000000000000000000000000000050";
+    let old = detail(&judge, &site, prior, "/news/Item2023", 130).await;
+    assert_eq!(old.record.outcome, Outcome::Allowed);
+    assert!(judge.recheck_business(&site, old.bound, Some("desk-session"), prior, 131));
+    // A different list does not replace /orders merely by being opened.
+    let empty = "req_00000000000000000000000000000051";
+    radio::fetch(
+        &judge,
+        &site,
+        RequestFacts {
+            headers: &headers(),
+            ..read(empty, "/archive", 132)
+        },
+        "<main>No items yet</main>",
+    )
+    .await;
+    assert!(judge.recheck_business(&site, old.bound, Some("desk-session"), prior, 134));
+    let fresh = "req_00000000000000000000000000000052";
+    radio::fetch(
+        &judge,
+        &site,
+        RequestFacts {
+            headers: &headers(),
+            ..read(fresh, "/archive", 135)
+        },
+        &CARD.replace("EastBay", "B7rWPQ"),
+    )
+    .await;
+    assert!(!judge.recheck_business(&site, old.bound, Some("desk-session"), prior, 137));
+    let open = "req_00000000000000000000000000000053";
+    let item = detail(&judge, &site, open, "/news/B7rWPQ", 138).await;
+    assert_eq!(item.record.outcome, Outcome::Allowed);
+    reference(&judge, &item, Some(fresh));
+    assert!(judge.recheck_business(&site, item.bound, Some("desk-session"), open, 139));
+}
+
+#[tokio::test]
+async fn a_partial_replacement_keeps_the_revocations_and_confirms_neither_card() {
+    // One replaceable object is not enough for the two new records.
+    let (site, judge) = directory(CARD).await;
+    let revoked: Vec<_> = (2000..3023)
+        .map(|id| json!({"id": id, "revoked": true}))
+        .collect();
+    radio::fetch_as(
+        &judge,
+        &site,
+        read(B, "/orders", 105),
+        "application/json",
+        &serde_json::to_string(&revoked).unwrap(),
+    )
+    .await;
+    let first = CARD.replace("EastBay", "Item73").replace("72", "73");
+    let second = CARD.replace("EastBay", "Item74").replace("72", "74");
+    radio::fetch(
+        &judge,
+        &site,
+        RequestFacts {
+            headers: &headers(),
+            ..read(C, "/orders", 110)
+        },
+        &format!("{first}{second}"),
+    )
+    .await;
+    for (id, path) in [(D, "/news/Item73"), (E, "/news/Item74")] {
+        let out = detail(&judge, &site, id, path, 120).await;
+        assert_eq!(out.record.outcome, Outcome::Blocked);
+        reference(&judge, &out, None);
+    }
+    let prior = judge.judge(&site, &read(F, "/orders/2000", 130)).await;
+    assert!(!prior.forward);
+    let audit = prior.record.trace.business_ai.unwrap();
+    assert_eq!(audit.targets[0].source.as_deref(), Some(B));
+    assert_eq!(audit.targets[0].origin, "revoked");
 }
 
 #[tokio::test]
