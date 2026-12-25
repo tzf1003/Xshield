@@ -121,7 +121,8 @@ impl Editor {
 
 impl RequestEvidence<'_> {
     pub(super) fn bind_card(&mut self) {
-        if let Some(visit) = &self.visit
+        if let Some(kind) = self.card_kind
+            && let Some(visit) = &self.visit
             && !visit.post
             && visit.location.query.is_none()
             && visit.nested.is_none()
@@ -135,7 +136,7 @@ impl RequestEvidence<'_> {
             && self.fields.workflow.is_none()
             && self.fields.selection.is_none()
         {
-            self.fields.card = Some((visit.location.path, self.id));
+            self.fields.card = Some((visit.location.path, self.id, kind));
         }
     }
 }
@@ -150,10 +151,14 @@ impl Evidence {
         proof: Proof,
         now: u64,
     ) -> Option<Target> {
-        let (path, _) = fields.card?;
+        let (path, _, _) = fields.card?;
         if self.objects.contains_key(&target.id) {
             return None;
         }
+        let target = Target {
+            kind: proof.kind,
+            ..target
+        };
         self.navigation(proof.right?.source.request, now)?
             .cards
             .iter()

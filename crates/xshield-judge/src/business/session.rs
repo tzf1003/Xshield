@@ -587,6 +587,15 @@ impl Evidence {
             && self.pending.get(&id).is_some_and(|lease| lease.until > now)
     }
 
+    pub(crate) fn dependency_current(&self, policy: &[u8], id: u128, now: u64) -> bool {
+        self.accepts(policy)
+            && self
+                .pending
+                .get(&id)
+                .is_some_and(|r| r.dependency.is_some())
+            && self.current(id, now)
+    }
+
     pub(super) fn current(&self, id: u128, now: u64) -> bool {
         self.generation != 0
             && self.pending.get(&id).is_some_and(|lease| {
@@ -609,18 +618,22 @@ impl Evidence {
 
     fn lookup(
         &self,
-        target: Target,
+        mut target: Target,
         action: Option<Action>,
         fields: &Submitted,
         document: Option<u128>,
         now: u64,
     ) -> Proof {
         let Some(rows) = self.objects.get(&target.id) else {
+            // Only the permalink proof uses the exact collection kind.
+            // Direct rows always keep the ordinary route hint.
             if action == Some(Action::View)
-                && let Some((path, before)) = fields.card
-                && let Some(proof) = self.card_read(target, path, before, now)
+                && let Some((path, before, kind)) = fields.card
             {
-                return proof;
+                target.kind = Some(kind);
+                return self
+                    .card_read(target, path, before, now)
+                    .unwrap_or_default();
             }
             return Proof::default();
         };

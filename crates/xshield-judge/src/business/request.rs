@@ -36,7 +36,7 @@ struct RowBinding {
 // locally so heterogeneous batches check each row's own writable fields.
 #[derive(Debug, Default)]
 pub(super) struct Submitted {
-    pub(super) card: Option<([u8; 16], u128)>,
+    pub(super) card: Option<([u8; 16], u128, [u8; 16])>,
     pub(super) workflow: Option<Box<Workflow>>,
     pub form: Option<Digest16>,
     pub(super) selection: Option<Box<super::local::Selection>>,
@@ -203,6 +203,7 @@ pub struct RequestEvidence<'a> {
     pub(super) radio: Option<super::html::radio::Route>,
     pub(super) posted: Option<super::html::radio::Submission>,
     pub(super) visit: Option<super::html::navigation::Visit>,
+    pub(super) card_kind: Option<[u8; 16]>,
     pub(super) form_target: Option<Target>,
     pub(super) dependency: Option<super::html::Dependency>,
     pub(super) fields: Submitted,
@@ -257,6 +258,7 @@ impl<'a> RequestEvidence<'a> {
             radio: None,
             posted: None,
             visit: None,
+            card_kind: None,
             form_target: None,
             dependency: None,
             fields: Submitted::default(),
@@ -449,11 +451,12 @@ impl<'a> RequestEvidence<'a> {
             }
             if path_segment(&value.at).is_some() {
                 if !registered && value.value == route {
-                    let card = self.card_segment(req, path, &guard);
-                    if card.is_some() || (preceding.is_some() && self.named_segment(route)) {
+                    self.card_kind = self.card_segment(req, path, &guard);
+                    if self.card_kind.is_some()
+                        || (preceding.is_some() && self.named_segment(route))
+                    {
                         // A mixed-case endpoint may introduce an explicit object
                         // later. Keep numeric path IDs definitive in path_part.
-                        preceding = card.or(preceding);
                         possible_path_target = Some((route, preceding));
                     }
                 }

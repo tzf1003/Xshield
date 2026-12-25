@@ -473,6 +473,31 @@ impl<J: JevPort> Judge<J> {
         })
     }
 
+    /// Limit response capture to a checked read of a live page dependency.
+    /// Publication rechecks the same declaration after the whole file arrives.
+    #[must_use]
+    pub fn capture_page_file(
+        &self,
+        site: &SiteSpec,
+        bound: Option<Digest16>,
+        credential: Option<&str>,
+        record: &DecisionRecord,
+        now: u64,
+    ) -> bool {
+        let (Some(id), Some(value)) = (bound, credential) else {
+            return false;
+        };
+        record.outcome == Outcome::Allowed
+            && record.decision_path == DecisionPath::JevAllow
+            && super::styles::confirmed(&record.trace, record.jev.as_ref())
+            && self.with_business_owner(site, id, value, now, |session| {
+                let request = crate::context::request_number(&record.request_id);
+                session.business.as_ref().is_some_and(|state| {
+                    state.dependency_current(site.policy_digest(), request, now)
+                })
+            })
+    }
+
     /// Check the owner and the one-use annotation independently of the model
     /// and of any permission lease already cancelled in observation mode.
     pub fn recheck_form_pair(

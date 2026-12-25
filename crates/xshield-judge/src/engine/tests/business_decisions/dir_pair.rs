@@ -94,6 +94,16 @@ fn reference(judge: &Judge<FormReader>, result: &Judgement, source: Option<&str>
 }
 
 #[tokio::test]
+async fn an_individually_typed_link_keeps_its_original_object_kind() {
+    let (site, judge) =
+        directory(r#"<a data-article-id="B7rWPQ" href="/news/B7rWPQ">Read</a>"#).await;
+    let page = detail(&judge, &site, B, "/news/B7rWPQ", 110).await;
+    assert_eq!(page.record.outcome, Outcome::Allowed);
+    reference(&judge, &page, Some(A));
+    assert!(judge.recheck_business(&site, page.bound, Some("desk-session"), B, 111));
+}
+
+#[tokio::test]
 async fn the_permalink_is_a_live_reference_to_just_the_issued_document() {
     let (site, judge) = directory(CARD).await;
     let first = detail(&judge, &site, B, "/news/EastBay", 110).await;

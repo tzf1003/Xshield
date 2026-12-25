@@ -124,6 +124,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
 #[derive(Default, Clone, Copy)]
 struct Learning {
     skip: bool,
+    page_file: bool,
     password: bool,
     bound: Option<Digest16>,
 }
@@ -442,6 +443,27 @@ fn visitor_document(headers: &http::HeaderMap, sized: Option<usize>, limit: usiz
                 && sized.is_some_and(|n| (1..=limit).contains(&n))))
 }
 
+/// A login-bound dependency needs an unambiguous end and the declared media type.
+fn page_file_response(path: &str, headers: &http::HeaderMap, sized: Option<usize>) -> bool {
+    let Some(mime) = header_text(headers, "content-type") else {
+        return false;
+    };
+    let matches_type = match path.rsplit_once('.') {
+        Some((_, "css")) => visitor::utf8_media(mime, "text/css"),
+        Some((_, "js")) => {
+            visitor::utf8_media(mime, "text/javascript")
+                || visitor::utf8_media(mime, "application/javascript")
+        }
+        _ => false,
+    };
+    matches_type
+        && visitor_document(headers, sized, RESPONSE_PARSE_MAX)
+        && !headers.contains_key("trailer")
+        && (headers.get_all("transfer-encoding").iter().count() == 1
+            || header_text(headers, "content-length")
+                .is_some_and(|length| length.bytes().all(|b| b.is_ascii_digit())))
+}
+
 /// The reason an upstream failure is logged under (docs/07 section 7.4.3).
 fn upstream_error_label(error: &Error) -> &'static str {
     match error.etype() {
@@ -649,6 +671,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         ctx.typed = judgement.typed;
         ctx.echo = judgement.echo;
         ctx.learning = Learning {
+            page_file: false,
             skip: judgement.skip_learning,
             password: judgement.password,
             bound: judgement.bound,
@@ -1121,6 +1144,46 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         }
     }
 
+    fn bind_business_response(
+        &self,
+        site: &EdgeSite,
+        ctx: &mut RequestContext,
+        req: &RequestHeader,
+        response: &ResponseHeader,
+    ) {
+        if site.spec().business_ai().is_none() {
+            return;
+        }
+        // Even an empty credential header can end the session. It excludes
+        // dependency capture and takes priority over a record receipt.
+        if response.headers.contains_key(match site.spec().session() {
+            SessionCredential::Header(name) => name.as_str(),
+            SessionCredential::Cookie(_) => "set-cookie",
+        }) {
+            ctx.learning.skip |= ctx
+                .resolved
+                .as_ref()
+                .is_some_and(|route| xshield_judge::engine::is_logout_path(route.logical_path()));
+            return;
+        }
+        ctx.learning.page_file = ctx.status == 200
+            && !ctx.bypass
+            && !ctx.learning.skip
+            && ctx.learning.bound.is_some()
+            && ctx.origin.exact_get
+            && matches!(req.uri.path().rsplit_once('.'), Some((_, "css" | "js")))
+            && self.changed_release(req, Some(site)).is_none()
+            && ctx.record.as_ref().is_some_and(|record| {
+                self.judging.judge.capture_page_file(
+                    site.spec(),
+                    ctx.learning.bound,
+                    ctx.credential.as_deref(),
+                    record,
+                    now_ms(),
+                )
+            });
+    }
+
     /// Hands the finished response to the judge's learner (docs/01 section 1.4
     /// step 8), once per request. The summary reaches the row in `logging`.
     fn observe(&self, session: &Session, ctx: &mut RequestContext) {
@@ -1134,7 +1197,11 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         let overflow = capture.as_ref().is_some_and(|capture| capture.overflow);
         ctx.visit.collect = ctx.visit.collect && capture.as_ref().is_some_and(Capture::complete);
         let body = match capture {
-            Some(capture) if !capture.overflow => capture.bytes,
+            Some(capture)
+                if !capture.overflow && (!ctx.learning.page_file || capture.complete()) =>
+            {
+                capture.bytes
+            }
             _ => Vec::new(),
         };
         let unread = ctx.unread.or(overflow.then_some(Skip::TooLarge));
@@ -1436,21 +1503,8 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             return Ok(());
         }
         ctx.issued = issued_credential(site.spec(), response);
-        // An empty credential header can explicitly end a session. Even a
-        // successful record receipt must never override that signal.
-        if site.spec().business_ai().is_some()
-            && response.headers.contains_key(match site.spec().session() {
-                SessionCredential::Header(name) => name.as_str(),
-                SessionCredential::Cookie(_) => "set-cookie",
-            })
-            && ctx
-                .resolved
-                .as_ref()
-                .is_some_and(|route| xshield_judge::engine::is_logout_path(route.logical_path()))
-        {
-            ctx.learning.skip = true;
-        }
         let site = Arc::clone(site);
+        self.bind_business_response(&site, ctx, session.req_header(), response);
         let tls = session.digest().is_some_and(|d| d.ssl_digest.is_some());
         self.flow_response(&site, ctx, session.req_header(), response);
         self.visitor_response(&site, ctx, &session.req_header().method, response, tls)?;
@@ -1475,7 +1529,10 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         } else {
             None
         };
-        let readable = unread.is_none()
+        let capture_file = ctx.learning.page_file
+            && page_file_response(request.uri.path(), &response.headers, sized);
+        let readable = !ctx.learning.page_file
+            && unread.is_none()
             && content_type.as_deref().is_some_and(observable_type)
             && (200..300).contains(&ctx.status);
         ctx.visit.collect &= ctx.status == 200
@@ -1493,7 +1550,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         if ctx.visit.collect && asset {
             visitor::private_cache(response)?;
         }
-        if readable || ctx.visit.collect {
+        if readable || ctx.visit.collect || capture_file {
             let rewrite = ctx
                 .rewrite(site.spec(), request, response, readable, asset, sized)
                 .map(|r| r.with_local_context(self.judging.judge.local_context()));
@@ -1572,6 +1629,13 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
     }
 
     async fn logging(&self, session: &mut Session, error: Option<&Error>, ctx: &mut Self::CTX) {
+        // A truncated dependency must leave a gap even if the body filter
+        // never saw the end of the stream.
+        if ctx.learning.page_file && ctx.learned.is_none() {
+            self.cancel_authorization(ctx);
+            ctx.capture = None;
+            self.observe(session, ctx);
+        }
         // Only a completed, allowed response can consume the reservation by learning.
         if ctx.learned.is_none()
             || ctx
