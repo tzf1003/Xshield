@@ -452,11 +452,12 @@ impl<'a> RequestEvidence<'a> {
             if path_segment(&value.at).is_some() {
                 if !registered && value.value == route {
                     self.card_kind = self.card_segment(req, path, &guard);
-                    if self.card_kind.is_some()
-                        || (preceding.is_some() && self.named_segment(route))
+                    if (preceding.is_some() || self.card_kind.is_some())
+                        && self.named_segment(route)
                     {
-                        // A mixed-case endpoint may introduce an explicit object
-                        // later. Keep numeric path IDs definitive in path_part.
+                        // The card namespace supplies a missing collection, not
+                        // an identity for generic endpoints such as listAll.
+                        // Numeric path IDs remain definitive in path_part.
                         possible_path_target = Some((route, preceding));
                     }
                 }
@@ -510,9 +511,16 @@ impl<'a> RequestEvidence<'a> {
     fn named_segment(&self, route: &str) -> bool {
         operation(route).is_none()
             && identifier(route)
-            && (route.len() <= 2 || kind(self.key, route).is_some())
             && !route.contains('.')
             && !route.bytes().any(|c| c.is_ascii_digit())
+            && (route.len() <= 2
+                || kind(self.key, route).is_some()
+                // AbCdEf splits into three short parts. Require an actual
+                // card-shaped route and keep reserved words such as Query
+                // and collection names such as listAll out of this fallback.
+                || (self.card_kind.is_some()
+                    && super::kind_words(route).is_empty()
+                    && kind(self.key, &route.to_ascii_lowercase()).is_some()))
     }
 
     fn card_segment(

@@ -240,6 +240,68 @@ async fn a_bookmark_is_not_a_write_form_or_a_background_grant() {
 }
 
 #[tokio::test]
+async fn a_mixed_letter_code_with_short_parts_still_needs_its_live_card() {
+    let (site, judge) = directory(&CARD.replace("EastBay", "AbCdEf")).await;
+    let page = detail(&judge, &site, B, "/news/AbCdEf", 110).await;
+    let object = reference(&judge, &page, Some(A));
+    assert_eq!(page.record.outcome, Outcome::Allowed);
+    assert_eq!(page.record.path, "/news/{id}");
+    let other = detail(&judge, &site, C, "/news/GhIjKl", 112).await;
+    assert_eq!(other.record.outcome, Outcome::Blocked);
+    assert_ne!(reference(&judge, &other, None), object);
+    let expired = detail(&judge, &site, D, "/news/AbCdEf", 86_400_120).await;
+    assert_eq!(expired.record.outcome, Outcome::Blocked);
+    // An expired session has its own unbound target and no synchronous model call.
+    assert_eq!(expired.record.decision_path, DecisionPath::NoSession);
+    let audit = expired.record.trace.business_ai.unwrap();
+    assert_eq!(audit.policy, "expired_session");
+    assert_eq!(audit.targets.len(), 1);
+    assert_eq!(audit.targets[0].origin, "absent");
+    assert!(audit.targets[0].source.is_none());
+    assert_ne!(audit.targets[0].object, object);
+    assert!(!judge.recheck_business(&site, page.bound, Some("desk-session"), B, 86_400_121));
+}
+
+#[tokio::test]
+async fn collection_queries_preserve_list_semantics_alongside_a_permalink() {
+    let (site, judge) = directory(CARD).await;
+    for (id, route, query) in [
+        (B, "/orders/listAll", Some("page=2")),
+        (C, "/orders/findAll", None),
+        (D, "/orders/listAll", Some("action=list")),
+        (E, "/orders/Query", Some("action=list")),
+    ] {
+        let req = RequestFacts {
+            query,
+            ..read(id, route, 110)
+        };
+        let result = judge.judge(&site, &req).await;
+        let input = result.record.trace.business_ai.unwrap();
+        assert_eq!(input.action, "list", "{route}");
+        assert!(input.targets.is_empty());
+        assert_eq!(result.record.outcome, Outcome::Allowed);
+    }
+    let explicit = RequestFacts {
+        query: Some("action=list&orderId=72"),
+        ..read(F, "/orders/listAll", 111)
+    };
+    let result = judge.judge(&site, &explicit).await;
+    let input = result.record.trace.business_ai.unwrap();
+    assert_eq!(input.action, "view");
+    assert_eq!(input.targets.len(), 1);
+    let page = detail(
+        &judge,
+        &site,
+        "req_00000000000000000000000000000037",
+        "/news/EastBay",
+        112,
+    )
+    .await;
+    assert_eq!(page.record.outcome, Outcome::Allowed);
+    reference(&judge, &page, Some(A));
+}
+
+#[tokio::test]
 async fn camel_case_endpoints_keep_the_explicit_order_as_the_only_target() {
     let (site, judge) =
         directory(r#"<a href="/orders/1001">View</a><a href="/orders/1001/edit">Edit</a>"#).await;
