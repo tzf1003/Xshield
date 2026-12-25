@@ -26,6 +26,7 @@ pub(super) struct Identity(pub [Option<Digest16>; 3]);
 pub(super) enum Body {
     Skip,
     Gap { option_list: bool },
+    PageFile,
     Json,
     Html,
 }
@@ -124,6 +125,10 @@ impl OriginEvidence {
         }
         let media = obs.content_type.map(media_kind).unwrap_or_default();
         let path = obs.route.map_or(obs.path, |r| r.logical_path());
+        if path == obs.path && complete_page_file(obs, &media) {
+            data.body = Body::PageFile;
+            return data;
+        }
         let collection = route_kind(key, path);
         let mut reader = Reader {
             local: option_list,
@@ -206,6 +211,23 @@ impl OriginEvidence {
         }
         Evidence::for_session(session, &self.policy, self.id).learn(self);
     }
+}
+
+// Shape alone is insufficient. The live request must independently identify
+// this file as a dependency of a current document.
+fn complete_page_file(obs: &Observation<'_>, media: &str) -> bool {
+    obs.method == "GET"
+        && obs.status == 200
+        && obs.issued_credential.is_none()
+        && matches!(
+            (obs.path.rsplit_once('.'), media),
+            (
+                Some((_, "js")),
+                "application/javascript" | "text/javascript"
+            ) | (Some((_, "css")), "text/css")
+        )
+        && !obs.body.is_empty()
+        && std::str::from_utf8(obs.body).is_ok()
 }
 
 pub(super) struct Reader<'a> {

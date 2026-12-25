@@ -250,20 +250,22 @@ async fn native_edits_bind_each_destination_without_publishing_form_values() {
     }
 }
 
+fn file_headers(dest: &str) -> [(String, String); 5] {
+    [
+        ("host", "desk.test"),
+        ("referer", "https://desk.test/orders"),
+        ("sec-fetch-site", "same-origin"),
+        ("sec-fetch-dest", dest),
+        ("sec-fetch-mode", "no-cors"),
+    ]
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+}
+
 #[tokio::test]
 async fn only_a_current_link_and_full_check_disambiguate_an_edit_script() {
     let site = policy("allow", "allow");
     let judge = open_editor("ok", &site).await;
-    let headers: Vec<_> = [
-        ("host", "desk.test"),
-        ("referer", "https://desk.test/orders"),
-        ("sec-fetch-site", "same-origin"),
-        ("sec-fetch-dest", "script"),
-        ("sec-fetch-mode", "no-cors"),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-    .collect();
+    let headers = file_headers("script");
     let inspection = Some(SafetyVerdict::Benign);
     let mut n = 0x40;
     for (markup, expected) in [

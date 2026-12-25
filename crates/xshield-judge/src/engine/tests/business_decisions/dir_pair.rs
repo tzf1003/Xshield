@@ -396,6 +396,72 @@ async fn separate_index_refreshes_keep_document_references_and_sources_distinct(
 }
 
 #[tokio::test]
+async fn loading_the_index_assets_preserves_its_live_permalink() {
+    let page = format!(
+        r#"<link rel="stylesheet" href="/assets/paper.css">
+        <script src="/ui/edit.js"></script>{CARD}"#
+    );
+    for (path, dest, mime, body, kept) in [
+        ("/ui/edit.js", "script", "text/javascript", "init()", true),
+        (
+            "/assets/paper.css",
+            "style",
+            "text/css; charset=UTF-8",
+            "p {}",
+            true,
+        ),
+        ("/assets/other.css", "style", "text/css", "p {}", false),
+        ("/assets/paper.css", "style", "text/css", "", false),
+        ("/ui/edit.js", "script", "text/css", "p {}", false),
+        ("/ui/edit.js", "script", "application/json", "", false),
+    ] {
+        let (site, judge) = directory(&page).await;
+        let before = detail(&judge, &site, B, "/news/EastBay", 110).await;
+        assert!(before.forward);
+        let file = RequestFacts {
+            headers: &file_headers(dest),
+            ..read(C, path, 115)
+        };
+        let asset = judge
+            .judge_with_inspection(
+                &site,
+                &file,
+                None,
+                None,
+                "missing",
+                Some(SafetyVerdict::Benign),
+            )
+            .await;
+        assert!(asset.forward, "{path}");
+        assert_eq!(asset.record.trace.business_ai.as_ref().unwrap().attempts, 1);
+        judge.observe_bound(
+            &site,
+            &Observation {
+                request_id: C,
+                path,
+                content_type: Some(mime),
+                body: body.as_bytes(),
+                sent: &asset.sent,
+                typed: &asset.typed,
+                echo: &asset.echo,
+                ..list_response("desk-session", 116)
+            },
+            None,
+            false,
+            asset.bound,
+        );
+        assert_eq!(
+            judge.recheck_business(&site, before.bound, Some("desk-session"), B, 120),
+            kept,
+            "{path} {mime}"
+        );
+        let next = detail(&judge, &site, D, "/news/EastBay", 121).await;
+        assert_eq!(next.forward, kept, "{path} {mime}");
+        reference(&judge, &next, kept.then_some(A));
+    }
+}
+
+#[tokio::test]
 async fn a_card_requires_a_new_complete_index_after_an_unreadable_response() {
     let (site, judge) = directory(CARD).await;
     let previous = detail(&judge, &site, B, "/news/EastBay", 110).await;

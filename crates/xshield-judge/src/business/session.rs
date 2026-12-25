@@ -947,6 +947,30 @@ impl Evidence {
         Some(changed)
     }
 
+    // A page dependency teaches nothing. Only a matching, still-live link
+    // distinguishes it from an unreadable business response.
+    fn business_body(&mut self, obs: &OriginEvidence, lease: Option<&Lease>) -> bool {
+        match obs.body {
+            Body::Html | Body::Json => return true,
+            Body::Skip => return false,
+            Body::PageFile => {
+                if let Some((file, source)) = lease.and_then(|r| r.dependency)
+                    && self.dependency_source(file, obs.now) == Some(source)
+                {
+                    return false;
+                }
+            }
+            Body::Gap { option_list } => {
+                if option_list {
+                    // An unreadable newer list may contain a withdrawal.
+                    self.option_gap = self.option_gap.max(obs.id);
+                }
+            }
+        }
+        self.gap = self.gap.max(Some(obs.id));
+        false
+    }
+
     pub(super) fn learn(&mut self, obs: &OriginEvidence) {
         let lease = self.pending.remove(&obs.id);
         if self.generation == 0 {
@@ -958,13 +982,7 @@ impl Evidence {
             return;
         }
         self.bootstrap = false;
-        if let Body::Gap { option_list } = obs.body {
-            if option_list {
-                // An unreadable newer list could contain a withdrawal. A stale
-                // or late list cannot restore permission across that gap.
-                self.option_gap = self.option_gap.max(obs.id);
-            }
-            self.gap = self.gap.max(Some(obs.id));
+        if !self.business_body(obs, lease.as_ref()) {
             return;
         }
         let Some(changed) = self.changed(obs, lease.as_ref()) else {
