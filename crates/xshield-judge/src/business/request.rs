@@ -513,14 +513,19 @@ impl<'a> RequestEvidence<'a> {
             && identifier(route)
             && !route.contains('.')
             && !route.bytes().any(|c| c.is_ascii_digit())
-            && (route.len() <= 2
-                || kind(self.key, route).is_some()
-                // AbCdEf splits into three short parts. Require an actual
-                // card-shaped route and keep reserved words such as Query
-                // and collection names such as listAll out of this fallback.
-                || (self.card_kind.is_some()
-                    && super::kind_words(route).is_empty()
-                    && kind(self.key, &route.to_ascii_lowercase()).is_some()))
+            && (route.len() <= 2 || kind(self.key, route).is_some() || self.short_card_code(route))
+    }
+
+    // Only join tiny fragments of a letter code (Ab/Cd/Ef). Joining words
+    // discarded by kind_words, such as query/List, would invent a target.
+    fn short_card_code(&self, route: &str) -> bool {
+        self.card_kind.is_some()
+            && route.bytes().all(|b| b.is_ascii_alphabetic())
+            && route
+                .as_bytes()
+                .chunk_by(|a, b| !(a.is_ascii_lowercase() && b.is_ascii_uppercase()))
+                .all(|part| part.len() <= 2)
+            && kind(self.key, &route.to_ascii_lowercase()).is_some()
     }
 
     fn card_segment(

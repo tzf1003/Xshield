@@ -265,15 +265,22 @@ async fn a_mixed_letter_code_with_short_parts_still_needs_its_live_card() {
 #[tokio::test]
 async fn collection_queries_preserve_list_semantics_alongside_a_permalink() {
     let (site, judge) = directory(CARD).await;
-    for (id, route, query) in [
-        (B, "/orders/listAll", Some("page=2")),
-        (C, "/orders/findAll", None),
-        (D, "/orders/listAll", Some("action=list")),
-        (E, "/orders/Query", Some("action=list")),
-    ] {
+    for (i, (route, query)) in [
+        ("/orders/listAll", Some("page=2")),
+        ("/orders/findAll", None),
+        ("/orders/listAll", Some("action=list")),
+        ("/orders/Query", Some("action=list")),
+        ("/orders/queryList", Some("action=list&page=2")),
+        ("/orders/fetchList", Some("page=3")),
+        ("/orders/searchList", Some("action=list")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("req_{:032x}", 0x40 + i);
         let req = RequestFacts {
             query,
-            ..read(id, route, 110)
+            ..read(&id, route, 110)
         };
         let result = judge.judge(&site, &req).await;
         let input = result.record.trace.business_ai.unwrap();
@@ -283,20 +290,16 @@ async fn collection_queries_preserve_list_semantics_alongside_a_permalink() {
     }
     let explicit = RequestFacts {
         query: Some("action=list&orderId=72"),
-        ..read(F, "/orders/listAll", 111)
+        ..read(B, "/orders/listAll", 111)
     };
     let result = judge.judge(&site, &explicit).await;
-    let input = result.record.trace.business_ai.unwrap();
-    assert_eq!(input.action, "view");
-    assert_eq!(input.targets.len(), 1);
-    let page = detail(
-        &judge,
-        &site,
-        "req_00000000000000000000000000000037",
-        "/news/EastBay",
-        112,
-    )
-    .await;
+    assert_eq!(result.record.outcome, Outcome::Allowed);
+    assert_eq!(
+        result.record.trace.business_ai.as_ref().unwrap().action,
+        "view"
+    );
+    reference(&judge, &result, Some(A));
+    let page = detail(&judge, &site, C, "/news/EastBay", 112).await;
     assert_eq!(page.record.outcome, Outcome::Allowed);
     reference(&judge, &page, Some(A));
 }
