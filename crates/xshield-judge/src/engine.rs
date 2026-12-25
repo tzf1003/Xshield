@@ -626,9 +626,6 @@ impl SiteState {
 /// [`Judge::judge`] for a site whose map guards functions; `plan`, `ask_jev` and `remember_allow` read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FunctionView {
-    /// The function the request is looked up as: the upper-case transport method, one space, and the
-    /// route template of the redacted path. The trace keeps it, so no credential reaches it.
-    key: String,
     /// The key of the administrator-only function of the table the request reaches, when it reaches one.
     admin_entry: Option<String>,
     /// The request reaches an administrator-only function and the session is not an administrator's.
@@ -645,17 +642,59 @@ impl FunctionView {
             unknown: self.unknown,
         })
     }
+}
 
-    /// The `function` of the trace: present when the request reaches an administrator-only function, or
-    /// when its function is unknown (docs/07 section 7.4.3).
-    fn trace(&self) -> Option<TraceFunction> {
-        (self.admin_entry.is_some() || self.unknown).then(|| TraceFunction {
-            key: self.key.clone(),
-            entry: self.admin_entry.clone(),
-            tier: self.admin_entry.as_ref().map(|_| "admin".to_owned()),
-            attempt: self.attempt.then_some(Attempt::OverPrivilege),
-            known: self.unknown.then_some(false),
+impl Turn<'_> {
+    // Only project the paths after lookup. The matched method and template
+    // can differ from the requested ones, so each needs its own display key.
+    fn function_trace(&self) -> Option<TraceFunction> {
+        let view = self.function.as_ref()?;
+        if view.admin_entry.is_none() && !view.unknown {
+            return None;
+        }
+        let method = self.request.method.to_ascii_uppercase();
+        let path = self.model_path();
+        let key = cut(
+            format!("{method} {}", route_template(&path)),
+            TRACE_PATH_BYTES_MAX,
+        );
+        let entry = view
+            .admin_entry
+            .as_deref()
+            .map(|entry| self.display_function_entry(entry, &path));
+        Some(TraceFunction {
+            key,
+            entry,
+            tier: view.admin_entry.as_ref().map(|_| "admin".to_owned()),
+            attempt: view.attempt.then_some(Attempt::OverPrivilege),
+            known: view.unknown.then_some(false),
         })
+    }
+
+    fn display_function_entry(&self, entry: &str, path: &str) -> String {
+        let Some((verb, template)) = entry.split_once(' ').filter(|_| self.business.is_some())
+        else {
+            return entry.to_owned();
+        };
+        // A declared {name} covers route words that {id} does not. Keep the
+        // table's placeholders and only show literals visible in this turn.
+        if template.contains('{') {
+            let mut shown = path.split('/');
+            let parts: Vec<_> = template
+                .split('/')
+                .map(|part| match (part, shown.next()) {
+                    ("{name}" | "{id}", _) => part,
+                    (_, Some(word)) if word.eq_ignore_ascii_case(part) => part,
+                    _ => "{id}",
+                })
+                .collect();
+            return format!("{verb} {}", parts.join("/"));
+        }
+        if template == self.resolved.logical_path() {
+            return format!("{verb} {path}");
+        }
+        let matched = business_ai::display_path(Some(self.spec), template, self.secret);
+        format!("{verb} {matched}")
     }
 }
 
@@ -685,7 +724,6 @@ fn function_view(
     request: &RequestFacts<'_>,
     extracted: &ExtractedRequest,
     logical: &str,
-    secret: Option<&str>,
     admin: bool,
 ) -> Option<FunctionView> {
     if !objects.guards_functions() {
@@ -726,13 +764,7 @@ fn function_view(
     let unknown = !admin
         && objects.asks_unknown_functions()
         && (!is_templatable(logical) || !objects.knows_function(&method, first));
-    let redacted = redacted_path(logical, secret);
-    let key = cut(
-        format!("{method} {}", route_template(&redacted)),
-        TRACE_PATH_BYTES_MAX,
-    );
     Some(FunctionView {
-        key,
         admin_entry,
         attempt,
         unknown,
@@ -1401,7 +1433,6 @@ impl<J: JevPort> Judge<J> {
             request,
             &extracted,
             resolved.logical_path(),
-            redaction_secret(Some(site), request),
             admin,
         );
         record.session = session_id.map(|id| label(&id)).unwrap_or_default();
@@ -1786,7 +1817,7 @@ impl<J: JevPort> Judge<J> {
             return refused;
         }
         if reason != "action_matched" {
-            trace.function = turn.function.as_ref().and_then(FunctionView::trace);
+            trace.function = turn.function_trace();
             return Plan::Done(Verdict::Unsafe(DecisionPath::VisitorRejected));
         }
         if let Some(next) = &rule.continuation
@@ -1854,7 +1885,7 @@ impl<J: JevPort> Judge<J> {
             continued: turn.continued,
         });
         let function = turn.function.as_ref();
-        trace.function = function.and_then(FunctionView::trace);
+        trace.function = turn.function_trace();
         // A function the table makes an attempt, or does not know, is never fast-allowed: it goes to Jev,
         // even when every value of it was verified (docs/01 section 1.4).
         let attempt = function.is_some_and(|view| view.attempt);

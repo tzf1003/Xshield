@@ -2,6 +2,9 @@ use super::*;
 
 const E: &str = "req_00000000000000000000000000000035";
 const F: &str = "req_00000000000000000000000000000036";
+const G: &str = "req_00000000000000000000000000000037";
+const H: &str = "req_00000000000000000000000000000038";
+const I: &str = "req_00000000000000000000000000000039";
 const EAST: &str = "/catalog.php/room37/east/notes";
 const WEST: &str = "/catalog.php/room37/west/notes";
 const CARD: &str = r#"<div id="EastBay"></div>
@@ -21,9 +24,17 @@ fn headers() -> [(String, String); 3] {
 }
 
 async fn directory(index: &str) -> (SiteSpec, Judge<FormReader>) {
+    directory_with_table(index, json!({})).await
+}
+
+async fn directory_with_table(
+    index: &str,
+    objects: serde_json::Value,
+) -> (SiteSpec, Judge<FormReader>) {
     let site = SiteSpec::from_value(&json!({
         "name":"desk", "hosts":["desk.test"], "origin":"http://o:1", "session":{"cookie":"SID"},
         "entries":["GET /login","POST /login","GET /orders"], "mode":"enforce",
+        "objects":objects,
         "business_ai":{"on_unknown":"deny"}, "on_jev_unavailable":"deny"
     }))
     .unwrap();
@@ -473,18 +484,59 @@ async fn camel_case_endpoints_keep_the_explicit_order_as_the_only_target() {
 
 #[tokio::test]
 async fn nested_document_names_are_private_but_an_order_keeps_its_route() {
-    let (site, judge) = directory(PLAIN).await;
+    let (site, judge) = directory_with_table(
+        PLAIN,
+        json!({
+            "ask_unknown_functions":true, "functions":[
+                {"key":"GET /orders","source":"rule"},
+                {"key":"GET /orders/{id}/summary","source":"rule","tier":"admin","reliability":"high"},
+                {"key":"GET /a/{id}","source":"rule"},
+                {"key":"GET /a/{name}","source":"rule","tier":"admin","reliability":"high"},
+                {"key":"GET /{name}/OldTown","source":"rule","tier":"admin","reliability":"high"},
+                {"key":"GET /news/EastBay","source":"rule","tier":"admin","reliability":"high"}
+            ]
+        }),
+    )
+    .await;
     for (id, path, expected) in [
         (B, EAST, "/catalog.php/{id}/{id}"),
         (C, WEST, "/catalog.php/{id}/{id}"),
         (D, "/orders/731/summary", "/orders/{id}/summary"),
         (E, "/go/B7rWPQ", "/go/{id}"),
         (F, "/news/B7rWPQ", "/news/{id}"),
+        (G, "/news/EastBay", "/news/{id}"),
+        (H, "/a/alice", "/a/alice"),
+        (I, "/letters/OldTown", "/letters/{id}"),
     ] {
+        let before = judge.jev.fake.sent().len();
         let out = detail(&judge, &site, id, path, 110).await;
         assert_eq!(out.record.path, expected);
+        let function = out.record.trace.function.as_ref().unwrap();
+        assert_eq!(function.key, format!("GET {expected}"));
+        // Two lookups can have the same public key and different table results.
+        let entry = match path {
+            "/news/EastBay" => Some("GET /news/{id}"),
+            "/orders/731/summary" => Some("GET /orders/{id}/summary"),
+            "/a/alice" => Some("GET /a/{name}"),
+            "/letters/OldTown" => Some("GET /{name}/{id}"),
+            _ => None,
+        };
+        assert_eq!(function.entry.as_deref(), entry);
+        if entry.is_some() {
+            assert_eq!(function.attempt, Some(Attempt::OverPrivilege));
+            assert_eq!(function.known, None);
+            assert!(!out.forward);
+            let update = judge
+                .analyze_rejection(*out.analysis.unwrap(), |_| {})
+                .await;
+            assert_eq!(update.request_id, id);
+        } else {
+            assert_eq!(function.attempt, None);
+            assert_eq!(function.known, Some(false));
+        }
         let sent = judge.jev.fake.sent();
-        let packet: serde_json::Value = serde_json::from_str(sent.last().unwrap()).unwrap();
+        assert_eq!(sent.len(), before + 1);
+        let packet: serde_json::Value = serde_json::from_str(&sent[before]).unwrap();
         assert_eq!(packet["state"]["request"]["path"], expected);
         for text in [
             serde_json::to_string(&out.record).unwrap(),
@@ -494,6 +546,8 @@ async fn nested_document_names_are_private_but_an_order_keeps_its_route() {
             assert!(!text.contains("B7rWPQ"));
             assert!(!text.contains("west/notes"));
             assert!(!text.contains("east/notes"));
+            assert!(!text.contains("EastBay"));
+            assert!(!text.contains("OldTown"));
         }
     }
 }
