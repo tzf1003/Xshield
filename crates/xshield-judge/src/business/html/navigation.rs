@@ -136,8 +136,7 @@ fn folder(path: &str) -> Option<String> {
         .then_some(id)
 }
 
-// Keep plain route words out of this heuristic. Eligibility for a card read
-// and privacy of the corresponding opaque path must use the same shape.
+// Keep plain route words out of this heuristic.
 pub(super) fn card_name(s: &str) -> bool {
     (3..=64).contains(&s.len())
         && !s
@@ -151,7 +150,7 @@ pub(super) fn card_name(s: &str) -> bool {
         && checked_operation(s) == Ok(None)
 }
 
-pub(in crate::business) fn card_path(path: &str) -> Option<(&str, &str)> {
+fn card_shape(path: &str) -> Option<(&str, &str)> {
     let (collection, name) = path.strip_prefix('/')?.split_once('/')?;
     (!collection.is_empty()
         && collection != name
@@ -159,9 +158,13 @@ pub(in crate::business) fn card_path(path: &str) -> Option<(&str, &str)> {
             .bytes()
             .all(|b| b.is_ascii_alphabetic() || b"-_".contains(&b))
         && checked_operation(collection) == Ok(None)
-        && !kind_words(collection).is_empty()
         && card_name(name))
     .then_some((collection, name))
+}
+
+// Mask a short code even if the column is too short to establish a type.
+pub(in crate::business) fn card_path(path: &str) -> Option<(&str, &str)> {
+    card_shape(path).filter(|(collection, _)| !kind_words(collection).is_empty())
 }
 
 // A collection may lose its inferred type during singularization (news → new).
@@ -174,7 +177,7 @@ pub(in crate::business) fn card_kind(key: &ContextKey, collection: &str) -> Mark
 // A mixed alphanumeric folder and its children look like literal route
 // words to the generic template. Keep only the prefix before that folder.
 pub(crate) fn document_template(path: &str) -> Option<String> {
-    if let Some((collection, _)) = card_path(path) {
+    if let Some((collection, _)) = card_shape(path) {
         let prefix = xshield_core::path_template::function_template(&format!("/{collection}"))?;
         return Some(format!("{prefix}/{{id}}"));
     }

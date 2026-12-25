@@ -448,15 +448,14 @@ impl<'a> RequestEvidence<'a> {
                 continue;
             }
             if path_segment(&value.at).is_some() {
-                if !registered && value.value == route && self.card_segment(req, path, &guard) {
-                    continue;
-                }
-                if preceding.is_some()
-                    && !registered
-                    && value.value == route
-                    && self.named_segment(route)
-                {
-                    possible_path_target = Some((route, preceding));
+                if !registered && value.value == route {
+                    let card = self.card_segment(req, path, &guard);
+                    if card.is_some() || (preceding.is_some() && self.named_segment(route)) {
+                        // A mixed-case endpoint may introduce an explicit object
+                        // later. Keep numeric path IDs definitive in path_part.
+                        preceding = card.or(preceding);
+                        possible_path_target = Some((route, preceding));
+                    }
                 }
                 self.path_part(&value.value, &mut preceding);
                 continue;
@@ -513,18 +512,15 @@ impl<'a> RequestEvidence<'a> {
             && !route.bytes().any(|c| c.is_ascii_digit())
     }
 
-    fn card_segment(&mut self, req: &RequestFacts<'_>, path: &str, guard: &Privacy<'_>) -> bool {
-        if req.path == path
-            && let Some((collection, name)) = super::html::navigation::card_path(path)
-            && guard.visible(collection)
-        {
-            self.add_target(
-                name,
-                Some(super::html::navigation::card_kind(self.key, collection)),
-            );
-            return true;
-        }
-        false
+    fn card_segment(
+        &self,
+        req: &RequestFacts<'_>,
+        path: &str,
+        guard: &Privacy<'_>,
+    ) -> Option<[u8; 16]> {
+        let (collection, _) = super::html::navigation::card_path(path)?;
+        (req.path == path && guard.visible(collection))
+            .then(|| super::html::navigation::card_kind(self.key, collection))
     }
 
     fn read_document(

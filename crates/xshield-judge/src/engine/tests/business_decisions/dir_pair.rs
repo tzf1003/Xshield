@@ -230,12 +230,41 @@ async fn a_bookmark_is_not_a_write_form_or_a_background_grant() {
 }
 
 #[tokio::test]
+async fn camel_case_endpoints_keep_the_explicit_order_as_the_only_target() {
+    let (site, judge) =
+        directory(r#"<a href="/orders/1001">View</a><a href="/orders/1001/edit">Edit</a>"#).await;
+    let lookup = RequestFacts {
+        query: Some("orderId=1001"),
+        ..read(B, "/orders/byId", 120)
+    };
+    let first = judge.judge(&site, &lookup).await;
+    assert_eq!(first.record.outcome, Outcome::Allowed);
+    let object = reference(&judge, &first, Some(A));
+    let update = RequestFacts {
+        path: "/orders/byId",
+        ..save(C, EDIT)
+    };
+    let second = judge.judge(&site, &update).await;
+    assert_eq!(second.record.outcome, Outcome::Allowed);
+    assert_eq!(reference(&judge, &second, Some(A)), object);
+    let pair = RequestFacts {
+        path: "/orders/B7rWPQ",
+        ..save(D, EDIT)
+    };
+    let both = judge.judge(&site, &pair).await;
+    assert_eq!(both.record.outcome, Outcome::Blocked);
+    assert_eq!(both.record.trace.business_ai.unwrap().targets.len(), 2);
+}
+
+#[tokio::test]
 async fn nested_document_names_are_private_but_an_order_keeps_its_route() {
     let (site, judge) = directory(PLAIN).await;
     for (id, path, expected) in [
         (B, EAST, "/catalog.php/{id}/{id}"),
         (C, WEST, "/catalog.php/{id}/{id}"),
         (D, "/orders/731/summary", "/orders/{id}/summary"),
+        (E, "/go/B7rWPQ", "/go/{id}"),
+        (F, "/news/B7rWPQ", "/news/{id}"),
     ] {
         let out = detail(&judge, &site, id, path, 110).await;
         assert_eq!(out.record.path, expected);
@@ -247,6 +276,7 @@ async fn nested_document_names_are_private_but_an_order_keeps_its_route() {
             packet.to_string(),
         ] {
             assert!(!text.contains("room37"));
+            assert!(!text.contains("B7rWPQ"));
             assert!(!text.contains("west/notes"));
             assert!(!text.contains("east/notes"));
         }
