@@ -14,7 +14,8 @@ use crate::slots::response_slot;
 use crate::values::ResponseValue;
 
 /// The exposure a response shows, or `None` when it shows none. `method` and `path` are the
-/// request's. `is_other_user` says whether a value at a user-class position is an id other than
+/// request's. Only `shown_path` may be used to describe a position in the alert.
+/// `is_other_user` says whether a value at a user-class position is an id other than
 /// the session's own user. A session that has shown no user says no to every value, so a site
 /// without identity positions states no exposure.
 #[must_use]
@@ -22,6 +23,7 @@ pub fn exposure(
     objects: &ObjectMap,
     method: &str,
     path: &str,
+    shown_path: &str,
     values: &[ResponseValue],
     is_other_user: impl Fn(&str) -> bool,
 ) -> Option<Exposure> {
@@ -39,15 +41,24 @@ pub fn exposure(
     let mut users = BTreeSet::new();
     let mut attributes = BTreeSet::new();
     for value in values {
-        let Some(slot) = response_slot(method, path, &value.at) else {
+        let Some(position) = response_slot(method, path, &value.at) else {
             continue;
         };
         let user_class = objects
-            .class_of(&slot)
+            .class_of(&position)
             .is_some_and(|class| user_classes.contains(&class));
+        let shown = || {
+            if path == shown_path {
+                Some(position)
+            } else {
+                response_slot(method, shown_path, &value.at)
+            }
+        };
         if user_class && is_other_user(&value.value) {
-            users.insert(slot);
-        } else if let Some((kind, by)) = sensitive(&value.field, &value.value) {
+            users.extend(shown());
+        } else if let Some((kind, by)) = sensitive(&value.field, &value.value)
+            && let Some(slot) = shown()
+        {
             attributes.insert(ExposedAttribute { slot, kind, by });
         }
     }
@@ -293,6 +304,7 @@ mod tests {
             &objects(),
             "GET",
             "/api/comments",
+            "/api/comments",
             &comment("DR-B"),
             other_than("DR-A"),
         )
@@ -323,6 +335,7 @@ mod tests {
                 &objects(),
                 "GET",
                 "/api/comments",
+                "/api/comments",
                 &comment("DR-A"),
                 other_than("DR-A"),
             ),
@@ -333,9 +346,14 @@ mod tests {
     #[test]
     fn a_session_that_has_shown_no_user_states_no_exposure() {
         assert_eq!(
-            exposure(&objects(), "GET", "/api/comments", &comment("DR-B"), |_| {
-                false
-            }),
+            exposure(
+                &objects(),
+                "GET",
+                "/api/comments",
+                "/api/comments",
+                &comment("DR-B"),
+                |_| { false }
+            ),
             None
         );
     }
@@ -348,7 +366,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            exposure(&plain, "GET", "/api/comments", &comment("DR-B"), |_| true),
+            exposure(
+                &plain,
+                "GET",
+                "/api/comments",
+                "/api/comments",
+                &comment("DR-B"),
+                |_| true
+            ),
             None
         );
     }
@@ -362,7 +387,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            exposure(&paused, "GET", "/api/comments", &comment("DR-B"), |_| true),
+            exposure(
+                &paused,
+                "GET",
+                "/api/comments",
+                "/api/comments",
+                &comment("DR-B"),
+                |_| true
+            ),
             None
         );
     }
@@ -428,6 +460,7 @@ mod tests {
         let found = exposure(
             &objects(),
             "GET",
+            "/api/comments",
             "/api/comments",
             &values,
             other_than("DR-A"),

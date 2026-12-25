@@ -1,5 +1,4 @@
-//! One synthetic login, one editable order, identical saves. Only the coverage
-//! of this turn's independent checks changes. All three listeners are private.
+//! Synthetic order saves and browser reads through three private listeners.
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -27,6 +26,19 @@ const RID: &str = "x-xshield-request-id";
 const COOKIE: &str = "SID=synthetic-order-session";
 const SAVE: &str = r#"{"id":1001,"action":"edit","title":"Blue notebook"}"#;
 const LIST: &str = r#"[{"id":1001,"canEdit":true}]"#;
+const INDEX: &str = r#"<!doctype html><html><head>
+<link rel="stylesheet" href="/assets/paper.css">
+<script src="/ui/edit.js"></script></head><body>
+<div id="EastBay"></div>
+<article data-id="72"><div><h2>Ferry notice</h2></div>
+<a href="/news/EastBay" rel="bookmark">Read</a></article></body></html>"#;
+const STYLE: &str = "article { color: navy; }\n";
+const SCRIPT: &str = "document.documentElement.dataset.ready = 'yes';\n";
+const DETAIL: &str = r#"<main>East Bay ferry timetable<a href="/orders/731">Trip</a></main>"#;
+const HTML: &str = "text/html; charset=UTF-8";
+const CSS: &str = "text/css; charset=UTF-8";
+const JS: &str = "text/javascript";
+const JSON: &str = "application/json";
 
 fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     head.lines().skip(1).find_map(|line| {
@@ -38,7 +50,7 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 // Both the origin and the checked model see actual HTTP/1.1 requests. Keep
 // only request IDs across calls. Never print the request, even on failure.
 fn serve(
-    reply: impl Fn(&str, &[u8]) -> (u16, String, String) + Send + Sync + 'static,
+    reply: impl Fn(&str, &[u8]) -> (u16, &'static str, String, String) + Send + Sync + 'static,
 ) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -60,8 +72,14 @@ fn serve(
                     .unwrap();
                 let mut body = vec![0; len];
                 reader.read_exact(&mut body).unwrap();
-                let (status, extra, data) = reply(&head, &body);
-                write!(stream, "HTTP/1.1 {status} X\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len()).unwrap();
+                let (status, mime, extra, data) = reply(&head, &body);
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\n{extra}Content-Type: {mime}\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                    data.len()
+                )
+                .unwrap();
             });
         }
     });
@@ -77,45 +95,87 @@ fn origin(hits: mpsc::Sender<String>) -> SocketAddr {
         match head.lines().next().unwrap() {
             "GET /app.css HTTP/1.1" => {
                 assert!(cookie.is_none() && body.is_empty());
-                (204, String::new(), String::new())
+                (204, JSON, String::new(), String::new())
             }
             "POST /login HTTP/1.1" => {
                 assert!(cookie.is_none() && body == b"{}");
                 (
                     302,
+                    JSON,
                     format!("Set-Cookie: {COOKIE}; Path=/; HttpOnly\r\nLocation: /orders\r\n"),
                     String::new(),
                 )
             }
-            "GET /orders HTTP/1.1" => {
+            "GET /orders HTTP/1.1" if header(head, "sec-fetch-dest").is_none() => {
                 assert!(cookie == Some(COOKIE) && body.is_empty());
-                (200, String::new(), LIST.into())
+                (200, JSON, String::new(), LIST.into())
+            }
+            line if line.starts_with("GET ") => {
+                assert!(cookie == Some(COOKIE) && body.is_empty());
+                let (mime, data) = match line {
+                    "GET /orders HTTP/1.1" => (HTML, INDEX),
+                    "GET /assets/paper.css HTTP/1.1" => (CSS, STYLE),
+                    "GET /ui/edit.js HTTP/1.1" => (JS, SCRIPT),
+                    "GET /news/EastBay HTTP/1.1" => (HTML, DETAIL),
+                    _ => panic!("unexpected browser read"),
+                };
+                let path = line.split_ascii_whitespace().nth(1).unwrap();
+                for (name, value) in fetch_headers(path) {
+                    assert_eq!(header(head, name), Some(value), "{path} {name}");
+                }
+                (200, mime, String::new(), data.into())
             }
             "POST /save HTTP/1.1" => {
                 assert!(cookie == Some(COOKIE) && body == SAVE.as_bytes());
                 assert_eq!(header(head, "content-type"), Some("application/json"));
-                (200, String::new(), "{}".into())
+                (200, JSON, String::new(), "{}".into())
             }
             _ => panic!("unexpected origin request"),
         }
     })
 }
 
+fn fetch_headers(path: &str) -> [(&'static str, &'static str); 4] {
+    let orders = "http://orders.test/orders";
+    let (referer, dest, mode) = match path {
+        "/orders" => ("http://orders.test/login", "document", "navigate"),
+        "/assets/paper.css" => (orders, "style", "no-cors"),
+        "/ui/edit.js" => (orders, "script", "no-cors"),
+        "/news/EastBay" => (orders, "document", "navigate"),
+        _ => panic!("unexpected browser path"),
+    };
+    [
+        ("referer", referer),
+        ("sec-fetch-site", "same-origin"),
+        ("sec-fetch-dest", dest),
+        ("sec-fetch-mode", mode),
+    ]
+}
+
 // Compare the entire small fixture, including every header and the exact JSON
 // bytes. No other method, query, field, duplicate or extra header is covered.
 fn matches_fixture(req: &RequestHeader, body: &[u8]) -> bool {
-    let (cookie, expected) = match (req.method.as_str(), req.uri.path()) {
-        ("POST", "/login") => (None, "{}"),
-        ("GET", "/orders") => (Some(COOKIE), ""),
-        ("POST", "/save") => (Some(COOKIE), SAVE),
+    let headers = &req.headers;
+    let (cookie, expected, fetch) = match (req.method.as_str(), req.uri.path()) {
+        ("POST", "/login") => (None, "{}", None),
+        ("GET", "/orders") if !headers.contains_key("sec-fetch-dest") => (Some(COOKIE), "", None),
+        ("GET", path @ ("/orders" | "/assets/paper.css" | "/ui/edit.js" | "/news/EastBay")) => {
+            (Some(COOKIE), "", Some(fetch_headers(path)))
+        }
+        ("POST", "/save") => (Some(COOKIE), SAVE, None),
         _ => return false,
     };
-    let headers = &req.headers;
     let post = req.method == http::Method::POST;
+    let base = 2 + usize::from(cookie.is_some()) + 2 * usize::from(post);
     req.version == http::Version::HTTP_11
         && req.uri.query().is_none()
         && req.uri.authority().is_none()
-        && headers.len() == 2 + usize::from(cookie.is_some()) + 2 * usize::from(post)
+        && headers.len() == base + fetch.as_ref().map_or(0, |h| h.len())
+        && fetch.is_none_or(|pairs| {
+            pairs
+                .into_iter()
+                .all(|(name, value)| headers.get(name).is_some_and(|v| v == value))
+        })
         && headers.get("host").is_some_and(|v| v == "orders.test")
         && headers.get("connection").is_some_and(|v| v == "close")
         && headers.get("cookie").map(http::HeaderValue::as_bytes) == cookie.map(str::as_bytes)
@@ -186,10 +246,19 @@ fn provider(checked: Arc<Mutex<Checks>>, calls: mpsc::Sender<Call>) -> SocketAdd
         assert!(business["version"] == 1 && business["incomplete"] == false);
         let mut reply = answer(MODEL);
         match request["path"].as_str().unwrap() {
-            "/login" => {}
+            "/login" | "/assets/paper.css" | "/ui/edit.js" => {}
             "/orders" => list_id.set(id.to_owned()).unwrap(),
-            "/save" => {
-                assert!(business["action"] == "edit" && business["fields"] == json!(["title"]));
+            // A missing card source gets the ordinary choices. Let Edge apply
+            // its policy and return the actual HTTP result to the client.
+            "/news/{id}" if business["targets"][0]["source"].is_null() => {}
+            path @ ("/save" | "/news/{id}") => {
+                let (action, fields) = if path == "/save" {
+                    ("edit", json!(["title"]))
+                } else {
+                    ("view", json!([]))
+                };
+                assert_eq!(business["action"], action);
+                assert_eq!(business["fields"], fields);
                 assert_eq!(business["targets"].as_array().unwrap().len(), 1);
                 let target = &business["targets"][0];
                 assert!(
@@ -197,7 +266,7 @@ fn provider(checked: Arc<Mutex<Checks>>, calls: mpsc::Sender<Call>) -> SocketAdd
                         && target["source"].as_str() == Some(list_id.get().unwrap().as_str())
                 );
                 reply["answers"]["business_ai"] = json!({
-                    "version":1, "action":"edit", "fields":["title"], "incomplete":false,
+                    "version":1, "action":action, "fields":fields, "incomplete":false,
                     "targets":[{"object":target["object"], "source":target["source"],
                                 "choice":"ALLOW", "reason":"origin_allow"}],
                     "reason":"origin_allow"
@@ -231,7 +300,7 @@ fn provider(checked: Arc<Mutex<Checks>>, calls: mpsc::Sender<Call>) -> SocketAdd
         reply["security"] = json!({
             "version":1,"request_id":id,"input_sha256":evidence_digest(body),"scope":scope,"choice":"BENIGN"
         });
-        (200, String::new(), reply.to_string())
+        (200, JSON, String::new(), reply.to_string())
     })
 }
 
@@ -276,6 +345,17 @@ fn edge(
 }
 
 fn request(addr: SocketAddr, line: &str, cookie: Option<&str>, body: &str, status: u16) -> String {
+    request_with_headers(addr, line, cookie, body, status, &[])
+}
+
+fn request_with_headers(
+    addr: SocketAddr,
+    line: &str,
+    cookie: Option<&str>,
+    body: &str,
+    status: u16,
+    headers: &[(&str, &str)],
+) -> String {
     let mut stream = TcpStream::connect(addr).unwrap();
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
     write!(
@@ -285,6 +365,9 @@ fn request(addr: SocketAddr, line: &str, cookie: Option<&str>, body: &str, statu
     .unwrap();
     if let Some(value) = cookie {
         write!(stream, "Cookie: {value}\r\n").unwrap();
+    }
+    for (name, value) in headers {
+        write!(stream, "{name}: {value}\r\n").unwrap();
     }
     if !body.is_empty() {
         write!(
@@ -411,9 +494,17 @@ impl Fixture {
         status: u16,
         check: Check,
     ) -> Pending {
+        self.start_client(check, move |addr| request(addr, line, cookie, body, status))
+    }
+
+    fn start_client(
+        &self,
+        check: Check,
+        send: impl FnOnce(SocketAddr) -> String + Send + 'static,
+    ) -> Pending {
         assert!(self.checks.lock().unwrap().next.replace(check).is_none());
         let addr = self.addr;
-        let client = std::thread::spawn(move || request(addr, line, cookie, body, status));
+        let client = std::thread::spawn(move || send(addr));
         let call = self.asked.recv_timeout(TIMEOUT).unwrap();
         assert!(self.checks.lock().unwrap().pending.contains_key(&call.id));
         Pending {
@@ -449,7 +540,7 @@ impl Fixture {
         (response, record)
     }
 
-    fn login_and_list(&mut self) -> (DecisionRecord, DecisionRecord) {
+    fn login(&mut self) -> DecisionRecord {
         let login = self.start("POST /login", None, "{}", 302, Check::Complete);
         let (response, first) = self.finish(login);
         synchronous(&first, true);
@@ -460,12 +551,36 @@ impl Fixture {
             .unwrap()
             .0;
         assert!(matches!(cookie, COOKIE));
+        first
+    }
+
+    fn login_and_list(&mut self) -> (DecisionRecord, DecisionRecord) {
+        let first = self.login();
         let list = self.start("GET /orders", Some(COOKIE), "", 200, Check::Complete);
         let (response, orders) = self.finish(list);
         synchronous(&orders, true);
         assert!(response.contains(LIST));
         check_login(&first, &orders);
         (first, orders)
+    }
+
+    fn browser_get(&mut self, path: &'static str, mime: &str) -> (String, DecisionRecord) {
+        let pending = self.start_client(Check::Complete, move |addr| {
+            request_with_headers(
+                addr,
+                &format!("GET {path}"),
+                Some(COOKIE),
+                "",
+                200,
+                &fetch_headers(path),
+            )
+        });
+        let (response, record) = self.finish(pending);
+        synchronous(&record, true);
+        assert_eq!(record.context, Some(ContextKind::Session));
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert_eq!(header(head, "content-type"), Some(mime), "{path}");
+        (body.to_owned(), record)
     }
 
     fn start_save(&self, check: Check) -> Pending {
@@ -507,6 +622,52 @@ impl Fixture {
         let checks = self.checks.lock().unwrap();
         assert!(checks.pending.is_empty() && checks.next.is_none());
     }
+}
+
+#[test]
+fn loading_order_page_assets_preserves_the_card_read_source() {
+    let mut fixture = Fixture::new();
+    let login = fixture.login();
+    let (page, orders) = fixture.browser_get("/orders", HTML);
+    check_login(&login, &orders);
+    assert!(page.contains(r#"href="/assets/paper.css""#));
+    assert!(page.contains(r#"src="/ui/edit.js""#));
+    assert!(page.contains(r#"<div id="EastBay"></div>"#));
+    assert!(page.contains(r#"<article data-id="72">"#));
+    assert!(page.contains(r#"href="/news/EastBay" rel="bookmark""#));
+
+    let mut ids = std::collections::HashSet::from([login.request_id, orders.request_id.clone()]);
+    for (path, mime, expected) in [
+        ("/assets/paper.css", CSS, STYLE),
+        ("/ui/edit.js", JS, SCRIPT),
+    ] {
+        let (body, file) = fixture.browser_get(path, mime);
+        assert_eq!(body.as_bytes(), expected.as_bytes(), "{path}");
+        assert!(ids.insert(file.request_id));
+        assert_eq!(file.session, orders.session);
+        let audit = file.trace.business_ai.unwrap();
+        assert_eq!(audit.action, "list");
+        assert!(audit.targets.is_empty());
+    }
+
+    let (body, detail) = fixture.browser_get("/news/EastBay", HTML);
+    assert!(body.contains(DETAIL));
+    let response = detail.trace.response.as_ref().unwrap();
+    assert!(response.values > 0);
+    assert!(!serde_json::to_string(&detail).unwrap().contains("EastBay"));
+    assert!(response.fingerprints.is_empty());
+    assert!(ids.insert(detail.request_id));
+    assert_eq!(detail.session, orders.session);
+    assert_eq!(detail.path, "/news/{id}");
+    let audit = detail.trace.business_ai.unwrap();
+    assert_eq!(audit.action, "view");
+    assert!(audit.references_supported && audit.references_complete);
+    assert_eq!(audit.targets.len(), 1);
+    let target = &audit.targets[0];
+    assert!(!target.object.is_empty());
+    assert_eq!(target.origin, "allow");
+    assert_eq!(target.source.as_ref(), Some(&orders.request_id));
+    fixture.assert_drained();
 }
 
 #[test]
@@ -579,7 +740,7 @@ fn ordinary_business_model_skips_the_extra_inspector() {
         assert_eq!(input["model"], COMPAT);
         assert_eq!(input["state"]["request"]["business_ai"]["version"], 1);
         calls.send(header(head, RID).unwrap().to_owned()).unwrap();
-        (200, String::new(), answer(COMPAT).to_string())
+        (200, JSON, String::new(), answer(COMPAT).to_string())
     });
     let addr = edge(origin(hits), provider, sink, COMPAT, move |id, _, _| {
         inspected.send(id.to_owned()).unwrap();

@@ -21,6 +21,8 @@ pub struct Visit {
 pub struct Origin {
     pub authority: String,
     pub eligible: bool,
+    /// Exact transport target, including a possible dependency version.
+    pub exact_get: bool,
     fetch: PageFetch,
 }
 
@@ -149,6 +151,12 @@ impl Origin {
         Self {
             authority: format!("{scheme}://{authority}"),
             eligible,
+            exact_get: regular
+                && header.method == http::Method::GET
+                && header
+                    .uri
+                    .path_and_query()
+                    .is_some_and(|uri| uri.as_str().as_bytes() == header.raw_path()),
             fetch,
         }
     }

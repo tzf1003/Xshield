@@ -83,7 +83,7 @@ impl Evidence {
             })
     }
 
-    fn navigation(&self, source: u128, now: u64) -> Option<&Page> {
+    pub(super) fn navigation(&self, source: u128, now: u64) -> Option<&Page> {
         let doc = self.documents.get(&source)?;
         if source <= self.evicted_before || source < self.generation || now >= doc.expires {
             return None;

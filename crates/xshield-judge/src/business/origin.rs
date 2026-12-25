@@ -26,6 +26,7 @@ pub(super) struct Identity(pub [Option<Digest16>; 3]);
 pub(super) enum Body {
     Skip,
     Gap { option_list: bool },
+    PageFile,
     Json,
     Html,
 }
@@ -124,6 +125,10 @@ impl OriginEvidence {
         }
         let media = obs.content_type.map(media_kind).unwrap_or_default();
         let path = obs.route.map_or(obs.path, |r| r.logical_path());
+        if path == obs.path && complete_page_file(obs, &media) {
+            data.body = Body::PageFile;
+            return data;
+        }
         let collection = route_kind(key, path);
         let mut reader = Reader {
             local: option_list,
@@ -208,6 +213,23 @@ impl OriginEvidence {
     }
 }
 
+// Shape alone is insufficient. The live request must independently identify
+// this file as a dependency of a current document.
+fn complete_page_file(obs: &Observation<'_>, media: &str) -> bool {
+    obs.method == "GET"
+        && obs.status == 200
+        && obs.issued_credential.is_none()
+        && matches!(
+            (obs.path.rsplit_once('.'), media),
+            (
+                Some((_, "js")),
+                "application/javascript" | "text/javascript"
+            ) | (Some((_, "css")), "text/css")
+        )
+        && !obs.body.is_empty()
+        && std::str::from_utf8(obs.body).is_ok()
+}
+
 pub(super) struct Reader<'a> {
     local: bool,
     pub key: &'a ContextKey,
@@ -232,7 +254,7 @@ impl Reader<'_> {
     fn read_html(&mut self, html: &str, obs: &Observation<'_>, canonical: bool) {
         self.data.body = Body::Html;
         self.data.document = Some(self.key.mac("business.document", obs.path.as_bytes()));
-        let (forms, editor) = html::read(self, html, obs.path);
+        let (forms, mut editor) = html::read(self, html, obs.path);
         self.data.forms = forms;
         if canonical {
             // A qualified link supplies a view only at this exact document.
@@ -247,6 +269,9 @@ impl Reader<'_> {
             }
             self.data.workflow = editor.offer;
             self.data.radio = editor.radio;
+            editor.navigation.cards.retain(|card| {
+                !self.echoes.contains(&card.target.id) && !self.echoes.contains(&card.owner.id)
+            });
             self.data.navigation = editor.navigation;
             self.data.links = editor.links;
         } else {

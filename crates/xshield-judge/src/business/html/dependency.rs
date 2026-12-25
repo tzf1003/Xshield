@@ -193,7 +193,7 @@ impl RequestEvidence<'_> {
             && self.report.is_none()
             && self.targets.is_empty()
             && self.candidate.is_none()
-            && matches!(self.input.action.as_str(), "edit" | "view")
+            && matches!(self.input.action.as_str(), "edit" | "view" | "list")
             && req
                 .route
                 .is_none_or(|r| r.entry_path() == Some(req.path) && r.api().is_none())

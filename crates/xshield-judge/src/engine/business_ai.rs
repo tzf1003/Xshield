@@ -12,6 +12,18 @@ use xshield_core::context::log::BusinessAiEvent;
 use xshield_core::context::trace::{SafetyScope, SafetyVerdict, TraceAssessment};
 
 impl Turn<'_> {
+    pub(super) fn fixed_command(&self) -> Option<std::borrow::Cow<'static, str>> {
+        self.local?
+            .fixed_path
+            .map(|p| redacted_path(p, self.secret))
+    }
+
+    pub(super) fn model_path(&self) -> std::borrow::Cow<'_, str> {
+        self.fixed_command().unwrap_or_else(|| {
+            display_path(Some(self.spec), self.resolved.logical_path(), self.secret)
+        })
+    }
+
     pub(super) fn requires_checked_edit(&self) -> bool {
         let Some(input) = self.business else {
             return false;
@@ -170,7 +182,7 @@ impl<J: JevPort> Judge<J> {
             let snapshot = self.admit(turn, turn.session_id, &[key], None)?;
             // Do not copy a denied payload into a background job. Candidate
             // targets, fields, action, route and evidence all come from this turn.
-            let path = display_path(Some(turn.spec), turn.resolved.logical_path(), turn.secret);
+            let path = turn.model_path();
             // A matching route does not certify a rule the gateway refused.
             let batches = Self::model_batches(turn, &snapshot, Vec::new(), &path, None)
                 .map_err(|_| "JEV_STATE_TOO_LARGE")?;
@@ -471,6 +483,31 @@ impl<J: JevPort> Judge<J> {
         self.with_business_owner(site, id, value, now, |session| {
             business::recheck(session, request_id, now)
         })
+    }
+
+    /// Limit response capture to a checked read of a live page dependency.
+    /// Publication rechecks the same declaration after the whole file arrives.
+    #[must_use]
+    pub fn capture_page_file(
+        &self,
+        site: &SiteSpec,
+        bound: Option<Digest16>,
+        credential: Option<&str>,
+        record: &DecisionRecord,
+        now: u64,
+    ) -> bool {
+        let (Some(id), Some(value)) = (bound, credential) else {
+            return false;
+        };
+        record.outcome == Outcome::Allowed
+            && record.decision_path == DecisionPath::JevAllow
+            && super::styles::confirmed(&record.trace, record.jev.as_ref())
+            && self.with_business_owner(site, id, value, now, |session| {
+                let request = crate::context::request_number(&record.request_id);
+                session.business.as_ref().is_some_and(|state| {
+                    state.dependency_current(site.policy_digest(), request, now)
+                })
+            })
     }
 
     /// Check the owner and the one-use annotation independently of the model

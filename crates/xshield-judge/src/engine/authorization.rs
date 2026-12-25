@@ -165,7 +165,7 @@ pub(super) fn preflight(turn: &Turn<'_>, trace: &mut Trace) -> Option<Verdict> {
         return Some(deny(trace, "method_conflict"));
     }
     if turn.function.as_ref().is_some_and(|view| view.attempt) {
-        trace.function = turn.function.as_ref().and_then(super::FunctionView::trace);
+        trace.function = turn.function_trace();
         return Some(deny(trace, "role_denied"));
     }
     let Some(rule) = policy else {

@@ -5,6 +5,8 @@ use crate::business::html::{Reader, Tag};
 use crate::business::html::{navigation, pair, radio};
 use crate::context::ContextKey;
 
+mod cards;
+
 #[derive(PartialEq, Eq)]
 enum Position {
     Before,
@@ -58,6 +60,7 @@ impl Ancestor {
 pub(in crate::business::html) struct Document {
     pair: Option<pair::Document>,
     destinations: navigation::Destinations,
+    cards: cards::Cards,
     radio: Option<radio::Document>,
     sheet: Option<Sheet>,
     links: std::collections::HashSet<Link>,
@@ -70,6 +73,7 @@ impl Document {
             sheet: Sheet::new(reader, path),
             pair: pair::Document::new(path),
             destinations: navigation::Destinations::default(),
+            cards: cards::Cards::default(),
             radio: radio::Document::new(reader, path),
             links: std::collections::HashSet::new(),
             stack: Vec::new(),
@@ -96,6 +100,7 @@ impl Document {
         if let Some(pair) = &mut self.pair {
             pair.end(name, self.stack.len());
         }
+        self.cards.end(self.stack.len());
         true
     }
 
@@ -149,6 +154,7 @@ impl Document {
         }
         let here = Ancestor::new(reader, tag, self.stack.last());
         let blocked = here.blocked;
+        self.cards.tag(reader, tag, caption, &here, &self.stack);
         self.navigation(reader, tag, path, caption, &here);
         let parent = self.stack.last();
         if let Some(radio) = &mut self.radio
@@ -248,6 +254,7 @@ impl Document {
         Some(super::EditorPage {
             navigation: navigation::Page {
                 complete: true,
+                cards: self.cards.finish(),
                 menu: self.pair.and_then(pair::Document::finish).map(Box::new),
                 ..self.destinations.finish()
             },

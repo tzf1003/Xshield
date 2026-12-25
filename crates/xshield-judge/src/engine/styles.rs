@@ -154,7 +154,7 @@ pub(super) fn recheck(
         })
 }
 
-fn confirmed(trace: &Trace, reply: Option<&JevRecord>) -> bool {
+pub(super) fn confirmed(trace: &Trace, reply: Option<&JevRecord>) -> bool {
     reply.is_some_and(|r| r.model == assessment::MODEL && r.left_out.is_none())
         && trace.business_ai.as_ref().is_some_and(|a| {
             !a.partial

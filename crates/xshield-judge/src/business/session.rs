@@ -467,12 +467,17 @@ pub(crate) struct Evidence {
     objects: HashMap<Digest16, Vec<Object>>,
     order: VecDeque<Digest16>,
     documents: BTreeMap<u128, Document>,
+    card_paths: forms::CardPaths,
     pending: HashMap<u128, Lease>,
     bootstrap: bool,
-    gap: bool,
+    // Keep the latest missing observation even when responses arrive out of
+    // order. Only a complete, later index can issue a fresh card reference.
+    gap: Option<u128>,
     evicted_before: u128,
     radio_gap_until: u64,
     comparison: pairs::Comparison,
+    // Eviction retires earlier indexes. The response which successfully
+    // replaced an older object can still be a complete index itself.
     object_floor: u128,
     option_gap: u128,
 }
@@ -585,6 +590,15 @@ impl Evidence {
             && self.pending.get(&id).is_some_and(|lease| lease.until > now)
     }
 
+    pub(crate) fn dependency_current(&self, policy: &[u8], id: u128, now: u64) -> bool {
+        self.accepts(policy)
+            && self
+                .pending
+                .get(&id)
+                .is_some_and(|r| r.dependency.is_some())
+            && self.current(id, now)
+    }
+
     pub(super) fn current(&self, id: u128, now: u64) -> bool {
         self.generation != 0
             && self.pending.get(&id).is_some_and(|lease| {
@@ -607,13 +621,23 @@ impl Evidence {
 
     fn lookup(
         &self,
-        target: Target,
+        mut target: Target,
         action: Option<Action>,
         fields: &Submitted,
         document: Option<u128>,
         now: u64,
     ) -> Proof {
         let Some(rows) = self.objects.get(&target.id) else {
+            // Only the permalink proof uses the exact collection kind.
+            // Direct rows always keep the ordinary route hint.
+            if action == Some(Action::View)
+                && let Some((path, before, kind)) = fields.card
+            {
+                target.kind = Some(kind);
+                return self
+                    .card_read(target, path, before, now)
+                    .unwrap_or_default();
+            }
             return Proof::default();
         };
         let mut matching = rows.iter().filter(|row| {
@@ -690,6 +714,7 @@ impl Evidence {
                     req.targets.push(hint);
                 }
             }
+            self.resolve_card(req);
             if !req.targets.is_empty()
                 && matches!(req.input.action.as_str(), "entry" | "list" | "create")
             {
@@ -730,6 +755,7 @@ impl Evidence {
             req.input.action = "list".into();
             req.suppress = true;
         }
+        req.bind_card();
         let mut fields = req.fields;
         if let Some(signature) = fields.form.take()
             && (req.report.is_none() || document.is_some())
@@ -748,7 +774,11 @@ impl Evidence {
         let display = req.visit.as_ref().and_then(|v| v.display(&req.targets));
         for target in req.targets {
             let proof = self.lookup(target, action, &fields, document, now);
-            req.input.incomplete |= proof.ambiguous || (self.gap && proof.right.is_none());
+            if let Some(owner) = self.card_echo(&fields, target, proof, now) {
+                req.sent.insert(owner.id);
+            }
+            req.input.incomplete |= proof.ambiguous
+                || ((self.gap.is_some() || self.object_floor != 0) && proof.right.is_none());
             let object = opaque(
                 req.key,
                 self.generation,
@@ -934,6 +964,30 @@ impl Evidence {
         Some(changed)
     }
 
+    // A page dependency teaches nothing. Only a matching, still-live link
+    // distinguishes it from an unreadable business response.
+    fn business_body(&mut self, obs: &OriginEvidence, lease: Option<&Lease>) -> bool {
+        match obs.body {
+            Body::Html | Body::Json => return true,
+            Body::Skip => return false,
+            Body::PageFile => {
+                if let Some((file, source)) = lease.and_then(|r| r.dependency)
+                    && self.dependency_source(file, obs.now) == Some(source)
+                {
+                    return false;
+                }
+            }
+            Body::Gap { option_list } => {
+                if option_list {
+                    // An unreadable newer list may contain a withdrawal.
+                    self.option_gap = self.option_gap.max(obs.id);
+                }
+            }
+        }
+        self.gap = self.gap.max(Some(obs.id));
+        false
+    }
+
     pub(super) fn learn(&mut self, obs: &OriginEvidence) {
         let lease = self.pending.remove(&obs.id);
         if self.generation == 0 {
@@ -945,13 +999,7 @@ impl Evidence {
             return;
         }
         self.bootstrap = false;
-        if let Body::Gap { option_list } = obs.body {
-            if option_list {
-                // An unreadable newer list could contain a withdrawal. A stale
-                // or late list cannot restore permission across that gap.
-                self.option_gap = self.option_gap.max(obs.id);
-            }
-            self.gap = true;
+        if !self.business_body(obs, lease.as_ref()) {
             return;
         }
         let Some(changed) = self.changed(obs, lease.as_ref()) else {
@@ -1049,15 +1097,18 @@ impl Evidence {
                 return;
             }
             if self.objects.len() == OBJECTS {
-                // Prefer losing a grant to losing a confirmed prohibition.
+                // Never displace a prohibition, another row of this page or
+                // a row already refreshed by a newer response.
                 let removable = self.order.iter().position(|id| {
                     self.objects.get(id).is_some_and(|rows| {
-                        rows.iter()
-                            .all(|r| !r.rights.values().any(|a| a.prohibited()))
+                        rows.iter().all(|r| {
+                            r.latest.request < source.request
+                                && !r.rights.values().any(|a| a.prohibited())
+                        })
                     })
                 });
-                self.gap = true;
                 let Some(old) = removable.and_then(|i| self.order.remove(i)) else {
+                    self.gap = self.gap.max(Some(source.request));
                     return;
                 };
                 self.objects.remove(&old);
@@ -1090,7 +1141,7 @@ impl Evidence {
             object.learn(row, source, false);
             rows.push(object);
         } else if !restrict {
-            self.gap = true;
+            self.gap = self.gap.max(Some(source.request));
         }
     }
 }

@@ -626,9 +626,6 @@ impl SiteState {
 /// [`Judge::judge`] for a site whose map guards functions; `plan`, `ask_jev` and `remember_allow` read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FunctionView {
-    /// The function the request is looked up as: the upper-case transport method, one space, and the
-    /// route template of the redacted path. The trace keeps it, so no credential reaches it.
-    key: String,
     /// The key of the administrator-only function of the table the request reaches, when it reaches one.
     admin_entry: Option<String>,
     /// The request reaches an administrator-only function and the session is not an administrator's.
@@ -645,17 +642,59 @@ impl FunctionView {
             unknown: self.unknown,
         })
     }
+}
 
-    /// The `function` of the trace: present when the request reaches an administrator-only function, or
-    /// when its function is unknown (docs/07 section 7.4.3).
-    fn trace(&self) -> Option<TraceFunction> {
-        (self.admin_entry.is_some() || self.unknown).then(|| TraceFunction {
-            key: self.key.clone(),
-            entry: self.admin_entry.clone(),
-            tier: self.admin_entry.as_ref().map(|_| "admin".to_owned()),
-            attempt: self.attempt.then_some(Attempt::OverPrivilege),
-            known: self.unknown.then_some(false),
+impl Turn<'_> {
+    // Only project the paths after lookup. The matched method and template
+    // can differ from the requested ones, so each needs its own display key.
+    fn function_trace(&self) -> Option<TraceFunction> {
+        let view = self.function.as_ref()?;
+        if view.admin_entry.is_none() && !view.unknown {
+            return None;
+        }
+        let method = self.request.method.to_ascii_uppercase();
+        let path = self.model_path();
+        let key = cut(
+            format!("{method} {}", route_template(&path)),
+            TRACE_PATH_BYTES_MAX,
+        );
+        let entry = view
+            .admin_entry
+            .as_deref()
+            .map(|entry| self.display_function_entry(entry, &path));
+        Some(TraceFunction {
+            key,
+            entry,
+            tier: view.admin_entry.as_ref().map(|_| "admin".to_owned()),
+            attempt: view.attempt.then_some(Attempt::OverPrivilege),
+            known: view.unknown.then_some(false),
         })
+    }
+
+    fn display_function_entry(&self, entry: &str, path: &str) -> String {
+        let Some((verb, template)) = entry.split_once(' ').filter(|_| self.business.is_some())
+        else {
+            return entry.to_owned();
+        };
+        // A declared {name} covers route words that {id} does not. Keep the
+        // table's placeholders and only show literals visible in this turn.
+        if template.contains('{') {
+            let mut shown = path.split('/');
+            let parts: Vec<_> = template
+                .split('/')
+                .map(|part| match (part, shown.next()) {
+                    ("{name}" | "{id}", _) => part,
+                    (_, Some(word)) if word.eq_ignore_ascii_case(part) => part,
+                    _ => "{id}",
+                })
+                .collect();
+            return format!("{verb} {}", parts.join("/"));
+        }
+        if template == self.resolved.logical_path() {
+            return format!("{verb} {path}");
+        }
+        let matched = business_ai::display_path(Some(self.spec), template, self.secret);
+        format!("{verb} {matched}")
     }
 }
 
@@ -685,7 +724,6 @@ fn function_view(
     request: &RequestFacts<'_>,
     extracted: &ExtractedRequest,
     logical: &str,
-    secret: Option<&str>,
     admin: bool,
 ) -> Option<FunctionView> {
     if !objects.guards_functions() {
@@ -726,13 +764,7 @@ fn function_view(
     let unknown = !admin
         && objects.asks_unknown_functions()
         && (!is_templatable(logical) || !objects.knows_function(&method, first));
-    let redacted = redacted_path(logical, secret);
-    let key = cut(
-        format!("{method} {}", route_template(&redacted)),
-        TRACE_PATH_BYTES_MAX,
-    );
     Some(FunctionView {
-        key,
         admin_entry,
         attempt,
         unknown,
@@ -1401,7 +1433,6 @@ impl<J: JevPort> Judge<J> {
             request,
             &extracted,
             resolved.logical_path(),
-            redaction_secret(Some(site), request),
             admin,
         );
         record.session = session_id.map(|id| label(&id)).unwrap_or_default();
@@ -1440,6 +1471,10 @@ impl<J: JevPort> Judge<J> {
             secret: redaction_secret(Some(site), request),
             function,
         };
+        if let Some(command) = turn.fixed_command() {
+            command.as_ref().clone_into(&mut record.path);
+            record.logical_path.clone_from(&record.path);
+        }
         let mut jev = None;
         let mut analysis = None;
         let mut sent = Vec::new();
@@ -1782,7 +1817,7 @@ impl<J: JevPort> Judge<J> {
             return refused;
         }
         if reason != "action_matched" {
-            trace.function = turn.function.as_ref().and_then(FunctionView::trace);
+            trace.function = turn.function_trace();
             return Plan::Done(Verdict::Unsafe(DecisionPath::VisitorRejected));
         }
         if let Some(next) = &rule.continuation
@@ -1850,7 +1885,7 @@ impl<J: JevPort> Judge<J> {
             continued: turn.continued,
         });
         let function = turn.function.as_ref();
-        trace.function = function.and_then(FunctionView::trace);
+        trace.function = turn.function_trace();
         // A function the table makes an attempt, or does not know, is never fast-allowed: it goes to Jev,
         // even when every value of it was verified (docs/01 section 1.4).
         let attempt = function.is_some_and(|view| view.attempt);
@@ -2112,8 +2147,7 @@ impl<J: JevPort> Judge<J> {
             session.entries_passed = Some(snapshot.entries.iter().map(entry_trace).collect());
             session.recent = Some(snapshot.recent.iter().map(recent_trace).collect());
         }
-        let logical =
-            business_ai::display_path(Some(turn.spec), turn.resolved.logical_path(), turn.secret);
+        let logical = turn.model_path();
         let batched =
             match Self::model_batches(turn, &snapshot, values, &logical, authorization::rule(turn))
             {
@@ -2927,7 +2961,20 @@ impl<J: JevPort> Judge<J> {
         } else {
             ResponseFacts::default()
         };
-        self.count_values(site, observation, resolved, &values, &mut summary);
+        // Match on the origin's path. Session history and alerts only show its public form.
+        let secret = observation
+            .credential
+            .map(|credential| credential_token(site, credential))
+            .filter(|secret| !secret.is_empty());
+        let path = resolved.logical_path();
+        let shown_path = business_ai::display_path(Some(site), path, secret);
+        self.count_values(
+            site,
+            observation.method,
+            (path, &shown_path),
+            &values,
+            &mut summary,
+        );
         // The exposure alert reads the response as the origin sent it, echo included: an origin
         // that returns another user's contact details with the id the client asked for still
         // discloses them. Learning, held logins, identity claims, and address contexts read the
@@ -2943,14 +2990,6 @@ impl<J: JevPort> Judge<J> {
             credentials.retain(|candidate| filter.keep(candidate));
         }
 
-        // The recent requests are only ever shown (to Jev and in the log), so a path that carries
-        // the credential is remembered redacted. An origin keeps its request as it was: positions
-        // are matched on it, and it is scrubbed where it is shown.
-        let secret = observation
-            .credential
-            .map(|credential| credential_token(site, credential))
-            .filter(|secret| !secret.is_empty());
-        let shown_path = business_ai::display_path(Some(site), resolved.logical_path(), secret);
         // A sighting is displayed by this text, not by `request`: the session holds the credential
         // only as a digest, so once the credential is reissued under another one (an alias), a text
         // built from the raw path could no longer be scrubbed of it.
@@ -3378,7 +3417,8 @@ impl<J: JevPort> Judge<J> {
             summary.exposure = exposure::exposure(
                 site.objects(),
                 observation.method,
-                resolved.logical_path(),
+                path,
+                &shown_path,
                 &as_sent,
                 |value| SessionIdentity::is_other_user_digest(user_digest, &self.key, value),
             );
@@ -3395,14 +3435,18 @@ impl<J: JevPort> Judge<J> {
     fn count_values(
         &self,
         site: &SiteSpec,
-        observation: &Observation<'_>,
-        resolved: &Resolved,
+        method: &str,
+        (path, shown_path): (&str, &str),
         values: &[ResponseValue],
         summary: &mut ObservationSummary,
     ) {
         summary.values = values.len();
         summary.fields = field_counts(values);
-        summary.fingerprints = fingerprints(&self.key, site, observation, resolved, values);
+        // Fingerprints teach the control plane about a specific position. A display-only
+        // template could merge unrelated positions, while the original would reveal the path.
+        if path == shown_path || route_template(path) == shown_path {
+            summary.fingerprints = fingerprints(&self.key, site, method, path, values);
+        }
     }
 
     /// The digests of every token of a request's path, query and body, for a
@@ -4043,11 +4087,10 @@ fn field_counts(values: &[ResponseValue]) -> Vec<FieldCount> {
 fn fingerprints(
     key: &ContextKey,
     site: &SiteSpec,
-    observation: &Observation<'_>,
-    resolved: &Resolved,
+    method: &str,
+    path: &str,
     values: &[ResponseValue],
 ) -> BTreeMap<String, Vec<String>> {
-    let (method, path) = (observation.method, resolved.logical_path());
     let mut kept: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for value in values {
         let Some(slot) = response_slot(method, path, &value.at) else {
@@ -10140,6 +10183,59 @@ mod tests {
             body,
             ..list_response(credential, 0)
         }
+    }
+
+    #[test]
+    fn private_response_paths_keep_alerts_without_merging_learned_positions() {
+        let judge = judge(&FakeJev::new());
+        let site = SiteSpec::from_json(
+            r#"{"name":"desk","hosts":["desk.test"],"origin":"http://o:1","session":{"cookie":"SID"},
+            "entries":["GET /news/EastBay"],"mode":"enforce","business_ai":{"on_unknown":"deny"},"objects":{
+                "classes":[{"id":"doctor","name":"医生"}],
+                "slots":[
+                    {"key":"GET /news/EastBay viewer.id","class":"doctor","source":"admin","identity":"user"},
+                    {"key":"GET /news/EastBay comments[].author.id","class":"doctor","source":"admin"}
+                ]}}"#,
+        ).unwrap();
+        let detail = judge.observe(
+            &site,
+            &Observation {
+                path: "/news/EastBay",
+                body: br#"{"viewer":{"id":"DR-A"},"comments":[{"author":{"id":"DR-B","email":"example"}}]}"#,
+                ..list_response("alice", 0)
+            },
+        );
+        let alert = detail
+            .exposure
+            .as_ref()
+            .expect("original slot still matches");
+        assert_eq!(alert.users, ["GET /news/{id} comments[].author.id"]);
+        assert_eq!(
+            alert.attributes[0].slot,
+            "GET /news/{id} comments[].author.email"
+        );
+        assert!(!serde_json::to_string(&detail).unwrap().contains("EastBay"));
+        assert!(detail.fingerprints.is_empty());
+
+        let nested = judge.observe(
+            &site,
+            &Observation {
+                path: "/library.php/room37/east/notes",
+                ..list_response("alice", 1)
+            },
+        );
+        assert!(nested.values > 0 && nested.fingerprints.is_empty());
+        let ordinary = judge.observe(
+            &site,
+            &Observation {
+                path: "/orders/731/summary",
+                ..list_response("alice", 2)
+            },
+        );
+        assert_eq!(
+            ordinary.fingerprints["GET /orders/{id}/summary items[].id"].len(),
+            2
+        );
     }
 
     #[tokio::test]
