@@ -119,9 +119,34 @@ impl Editor {
     }
 }
 
+// Keep a recognition mark after replacement. It cannot supply a read proof.
+#[derive(Debug, Default)]
+pub(super) struct CardPaths {
+    paths: std::collections::HashSet<[u8; 16]>,
+    lost_kinds: Vec<[u8; 16]>,
+}
+
+impl CardPaths {
+    fn remember(&mut self, page: &crate::business::html::navigation::Page) {
+        for card in page.cards.iter().filter(|card| card.needs_marker) {
+            if self.paths.len() < super::OBJECTS {
+                self.paths.insert(card.path);
+            } else if !self.paths.contains(&card.path)
+                && let Some(kind) = card.target.kind
+                && self.lost_kinds.len() <= super::KINDS
+                && !self.lost_kinds.contains(&kind)
+            {
+                // The first overflow mark beyond the kind budget means we
+                // can no longer localize the loss to specific collections.
+                self.lost_kinds.push(kind);
+            }
+        }
+    }
+}
+
 impl RequestEvidence<'_> {
     pub(super) fn bind_card(&mut self) {
-        if let Some(kind) = self.card_kind
+        if let Some(card) = &self.card
             && let Some(visit) = &self.visit
             && !visit.post
             && visit.location.query.is_none()
@@ -130,18 +155,34 @@ impl RequestEvidence<'_> {
             && !self.prefetch
             && !self.background
             && self.input.action == "view"
-            && self.targets.len() == 1
+            && let [target] = self.targets.as_slice()
+            && target.id == card.target.id
             && self.candidate.is_none()
             && self.fields.form.is_none()
             && self.fields.workflow.is_none()
             && self.fields.selection.is_none()
         {
-            self.fields.card = Some((visit.location.path, self.id, kind));
+            self.fields.card = Some((visit.location.path, self.id, card.kind));
         }
     }
 }
 
 impl Evidence {
+    pub(super) fn resolve_card(&self, req: &mut RequestEvidence<'_>) {
+        let Some(card) = &req.card else { return };
+        if self.card_paths.paths.contains(&card.path) {
+            let mut target = card.target;
+            if !self.objects.contains_key(&target.id) {
+                target.kind = Some(card.kind);
+            }
+            req.push_target(target);
+        } else if self.card_paths.lost_kinds.len() > super::KINDS
+            || self.card_paths.lost_kinds.contains(&card.kind)
+        {
+            req.input.incomplete = true;
+        }
+    }
+
     // A detail can repeat the numeric row without mentioning the public
     // name. Like any other echo this may restrict, never renew, the grant.
     pub(super) fn card_echo(
@@ -568,17 +609,21 @@ impl Evidence {
             .filter(|_| !restrict && !source.prefetch)
             .and_then(|l| self.radio_menu(obs, l));
         if let Some(doc) = self.documents.get_mut(&obs.id) {
+            let navigation = lease
+                .filter(|l| {
+                    l.navigation
+                        .as_ref()
+                        .is_some_and(|n| (n.location.path, n.location.query) == location)
+                        && !restrict
+                        && !source.prefetch
+                        && obs.navigation.complete
+                })
+                .map(|_| Box::new(obs.navigation.clone()));
+            if let Some(page) = &navigation {
+                self.card_paths.remember(page);
+            }
             doc.forms = Some(Page {
-                navigation: lease
-                    .filter(|l| {
-                        l.navigation
-                            .as_ref()
-                            .is_some_and(|n| (n.location.path, n.location.query) == location)
-                            && !restrict
-                            && !source.prefetch
-                            && obs.navigation.complete
-                    })
-                    .map(|_| Box::new(obs.navigation.clone())),
+                navigation,
                 radio,
                 editor,
                 links: if restrict || source.prefetch {

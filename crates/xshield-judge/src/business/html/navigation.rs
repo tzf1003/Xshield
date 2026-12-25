@@ -211,6 +211,8 @@ pub(in crate::business) struct Card {
     pub path: Mark,
     pub target: Target,
     pub owner: Target,
+    // Paths containing digits already carry a mandatory object in path_part.
+    pub needs_marker: bool,
 }
 
 // Keep the claims local to the HTML walk. An ordinary link is also handled

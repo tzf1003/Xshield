@@ -467,6 +467,7 @@ pub(crate) struct Evidence {
     objects: HashMap<Digest16, Vec<Object>>,
     order: VecDeque<Digest16>,
     documents: BTreeMap<u128, Document>,
+    card_paths: forms::CardPaths,
     pending: HashMap<u128, Lease>,
     bootstrap: bool,
     // Keep the latest missing observation even when responses arrive out of
@@ -711,6 +712,7 @@ impl Evidence {
                     req.targets.push(hint);
                 }
             }
+            self.resolve_card(req);
             if !req.targets.is_empty()
                 && matches!(req.input.action.as_str(), "entry" | "list" | "create")
             {

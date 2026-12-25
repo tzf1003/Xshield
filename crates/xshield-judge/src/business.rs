@@ -192,7 +192,12 @@ fn identifier(value: &str) -> bool {
 // disambiguate two different collections sharing a short ID.
 fn kind(key: &ContextKey, hint: &str) -> Option<Digest16> {
     let words = kind_words(hint);
-    let word = words.iter().rev().map(|s| kind_of(s)).find(|w| {
+    let word = kind_terms(&words).next_back()?;
+    Some(key.mac("business.kind", word.as_bytes()))
+}
+
+fn kind_terms(words: &[String]) -> impl DoubleEndedIterator<Item = &str> {
+    words.iter().map(|s| kind_of(s)).filter(|w| {
         Action::parse(w).is_none()
             && !matches!(
                 *w,
@@ -231,8 +236,7 @@ fn kind(key: &ContextKey, hint: &str) -> Option<Digest16> {
                     | "all"
                     | "byid"
             )
-    })?;
-    Some(key.mac("business.kind", word.as_bytes()))
+    })
 }
 
 fn route_kind(key: &ContextKey, path: &str) -> Option<Digest16> {

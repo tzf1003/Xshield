@@ -165,6 +165,7 @@ fn permalink(
     }
     Some(navigation::Card {
         path: location.path,
+        needs_marker: !name.bytes().any(|b| b.is_ascii_digit()),
         target: Target {
             id: marker,
             kind: Some(navigation::card_kind(reader.key, collection)),

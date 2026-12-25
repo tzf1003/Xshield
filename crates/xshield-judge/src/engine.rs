@@ -1440,6 +1440,10 @@ impl<J: JevPort> Judge<J> {
             secret: redaction_secret(Some(site), request),
             function,
         };
+        if let Some(command) = turn.fixed_command() {
+            command.as_ref().clone_into(&mut record.path);
+            record.logical_path.clone_from(&record.path);
+        }
         let mut jev = None;
         let mut analysis = None;
         let mut sent = Vec::new();
@@ -2112,8 +2116,7 @@ impl<J: JevPort> Judge<J> {
             session.entries_passed = Some(snapshot.entries.iter().map(entry_trace).collect());
             session.recent = Some(snapshot.recent.iter().map(recent_trace).collect());
         }
-        let logical =
-            business_ai::display_path(Some(turn.spec), turn.resolved.logical_path(), turn.secret);
+        let logical = turn.model_path();
         let batched =
             match Self::model_batches(turn, &snapshot, values, &logical, authorization::rule(turn))
             {

@@ -12,6 +12,18 @@ use xshield_core::context::log::BusinessAiEvent;
 use xshield_core::context::trace::{SafetyScope, SafetyVerdict, TraceAssessment};
 
 impl Turn<'_> {
+    pub(super) fn fixed_command(&self) -> Option<std::borrow::Cow<'static, str>> {
+        self.local?
+            .fixed_path
+            .map(|p| redacted_path(p, self.secret))
+    }
+
+    pub(super) fn model_path(&self) -> std::borrow::Cow<'_, str> {
+        self.fixed_command().unwrap_or_else(|| {
+            display_path(Some(self.spec), self.resolved.logical_path(), self.secret)
+        })
+    }
+
     pub(super) fn requires_checked_edit(&self) -> bool {
         let Some(input) = self.business else {
             return false;
@@ -170,7 +182,7 @@ impl<J: JevPort> Judge<J> {
             let snapshot = self.admit(turn, turn.session_id, &[key], None)?;
             // Do not copy a denied payload into a background job. Candidate
             // targets, fields, action, route and evidence all come from this turn.
-            let path = display_path(Some(turn.spec), turn.resolved.logical_path(), turn.secret);
+            let path = turn.model_path();
             // A matching route does not certify a rule the gateway refused.
             let batches = Self::model_batches(turn, &snapshot, Vec::new(), &path, None)
                 .map_err(|_| "JEV_STATE_TOO_LARGE")?;

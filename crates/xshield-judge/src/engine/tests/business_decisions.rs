@@ -50,7 +50,9 @@ impl JevPort for FormReader {
     }
 
     fn model(&self) -> String {
-        if self.case.starts_with("ordinary") {
+        if self.case == "order_model" {
+            crate::business::local::MODEL.into()
+        } else if self.case.starts_with("ordinary") {
             self.fake.model()
         } else {
             assessment::MODEL.into()
@@ -62,6 +64,9 @@ impl JevPort for FormReader {
     }
 
     fn endpoint(&self) -> String {
+        if self.case == "order_model" {
+            return "http://127.0.0.1:7610/judge".into();
+        }
         "http://127.0.0.1:7610/v1/systemone".into()
     }
 
@@ -122,6 +127,52 @@ mod dir_pair;
 mod pairs;
 mod radio;
 mod styles;
+
+#[tokio::test]
+async fn the_order_model_receives_the_fixed_choice_command_and_an_opaque_target() {
+    let site = policy("deny", "deny");
+    let judge = Judge::new(
+        ContextKey::new(vec![1; 32]),
+        FormReader {
+            fake: FakeJev::new(),
+            case: "order_model",
+            generation: AtomicUsize::new(1),
+        },
+    );
+    let entry = judge.observe(
+        &site,
+        &Observation {
+            path: "/login",
+            body: b"{}",
+            ..list_response("desk-session", 0)
+        },
+    );
+    assert!(entry.entry_passed);
+    let chosen = RequestFacts {
+        path: "/orders/applyChoice",
+        ..save(B, br#"{"orderId":8101,"option":"op_0123456789abcdef"}"#)
+    };
+    let result = judge.judge(&site, &chosen).await;
+    let sent = judge.jev.fake.sent();
+    let wire: serde_json::Value = serde_json::from_str(sent.last().unwrap()).unwrap();
+    let request = &wire["state"]["request"];
+    assert_eq!(wire["local_context"]["inspection"], "order_form");
+    assert_eq!(request["business_ai"]["action"], "option");
+    assert_eq!(request["path"], "/orders/applyChoice");
+    assert_eq!(result.record.path, "/orders/applyChoice");
+    assert_eq!(result.record.logical_path, "/orders/applyChoice");
+    assert!(!wire.to_string().contains("op_0123456789abcdef"));
+    let object = request["business_ai"]["targets"][0]["object"]
+        .as_str()
+        .unwrap();
+    assert!(!object.is_empty());
+    assert_ne!(object, "8101");
+    let page = judge
+        .judge(&site, &read(C, "/orders/applyChoice", 160))
+        .await;
+    assert_eq!(page.record.path, "/orders/{id}");
+    assert_eq!(page.record.logical_path, "/orders/{id}");
+}
 
 const EDITOR: &str = "/orders/1001/edit";
 

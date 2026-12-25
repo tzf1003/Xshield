@@ -273,6 +273,16 @@ async fn collection_queries_preserve_list_semantics_alongside_a_permalink() {
         ("/orders/queryList", Some("action=list&page=2")),
         ("/orders/fetchList", Some("page=3")),
         ("/orders/searchList", Some("action=list")),
+        ("/orders/toDo", Some("action=list&page=2")),
+        ("/orders/toDo", None),
+        ("/orders/AllItems", None),
+        ("/orders/AllItems", Some("page=2")),
+        ("/news/AllItems", None),
+        ("/news/AllOrders", None),
+        ("/news/ListByDate", None),
+        ("/news/listByDate", Some("action=list&page=2")),
+        ("/news/listByDate", Some("page=3")),
+        ("/news/listByDate", None),
     ]
     .into_iter()
     .enumerate()
@@ -302,6 +312,136 @@ async fn collection_queries_preserve_list_semantics_alongside_a_permalink() {
     let page = detail(&judge, &site, C, "/news/EastBay", 112).await;
     assert_eq!(page.record.outcome, Outcome::Allowed);
     reference(&judge, &page, Some(A));
+}
+
+#[tokio::test]
+async fn paging_a_full_directory_does_not_disqualify_an_unrelated_list() {
+    fn issue_page(page: u8) -> String {
+        (0..64_u8)
+            .map(|n| {
+                let name = format!(
+                    "eastBay{}{}{}",
+                    char::from(b'A' + page),
+                    char::from(b'A' + n / 26),
+                    char::from(b'A' + n % 26)
+                );
+                CARD.replace("EastBay", &name)
+                    .replace("72", &(200 + u16::from(n)).to_string())
+            })
+            .collect()
+    }
+    let (site, judge) = directory(&issue_page(0)).await;
+    for page in 1..16 {
+        let id = format!("req_{:032x}", 0x50 + page);
+        radio::fetch(
+            &judge,
+            &site,
+            RequestFacts {
+                headers: &headers(),
+                ..read(&id, "/orders", 110 + u64::from(page))
+            },
+            &issue_page(page),
+        )
+        .await;
+    }
+    let last = detail(
+        &judge,
+        &site,
+        "req_00000000000000000000000000000060",
+        "/news/eastBayPCL",
+        135,
+    )
+    .await;
+    assert_eq!(last.record.outcome, Outcome::Allowed);
+    reference(&judge, &last, Some("req_0000000000000000000000000000005f"));
+    let same = judge
+        .judge(
+            &site,
+            &RequestFacts {
+                query: Some("page=2"),
+                ..read(
+                    "req_00000000000000000000000000000061",
+                    "/news/listByDate",
+                    136,
+                )
+            },
+        )
+        .await;
+    assert_eq!(same.record.outcome, Outcome::Allowed);
+    radio::fetch(
+        &judge,
+        &site,
+        RequestFacts {
+            headers: &headers(),
+            ..read("req_00000000000000000000000000000062", "/orders", 137)
+        },
+        &issue_page(16),
+    )
+    .await;
+    let missing = detail(
+        &judge,
+        &site,
+        "req_00000000000000000000000000000063",
+        "/news/eastBayQCL",
+        138,
+    )
+    .await;
+    assert_eq!(missing.record.outcome, Outcome::Blocked);
+    let next = judge
+        .judge(
+            &site,
+            &RequestFacts {
+                query: Some("page=2"),
+                ..read("req_00000000000000000000000000000064", "/orders/toDo", 140)
+            },
+        )
+        .await;
+    assert_eq!(next.record.outcome, Outcome::Allowed);
+    let input = next.record.trace.business_ai.unwrap();
+    assert_eq!(input.action, "list");
+    assert!(input.targets.is_empty());
+    let sent = judge.jev.fake.sent();
+    let packet: serde_json::Value = serde_json::from_str(sent.last().unwrap()).unwrap();
+    assert_ne!(
+        packet["state"]["request"]["business_ai"]["incomplete"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn a_lower_camel_bookmark_uses_the_issued_reference_for_that_name() {
+    let (site, judge) = directory(&CARD.replace("EastBay", "eastBay")).await;
+    let page = detail(&judge, &site, B, "/news/eastBay", 110).await;
+    assert_eq!(page.record.outcome, Outcome::Allowed);
+    let object = reference(&judge, &page, Some(A));
+    let reloaded = judge.judge(&site, &read(C, "/news/eastBay", 111)).await;
+    assert_eq!(reloaded.record.outcome, Outcome::Blocked);
+    assert_eq!(reference(&judge, &reloaded, None), object);
+    let paged = judge
+        .judge(
+            &site,
+            &RequestFacts {
+                query: Some("page=2"),
+                headers: &headers(),
+                ..read(D, "/news/eastBay", 112)
+            },
+        )
+        .await;
+    assert_eq!(paged.record.outcome, Outcome::Blocked);
+    assert_eq!(reference(&judge, &paged, None), object);
+    radio::fetch(
+        &judge,
+        &site,
+        RequestFacts {
+            headers: &headers(),
+            ..read(E, "/orders", 115)
+        },
+        "<main>There are no notices.</main>",
+    )
+    .await;
+    let removed = detail(&judge, &site, F, "/news/eastBay", 116).await;
+    assert_eq!(removed.record.outcome, Outcome::Blocked);
+    assert_eq!(reference(&judge, &removed, None), object);
 }
 
 #[tokio::test]

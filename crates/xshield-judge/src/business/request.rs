@@ -188,6 +188,14 @@ impl Report {
     }
 }
 
+/// The ordinary route hint and the exact card namespace need not coincide.
+/// A possible card names a path to check, never an issued reference.
+pub(super) struct CardCandidate {
+    pub path: [u8; 16],
+    pub target: Target,
+    pub kind: [u8; 16],
+}
+
 /// Request facts safe to carry to the authenticated session. All object values,
 /// including the ones reported by a page, have already been keyed.
 pub struct RequestEvidence<'a> {
@@ -203,7 +211,7 @@ pub struct RequestEvidence<'a> {
     pub(super) radio: Option<super::html::radio::Route>,
     pub(super) posted: Option<super::html::radio::Submission>,
     pub(super) visit: Option<super::html::navigation::Visit>,
-    pub(super) card_kind: Option<[u8; 16]>,
+    pub(super) card: Option<CardCandidate>,
     pub(super) form_target: Option<Target>,
     pub(super) dependency: Option<super::html::Dependency>,
     pub(super) fields: Submitted,
@@ -258,7 +266,7 @@ impl<'a> RequestEvidence<'a> {
             radio: None,
             posted: None,
             visit: None,
-            card_kind: None,
+            card: None,
             form_target: None,
             dependency: None,
             fields: Submitted::default(),
@@ -451,13 +459,10 @@ impl<'a> RequestEvidence<'a> {
             }
             if path_segment(&value.at).is_some() {
                 if !registered && value.value == route {
-                    self.card_kind = self.card_segment(req, path, &guard);
-                    if (preceding.is_some() || self.card_kind.is_some())
-                        && self.named_segment(route)
+                    self.card = self.card_segment(req, path, preceding, &guard);
+                    if preceding.is_some() && self.named_segment(route)
+                        || self.card.is_some() && req.query.is_none() && Self::letter_code(route)
                     {
-                        // The card namespace supplies a missing collection, not
-                        // an identity for generic endpoints such as listAll.
-                        // Numeric path IDs remain definitive in path_part.
                         possible_path_target = Some((route, preceding));
                     }
                 }
@@ -513,30 +518,43 @@ impl<'a> RequestEvidence<'a> {
             && identifier(route)
             && !route.contains('.')
             && !route.bytes().any(|c| c.is_ascii_digit())
-            && (route.len() <= 2 || kind(self.key, route).is_some() || self.short_card_code(route))
+            && (route.len() <= 2 || kind(self.key, route).is_some())
     }
 
-    // Only join tiny fragments of a letter code (Ab/Cd/Ef). Joining words
-    // discarded by kind_words, such as query/List, would invent a target.
-    fn short_card_code(&self, route: &str) -> bool {
-        self.card_kind.is_some()
-            && route.bytes().all(|b| b.is_ascii_alphabetic())
-            && route
-                .as_bytes()
-                .chunk_by(|a, b| !(a.is_ascii_lowercase() && b.is_ascii_uppercase()))
-                .all(|part| part.len() <= 2)
-            && kind(self.key, &route.to_ascii_lowercase()).is_some()
+    // A bare, capitalized compound (East/Bay) or a chain of short initials
+    // (Ab/Cd/Ef) needs a source even before it occurs in an index. Ordinary
+    // lower camel case names and queries only get the extra check by path.
+    fn letter_code(route: &str) -> bool {
+        if !route.starts_with(|c: char| c.is_ascii_uppercase())
+            || !route.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            return false;
+        }
+        let parts = route
+            .as_bytes()
+            .chunk_by(|a, b| !(a.is_ascii_lowercase() && b.is_ascii_uppercase()));
+        let (count, longest) = parts.fold((0, 0), |(n, len), part| (n + 1, len.max(part.len())));
+        count >= 2
+            && (super::kind_terms(&super::kind_words(route)).count() == count
+                || count >= 3 && longest <= 2)
     }
 
     fn card_segment(
         &self,
         req: &RequestFacts<'_>,
         path: &str,
+        hint: Option<[u8; 16]>,
         guard: &Privacy<'_>,
-    ) -> Option<[u8; 16]> {
-        let (collection, _) = super::html::navigation::card_path(path)?;
-        (req.path == path && guard.visible(collection))
-            .then(|| super::html::navigation::card_kind(self.key, collection))
+    ) -> Option<CardCandidate> {
+        let (collection, name) = super::html::navigation::card_path(path)?;
+        (req.path == path && guard.visible(collection)).then(|| CardCandidate {
+            path: self.key.mac("business.document", path.as_bytes()),
+            target: Target {
+                id: self.key.mac("value", name.as_bytes()),
+                kind: hint,
+            },
+            kind: super::html::navigation::card_kind(self.key, collection),
+        })
     }
 
     fn read_document(
@@ -711,7 +729,6 @@ impl<'a> RequestEvidence<'a> {
             .position(|row| row.at == value.at && row.value == value.value)
         {
             let target = rows.remove(index).target;
-            self.remember(target.id);
             self.push_target(target);
             return;
         }
@@ -750,13 +767,14 @@ impl<'a> RequestEvidence<'a> {
 
     fn add_target(&mut self, value: &str, kind: Option<Digest16>) {
         let target = Target {
-            id: self.digest(value),
+            id: self.key.mac("value", value.as_bytes()),
             kind,
         };
         self.push_target(target);
     }
 
-    fn push_target(&mut self, target: Target) {
+    pub(super) fn push_target(&mut self, target: Target) {
+        self.remember(target.id);
         if self.targets.contains(&target) {
             return;
         }

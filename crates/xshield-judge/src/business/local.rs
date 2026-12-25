@@ -16,6 +16,7 @@ use crate::trace::carries_credential;
 use crate::values::{business_document, media_kind};
 
 pub(crate) const MODEL: &str = "xshield-context-v1";
+const CHOICE_PATH: &str = "/orders/applyChoice";
 const MAX_BYTES: usize = 64 * 1024;
 
 pub(crate) fn generation(port: &impl JevPort) -> Option<u64> {
@@ -40,6 +41,9 @@ pub(crate) fn endpoint(uri: &http::Uri) -> bool {
 #[derive(Clone, PartialEq)]
 pub(crate) struct Frame {
     generation: u64,
+    // Only a verified, fixed protocol command may replace the generic path
+    // template. No part of its spelling comes from a submitted field.
+    pub(crate) fixed_path: Option<&'static str>,
     data: Arc<[u8]>,
     values_omitted: bool,
 }
@@ -90,6 +94,7 @@ impl Capture {
         let bytes = serde_json::to_vec(&value).ok()?;
         (bytes.len() <= MAX_BYTES).then(|| Frame {
             generation: self.generation,
+            fixed_path: (verified && self.inspection == "order_form").then_some(CHOICE_PATH),
             data: bytes.into(),
             values_omitted: false,
         })
@@ -307,7 +312,7 @@ fn selection(
     if !(1..=32).contains(&ids.len()) || secret(site, name) {
         return None;
     }
-    let (command, fields, inspection) = if req.path == "/orders/applyChoice" && form.len() == 2 {
+    let (command, fields, inspection) = if req.path == CHOICE_PATH && form.len() == 2 {
         (
             "applyChoice",
             vec![name.to_owned(), "option".to_owned()],
