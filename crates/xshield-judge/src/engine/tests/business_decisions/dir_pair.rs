@@ -1,7 +1,12 @@
 use super::*;
 
+const E: &str = "req_00000000000000000000000000000035";
+const F: &str = "req_00000000000000000000000000000036";
 const EAST: &str = "/catalog.php/room37/east/notes";
 const WEST: &str = "/catalog.php/room37/west/notes";
+const CARD: &str = r#"<div id="EastBay"></div>
+    <article data-id="72"><div><h2>Ferry notice</h2></div>
+    <a href="/news/EastBay" rel="bookmark">Read</a></article>"#;
 const PLAIN: &str = r#"<a href="/catalog.php/room37/east/notes">Notes</a>"#;
 const NAMED: &str =
     r#"<a href="/catalog.php/room37/east/notes" data-document-id="room37:east:notes">Notes</a>"#;
@@ -86,6 +91,142 @@ fn reference(judge: &Judge<FormReader>, result: &Judgement, source: Option<&str>
     assert_eq!(input["targets"], json!(audit.targets));
     assert!(!target.object.is_empty());
     target.object.clone()
+}
+
+#[tokio::test]
+async fn the_permalink_is_a_live_reference_to_just_the_issued_document() {
+    let (site, judge) = directory(CARD).await;
+    let first = detail(&judge, &site, B, "/news/EastBay", 110).await;
+    assert_eq!(first.record.outcome, Outcome::Allowed);
+    reference(&judge, &first, Some(A));
+    assert_eq!(first.record.path, "/news/{id}");
+    assert!(
+        !serde_json::to_string(&first.record)
+            .unwrap()
+            .contains("EastBay")
+    );
+    assert!(!judge.jev.fake.sent().last().unwrap().contains("EastBay"));
+    assert!(judge.recheck_business(&site, first.bound, Some("desk-session"), B, 111));
+    let other = detail(&judge, &site, C, "/journal/EastBay", 112).await;
+    assert_eq!(other.record.outcome, Outcome::Blocked);
+    reference(&judge, &other, None);
+    radio::fetch(
+        &judge,
+        &site,
+        RequestFacts {
+            headers: &headers(),
+            ..read(D, "/orders", 120)
+        },
+        "<main>There are no notices.</main>",
+    )
+    .await;
+    assert!(!judge.recheck_business(&site, first.bound, Some("desk-session"), B, 121));
+    let removed = detail(&judge, &site, E, "/news/EastBay", 122).await;
+    assert_eq!(removed.record.outcome, Outcome::Blocked);
+    reference(&judge, &removed, None);
+}
+
+#[tokio::test]
+async fn a_nested_card_refreshes_its_read_source_without_an_independent_alias_grant() {
+    let page = CARD.replace("article", "div").replace("EastBay", "B7rWPQ");
+    let (site, judge) = directory(&page).await;
+    let first = detail(&judge, &site, B, "/news/B7rWPQ", 110).await;
+    assert_eq!(first.record.outcome, Outcome::Allowed);
+    let object = reference(&judge, &first, Some(A));
+    radio::fetch(
+        &judge,
+        &site,
+        RequestFacts {
+            headers: &headers(),
+            ..read(C, "/orders", 120)
+        },
+        &page,
+    )
+    .await;
+    assert!(!judge.recheck_business(&site, first.bound, Some("desk-session"), B, 121));
+    let fresh = detail(&judge, &site, D, "/news/B7rWPQ", 122).await;
+    assert_eq!(fresh.record.outcome, Outcome::Allowed);
+    assert_eq!(reference(&judge, &fresh, Some(C)), object);
+    let other = detail(&judge, &site, E, "/journal/B7rWPQ", 123).await;
+    assert_eq!(other.record.outcome, Outcome::Blocked);
+    reference(&judge, &other, None);
+    let background = judge.judge(&site, &read(F, "/news/B7rWPQ", 124)).await;
+    assert_eq!(background.record.outcome, Outcome::Blocked);
+    reference(&judge, &background, None);
+}
+
+#[tokio::test]
+async fn a_detail_echo_can_restrict_the_card_but_cannot_renew_its_read() {
+    for (html, visible) in [
+        (r#"<article data-id="72">Ferry notice</article>"#, true),
+        (
+            r#"<article data-id="72" data-can-view="false">Withdrawn</article>"#,
+            false,
+        ),
+    ] {
+        let (site, judge) = directory(CARD).await;
+        radio::fetch(
+            &judge,
+            &site,
+            RequestFacts {
+                headers: &headers(),
+                ..read(B, "/news/EastBay", 110)
+            },
+            html,
+        )
+        .await;
+        let reload = detail(&judge, &site, C, "/news/EastBay", 120).await;
+        assert_eq!(reload.forward, visible);
+        reference(&judge, &reload, visible.then_some(A));
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_or_unavailable_cards_cannot_establish_a_permalink_source() {
+    for page in [
+        CARD.replace("id=\"EastBay\"", "id=\"WestBay\""),
+        CARD.replace("<article", "<article hidden"),
+        CARD.replace("<article", r#"<article data-can-view="false""#),
+        CARD.replace("Read", "Edit"),
+        CARD.replace("bookmark", "next"),
+        CARD.replace("bookmark\"", "bookmark\" title=\"Delete\""),
+        CARD.replace(
+            "</article>",
+            r#"<a href="/news/WestBay" rel="bookmark">Read</a></article>"#,
+        ),
+        format!(r#"{CARD}<article data-id="72">Other</article>"#),
+        CARD.replace("</div>\n", "</div><hr>\n"),
+        CARD.replace("</article>", ""),
+        format!("{CARD}{}", CARD.replace("72", "73")),
+        format!("{CARD}{}", CARD.replace("EastBay", "WestBay")),
+    ] {
+        let (site, judge) = directory(&page).await;
+        let result = detail(&judge, &site, B, "/news/EastBay", 110).await;
+        assert_eq!(result.record.outcome, Outcome::Blocked, "{page}");
+        reference(&judge, &result, None);
+    }
+}
+
+#[tokio::test]
+async fn a_bookmark_is_not_a_write_form_or_a_background_grant() {
+    let (site, judge) = directory(&CARD.replace(r#"rel="bookmark""#, r#"title="Permalink""#)).await;
+    let background = judge.judge(&site, &read(B, "/news/EastBay", 110)).await;
+    assert_eq!(background.record.outcome, Outcome::Blocked);
+    reference(&judge, &background, None);
+    let write = judge
+        .judge(
+            &site,
+            &RequestFacts {
+                method: "POST",
+                headers: &headers(),
+                ..read(C, "/news/EastBay", 112)
+            },
+        )
+        .await;
+    assert_eq!(write.record.outcome, Outcome::Blocked);
+    let front = detail(&judge, &site, D, "/news/EastBay", 115).await;
+    assert_eq!(front.record.outcome, Outcome::Allowed);
+    reference(&judge, &front, Some(A));
 }
 
 #[tokio::test]
@@ -225,64 +366,98 @@ async fn separate_index_refreshes_keep_document_references_and_sources_distinct(
 }
 
 #[tokio::test]
-async fn a_relogin_retires_old_navigation_and_starts_a_new_reference_scope() {
-    let (site, judge) = directory(NAMED).await;
-    let old = detail(&judge, &site, B, EAST, 110).await;
-    assert_eq!(old.record.outcome, Outcome::Allowed);
-    let old_reference = reference(&judge, &old, Some(A));
-
-    let login = RequestFacts {
-        method: "POST",
-        content_type: Some("application/x-www-form-urlencoded"),
-        body: b"user=reader&passwd=example",
-        ..read(C, "/login", 200)
-    };
-    let accepted = judge.judge(&site, &login).await;
-    assert_eq!(accepted.record.outcome, Outcome::Allowed);
-    let issued = judge.observe_bound(
+async fn a_card_requires_a_new_complete_index_after_an_unreadable_response() {
+    let (site, judge) = directory(CARD).await;
+    let previous = detail(&judge, &site, B, "/news/EastBay", 110).await;
+    assert_eq!(previous.record.outcome, Outcome::Allowed);
+    radio::fetch_as(
+        &judge,
         &site,
-        &Observation {
-            request_id: login.request_id,
-            issued_credential: login.credential,
-            method: login.method,
-            path: login.path,
-            client: login.client,
-            password: accepted.password,
-            sent: &accepted.sent,
-            typed: &accepted.typed,
-            echo: &accepted.echo,
-            skip_learning: accepted.skip_learning,
-            body: b"",
-            ..list_response("desk-session", 201)
-        },
-        None,
-        false,
-        accepted.bound,
-    );
-    assert!(issued.entry_passed);
-    assert!(issued.issued_session.is_some());
-
-    assert!(!judge.recheck_business(&site, old.bound, Some("desk-session"), B, 205));
-    let stale = detail(&judge, &site, D, EAST, 210).await;
+        read(C, "/orders", 120),
+        "application/json",
+        "",
+    )
+    .await;
+    assert!(!judge.recheck_business(&site, previous.bound, Some("desk-session"), B, 125));
+    let stale = detail(&judge, &site, D, "/news/EastBay", 130).await;
     assert_eq!(stale.record.outcome, Outcome::Blocked);
     reference(&judge, &stale, None);
-
-    let index_id = crate::context::request_text(0x35).unwrap();
-    let detail_id = crate::context::request_text(0x36).unwrap();
     radio::fetch(
         &judge,
         &site,
         RequestFacts {
             headers: &headers(),
-            ..read(&index_id, "/orders", 220)
+            ..read(E, "/orders", 140)
         },
-        NAMED,
+        CARD,
     )
     .await;
-    let fresh = detail(&judge, &site, &detail_id, EAST, 230).await;
-    assert_eq!(fresh.record.outcome, Outcome::Allowed);
-    let fresh_reference = reference(&judge, &fresh, Some(&index_id));
-    assert_ne!(old_reference, fresh_reference);
+    let current = detail(&judge, &site, F, "/news/EastBay", 150).await;
+    assert_eq!(current.record.outcome, Outcome::Allowed);
+    reference(&judge, &current, Some(E));
+}
+
+#[tokio::test]
+async fn a_relogin_retires_old_navigation_and_starts_a_new_reference_scope() {
+    for (index, path) in [(NAMED, EAST), (CARD, "/news/EastBay")] {
+        let (site, judge) = directory(index).await;
+        let old = detail(&judge, &site, B, path, 110).await;
+        assert_eq!(old.record.outcome, Outcome::Allowed);
+        let old_reference = reference(&judge, &old, Some(A));
+
+        let login = RequestFacts {
+            method: "POST",
+            content_type: Some("application/x-www-form-urlencoded"),
+            body: b"user=reader&passwd=example",
+            ..read(C, "/login", 200)
+        };
+        let accepted = judge.judge(&site, &login).await;
+        assert_eq!(accepted.record.outcome, Outcome::Allowed);
+        let issued = judge.observe_bound(
+            &site,
+            &Observation {
+                request_id: login.request_id,
+                issued_credential: login.credential,
+                method: login.method,
+                path: login.path,
+                client: login.client,
+                password: accepted.password,
+                sent: &accepted.sent,
+                typed: &accepted.typed,
+                echo: &accepted.echo,
+                skip_learning: accepted.skip_learning,
+                body: b"",
+                ..list_response("desk-session", 201)
+            },
+            None,
+            false,
+            accepted.bound,
+        );
+        assert!(issued.entry_passed);
+        assert!(issued.issued_session.is_some());
+
+        assert!(!judge.recheck_business(&site, old.bound, Some("desk-session"), B, 205));
+        let stale = detail(&judge, &site, D, path, 210).await;
+        assert_eq!(stale.record.outcome, Outcome::Blocked);
+        reference(&judge, &stale, None);
+
+        let index_id = crate::context::request_text(0x35).unwrap();
+        let detail_id = crate::context::request_text(0x36).unwrap();
+        radio::fetch(
+            &judge,
+            &site,
+            RequestFacts {
+                headers: &headers(),
+                ..read(&index_id, "/orders", 220)
+            },
+            index,
+        )
+        .await;
+        let fresh = detail(&judge, &site, &detail_id, path, 230).await;
+        assert_eq!(fresh.record.outcome, Outcome::Allowed);
+        let fresh_reference = reference(&judge, &fresh, Some(&index_id));
+        assert_ne!(old_reference, fresh_reference);
+    }
 }
 
 #[tokio::test]

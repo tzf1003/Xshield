@@ -1,7 +1,7 @@
 //! Exact, site-local links used to qualify reads and audit revision comparisons.
 //! A directory identifier is insufficient: two documents may share one.
 use super::{Reader, Tag, forms, pair};
-use crate::business::{Action, Target, checked_operation};
+use crate::business::{Action, Target, checked_operation, kind, kind_words};
 use crate::context::ContextKey;
 use crate::engine::RequestFacts;
 
@@ -136,9 +136,48 @@ fn folder(path: &str) -> Option<String> {
         .then_some(id)
 }
 
+// Keep plain route words out of this heuristic. Eligibility for a card read
+// and privacy of the corresponding opaque path must use the same shape.
+pub(super) fn card_name(s: &str) -> bool {
+    (3..=64).contains(&s.len())
+        && !s
+            .strip_prefix('v')
+            .is_some_and(|v| v.bytes().all(|b| b.is_ascii_digit()))
+        && s.bytes().any(|b| b.is_ascii_alphabetic())
+        && s.bytes()
+            .any(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        && checked_operation(s) == Ok(None)
+}
+
+pub(in crate::business) fn card_path(path: &str) -> Option<(&str, &str)> {
+    let (collection, name) = path.strip_prefix('/')?.split_once('/')?;
+    (!collection.is_empty()
+        && collection != name
+        && collection
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b"-_".contains(&b))
+        && checked_operation(collection) == Ok(None)
+        && !kind_words(collection).is_empty()
+        && card_name(name))
+    .then_some((collection, name))
+}
+
+// A collection may lose its inferred type during singularization (news → new).
+// Keep an exact local namespace in that case instead of using an untyped ID.
+pub(in crate::business) fn card_kind(key: &ContextKey, collection: &str) -> Mark {
+    kind(key, collection)
+        .unwrap_or_else(|| key.mac("business.card.collection", collection.as_bytes()))
+}
+
 // A mixed alphanumeric folder and its children look like literal route
 // words to the generic template. Keep only the prefix before that folder.
 pub(crate) fn document_template(path: &str) -> Option<String> {
+    if let Some((collection, _)) = card_path(path) {
+        let prefix = xshield_core::path_template::function_template(&format!("/{collection}"))?;
+        return Some(format!("{prefix}/{{id}}"));
+    }
     let id = folder(path)?;
     if !forms::path_ok(path) {
         return None;
@@ -158,7 +197,17 @@ pub(in crate::business) struct Page {
     pub complete: bool,
     pub links: Vec<(Location, Option<Target>)>,
     pub named: Vec<Named>,
+    pub cards: Vec<Card>,
     pub menu: Option<Box<pair::Menu>>,
+}
+
+/// A card's internal row ID and public document address are separate keys.
+/// Neither may be used as an alias when looking up other operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::business) struct Card {
+    pub path: Mark,
+    pub target: Target,
+    pub owner: Target,
 }
 
 // Keep the claims local to the HTML walk. An ordinary link is also handled

@@ -469,7 +469,9 @@ pub(crate) struct Evidence {
     documents: BTreeMap<u128, Document>,
     pending: HashMap<u128, Lease>,
     bootstrap: bool,
-    gap: bool,
+    // Keep the latest missing observation even when responses arrive out of
+    // order. Only a complete, later index can issue a fresh card reference.
+    gap: Option<u128>,
     evicted_before: u128,
     radio_gap_until: u64,
     comparison: pairs::Comparison,
@@ -614,6 +616,12 @@ impl Evidence {
         now: u64,
     ) -> Proof {
         let Some(rows) = self.objects.get(&target.id) else {
+            if action == Some(Action::View)
+                && let Some((path, before)) = fields.card
+                && let Some(proof) = self.card_read(target, path, before, now)
+            {
+                return proof;
+            }
             return Proof::default();
         };
         let mut matching = rows.iter().filter(|row| {
@@ -730,6 +738,7 @@ impl Evidence {
             req.input.action = "list".into();
             req.suppress = true;
         }
+        req.bind_card();
         let mut fields = req.fields;
         if let Some(signature) = fields.form.take()
             && (req.report.is_none() || document.is_some())
@@ -748,7 +757,11 @@ impl Evidence {
         let display = req.visit.as_ref().and_then(|v| v.display(&req.targets));
         for target in req.targets {
             let proof = self.lookup(target, action, &fields, document, now);
-            req.input.incomplete |= proof.ambiguous || (self.gap && proof.right.is_none());
+            if let Some(owner) = self.card_echo(&fields, target, proof, now) {
+                req.sent.insert(owner.id);
+            }
+            req.input.incomplete |=
+                proof.ambiguous || (self.gap.is_some() && proof.right.is_none());
             let object = opaque(
                 req.key,
                 self.generation,
@@ -951,7 +964,7 @@ impl Evidence {
                 // or late list cannot restore permission across that gap.
                 self.option_gap = self.option_gap.max(obs.id);
             }
-            self.gap = true;
+            self.gap = self.gap.max(Some(obs.id));
             return;
         }
         let Some(changed) = self.changed(obs, lease.as_ref()) else {
@@ -1056,7 +1069,7 @@ impl Evidence {
                             .all(|r| !r.rights.values().any(|a| a.prohibited()))
                     })
                 });
-                self.gap = true;
+                self.gap = self.gap.max(Some(source.request));
                 let Some(old) = removable.and_then(|i| self.order.remove(i)) else {
                     return;
                 };
@@ -1090,7 +1103,7 @@ impl Evidence {
             object.learn(row, source, false);
             rows.push(object);
         } else if !restrict {
-            self.gap = true;
+            self.gap = self.gap.max(Some(source.request));
         }
     }
 }

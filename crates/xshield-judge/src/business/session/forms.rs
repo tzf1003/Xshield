@@ -119,7 +119,108 @@ impl Editor {
     }
 }
 
+impl RequestEvidence<'_> {
+    pub(super) fn bind_card(&mut self) {
+        if let Some(visit) = &self.visit
+            && !visit.post
+            && visit.location.query.is_none()
+            && visit.nested.is_none()
+            && !self.input.incomplete
+            && !self.prefetch
+            && !self.background
+            && self.input.action == "view"
+            && self.targets.len() == 1
+            && self.candidate.is_none()
+            && self.fields.form.is_none()
+            && self.fields.workflow.is_none()
+            && self.fields.selection.is_none()
+        {
+            self.fields.card = Some((visit.location.path, self.id));
+        }
+    }
+}
+
 impl Evidence {
+    // A detail can repeat the numeric row without mentioning the public
+    // name. Like any other echo this may restrict, never renew, the grant.
+    pub(super) fn card_echo(
+        &self,
+        fields: &Submitted,
+        target: Target,
+        proof: Proof,
+        now: u64,
+    ) -> Option<Target> {
+        let (path, _) = fields.card?;
+        if self.objects.contains_key(&target.id) {
+            return None;
+        }
+        self.navigation(proof.right?.source.request, now)?
+            .cards
+            .iter()
+            .find(|c| c.target == target && c.path == path)
+            .map(|c| c.owner)
+    }
+
+    // A permalink supplies a source for one front-channel GET. Never store
+    // the alias as an object or copy the card's other rights to the URL.
+    pub(super) fn card_read(
+        &self,
+        target: Target,
+        path: [u8; 16],
+        before: u128,
+        now: u64,
+    ) -> Option<Proof> {
+        if before <= self.evicted_before {
+            return None;
+        }
+        let mut owner = None;
+        let mut source = None;
+        for &id in self.documents.keys().rev() {
+            if self.gap.is_some_and(|last| id <= last) {
+                break;
+            }
+            let Some(page) = self.navigation(id, now) else {
+                continue;
+            };
+            for card in page.cards.iter().filter(|c| c.target.id == target.id) {
+                if card.path != path
+                    || card.target != target
+                    || owner.is_some_and(|previous| previous != card.owner)
+                {
+                    return None;
+                }
+                owner = Some(card.owner);
+                let row = self.single(card.owner)?;
+                if row.latest.request == id {
+                    if id >= before
+                        || !row.latest.live(now)
+                        || row.latest.mixed
+                        || row.latest.prefetch
+                        || row.scope.is_some()
+                        || row.rights.values().any(|right| {
+                            right.prohibited()
+                                || right.ui.is_some_and(|ui| ui.control != Control::Enabled)
+                        })
+                    {
+                        return None;
+                    }
+                    source = Some(row.latest);
+                }
+            }
+        }
+        let source = source?;
+        Some(Proof {
+            kind: target.kind,
+            right: Some(Right {
+                source,
+                interval: source.request,
+                permission: Some(Permission::Allow),
+                ui: None,
+            }),
+            ..Proof::default()
+        })
+    }
+
     // The observation has no path into the rights map or model input. One
     // visit can explain at most one submission, even when it was incomplete.
     pub(super) fn take_radio(&mut self, req: &RequestEvidence<'_>) -> Option<TraceFormChoice> {

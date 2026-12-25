@@ -206,7 +206,9 @@ pub(super) fn read(
     };
     let mut forms = forms::Forms::default();
     let mut rest = html;
-    let mut rows = Vec::<(String, forms::Owner<'_>)>::new();
+    // A nested layout element can have the same tag name as its owner.
+    // Its closing tag must not turn the remaining links into unowned links.
+    let mut rows = Vec::<(String, forms::Owner<'_>, usize)>::new();
     let mut tags = 0;
     let mut skip = None::<String>;
     while let Some((_, tail)) = rest.split_once('<') {
@@ -252,20 +254,25 @@ pub(super) fn read(
             continue;
         }
         let own = tag.id(reader);
-        if let Some(id) = own
-            && !raw.ends_with('/')
+        if !raw.ends_with('/')
             && !matches!(
                 tag.name.as_str(),
-                "input" | "img" | "br" | "hr" | "meta" | "link"
+                "input" | "img" | "br" | "hr" | "meta" | "link" | "textarea"
             )
         {
-            if rows.len() >= 16 {
-                reader.incomplete();
-                return (Vec::new(), workflow::EditorPage::default());
+            if let Some(id) = own {
+                if rows.len() >= 16 {
+                    reader.incomplete();
+                    return (Vec::new(), workflow::EditorPage::default());
+                }
+                rows.push((tag.name.clone(), id, 0));
+            } else if let Some((name, _, nested)) = rows.last_mut()
+                && *name == tag.name
+            {
+                *nested += 1;
             }
-            rows.push((tag.name.clone(), id));
         }
-        let row = own.or_else(|| rows.last().map(|(_, id)| *id));
+        let row = own.or_else(|| rows.last().map(|(_, id, _)| *id));
         if tag.name == "textarea" {
             skip = Some("/textarea".to_owned());
         }
@@ -308,7 +315,7 @@ impl Page {
         reader: &Reader<'_>,
         name: &str,
         forms: &mut forms::Forms<'_>,
-        rows: &mut Vec<(String, forms::Owner<'_>)>,
+        rows: &mut Vec<(String, forms::Owner<'_>, usize)>,
     ) {
         if let Some(head) = self.styles.as_mut()
             && !head.end(name)
@@ -324,11 +331,14 @@ impl Page {
         if name.eq_ignore_ascii_case("form") {
             forms.close(reader.key);
         }
-        if rows
-            .last()
-            .is_some_and(|(n, _)| n.eq_ignore_ascii_case(name))
+        if let Some((n, _, nested)) = rows.last_mut()
+            && n.eq_ignore_ascii_case(name)
         {
-            rows.pop();
+            if *nested == 0 {
+                rows.pop();
+            } else {
+                *nested -= 1;
+            }
         }
     }
 

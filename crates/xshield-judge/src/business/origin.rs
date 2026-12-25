@@ -232,7 +232,7 @@ impl Reader<'_> {
     fn read_html(&mut self, html: &str, obs: &Observation<'_>, canonical: bool) {
         self.data.body = Body::Html;
         self.data.document = Some(self.key.mac("business.document", obs.path.as_bytes()));
-        let (forms, editor) = html::read(self, html, obs.path);
+        let (forms, mut editor) = html::read(self, html, obs.path);
         self.data.forms = forms;
         if canonical {
             // A qualified link supplies a view only at this exact document.
@@ -247,6 +247,9 @@ impl Reader<'_> {
             }
             self.data.workflow = editor.offer;
             self.data.radio = editor.radio;
+            editor.navigation.cards.retain(|card| {
+                !self.echoes.contains(&card.target.id) && !self.echoes.contains(&card.owner.id)
+            });
             self.data.navigation = editor.navigation;
             self.data.links = editor.links;
         } else {

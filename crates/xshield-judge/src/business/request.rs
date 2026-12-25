@@ -36,6 +36,7 @@ struct RowBinding {
 // locally so heterogeneous batches check each row's own writable fields.
 #[derive(Debug, Default)]
 pub(super) struct Submitted {
+    pub(super) card: Option<([u8; 16], u128)>,
     pub(super) workflow: Option<Box<Workflow>>,
     pub form: Option<Digest16>,
     pub(super) selection: Option<Box<super::local::Selection>>,
@@ -447,14 +448,13 @@ impl<'a> RequestEvidence<'a> {
                 continue;
             }
             if path_segment(&value.at).is_some() {
+                if !registered && value.value == route && self.card_segment(req, path, &guard) {
+                    continue;
+                }
                 if preceding.is_some()
                     && !registered
                     && value.value == route
-                    && operation(route).is_none()
-                    && identifier(route)
-                    && (route.len() <= 2 || kind(self.key, route).is_some())
-                    && !route.contains('.')
-                    && !route.bytes().any(|c| c.is_ascii_digit())
+                    && self.named_segment(route)
                 {
                     possible_path_target = Some((route, preceding));
                 }
@@ -503,6 +503,28 @@ impl<'a> RequestEvidence<'a> {
             self.input.incomplete = true;
         }
         self.suppress |= self.input.incomplete;
+    }
+
+    fn named_segment(&self, route: &str) -> bool {
+        operation(route).is_none()
+            && identifier(route)
+            && (route.len() <= 2 || kind(self.key, route).is_some())
+            && !route.contains('.')
+            && !route.bytes().any(|c| c.is_ascii_digit())
+    }
+
+    fn card_segment(&mut self, req: &RequestFacts<'_>, path: &str, guard: &Privacy<'_>) -> bool {
+        if req.path == path
+            && let Some((collection, name)) = super::html::navigation::card_path(path)
+            && guard.visible(collection)
+        {
+            self.add_target(
+                name,
+                Some(super::html::navigation::card_kind(self.key, collection)),
+            );
+            return true;
+        }
+        false
     }
 
     fn read_document(
