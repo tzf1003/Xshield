@@ -35,9 +35,10 @@ Start the local development stack. The default starts:
 
 Create sites in the console; xshield-edge reads them from PostgreSQL.
 Docker Desktop (or a compatible Docker daemon) is required for PostgreSQL.
-Jev needs a key: set AI_GATEWAY_API_KEY (or XSHIELD_JEV_ROUTE=direct and
-XSHIELD_JEV_API_KEY), or save one on the console's model page after the stack is
-up. Until then judgements report JEV_NOT_CONFIGURED. The development administrator
+Jev needs a key: set AI_GATEWAY_API_KEY (or XSHIELD_JEV_ROUTE=direct|custom and
+XSHIELD_JEV_API_KEY; custom also needs XSHIELD_JEV_ENDPOINT), or save one on the
+console's model page after the stack is up. Until then judgements report
+JEV_NOT_CONFIGURED. The development administrator
 password is xshield-dev-password. The stack uses development-only credentials
 and data volumes; they are never used by production configuration.
 
@@ -126,8 +127,15 @@ else
             [[ -n "${XSHIELD_JEV_API_KEY:-}" ]] ||
                 printf '%s\n' 'dev.sh: XSHIELD_JEV_ROUTE=direct without XSHIELD_JEV_API_KEY; judgements report JEV_NOT_CONFIGURED until a Jev key is saved on the console model page' >&2
             ;;
+        custom)
+            if [[ -z "${XSHIELD_JEV_API_KEY:-}" ]]; then
+                printf '%s\n' 'dev.sh: XSHIELD_JEV_ROUTE=custom without XSHIELD_JEV_API_KEY; judgements report JEV_NOT_CONFIGURED until a Jev key is saved on the console model page' >&2
+            elif [[ -z "${XSHIELD_JEV_ENDPOINT:-}" ]]; then
+                printf '%s\n' 'dev.sh: XSHIELD_JEV_ROUTE=custom requires XSHIELD_JEV_ENDPOINT' >&2
+            fi
+            ;;
         *)
-            die "XSHIELD_JEV_ROUTE must be gateway or direct"
+            die "XSHIELD_JEV_ROUTE must be gateway, direct or custom"
             ;;
     esac
 fi

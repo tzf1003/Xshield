@@ -72,7 +72,7 @@ pub fn failure_code(failure: &JevFailure) -> &'static str {
 /// Configuration errors, as stable codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JevConfigError {
-    /// `XSHIELD_JEV_ROUTE` is neither `gateway` nor `direct`.
+    /// `XSHIELD_JEV_ROUTE` is not `gateway`, `direct` or `custom`.
     Route,
     /// The API key is missing or not a plain header-safe token.
     Key,
@@ -472,10 +472,10 @@ pub fn environment_settings() -> EnvSettings {
 }
 
 /// Reads the Jev variables through `lookup`. `XSHIELD_JEV_ROUTE` picks the route
-/// (`gateway` by default, or `direct`), which names the key variable
-/// (`AI_GATEWAY_API_KEY` or `XSHIELD_JEV_API_KEY`). `XSHIELD_JEV_ENDPOINT` makes the
-/// route `custom`. `XSHIELD_JEV_MODEL` and `XSHIELD_JEV_TIMEOUT_MS` override the
-/// defaults.
+/// (`gateway` by default, `direct`, or `custom`), which names the key variable
+/// (`AI_GATEWAY_API_KEY` for `gateway`, `XSHIELD_JEV_API_KEY` for `direct` and
+/// `custom`). `XSHIELD_JEV_ENDPOINT` also makes the route `custom`.
+/// `XSHIELD_JEV_MODEL` and `XSHIELD_JEV_TIMEOUT_MS` override the defaults.
 #[must_use]
 pub fn environment_settings_from(lookup: impl Fn(&str) -> Option<String>) -> EnvSettings {
     let present = ENV_VARS
@@ -486,6 +486,7 @@ pub fn environment_settings_from(lookup: impl Fn(&str) -> Option<String>) -> Env
     let (route, key_var) = match lookup("XSHIELD_JEV_ROUTE").as_deref().unwrap_or("gateway") {
         "gateway" => (Some(JevRoute::Gateway), Some("AI_GATEWAY_API_KEY")),
         "direct" => (Some(JevRoute::Direct), Some("XSHIELD_JEV_API_KEY")),
+        "custom" => (Some(JevRoute::Custom), Some("XSHIELD_JEV_API_KEY")),
         _ => (None, None),
     };
     let loaded = match route {
@@ -905,6 +906,31 @@ mod tests {
         let (spec, key) = settings.loaded.expect("loads").expect("configured");
         assert_eq!(spec.route(), JevRoute::Direct);
         assert_eq!(key.last4(), "9999");
+    }
+
+    #[test]
+    fn the_custom_route_reads_its_key_and_requires_an_endpoint() {
+        let settings = environment_settings_from(env(&[
+            ("XSHIELD_JEV_ROUTE", "custom"),
+            ("XSHIELD_JEV_API_KEY", "sk-local-7777"),
+            ("XSHIELD_JEV_ENDPOINT", "http://127.0.0.1:18888/judge"),
+            ("XSHIELD_JEV_MODEL", "xshield-local-jev"),
+        ]));
+        assert_eq!(settings.key_var, Some("XSHIELD_JEV_API_KEY"));
+        let (spec, key) = settings.loaded.expect("loads").expect("configured");
+        assert_eq!(spec.route(), JevRoute::Custom);
+        assert_eq!(spec.endpoint(), "http://127.0.0.1:18888/judge");
+        assert_eq!(spec.model(), "xshield-local-jev");
+        assert_eq!(key.last4(), "7777");
+
+        assert!(matches!(
+            environment_settings_from(env(&[
+                ("XSHIELD_JEV_ROUTE", "custom"),
+                ("XSHIELD_JEV_API_KEY", "sk-local-7777"),
+            ]))
+            .loaded,
+            Err(JevConfigError::Endpoint)
+        ));
     }
 
     #[test]
