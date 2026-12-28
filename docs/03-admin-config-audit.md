@@ -166,7 +166,7 @@ v4 代码读取的环境变量只有这些（TLS 多证书、PROXY 协议、运�
 | `XSHIELD_CONTEXT_KEY_HEX` | 会话键和已见值哈希用的密钥（新增），网关必填。设置时至少 64 位十六进制（32 字节），否则启动失败。控制面也读它，用来加密控制台保存的模型密钥（3.3.1）；网关和控制面必须设成同一个值 |
 | `AI_GATEWAY_API_KEY` | Jev 调用凭证。控制台保存了 Jev 密钥（3.3.1）后以控制台为准，这个变量不再使用 |
 | `XSHIELD_JEV_ENDPOINT` / `XSHIELD_JEV_MODEL` | 可选：Jev 调用地址和线上模型名，换私有部署模型时设置（新增，默认 Vercel AI Gateway）。地址必须是 https，回环地址可用 http |
-| `XSHIELD_JEV_ROUTE` / `XSHIELD_JEV_API_KEY` | 可选：直连 TypeSafe |
+| `XSHIELD_JEV_ROUTE` / `XSHIELD_JEV_API_KEY` | 可选：`direct`（直连 TypeSafe）或 `custom`（私有/本地部署，配合 `XSHIELD_JEV_ENDPOINT` 与 `XSHIELD_JEV_MODEL`） |
 | `XSHIELD_JEV_TIMEOUT_MS` | 可选：单次 Jev 调用超时，100 到 30000 毫秒，默认 2000；到模型服务链路慢时调大 |
 
 ### 3.3.1 模型配置在控制台保存

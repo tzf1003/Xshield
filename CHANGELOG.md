@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 环境变量 `XSHIELD_JEV_ROUTE` 支持直接设为 `custom`（#381，[docs/03](docs/03-admin-config-audit.md#33-部署级环境变量)），配合 `XSHIELD_JEV_API_KEY`、`XSHIELD_JEV_ENDPOINT` 及可选 `XSHIELD_JEV_MODEL` 连接私有或本地 Jev 判定服务；未提供 `XSHIELD_JEV_ENDPOINT` 时返回 `JEV_CONFIG_ENDPOINT_INVALID`。`dev.sh` 同步支持 `custom` 路由。控制台保存的模型配置、请求协议与既有 `gateway`/`direct` 行为保持不变。
+
 - [单选表单审计](docs/03-admin-config-audit.md#原生表单的操作位置)可区分同一位置的不同操作码，并记录最终提交是否匹配过预览及选中行的附属下拉位置。严格校验日志的接收端应先升级。原有授权策略保持不变。
 
 - 逐次判定可按完整链接核对嵌套文档及历史页的读取来源。符合条件的版本比较在[本地审计](docs/03-admin-config-audit.md#原生表单的操作位置)中显示两项提交位置和三次读取的引用。后继请求还可回查会话的创建入口。模型和审计记录对嵌套文档隐藏目录编号及下级名称，对命中站点追加脱敏词的正文字段名使用顺序位置。
