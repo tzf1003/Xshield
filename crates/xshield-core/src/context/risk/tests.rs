@@ -211,7 +211,8 @@ fn a_link_an_image_or_another_site_does_not_count() {
             ..page
         };
         assert!(!countable(fetch, false), "{dest}");
-        assert!(countable(fetch, true), "{dest}");
+        assert!(!countable(fetch, true), "{dest}");
+        assert!(fetch.countable("POST", true), "{dest}");
     }
     for site in ["cross-site", "same-site", "none"] {
         let fetch = Fetch {

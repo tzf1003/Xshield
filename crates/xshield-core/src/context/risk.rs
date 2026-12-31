@@ -91,9 +91,11 @@ impl Fetch<'_> {
     /// Whether a refusal of this request may count. A link, an image or another site's form
     /// can make someone else's browser send a request, so those do not.
     fn countable(&self, method: &str, write: bool) -> bool {
+        // A link or an image can only make a `GET` or `HEAD`, whatever that does.
+        let get = matches!(method, "GET" | "HEAD");
         if let Some(site) = self.site {
             // A page script's `fetch` or XHR has an empty destination.
-            return site == "same-origin" && (write || self.dest == Some("empty"));
+            return site == "same-origin" && (self.dest == Some("empty") || (write && !get));
         }
         if let Some(origin) = self.origin {
             let named = origin.split_once("://").map_or(origin, |(_, rest)| rest);
@@ -102,9 +104,9 @@ impl Fetch<'_> {
             }
         }
         // Browsers send no `Sec-Fetch-*` over plain HTTP, so a read there may be a link.
-        // Older browsers send none at all; their links and images are a GET asking for a
-        // page or a picture, whatever that GET does.
-        let navigation = matches!(method, "GET" | "HEAD")
+        // Older browsers send none at all; their links and images ask for a page or a
+        // picture.
+        let navigation = get
             && self.accept.is_some_and(|accept| {
                 accept.contains("text/html") || accept.trim_start().starts_with("image/")
             });
