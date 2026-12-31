@@ -167,7 +167,7 @@
 | `owner` | 预留，目前总是 `undeclared` |
 | `function` | `admin_only`、`known`、`unknown`、`undeclared`，来自功能表。`admin_only` 表示非管理员调用管理功能 |
 
-`access` 不含请求原文和对象编号。`attack` 含脱敏后的请求原文，长值按 [2.2](#22-调用内容) 的规则分片，合计最多 64 KiB，放不下或请求体没有完整解析时 `complete` 为 `false`。`template` 标出 GraphQL 文档，用户填写的内容在变量里。凭证和口令类字段两份里都只有 `<redacted>`。一个值里面出现敏感名称并带着赋值时，整个值换成 `<redacted>`，并把 `complete` 置为 `false`。能识别的写法包括 JSON（含超过提取深度的、写成字符串的和有重复键的）、GraphQL 写死的字面量、查询串、`名称=值` 和 `名称: 值` 的文本、XML 元素和属性、命令行参数，以及它们的百分号和 `\u` 编码。自由文本无法穷举：没有名称的口令（“口令是 abc”）、Base64 或加密后的内容认不出来，仍会发出，所以 `input` 只能发给本机模型。识别宁可多遮：正文里写 `session: 3` 也会整段隐藏，用户可以借此让一段文字不送模型。因此 `complete` 为 `false` 时模型不得答 `BENIGN`，训练集必须覆盖这种情况。`input` 不写入判定日志。
+`access` 不含请求原文和对象编号。`attack` 含脱敏后的请求原文，长值按 [2.2](#22-调用内容) 的规则分片，合计最多 64 KiB，放不下或请求体没有完整解析时 `complete` 为 `false`。`template` 标出 GraphQL 文档，用户填写的内容在变量里。凭证和口令类字段两份里都只有 `<redacted>`。一个值里面出现敏感名称并带着赋值时，整个值换成 `<redacted>`，并把 `complete` 置为 `false`。能识别的写法包括 JSON（含超过提取深度的、写成字符串的和有重复键的）、GraphQL 写死的字面量、查询串（含 `password[]=`、`password[current]=`）、`名称=值` 和 `名称: 值` 的文本、XML 元素和属性、命令行参数，以及它们的百分号和 `\u` 编码。自由文本无法穷举：没有名称的口令（“口令是 abc”）、名称和值分开写的（`{"name":"password","value":"abc"}`）、Base64 或加密后的内容认不出来，仍会发出，所以 `input` 只能发给本机模型。识别宁可多遮：正文里写 `session: 3` 也会整段隐藏，用户可以借此让一段文字不送模型。因此 `complete` 为 `false` 时模型不得答 `BENIGN`，训练集必须覆盖这种情况。`input` 不写入判定日志。
 
 篡改记录只供模型判断，网关不因它直接拦截，源站明确禁止等现有规则不变。`grant` 为 `allow` 时篡改不改变结论。`grant` 为 `undeclared` 且 `targets[].tamper` 为 `dom_edit`、`script` 或 `response` 时，按钮不能当授权，应判越权。`report` 为 `conflict` 且只能靠 `page` 作依据时，证据不足。`partial` 或 `session.tamper` 为 `other` 单独出现时不改变结论。这些记录来自浏览器，`none` 不能证明页面没有被改过。
 

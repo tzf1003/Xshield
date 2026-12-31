@@ -1,5 +1,7 @@
 //! Reads the structure inside one request value: fields the extractor did not
 //! visit on their own, and the operations of a GraphQL document.
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use super::super::business_secret;
@@ -7,6 +9,10 @@ use crate::values::percent_decode;
 
 /// Strings may hold further documents. Deeper ones count as unread.
 const NESTING_MAX: usize = 4;
+
+/// Subscripts read after a name. A longer run is taken for an assignment, so
+/// that the scan stays linear in the text.
+const SUBSCRIPTS_MAX: usize = 8;
 
 /// Whether the text carries a secret field that name checks on the value's own
 /// location cannot see. Free text has no complete grammar, so a secret name
@@ -83,13 +89,15 @@ fn name_char(c: char) -> bool {
 
 /// A secret name that is given a value, in any notation that writes the name
 /// first: `"password": x`, `user[password]=x`, `password="x"`, `--password x`,
-/// `<password>x`.
+/// `<password>x`. The text is as long as a body may be, so each name looks only
+/// at what follows it directly.
 fn labelled(text: &str, words: &[String]) -> bool {
     let graphql = ["query", "mutation", "subscription", "fragment"]
         .iter()
         .any(|word| text.trim_start().starts_with(word));
     let mut rest = text;
     let mut before = None;
+    let mut opened = HashSet::new();
     while let Some(start) = rest.find(name_char) {
         if let Some(c) = rest.get(..start).and_then(|s| s.chars().next_back()) {
             before = Some(c);
@@ -97,12 +105,18 @@ fn labelled(text: &str, words: &[String]) -> bool {
         let tail = rest.get(start..).unwrap_or_default();
         let end = tail.find(|c| !name_char(c)).unwrap_or(tail.len());
         let (name, after) = tail.split_at(end);
-        if business_secret(name.trim_start_matches('-'), words)
-            && (name.starts_with('-')
-                || element(before, name, after, text)
-                || assigned(after, before == Some('$'), graphql))
-        {
-            return true;
+        if business_secret(name.trim_start_matches('-'), words) {
+            let tag = matches!(before, Some('<' | ':'));
+            if name.starts_with('-')
+                || (after.starts_with('>') && (tag || opened.contains(name)))
+                || assigned(after, before == Some('$'), graphql)
+            {
+                return true;
+            }
+            // `<password type="t">x</password>` is known by its closing name.
+            if tag && after.starts_with(char::is_whitespace) {
+                opened.insert(name);
+            }
         }
         before = name.chars().next_back();
         rest = after;
@@ -110,16 +124,25 @@ fn labelled(text: &str, words: &[String]) -> bool {
     false
 }
 
-/// `<password>x`, or `<password type="t">x</password>`.
-fn element(before: Option<char>, name: &str, after: &str, text: &str) -> bool {
-    matches!(before, Some('<' | ':'))
-        && (after.starts_with('>')
-            || (after.starts_with(char::is_whitespace) && text.contains(&format!("{name}>"))))
-}
-
 fn assigned(after: &str, variable: bool, graphql: bool) -> bool {
-    let after = after
-        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '\\' | '"' | '\'' | ']'));
+    let mut after = after;
+    for skipped in 0.. {
+        after = after.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '\\' | '"' | '\'' | ']' | '+')
+        });
+        // `password[]=x`, `password[current]=x`. An opening bracket ends the
+        // search, or a run of them would be read again for every name.
+        let Some(inner) = after.strip_prefix('[') else {
+            break;
+        };
+        let Some(end) = inner.find(['[', ']']) else {
+            return false;
+        };
+        if skipped == SUBSCRIPTS_MAX {
+            return true;
+        }
+        after = inner.get(end..).unwrap_or_default();
+    }
     let Some(value) = after.strip_prefix(['=', ':', '\u{ff1a}', '\u{ff1d}']) else {
         return false;
     };
@@ -221,6 +244,13 @@ mod tests {
             "/login?next=1&password=x",
             "/login?user[password]=x",
             "user%5Bpassword%5D=x",
+            "/login?password[]=x",
+            "/login?user[password][]=x",
+            "password[0]=x",
+            "password[current]=x",
+            "password%5B%5D=x",
+            "password[a][b][c][d][e][f][g][h][i][j]=x",
+            "password+=+x",
             "next=%2Flogin%3Fpassword%3Dx",
             "next=%252Flogin%253Fpassword%253Dx",
             "<login><password>x</password></login>",
@@ -244,6 +274,7 @@ mod tests {
             "I forgot my password again",
             "a <pin the note>",
             "<input type=password name=q>",
+            "see password [1] and [2]",
             r#"{"title":"Q3 plan","note":"100% \\user"}"#,
             "admin' AND 1=1",
             "",
@@ -251,6 +282,20 @@ mod tests {
             assert!(!holds_secret(text, &[]), "{text}");
         }
         assert!(holds_secret(r#"{"badge":"x"}"#, &["badge".into()]));
+    }
+
+    #[test]
+    fn a_body_sized_text_is_read_in_one_pass() {
+        // Work that grew with the square of the length took 13 s in release.
+        let started = std::time::Instant::now();
+        for part in [
+            "<pin ", "pin[", "[pin]", "pin ", "pin\"", "$pin ", "<pin a>",
+        ] {
+            let text = part.repeat(1024 * 1024 / part.len());
+            holds_secret(&text, &[]);
+        }
+        let taken = started.elapsed();
+        assert!(taken.as_secs() < 30, "{taken:?}");
     }
 
     #[test]
