@@ -89,6 +89,8 @@ const app = `addEventListener('DOMContentLoaded', () => {
     () => el('c2').textContent = '503',
     () => el('c2').firstChild.nodeValue = '503',
     () => el('c2').closest('tbody').innerHTML = '<tr><td>503</td><td><button>edit</button></td></tr>',
+    () => el('r1').id = 'row-503',
+    () => { el('r1').cells[0].appendChild(document.createElement('input')).id = 'field-9'; },
   ];
   window.touch = () => { el('edit').style.color = 'red'; };
   el('ping').onclick = () => {
@@ -172,7 +174,7 @@ async function main() {
   }
   try {
     // The page enabling its own controls, in the ways applications do.
-    for (let way = 0; way < 41; way++) {
+    for (let way = 0; way < 43; way++) {
       await expect('page way ' + way, [], tab => tab.page.evaluate(n => { window.way = window.ways[n]; }, way)
         .then(() => ping(tab.page)).then(() => tab.page.waitForTimeout(50)));
     }

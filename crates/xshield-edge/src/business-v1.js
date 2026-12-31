@@ -101,6 +101,7 @@
   setter(Element, 'ariaReadOnly', el => wrote(el, 'aria-readonly'));
   setter(Element, 'ariaBusy', el => wrote(el, 'aria-busy'));
   setter(Element, 'className', el => wrote(el, 'class'));
+  setter(Element, 'id', el => { if (el.matches(rows)) wrote(el, 'id'); });
   const owners = new WeakMap();
   const classList = Object.getOwnPropertyDescriptor(Element.prototype, 'classList');
   if (classList?.get) {
@@ -603,7 +604,9 @@
     for (const record of records) {
       const target = record.target, name = record.attributeName;
       if (record.type === 'attributes') {
-        if (!identityName(name) || record.oldValue === target.getAttribute(name)) continue;
+        // An element's own id numbers a record only on a row.
+        if (!identityName(name) || record.oldValue === target.getAttribute(name) ||
+            (name === 'id' && !target.matches(rows))) continue;
         let cause = foreign(target, name);
         if (cause && name.startsWith('data-') && writes.get(target)?.has('dataset')) cause = foreign(target, 'dataset');
         if (cause) renamed.set(target, cause);
