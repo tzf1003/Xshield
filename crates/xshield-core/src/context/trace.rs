@@ -158,6 +158,7 @@ impl Default for TraceBusinessAi {
             version: 1,
             mode: "sync".into(),
             action: "unknown".into(),
+            sent_by: SentBy::Unobserved,
             targets: Vec::new(),
             targets_omitted: 0,
             hook: "missing".into(),
