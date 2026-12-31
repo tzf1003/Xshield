@@ -158,6 +158,8 @@ async function standalone(browser) {
         '/duplicate-choice': {orders:[{orderId:8101,options:[choices[0],choices[0]]}]},
         '/duplicate-order': {orders:[{orderId:8101,options:choices},{orderId:8101,options:choices}]},
         '/system/user/list': {rows:[{userId:114,deptId:100},{userId:115,deptId:100}]},
+        '/api/accounts': {accounts:[{accountId:4150},{accountId:4151}]},
+        '/api/authors': [{authorId:4160}],
         '/orders': [{id:1001},{id:1002},{id:1003},{id:1004},{id:1005},{id:1006}],
         '/xhr': [{orderId:2001}],
         '/xhr-text': [{orderId:2002}],
@@ -367,6 +369,25 @@ async function standalone(browser) {
     {source:accounts.id, object:'114', action:'delete', state:'enabled'});
   assert.equal(removed.button, undefined);
   checks += 2;
+  // Links that go nowhere are row actions; "account" and "author" are
+  // ordinary record names.
+  const links = await open({xhr:true});
+  const owners = await links.fetchPage('/api/accounts');
+  const writers = await links.fetchPage('/api/authors');
+  await links.page.evaluate(() => {
+    document.querySelector('main').innerHTML = '<table><tbody>' +
+      '<tr data-id="4150"><td><a class="b">编辑</a></td></tr>' +
+      '<tr data-id="4151"><td><a href="javascript:void(0);">删除</a></td></tr>' +
+      '<tr data-id="4160"><td><a href="#">审批</a></td></tr></tbody></table><a>导 出</a>';
+    document.querySelector('main > a').onclick = () => fetch('/export', {method:'POST', body:'free text'});
+  });
+  compare(await links.fetchPage('/observe'), [[owners.id,'4150','edit','enabled'],
+    [owners.id,'4151','delete','enabled'],[writers.id,'4160','approve','enabled']]);
+  const download = links.page.waitForResponse(r => r.url().endsWith('/export'));
+  await links.page.getByText('导 出').click();
+  await download;
+  assert.deepEqual(links.traffic.at(-1).report.button, {action:'export', state:'enabled'});
+  checks += 1;
   const collision = await open({xhr:true});
   const orders = await collision.fetchPage('/api/orders?page=1');
   const loans = await collision.fetchPage('/api/loans?page=1');

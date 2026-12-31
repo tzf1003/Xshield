@@ -301,7 +301,7 @@
   const maxBytes = 6144, maxItems = 32, maxControls = 256;
   const sourceWindow = 96; // Leave room in the edge's 128-request ring.
   const sources = new Map();
-  const sensitive = /pass(?:word|wd)?|pwd|secret|token|session|cookie|credential|auth|csrf|otp|answer|cvv|api[-_]?key|e-?mail|phone|account|user[-_]?id|tenant[-_]?id|owner[-_]?id|^(?:user|owner|identity|tenant|profile|sid)$/i;
+  const sensitive = /pass(?:word|wd)?|pwd|secret|token|session|cookie|credential|auth(?!or(?!i[sz]))|csrf|otp|answer|cvv|api[-_]?key|e-?mail|phone|account|user[-_]?id|tenant[-_]?id|owner[-_]?id|^(?:user|owner|identity|tenant|profile|sid)$/i;
   // A user, account, owner or tenant number names a record of an admin page.
   const personKey = /^(?:user|account|owner|tenant)[-_]?id$/i;
   const personKind = /^(?:user|account|owner|tenant)s?$/i;
@@ -437,7 +437,8 @@
       let primary, serial;
       for (const key in row) {
         if (--budget < 0) break;
-        if (!Object.hasOwn(row, key) || key.length > 48 || (sensitive.test(key) && !personKey.test(key))) continue;
+        if (!Object.hasOwn(row, key) || key.length > 48 ||
+            (sensitive.test(key) && !personKey.test(key) && !personKind.test(key))) continue;
         const value = row[key];
         if (value && typeof value === 'object') {
           if (work.length < 512) {
@@ -685,11 +686,16 @@
     return entries;
   }
 
-  const controls = 'button,a[href],input,textarea,select,[contenteditable=true],[role=button],[role=link],[role=menuitem],[role=textbox],[role=switch],[data-action],[data-operation]';
+  // A link without an address is how several libraries draw a row's actions.
+  const controls = 'button,a,input,textarea,select,[contenteditable=true],[role=button],[role=link],[role=menuitem],[role=textbox],[role=switch],[data-action],[data-operation]';
+  // A link that goes nowhere is a button. Its address must not lend it the
+  // number of the page it sits on.
+  const bare = el => el.matches('a') &&
+    /^\s*(?:#|javascript:\s*(?:void\s*\(?\s*0\s*\)?)?;?)?\s*$/i.test(el.getAttribute('href') || '');
   function itemFor(el, menus) {
     if (localContext && el.matches('form[data-order-id] select[name=option]')) return;
-    const target = link(el);
-    if (el.matches('a[href]') && !target) return;
+    const target = bare(el) ? undefined : link(el);
+    if (el.matches('a[href]') && !target && !bare(el)) return;
     const verb = controlAction(el, target);
     if (!verb) return;
     const row = objectIn(el);
@@ -892,8 +898,8 @@
   // A control that names no record: saving a profile, changing a password,
   // exporting a table or opening an empty form.
   function buttonFor(el) {
-    if (!el.matches('button,[role=button],[role=menuitem],input[type=button],input[type=submit]') ||
-        objectIn(el) !== undefined) return;
+    if (!(el.matches('button,[role=button],[role=menuitem],input[type=button],input[type=submit]') ||
+        bare(el)) || objectIn(el) !== undefined) return;
     const action = controlAction(el);
     if (!action) return;
     const state = availability(el), tamper = state === 'enabled' && tampered.get(el);
