@@ -73,6 +73,7 @@ pub struct OriginEvidence {
     pub(super) document: Option<Digest16>,
     pub(super) forms: Vec<html::Binding>,
     pub(super) links: HashSet<html::workflow::Link>,
+    pub(super) offers: Vec<html::Offer>,
     pub(super) workflow: Option<html::workflow::Offer>,
     pub(super) radio: Option<html::radio::Menu>,
     pub(super) navigation: html::navigation::Page,
@@ -115,6 +116,7 @@ impl OriginEvidence {
             document: None,
             forms: Vec::new(),
             links: HashSet::new(),
+            offers: Vec::new(),
             workflow: None,
             radio: None,
             navigation: html::navigation::Page::default(),
@@ -134,11 +136,14 @@ impl OriginEvidence {
             return data;
         }
         let option_list = local && obs.method == "GET" && obs.path == "/orders";
+        let media = obs.content_type.map(media_kind).unwrap_or_default();
+        if !option_list && page_resource(&media) {
+            return data;
+        }
         data.body = Body::Gap { option_list };
         if obs.unread.is_some() || obs.status == 206 || obs.body.len() > RESPONSE_PARSE_MAX {
             return data;
         }
-        let media = obs.content_type.map(media_kind).unwrap_or_default();
         let path = obs.route.map_or(obs.path, |r| r.logical_path());
         let collection = route_kind(key, path);
         let mut reader = Reader {
@@ -175,6 +180,7 @@ impl OriginEvidence {
                     && root.as_object().is_some_and(signed_receipt);
                 reader.metadata(&root, path);
                 reader.walk(&root, collection, false);
+                reader.redirect(&root);
             }
         } else if matches!(media.as_str(), "text/html" | "application/xhtml+xml")
             && let Ok(html) = std::str::from_utf8(obs.body)
@@ -225,6 +231,22 @@ impl OriginEvidence {
     }
 }
 
+/// Styles, scripts and pictures of a page. They return no business rows, so
+/// leaving them unread hides none.
+fn page_resource(media: &str) -> bool {
+    ["image/", "font/", "audio/", "video/"]
+        .iter()
+        .any(|family| media.starts_with(family))
+        || matches!(
+            media,
+            "text/css"
+                | "text/javascript"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "application/wasm"
+        )
+}
+
 pub(super) struct Reader<'a> {
     local: bool,
     pub key: &'a ContextKey,
@@ -251,8 +273,9 @@ impl Reader<'_> {
     fn read_html(&mut self, html: &str, obs: &Observation<'_>, canonical: bool) {
         self.data.body = Body::Html;
         self.data.document = Some(self.key.mac("business.document", obs.path.as_bytes()));
-        let (forms, editor) = html::read(self, html, obs.path);
+        let (forms, editor, offers) = html::read(self, html, obs.path);
         self.data.forms = forms;
+        self.data.offers = offers;
         if canonical {
             // A qualified link supplies a view only at this exact document.
             // Neither its parent nor the bare declared name receives a right.
@@ -278,6 +301,19 @@ impl Reader<'_> {
         self.credentials == [None, None]
             && self.site.is_exact_entry(path)
             && self.data.body == Body::Html
+    }
+
+    fn redirect(&mut self, root: &Value) {
+        let url = ["redirect", "redirect_url", "redirectUrl", "location"]
+            .iter()
+            .find_map(|name| root.get(name)?.as_str());
+        if let Some(url) = url {
+            self.data.offers = html::redirected(self, url);
+        }
+    }
+
+    pub(super) fn echoed(&self, id: &Digest16) -> bool {
+        self.echoes.contains(id)
     }
 
     pub(super) fn sensitive(&self, value: &str) -> bool {

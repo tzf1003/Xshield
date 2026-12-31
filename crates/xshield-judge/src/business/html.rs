@@ -5,10 +5,12 @@ pub(super) use dependency::Dependency;
 pub(crate) use dependency::style_digest;
 mod forms;
 pub(super) mod navigation;
+mod offers;
 pub(super) mod pair;
 pub(super) mod radio;
 pub(super) mod workflow;
 pub(super) use forms::{Binding, is_form, submission};
+pub(super) use offers::{Offer, address, redirected};
 
 use super::origin::Reader;
 use super::place::Place;
@@ -201,7 +203,7 @@ pub(super) fn read(
     reader: &mut Reader<'_>,
     html: &str,
     document: &str,
-) -> (Vec<Binding>, workflow::EditorPage) {
+) -> (Vec<Binding>, workflow::EditorPage, Vec<Offer>) {
     let mut page = Page {
         workflow: Some(workflow::Document::new(reader, document)),
         styles: reader
@@ -209,6 +211,7 @@ pub(super) fn read(
             .then(dependency::Styles::default),
     };
     let mut forms = forms::Forms::default();
+    let mut offers = offers::Offers::default();
     let mut rest = html;
     let mut rows = Vec::<(String, forms::Owner<'_>)>::new();
     let mut tags = 0;
@@ -217,7 +220,7 @@ pub(super) fn read(
         if let Some(comment) = tail.strip_prefix("!--") {
             let Some((_, after)) = comment.split_once("-->") else {
                 reader.incomplete();
-                return (Vec::new(), workflow::EditorPage::default());
+                return Default::default();
             };
             rest = after;
             continue;
@@ -230,7 +233,7 @@ pub(super) fn read(
         tags += 1;
         if tags > 16_384 || raw.len() > 8192 {
             reader.incomplete();
-            return (Vec::new(), workflow::EditorPage::default());
+            return Default::default();
         }
         if let Some(end) = &skip {
             if raw.trim().eq_ignore_ascii_case(end) {
@@ -240,6 +243,7 @@ pub(super) fn read(
         }
         if let Some(name) = raw.strip_prefix('/') {
             page.close(reader, name.trim(), &mut forms, &mut rows);
+            offers.end(reader, name.trim());
             continue;
         }
         if raw.starts_with(['!', '?']) {
@@ -247,10 +251,11 @@ pub(super) fn read(
         }
         let Some(tag) = Tag::parse(raw) else {
             reader.incomplete();
-            return (Vec::new(), workflow::EditorPage::default());
+            return Default::default();
         };
         let caption = after.split('<').next().unwrap_or_default();
         page.tag(reader, &tag, caption, document);
+        offers.tag(reader, &tag, document);
         if matches!(tag.name.as_str(), "script" | "style" | "template") {
             skip = Some(format!("/{}", tag.name));
             continue;
@@ -265,7 +270,7 @@ pub(super) fn read(
         {
             if rows.len() >= 16 {
                 reader.incomplete();
-                return (Vec::new(), workflow::EditorPage::default());
+                return Default::default();
             }
             rows.push((tag.name.clone(), id));
         }
@@ -283,7 +288,11 @@ pub(super) fn read(
             tag.control(reader, row, caption);
         }
     }
-    (forms.finish(), page.finish(reader, skip.is_none()))
+    (
+        forms.finish(),
+        page.finish(reader, skip.is_none()),
+        offers.finish(),
+    )
 }
 
 // The head and native forms use the same bounded tokenizer. An ambiguous body

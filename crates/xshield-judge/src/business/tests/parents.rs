@@ -134,9 +134,16 @@ fn a_page_mixing_parents_shows_each_row_without_sharing_a_permission() {
         r#"<a href="/lin/billing/issues/1">A</a><a href="/lin/ops/issues/1">B</a>
            <a href="/lin/billing/issues/1/edit">Edit</a>"#,
     );
-    for (id, path) in [(2, "/lin/billing/issues/1"), (3, "/lin/ops/issues/1")] {
+    // Exactly the linked address is offered. Another address of the same row
+    // is known, without the permission that belongs to one of the two.
+    for (id, path, origin) in [
+        (2, "/lin/billing/issues/1", "allow"),
+        (3, "/lin/ops/issues/1", "allow"),
+        (6, "/api/v1/repos/lin/billing/issues/1", "unknown"),
+        (7, "/api/v1/repos/lin/ops/issues/1", "unknown"),
+    ] {
         let view = action(&mut lab, id, "GET", path, None);
-        assert_eq!(origins(&view), ["unknown"], "{path}");
+        assert_eq!(origins(&view), [origin], "{path}");
         assert!(view.targets[0].source.is_some());
     }
     let edit = action(&mut lab, 4, "PATCH", "/lin/ops/issues/1", None);

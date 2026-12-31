@@ -2,6 +2,7 @@
 //! site lock. Request IDs are gateway-assigned UUIDs (docs/07 §7.3.1).
 mod forms;
 mod local;
+mod offers;
 mod pairs;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -680,6 +681,7 @@ pub(crate) struct Evidence {
     claim_at: [u128; 3],
     objects: HashMap<Digest16, Vec<Object>>,
     order: VecDeque<Digest16>,
+    offered: HashMap<Digest16, offers::Offered>,
     documents: BTreeMap<u128, Document>,
     pending: HashMap<u128, Lease>,
     bootstrap: bool,
@@ -827,6 +829,18 @@ impl Evidence {
         document: Option<u128>,
         now: u64,
     ) -> Proof {
+        let proof = self.known(target, action, fields, document, now);
+        self.offered_proof(&proof, target, action, fields, now)
+    }
+
+    fn known(
+        &self,
+        target: Target,
+        action: Option<Action>,
+        fields: &Submitted,
+        document: Option<u128>,
+        now: u64,
+    ) -> Proof {
         let Some(rows) = self.objects.get(&target.id) else {
             return Proof::default();
         };
@@ -962,6 +976,7 @@ impl Evidence {
             req.input.action = "list".into();
             req.suppress = true;
         }
+        self.name_offered(&mut req);
         let mut fields = req.fields;
         if let Some(signature) = fields.form.take()
             && (req.report.is_none() || document.is_some())
@@ -1279,6 +1294,7 @@ impl Evidence {
             self.store(target, scope, row, source, restrict || echo);
         }
         self.bind_forms(obs, lease.as_ref(), source, restrict);
+        self.learn_offers(obs, lease.as_ref(), source, restrict);
     }
 
     fn store(

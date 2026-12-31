@@ -26,6 +26,7 @@ use xshield_core::context::business::PageItem;
 
 mod entries;
 mod forms;
+mod offers;
 mod options;
 mod parents;
 mod session_order;

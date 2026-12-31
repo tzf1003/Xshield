@@ -39,6 +39,8 @@ struct RowBinding {
 pub(super) struct Submitted {
     pub(super) workflow: Option<Box<Workflow>>,
     pub form: Option<Digest16>,
+    // The complete address, for one that a page can offer.
+    pub(super) address: Option<Digest16>,
     pub(super) selection: Option<Box<super::local::Selection>>,
     // Where the request selects each target, for the typed input.
     spots: Vec<(Target, String)>,
@@ -80,6 +82,17 @@ impl Workflow {
 }
 
 impl Submitted {
+    pub(super) fn in_path(&self, target: Target) -> bool {
+        self.spots
+            .iter()
+            .any(|(other, at)| *other == target && path_segment(at).is_some())
+    }
+
+    /// Whether a form with these inputs could have sent every field.
+    pub(super) fn within(&self, form: Option<&[Digest16]>) -> bool {
+        form.is_none_or(|known| self.names.iter().all(|name| known.contains(name)))
+    }
+
     pub(super) fn spot(&self, target: Target) -> Option<String> {
         self.spots
             .iter()
@@ -239,6 +252,9 @@ pub struct RequestEvidence<'a> {
     at: String,
     pub(super) input: BusinessInput,
     pub(super) candidate: Option<String>,
+    // The last route word of a readable POST without an operation selector,
+    // empty if that word is private.
+    pub(super) word: Option<String>,
     pub(super) report: Option<Report>,
     pub(super) sent: HashSet<Digest16>,
     pub(super) query: Option<Digest16>,
@@ -293,6 +309,7 @@ impl<'a> RequestEvidence<'a> {
             fields: Submitted::default(),
             at: String::new(),
             candidate: None,
+            word: None,
             input: BusinessInput {
                 hook: if report.is_some() && parsed.is_none() {
                     "invalid"
@@ -493,6 +510,7 @@ impl<'a> RequestEvidence<'a> {
                 trail.push(&value.value);
                 continue;
             }
+            self.remember_address(&value.value);
             let field = value.at.split_once('.').map_or("", |(_, name)| name);
             let name = leaf(field);
             if rpc && field == "id" {
@@ -522,6 +540,7 @@ impl<'a> RequestEvidence<'a> {
             self.add_target(value, hint);
         }
         self.qualify(document.as_ref(), values, collection, &guard);
+        self.locate(req, &verbs, guard.visible(route).then_some(route));
         self.input.action = verbs
             .action(
                 req,
@@ -531,11 +550,27 @@ impl<'a> RequestEvidence<'a> {
                 &mut self.input.incomplete,
             )
             .into();
+
         self.candidate = verbs.candidate.filter(|_| self.input.action == "declared");
         if !req.method_overrides.is_empty() || values.method_field_unread {
             self.input.incomplete = true;
         }
         self.suppress |= self.input.incomplete;
+    }
+
+    /// Keep the address, so that a page of this session can explain it.
+    fn locate(&mut self, req: &RequestFacts<'_>, verbs: &Verbs, word: Option<&str>) {
+        let post = req.method == "POST";
+        if !req.method_overrides.is_empty()
+            || req
+                .route
+                .is_some_and(|route| route.logical_path() != req.path)
+            || post && (self.input.incomplete || verbs.selected())
+        {
+            return;
+        }
+        self.fields.address = super::html::address(self.key, req.method, req.path);
+        self.word = post.then(|| word.unwrap_or_default().to_owned());
     }
 
     /// A last path word without digits can still be an object's name.
@@ -756,6 +791,24 @@ impl<'a> RequestEvidence<'a> {
         }
     }
 
+    /// A page that repeats an address from the request offers nothing new.
+    fn remember_address(&mut self, value: &str) {
+        let path = value.split_once("://").map_or(value, |(_, rest)| {
+            rest.find('/')
+                .and_then(|at| rest.get(at..))
+                .unwrap_or_default()
+        });
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        if let Some(address) = super::html::address(self.key, "GET", path) {
+            self.remember(address);
+            for segment in path.split('/') {
+                if segment.bytes().any(|b| b.is_ascii_digit()) {
+                    self.digest(segment);
+                }
+            }
+        }
+    }
+
     fn hint(&mut self, value: &str, kind: Option<Digest16>) {
         if identifier(value) && !matches!(value, "true" | "false" | "null") {
             let id = self.digest(value);
@@ -923,6 +976,11 @@ impl Verbs {
             verbs.add(route, guard);
         }
         verbs
+    }
+
+    /// One form can submit several choices. Its address explains none.
+    fn selected(&self) -> bool {
+        self.candidate.is_some() || self.explicit.is_some() || self.ambiguous || self.list
     }
 
     fn add(&mut self, value: &str, guard: &Privacy<'_>) {
