@@ -23,7 +23,7 @@
   };
   // Old pages run strings through javascript: links and timers. Their stacks
   // look like the console's, so those are not judged.
-  let linkRun = 0, stringTimers = false;
+  let linkRun = 0;
   // The outermost frame says who started the work: a console expression that
   // calls a page function still ends in the console. A stack with no script
   // frame at all is left unjudged.
@@ -33,7 +33,7 @@
     if (!frames.length) return true;
     const first = frames[frames.length - 1];
     return /(?:https?|blob|webpack[\w-]*):/.test(first) ||
-      ((stringTimers || performance.now() < linkRun) && !/-extension:/.test(first));
+      (performance.now() < linkRun && !/-extension:/.test(first));
   };
   let writes = new Map(), forget = 0;
   // `judged` asks for the caller's stack. Writes that cannot make a control
@@ -53,7 +53,8 @@
     const write = seen.get(what);
     return !write || fromPage(write.stack) ? undefined : 'script';
   }
-  const gates = ['disabled', 'hidden', 'readonly', 'aria-disabled', 'aria-hidden', 'inert', 'class', 'style'];
+  const gates = ['disabled', 'hidden', 'readonly', 'aria-disabled', 'aria-hidden', 'aria-readonly', 'aria-busy',
+    'inert', 'class', 'style'];
   function attribute(node, name) {
     name = String(name).toLowerCase();
     if (gates.includes(name)) wrote(node, name);
@@ -90,6 +91,8 @@
   setter(HTMLElement, 'inert', el => wrote(el, 'inert'));
   setter(Element, 'ariaDisabled', el => wrote(el, 'aria-disabled'));
   setter(Element, 'ariaHidden', el => wrote(el, 'aria-hidden'));
+  setter(Element, 'ariaReadOnly', el => wrote(el, 'aria-readonly'));
+  setter(Element, 'ariaBusy', el => wrote(el, 'aria-busy'));
   setter(Element, 'className', el => wrote(el, 'class'));
   const owners = new WeakMap();
   const classList = Object.getOwnPropertyDescriptor(Element.prototype, 'classList');
@@ -141,6 +144,24 @@
       style.set?.call(this, value);
     }});
   }
+  const typed = new WeakMap();
+  for (const type of [HTMLElement, window.SVGElement]) {
+    const map = type && Object.getOwnPropertyDescriptor(type.prototype, 'attributeStyleMap');
+    if (!map?.get) continue;
+    Object.defineProperty(type.prototype, 'attributeStyleMap', {...map, get() {
+      const value = map.get.call(this);
+      typed.set(value, this);
+      return value;
+    }});
+  }
+  for (const name of ['set', 'append', 'delete', 'clear']) {
+    method(window.StylePropertyMap, name, map => {
+      const el = typed.get(map);
+      if (el) wrote(el, 'style');
+      // A rule's map does not say which sheet it belongs to.
+      else restyle();
+    });
+  }
   method(window.CSSStyleDeclaration, 'setProperty', (declaration, args) => noteStyle(declaration, args[0]));
   method(window.CSSStyleDeclaration, 'removeProperty', (declaration, args) => noteStyle(declaration, args[0]));
   setter(window.CSSStyleDeclaration, 'cssText', declaration => noteStyle(declaration));
@@ -153,11 +174,26 @@
     method(Element, name, children);
   }
   for (const name of ['insertAdjacentHTML', 'insertAdjacentElement']) method(Element, name, around);
+  method(Node, 'removeChild', children);
+  method(Element, 'remove', beside);
+  // Text of a style element changed in place.
+  const styleText = node => { if (node.parentNode?.nodeName === 'STYLE') wrote(node.parentNode, 'text'); };
+  for (const name of ['appendData', 'insertData', 'deleteData', 'replaceData']) {
+    method(window.CharacterData, name, styleText);
+  }
+  setter(window.CharacterData, 'data', styleText);
+  const rewritten = node => {
+    if (node.nodeName === 'STYLE') wrote(node, 'children');
+    else styleText(node);
+  };
+  setter(Node, 'textContent', rewritten);
+  setter(Node, 'nodeValue', rewritten);
+  setter(HTMLElement, 'innerText', rewritten);
   // Some frameworks insert beside a comment or text anchor.
   for (const type of [Element, window.CharacterData]) {
     for (const name of ['replaceWith', 'before', 'after']) method(type, name, beside);
   }
-  for (const name of ['insertNode', 'surroundContents']) {
+  for (const name of ['insertNode', 'surroundContents', 'deleteContents', 'extractContents']) {
     method(window.Range, name, range => {
       const start = range.startContainer;
       wrote(start, 'children');
@@ -174,7 +210,12 @@
   for (const name of ['setTimeout', 'setInterval']) {
     const original = window[name];
     window[name] = function(handler, ...rest) {
-      if (typeof handler === 'string' && fromPage(capture().stack)) stringTimers = true;
+      // A page's string is evaluated from here, so its frames name this script
+      // and that run alone is left unjudged.
+      if (typeof handler === 'string' && fromPage(capture().stack)) {
+        const code = handler;
+        handler = () => { (0, eval)(code); };
+      }
       return original.call(window, handler, ...rest);
     };
   }
@@ -188,8 +229,15 @@
     return text;
   };
   const sheets = () => [...document.styleSheets, ...(document.adoptedStyleSheets || [])];
+  // Set when code outside the page wrote a stylesheet.
+  let outside = false;
   // A media list does not say which sheet it belongs to.
   function restyle(sheet) {
+    if (writtenAll || (sheet && written.has(sheet))) return;
+    if (!fromPage(capture().stack)) {
+      outside = true;
+      return;
+    }
     if (sheet) written.add(sheet);
     else writtenAll = true;
     relearn ||= later(() => {
@@ -550,7 +598,10 @@
     if (option.matches('[hidden],[aria-hidden=true]')) states.push('hidden');
     const state = ['hidden','disabled','unknown','enabled'].find(s => states.includes(s));
     if (state === 'enabled' || state === 'disabled') data.shown = true;
-    return {source:data.offer.source, object, action:'option', state, selection:{op, label, panel, hint}};
+    const cause = state === 'enabled' && [select, option, option.parentElement, button]
+      .map(node => tampered.get(node)).find(Boolean);
+    return {source:data.offer.source, object, action:'option', state, selection:{op, label, panel, hint},
+      ...(cause && {tamper: cause})};
   }
 
   // selectedIndex can change silently between two requests, even in the
@@ -607,9 +658,15 @@
     tampered.set(el, cause);
     dirty = true;
   }
+  // Styles that would let a control be used, as opposed to restyling it.
+  const revealing = /(?:display|visibility|opacity|pointer-events|content-visibility)\s*:/i;
+  const sheetNode = node => node.nodeName === 'STYLE' || (node.nodeName === 'LINK' && node.rel === 'stylesheet');
+  // A choice has no box of its own to measure; lifting one is enough.
+  const choice = node => node.nodeName === 'OPTION' || node.nodeName === 'OPTGROUP';
   function inspect(records) {
     if (document.visibilityState === 'hidden') return;
     const causes = new Map();
+    let styles;
     // The write nearest to a control explains it, so an unrelated write on an
     // ancestor (a translator marking <html>) cannot override the page's own.
     function blame(root, cause, added, lifted) {
@@ -631,15 +688,34 @@
     }
     for (const record of records) {
       const target = record.target;
+      if (record.type === 'characterData') {
+        if (target.parentNode?.nodeName === 'STYLE') styles ||= foreign(target.parentNode, 'text');
+        continue;
+      }
       if (record.type === 'attributes') {
         const lifted = liftable.includes(record.attributeName) && record.oldValue !== null &&
           !target.hasAttribute(record.attributeName);
-        blame(target, foreign(target, record.attributeName), false, lifted);
+        const cause = foreign(target, record.attributeName);
+        if (cause && lifted && choice(target)) taint(target, cause);
+        blame(target, cause, false, lifted);
         continue;
       }
-      if (record.addedNodes.length) {
-        const cause = foreign(target, 'children');
-        for (const node of record.addedNodes) blame(node, cause, true, false);
+      const cause = foreign(target, 'children');
+      for (const node of record.addedNodes) {
+        if (cause && choice(node)) taint(node, cause);
+        if (cause && (target.nodeName === 'STYLE' ||
+            (node.nodeName === 'STYLE' && revealing.test(node.textContent)))) styles ||= cause;
+        blame(node, cause, true, false);
+      }
+      for (const node of record.removedNodes) {
+        if (cause && (sheetNode(node) || target.nodeName === 'STYLE')) styles ||= cause;
+      }
+    }
+    // Loaded guards the parser, whose style elements are not changes.
+    if (styles && loaded) {
+      for (const el of [...document.querySelectorAll(controls)].slice(0, maxControls)) {
+        const before = usable.get(el);
+        if (before !== undefined && before !== 'enabled' && availability(el) === 'enabled') taint(el, styles);
       }
     }
     for (const [el, {cause, added, lifted}] of causes) {
@@ -661,11 +737,13 @@
       if (check && before !== undefined && before !== 'enabled' && now === 'enabled') risen.push(el);
     }
     if (check && !risen.length) return;
-    if (learnRules() && check) for (const el of risen) taint(el, 'dom_edit');
+    const cause = outside ? 'script' : 'dom_edit';
+    outside = false;
+    if (learnRules() && check) for (const el of risen) taint(el, cause);
   }
   let loaded = false;
   const canary = new MutationObserver(inspect);
-  const watched = {subtree:true, attributes:true, attributeFilter:gates, attributeOldValue:true};
+  const watched = {subtree:true, attributes:true, attributeFilter:gates, attributeOldValue:true, characterData:true};
   let measured = 0, acted = false;
   function examine() {
     if (!loaded || document.visibilityState === 'hidden') return;

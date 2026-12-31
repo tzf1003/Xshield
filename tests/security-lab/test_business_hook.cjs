@@ -610,6 +610,13 @@ async function checkSelections(open) {
     await render(tab, original.replace(target, change));
     check(await fetchPage('/state'), [item(0,state)]);
   }
+  // A choice lifted from outside the page's own code says so on the wire.
+  await render(tab, original.replace('<option ', '<option selected disabled '));
+  await fetchPage('/state');
+  const forced = page.waitForRequest(request => request.url().endsWith('/forced'));
+  await page.evaluate(() => { document.querySelector('option').disabled = false; fetch('/forced'); });
+  const wire = JSON.parse(decodeURIComponent((await forced).headers()[pageHeader]));
+  assert.equal(wire.items.find(i => i.action === 'option').tamper, 'script');
   await render(tab, original.replace('</fieldset>',
     '<input value="PRIVATE"><textarea>CONFIDENTIAL</textarea></fieldset>'));
   check(await fetchPage('/display'), [item(0)]);

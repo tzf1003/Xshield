@@ -28,6 +28,8 @@ const app = `addEventListener('DOMContentLoaded', () => {
   text.textContent = '.gone{display:none}';
   el('box').insertAdjacentHTML('afterend', '<button id=gone class=gone>gone</button>');
   const cached = style.sheet.cssRules[0].style;
+  el('box').insertAdjacentHTML('afterend',
+    '<div role=textbox id=note aria-readonly=true>note</div><button id=busy aria-busy=true>busy</button>');
   const made = () => Object.assign(document.createElement('button'), {textContent:'new'});
   window.enable = () => { el('del').disabled = false; };
   window.ways = [
@@ -49,6 +51,12 @@ const app = `addEventListener('DOMContentLoaded', () => {
     () => cached.display = 'inline',
     () => CSSStyleDeclaration.prototype.setProperty.call(el('edit').style, 'display', ''),
     () => { el('edit').style.transform = 'none'; el('edit').style.display = ''; },
+    () => text.remove(),
+    () => text.replaceWith(document.createElement('style')),
+    () => text.firstChild.data = '',
+    () => el('edit').attributeStyleMap.set('display', 'inline'),
+    () => el('busy').ariaBusy = null,
+    () => el('note').removeAttribute('aria-readonly'),
   ];
   el('ping').onclick = () => {
     const send = () => fetch('/api/ping');
@@ -129,7 +137,7 @@ async function main() {
   }
   try {
     // The page enabling its own controls, in the ways applications do.
-    for (let way = 0; way < 18; way++) {
+    for (let way = 0; way < 24; way++) {
       await expect('page way ' + way, [], tab => tab.page.evaluate(n => { window.way = window.ways[n]; }, way)
         .then(() => ping(tab.page)).then(() => tab.page.waitForTimeout(50)));
     }
@@ -144,6 +152,23 @@ async function main() {
     await expect('console style', ['script'], tab => tab.run("document.getElementById('edit').style.display = ''"));
     await expect('console style after a page write', ['script'], tab =>
       tab.run("document.getElementById('edit').style.transform; document.getElementById('edit').style.cssText = ''"));
+    // A page's own string timer must not excuse what comes after it.
+    await expect('console after a string timer', ['script'], async tab => {
+      await tab.page.evaluate(() => { window.way = window.ways[7]; });
+      await ping(tab.page);
+      await tab.page.evaluate(() => document.getElementById('del').setAttribute('disabled', ''));
+      await tab.page.waitForTimeout(50);
+      tab.reports.length = 0;
+      await ping(tab.page);
+      await tab.run(id + '.disabled = false');
+    });
+    await expect('console string timer', ['script'], tab =>
+      tab.run(`setTimeout("document.getElementById('del').disabled = false", 0)`));
+    const rule = 'document.styleSheets[0].cssRules[0]';
+    await expect('console rule style', ['script'], tab => tab.run(rule + ".style.display = 'inline'"));
+    await expect('console style map', ['script'], tab => tab.run(rule + ".styleMap.set('display', 'inline')"));
+    await expect('console insert rule', ['script'], tab =>
+      tab.run("document.styleSheets[0].insertRule('#off{display:inline}', 1)"));
     await expect('console fetch', ['scripted'], tab => tab.run("fetch('/api/x')"));
     await expect('console await fetch', ['scripted'], tab => tab.run("await fetch('/api/x')", true));
     await expect('console click', ['scripted'], tab => tab.run("document.getElementById('ping').click()"));
@@ -157,6 +182,21 @@ async function main() {
       tab.cdp.send('DOM.removeAttribute', {nodeId:await tab.node('#del'), name:'disabled'}));
     await expect('elements panel html', ['dom_edit'], async tab =>
       tab.cdp.send('DOM.setOuterHTML', {nodeId:await tab.node('#del'), outerHTML:'<button id="del">del</button>'}));
+    // The first style element of the document holds the .off rule.
+    await expect('elements panel removes a style', ['dom_edit'], async tab =>
+      tab.cdp.send('DOM.removeNode', {nodeId:await tab.node('style')}));
+    await expect('elements panel replaces a style', ['dom_edit'], async tab =>
+      tab.cdp.send('DOM.setOuterHTML', {nodeId:await tab.node('style'), outerHTML:'<style></style>'}));
+    await expect('elements panel edits style text', ['dom_edit'], async tab => {
+      const {node} = await tab.cdp.send('DOM.describeNode', {nodeId:await tab.node('style'), depth:1});
+      const {nodeIds} = await tab.cdp.send('DOM.pushNodesByBackendIdsToFrontend',
+        {backendNodeIds:[node.children[0].backendNodeId]});
+      await tab.cdp.send('DOM.setNodeValue', {nodeId:nodeIds[0], value:''});
+    });
+    await expect('elements panel lifts aria-readonly', ['dom_edit'], async tab =>
+      tab.cdp.send('DOM.removeAttribute', {nodeId:await tab.node('#note'), name:'aria-readonly'}));
+    await expect('elements panel lifts aria-busy', ['dom_edit'], async tab =>
+      tab.cdp.send('DOM.removeAttribute', {nodeId:await tab.node('#busy'), name:'aria-busy'}));
     await expect('styles panel rule', ['dom_edit'], async tab => {
       const sheets = [];
       tab.cdp.on('CSS.styleSheetAdded', event => sheets.push(event.header));

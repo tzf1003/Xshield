@@ -18,7 +18,8 @@ const CONTROLS: usize = 256;
 
 #[derive(Debug, Default)]
 pub(super) struct Tampering {
-    controls: BTreeMap<(u128, Digest16, Action), Tamper>,
+    /// No action means a selection, which any write on the object submits.
+    controls: BTreeMap<(u128, Digest16, Option<Action>), Tamper>,
     other: bool,
     watched: bool,
 }
@@ -29,12 +30,15 @@ impl Tampering {
         self.other |= report.tamper.is_some();
         for item in &report.items {
             if let Some(cause) = item.tamper {
-                self.keep((report.page, item.id, item.action), cause);
+                self.keep((report.page, item.id, Some(item.action)), cause);
             }
+        }
+        for &(id, cause) in &report.forced {
+            self.keep((report.page, id, None), cause);
         }
     }
 
-    fn keep(&mut self, key: (u128, Digest16, Action), cause: Tamper) {
+    fn keep(&mut self, key: (u128, Digest16, Option<Action>), cause: Tamper) {
         if self.controls.len() >= CONTROLS && !self.controls.contains_key(&key) {
             self.other = true;
             // Page ids are ordered by time.
@@ -64,18 +68,24 @@ impl Tampering {
             Some(_) if scripted => SentBy::Script,
             Some(_) => SentBy::Page,
         };
+        let write = action.is_some_and(|action| action != Action::View);
+        let applies = |changed: Option<Action>| match changed {
+            Some(changed) => Some(changed) == action,
+            None => write,
+        };
         for (target, &id) in input.targets.iter_mut().zip(ids) {
             target.tamper = self
                 .controls
                 .iter()
                 .find_map(|(&(seen, at, changed), &cause)| {
-                    (here(seen) && at == id && Some(changed) == action).then_some(cause)
+                    (here(seen) && at == id && applies(changed)).then_some(cause)
                 });
         }
         let elsewhere = self.other
-            || self.controls.keys().any(|&(seen, id, changed)| {
-                !here(seen) || !ids.contains(&id) || Some(changed) != action
-            });
+            || self
+                .controls
+                .keys()
+                .any(|&(seen, id, changed)| !here(seen) || !ids.contains(&id) || !applies(changed));
         input.session_tamper = if elsewhere {
             SessionTamper::Other
         } else if self.watched {
@@ -83,5 +93,39 @@ impl Tampering {
         } else {
             SessionTamper::Unobserved
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use xshield_core::context::business::TargetEvidence;
+
+    use super::*;
+
+    #[test]
+    fn a_forced_choice_counts_for_any_write_on_its_object_and_not_for_a_read() {
+        let id = Digest16::default();
+        let mut tampering = Tampering::default();
+        tampering.record(&Report {
+            tamper: None,
+            scripted: false,
+            page: 7,
+            seq: 1,
+            items: Vec::new(),
+            selections: Vec::new(),
+            forced: vec![(id, Tamper::DomEdit)],
+        });
+        for (action, expected) in [
+            (Action::Edit, Some(Tamper::DomEdit)),
+            (Action::Approve, Some(Tamper::DomEdit)),
+            (Action::View, None),
+        ] {
+            let mut input = BusinessInput {
+                targets: vec![TargetEvidence::default()],
+                ..BusinessInput::default()
+            };
+            tampering.apply(&mut input, &[id], Some(action), Some(7), false);
+            assert_eq!(input.targets[0].tamper, expected);
+        }
     }
 }

@@ -12,7 +12,7 @@ use crate::values::{
 };
 use serde_json::Value;
 use xshield_core::context::SiteSpec;
-use xshield_core::context::business::{BusinessInput, PageReport, SelectedState, Tamper};
+use xshield_core::context::business::{BusinessInput, PageItem, PageReport, SelectedState, Tamper};
 
 use super::{
     Action, Control, Evidence, Target, id_field, identifier, kind, operation, route_kind, secret,
@@ -154,6 +154,8 @@ pub(super) struct Report {
     // Only keyed comparisons survive extraction. A report never supplies an
     // option grant, and the page cache stores no captions or field values.
     pub selections: Vec<(Digest16, Digest16)>,
+    /// Objects whose selection control was changed from outside the page.
+    pub forced: Vec<(Digest16, Tamper)>,
 }
 
 impl Report {
@@ -164,6 +166,7 @@ impl Report {
         }
         let mut items = Vec::with_capacity(report.items.len());
         let mut selections = Vec::new();
+        let mut forced = Vec::new();
         for item in &report.items {
             let source = request_number(&item.source);
             // A selected form option is scoped to the current submission.
@@ -176,8 +179,14 @@ impl Report {
                 {
                     return None;
                 }
-                let digest = key.mac("local.display", &serde_json::to_vec(item).ok()?);
+                // A mark is not part of what the form showed.
+                let shown = PageItem {
+                    tamper: None,
+                    ..item.clone()
+                };
+                let digest = key.mac("local.display", &serde_json::to_vec(&shown).ok()?);
                 selections.push((id, digest));
+                forced.extend(item.tamper.map(|cause| (id, cause)));
                 continue;
             }
             let action = Action::parse(&item.action)?;
@@ -206,6 +215,7 @@ impl Report {
             seq: report.seq,
             items,
             selections,
+            forced,
         })
     }
 }
