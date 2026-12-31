@@ -133,6 +133,7 @@ async function standalone(browser) {
         delete report.scripted;
         delete report.tamper;
         delete report.button?.tamper;
+        delete report.button?.untouched;
         for (const item of report.items) delete item.tamper;
         assert.deepEqual(Object.keys(report).filter(key => key !== 'button').sort(),
           ['items','page','prefetch','seq','v']);

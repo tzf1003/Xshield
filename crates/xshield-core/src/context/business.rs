@@ -42,6 +42,11 @@ pub struct PageButton {
     /// The control was made usable by something other than the page's code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tamper: Option<Tamper>,
+    /// Since the page loaded, only its own code and the person have changed
+    /// what the control acts on: the picked records, their numbers, the
+    /// control itself and the address.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untouched: bool,
 }
 
 /// An individual control. The object value is transient and must not be logged.

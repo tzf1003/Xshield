@@ -63,10 +63,20 @@
     'inert', 'class', 'style'];
   // What a control is told to do, and the words it is known by.
   const told = ['onclick', 'name', 'value', 'type', 'formaction', 'href', 'title', 'aria-label'];
+  // Attributes that say which records are picked and whether they can be acted on.
+  const picks = ['class', 'aria-selected', 'aria-checked', 'checked', 'selected', 'value', 'disabled',
+    'aria-disabled', 'hidden', 'readonly'];
   const rows = 'tr,[role=row],li,article';
+  // Where a button finds what it acts on.
+  const subjects = rows + ',button,a,input,select,textarea,[role=button],[role=menuitem],[role=switch],' +
+    '[role=checkbox],[role=option]';
+  // Set once something other than the page's code or the person has changed
+  // what a button would act on. It holds until the page is loaded again.
+  let touched = false;
   function attribute(node, name) {
     name = String(name).toLowerCase();
-    if (gates.includes(name) || told.includes(name) || name === 'id' || name.startsWith('data-')) wrote(node, name);
+    if (gates.includes(name) || told.includes(name) || picks.includes(name) || name === 'id' ||
+        name.startsWith('data-')) wrote(node, name);
   }
   function method(type, name, note) {
     const original = type?.prototype[name];
@@ -102,6 +112,11 @@
   setter(Element, 'ariaHidden', el => wrote(el, 'aria-hidden'));
   setter(Element, 'ariaReadOnly', el => wrote(el, 'aria-readonly'));
   setter(Element, 'ariaBusy', el => wrote(el, 'aria-busy'));
+  setter(Element, 'ariaSelected', el => wrote(el, 'aria-selected'));
+  setter(Element, 'ariaChecked', el => wrote(el, 'aria-checked'));
+  setter(window.HTMLInputElement, 'defaultChecked', el => wrote(el, 'checked'));
+  setter(window.HTMLInputElement, 'defaultValue', el => wrote(el, 'value'));
+  setter(window.HTMLOptionElement, 'defaultSelected', el => wrote(el, 'selected'));
   setter(Element, 'className', el => wrote(el, 'class'));
   setter(Element, 'id', el => { if (el.matches(rows)) wrote(el, 'id'); });
   setter(HTMLElement, 'title', el => wrote(el, 'title'));
@@ -208,17 +223,29 @@
   for (const name of ['insertAdjacentHTML', 'insertAdjacentElement']) method(Element, name, around);
   method(Node, 'removeChild', children);
   method(Element, 'remove', beside);
-  // Text of a style element or of a table row changed in place.
+  // A table builds its own rows and cells.
+  const sections = table => {
+    for (const part of [table, table.tHead, table.tFoot, ...table.tBodies]) if (part) wrote(part, 'children');
+  };
+  for (const name of ['insertRow', 'deleteRow']) {
+    method(window.HTMLTableElement, name, sections);
+    method(window.HTMLTableSectionElement, name, children);
+  }
+  for (const name of ['insertCell', 'deleteCell']) method(window.HTMLTableRowElement, name, children);
+  method(Element, 'insertAdjacentText', around);
+  // Text of a style element, of a row or of a control changed in place.
   const styleText = node => {
     if (node.parentNode?.nodeName === 'STYLE') wrote(node.parentNode, 'text');
-    else if (node.parentElement?.closest(rows)) wrote(node, 'text');
+    else if (node.parentElement?.closest(subjects)) wrote(node, 'text');
   };
   for (const name of ['appendData', 'insertData', 'deleteData', 'replaceData']) {
     method(window.CharacterData, name, styleText);
   }
   setter(window.CharacterData, 'data', styleText);
   const rewritten = node => {
-    if (node.nodeName === 'STYLE' || (node.nodeType === 1 && node.closest(rows))) wrote(node, 'children');
+    if (node.nodeName === 'STYLE' || (node.nodeType === 1 && (node.firstElementChild || node.closest(subjects)))) {
+      wrote(node, 'children');
+    }
     else styleText(node);
   };
   setter(Node, 'textContent', rewritten);
@@ -276,6 +303,15 @@
     if (used) unlisten.call(this, type, used, ...rest);
     return unlisten.call(this, type, listener, ...rest);
   };
+  // Which box is ticked or which option chosen leaves no attribute behind.
+  const meddle = () => { if (!touched && (foreignRun || !fromPage(capture().stack))) touched = true; };
+  for (const [type, names] of [[window.HTMLInputElement, ['checked', 'indeterminate']],
+    [window.HTMLOptionElement, ['selected']], [window.HTMLSelectElement, ['value', 'selectedIndex']]]) {
+    for (const name of names) setter(type, name, meddle);
+  }
+  method(window.HTMLElement, 'click', meddle);
+  // The address names records too.
+  window.navigation?.addEventListener('navigate', event => { if (!event.userInitiated) meddle(); });
   for (const name of ['setTimeout', 'setInterval']) {
     const original = window[name];
     window[name] = function(handler, ...rest) {
@@ -639,6 +675,7 @@
   // page's own code has given another one since.
   const named = new WeakMap(), renamed = new WeakMap(), shifted = new Set();
   function shift(el, cause) {
+    touched = true;
     renamed.set(el, cause);
     if (shifted.size < maxControls) shifted.add(el);
   }
@@ -684,9 +721,34 @@
     const found = root.matches(rows) ? [root] : [...root.querySelectorAll(rows)].slice(0, maxControls);
     for (const row of found) named.set(row, identityOf(row));
   }
+  // Whether one change alters what a button would act on.
+  function weigh(record) {
+    const node = record.target, el = node.nodeType === 1 ? node : node.parentElement;
+    if (touched || !el || el.isContentEditable) return;
+    let cause;
+    if (record.type === 'attributes') {
+      const name = record.attributeName, data = name.startsWith('data-');
+      if ((!data && !picks.includes(name)) || el === document.documentElement || el === document.body ||
+          record.oldValue === el.getAttribute(name)) return;
+      // Programs add data attributes of their own. These pick or number.
+      if (data && !idKey(name.slice(5)) && !/select|check|current|active/.test(name) &&
+          (record.oldValue === null || foreignOwn.get(el)?.has(name))) return;
+      cause = foreign(el, name);
+      if (cause && data && writes.get(el)?.has('dataset')) cause = foreign(el, 'dataset');
+    } else if (record.type === 'characterData') {
+      if (el.closest(subjects)) cause = foreign(node, 'text');
+    } else if (!el.closest('select,datalist')) {
+      // A node still on the page was moved, and counts where it arrived.
+      const changed = [...record.addedNodes, ...[...record.removedNodes].filter(child => !child.isConnected)];
+      if (changed.length && (el.closest(subjects) || changed.some(child => child.nodeType === 1 &&
+          (child.matches(subjects) || child.querySelector(subjects))))) cause = foreign(node, 'children');
+    }
+    if (cause) touched = true;
+  }
   function rename(records) {
     if (!loaded) return;
     for (const record of records) {
+      weigh(record);
       const target = record.target, name = record.attributeName;
       if (record.type === 'attributes') {
         reword(record);
@@ -870,6 +932,7 @@
   // Set when a mark found no room. It then holds for the whole page.
   let overflowed;
   function taint(el, cause) {
+    touched = true;
     if (tampered.size >= maxControls && !tampered.has(el)) {
       for (const marked of tampered.keys()) if (!marked.isConnected) tampered.delete(marked);
       if (tampered.size >= maxControls) {
@@ -1056,12 +1119,19 @@
   }
   // A control that names no record: saving a profile, changing a password,
   // exporting a table or opening an empty form.
+  // Nothing but the page's code and the person has changed what a button acts on.
+  function clean() {
+    examine();
+    rename(observer.takeRecords());
+    return loaded && !touched && !overflowed && document.visibilityState !== 'hidden';
+  }
   function buttonFor(el) {
     if (!(el.matches('button,[role=button],[role=menuitem],input[type=button],input[type=submit]') ||
         bare(el)) || objectIn(el) !== undefined) return;
     const action = controlAction(el) || 'unknown';
-    const state = availability(el), tamper = state === 'enabled' && tampered.get(el);
-    return {action, state, ...(tamper && {tamper})};
+    const state = availability(el), untouched = clean();
+    const tamper = state === 'enabled' && tampered.get(el);
+    return {action, state, ...(tamper && {tamper}), ...(untouched && !tamper && {untouched})};
   }
   // Dialogs, and the lists and panels they open elsewhere in the page.
   const overlays = 'dialog,[role=dialog],[role=alertdialog],[aria-modal=true],[role=listbox],[role=tooltip],.modal,.el-popper,.ant-select-dropdown,.ant-picker-dropdown,.ant-popover';
@@ -1106,6 +1176,8 @@
           const tamper = carried.tamper || tampered.get(el);
           delete carried.tamper;
           if (tamper && carried.state === 'enabled') carried.tamper = tamper;
+          // What was picked may have changed since the dialog opened.
+          if (carried.untouched && (tamper || !clean())) delete carried.untouched;
           interaction = {[held]: carried, at, until:at + 2000};
         } else {
           const button = buttonFor(el);

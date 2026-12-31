@@ -271,6 +271,7 @@ async fn a_request_without_objects_carries_the_control_clicked_for_it() {
             action: action.into(),
             state: "enabled".into(),
             tamper: None,
+            untouched: false,
         }),
         ..report(seq, &[])
     };

@@ -42,7 +42,9 @@ const app = `addEventListener('DOMContentLoaded', () => {
   el('box').insertAdjacentHTML('afterend', '<table><tbody><tr data-id="505"><td>' +
     '<button id=op class=act data-op=print title="打印">打印</button></td></tr>' +
     '<tr id=other data-id="506"><td><button class="act discharge">x</button></td></tr>' +
-    '<tr id=bare data-id="507"><td>507</td></tr></tbody></table>');
+    '<tr id=bare data-id="507"><td>507</td></tr>' +
+    '<tr id=picked data-id="508"><td><input type=checkbox id=tick value=508>' +
+    '<select id=which><option value=508>a</option><option value=509>b</option></select></td></tr></tbody></table>');
   fetch('/api/rows').then(response => response.json());
   const sheet = () => Object.assign(document.createElement('link'), {rel:'stylesheet', href:'/reveal.css'});
   window.addSheet = () => document.head.appendChild(sheet());
@@ -111,6 +113,14 @@ const app = `addEventListener('DOMContentLoaded', () => {
     },
     () => setTimeout(() => sendSoon(), 0),
     () => sendLater(),
+    () => el('tick').checked = true,
+    () => el('picked').classList.add('on'),
+    () => el('picked').setAttribute('aria-selected', 'true'),
+    () => el('which').value = '509',
+    () => el('bare').closest('table').insertRow().insertCell().textContent = '510',
+    () => history.pushState({}, '', '/patients/508'),
+    () => location.hash = '#/patient/508',
+    () => el('bare').cells[0].textContent = '507',
   ];
   window.touch = () => { el('edit').style.color = 'red'; };
   // As a client library sends: from a promise, with no caller left on the stack.
@@ -195,18 +205,20 @@ async function marks(tab, act) {
 async function main() {
   const browser = await chromium.launch();
   let checks = 0;
-  async function expect(name, expected, act) {
+  // `untouched` is what the last button's report claims about the page.
+  async function expect(name, expected, act, untouched) {
     const tab = await open(browser);
     assert.deepEqual(await marks(tab, act), expected, name);
+    if (untouched !== undefined) assert.equal(tab.reports.at(-1).button.untouched === true, untouched, name);
     assert.deepEqual(tab.errors, [], name);
     await tab.context.close();
     checks++;
   }
   try {
     // The page enabling its own controls, in the ways applications do.
-    for (let way = 0; way < 52; way++) {
+    for (let way = 0; way < 60; way++) {
       await expect('page way ' + way, [], tab => tab.page.evaluate(n => { window.way = window.ways[n]; }, way)
-        .then(() => ping(tab.page)).then(() => tab.page.waitForTimeout(50)));
+        .then(() => ping(tab.page)).then(() => tab.page.waitForTimeout(50)), true);
     }
     await expect('javascript link', [], tab => tab.page.click('#link'));
     await expect('hover menu', [], tab => tab.page.hover('#menu'));
@@ -301,6 +313,22 @@ async function main() {
     await expect('console moves a button to another row', ['script'], tab =>
       tab.run("document.querySelector('#other td').append(document.getElementById('op'))"));
     await expect('elements panel renumbers a row with no control', ['dom_edit'], set('#bare', 'data-id', '509'));
+    // What a button acts on, changed where no control of a record shows it.
+    const claim = (name, expected, expression) =>
+      expect(name, expected, tab => tab.run(expression), false);
+    await claim('console ticks a box', [], "document.getElementById('tick').checked = true");
+    await claim('console clicks a box', [], "document.getElementById('tick').click()");
+    await claim('console chooses an option', [], "document.getElementById('which').value = '509'");
+    await claim('console marks a row as picked', [], "document.getElementById('picked').classList.add('on')");
+    await claim('console marks a row as selected', [], "document.getElementById('picked').setAttribute('aria-selected', 'true')");
+    await claim('console moves the address', [], "history.pushState({}, '', '/patients/508')");
+    await claim('console moves the fragment', [], "location.hash = '#/patient/508'");
+    await claim('console rewrites a number with no control', ['script'],
+      "document.getElementById('bare').dataset.id = '509'");
+    await expect('elements panel gives a box another value', ['dom_edit'], set('#tick', 'value', '509'), false);
+    await expect('elements panel picks a row', [], set('#picked', 'class', 'on'), false);
+    await expect('a translator leaves the claim', [], set('#op', 'title', 'Print'), true);
+    await expect('an extension attribute leaves the claim', [], set('#picked', 'data-extension', 'a'), true);
     await expect('console fetch', ['scripted'], tab => tab.run("fetch('/api/x')"));
     await expect('console await fetch', ['scripted'], tab => tab.run("await fetch('/api/x')", true));
     await expect('console click', ['scripted'], tab => tab.run("document.getElementById('ping').click()"));
