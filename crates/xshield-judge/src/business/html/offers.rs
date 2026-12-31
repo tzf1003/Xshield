@@ -1,6 +1,7 @@
 //! Complete same-site addresses that a page offers through its own links,
 //! forms and buttons. A request for exactly such an address needs no guess
 //! about which path segment names the object or what its last word means.
+use super::super::planted;
 use super::{Reader, Tag, forms, id_field, navigation};
 use crate::context::{ContextKey, Digest16};
 
@@ -24,6 +25,8 @@ pub(in crate::business) struct Offer {
     /// Whether the form names an object in an input of its own.
     pub named: bool,
     pub segments: Vec<Segment>,
+    /// How this login could have written the address itself.
+    pub marks: Vec<Digest16>,
 }
 
 /// The key of a request address. `None` for one that a page cannot offer.
@@ -226,6 +229,7 @@ impl Offers {
             fields,
             named,
             segments,
+            marks: planted::marks(reader.key, "/", path).unwrap_or_default(),
         });
     }
 

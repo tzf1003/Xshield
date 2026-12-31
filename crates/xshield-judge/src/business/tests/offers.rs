@@ -216,13 +216,24 @@ fn a_redirect_of_the_origin_leads_to_its_page() {
 #[test]
 fn a_link_that_the_login_wrote_itself_proves_nothing() {
     let page = |link: &str| format!("<html><p>{link}</p></html>");
+    let many = (0..64).fold(String::new(), |s, i| format!("{s} /p/{i}")) + " /patients/999";
+    let link = r#"<a href="/patients/999">x</a>"#;
     for (text, link) in [
-        ("see /patients/999", r#"<a href="/patients/999">x</a>"#),
-        ("LINK:/patients/999:END", r#"<a href="/patients/999">x</a>"#),
-        ("[x](/patients/999)", r#"<a href="/patients/999">x</a>"#),
+        ("see /patients/999", link),
+        ("LINK:/patients/999:END", link),
+        ("[x](/patients/999)", link),
+        (many.as_str(), link),
+        (r#"<a href="https://local.test/patients/999">x</a>"#, link),
+        // An address may be spelled in other ways, or shortened.
+        ("[x](&#47;patients&#x2F;999)", link),
+        ("[x](/patients/%39%39%39)", link),
+        ("[x](/a/../patients/./999)", link),
+        ("[x](999)", r#"<a href="999">x</a>"#),
+        ("[x](./999)", link),
+        ("[[../patients/999]]", r#"<a href="./999">x</a>"#),
         (
-            r#"<a href="https://local.test/patients/999">x</a>"#,
-            r#"<a href="/patients/999">x</a>"#,
+            "[x](/patients/999?action=delete)",
+            r#"<a href="/patients/999?action=delete">x</a>"#,
         ),
         (
             "<a href='/patient?id=999'>",
@@ -237,7 +248,7 @@ fn a_link_that_the_login_wrote_itself_proves_nothing() {
                 let body = serde_json::json!({ "text": text }).to_string();
                 lab.request(2, "POST", "/api/comments", &body, None);
             }
-            lab.fetch(3, "/comments", &page(link));
+            lab.fetch(3, "/patients/list", &page(link));
             let input = lab.request(4, "GET", "/patients/999", "", None);
             let shown = !own && !link.contains("UGC");
             if link.contains("?id") {
@@ -258,4 +269,51 @@ fn a_link_that_the_login_wrote_itself_proves_nothing() {
     assert_eq!(origin(&view), "allow");
     let delete = lab.request(5, "DELETE", "/patients/101", "", None);
     assert_eq!(origin(&delete), "unknown");
+}
+
+#[test]
+fn a_control_that_the_login_wrote_itself_offers_no_operation() {
+    for control in [
+        r#"<a data-url="/patients/999/delete">x</a>"#,
+        r#"<form method="post" action="/patients/999/delete"><button>x</button></form>"#,
+    ] {
+        for own in [false, true] {
+            let mut lab = Lab::new();
+            lab.fetch(1, "/patients", r#"[{"id":101}]"#);
+            if own {
+                let body = serde_json::json!({ "text": control }).to_string();
+                lab.request(2, "POST", "/api/comments", &body, None);
+            }
+            lab.fetch(3, "/comments", &format!("<html><p>{control}</p></html>"));
+            let input = lab.request(4, "POST", "/patients/999/delete", "", None);
+            assert_eq!(origin(&input) == "allow", !own, "{control} {own}");
+        }
+    }
+    // A page that only repeats what the request asked for.
+    let mut lab = Lab::new();
+    lab.fetch(1, "/patients", r#"[{"id":101}]"#);
+    lab.fetch(
+        2,
+        "/patients/go?next=./999",
+        r#"<html><a href="./999">x</a></html>"#,
+    );
+    let input = lab.request(3, "GET", "/patients/999", "", None);
+    assert_eq!(origin(&input), "absent");
+}
+
+#[test]
+fn a_batch_in_the_path_belongs_to_the_parent_that_the_path_names() {
+    let mut lab = Lab::new();
+    let list = r#"<html><a href="/lin/billing/issues/1">a</a><a href="/lin/billing/issues/2">b</a></html>"#;
+    lab.fetch(1, "/lin/billing/issues", list);
+    for (path, shown) in [
+        ("/lin/billing/issues/1,2", true),
+        ("/lin/ops-notes/issues/1,2", false),
+        ("/lin/ops-notes/issues/1,1", false),
+    ] {
+        let input = lab.request(2, "GET", path, "", None);
+        assert!(!input.targets.is_empty());
+        let seen = input.targets.iter().all(|t| t.origin == "allow");
+        assert_eq!(seen, shown, "{path}");
+    }
 }

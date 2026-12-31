@@ -81,7 +81,7 @@ impl Evidence {
                 .map_or(obs.id, |old| old.interval);
             self.offered.remove(&offer.address);
             if !offer.open
-                || self.planted.contains(offer.address)
+                || self.planted.contains(&offer.marks)
                 || restrict
                 || !independent(offer, lease, obs.now)
             {

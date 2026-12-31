@@ -323,7 +323,7 @@ impl<'a> RequestEvidence<'a> {
             },
             report: parsed,
             sent: HashSet::new(),
-            written: Vec::new(),
+            written: super::planted::read(key, req),
             landing: None,
             query: req
                 .query
@@ -762,7 +762,7 @@ impl<'a> RequestEvidence<'a> {
     fn path_part(&mut self, value: &str, previous: &mut Option<Digest16>, trail: &[&str]) {
         if let Some(batch) = batch(value) {
             for id in batch {
-                self.add_target(id, *previous);
+                self.place_target(id, *previous, trail);
             }
             return;
         }
@@ -774,21 +774,25 @@ impl<'a> RequestEvidence<'a> {
             .strip_prefix('v')
             .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()));
         if !version && value.bytes().any(|b| b.is_ascii_digit()) {
-            self.add_target(value, *previous);
-            if let Some(place) = Place::read(self.key, trail)
-                && self.fields.places.len() < TARGETS
-            {
-                let target = Target {
-                    id: self.key.mac("value", value.as_bytes()),
-                    kind: *previous,
-                };
-                self.fields.places.push((target, place));
-            }
+            self.place_target(value, *previous, trail);
         } else {
             if previous.is_some() && operation(value).is_none() && !version {
                 self.hint(value, *previous);
             }
             *previous = kind(self.key, value);
+        }
+    }
+
+    fn place_target(&mut self, id: &str, kind: Option<Digest16>, trail: &[&str]) {
+        self.add_target(id, kind);
+        if let Some(place) = Place::read(self.key, trail)
+            && self.fields.places.len() < TARGETS
+        {
+            let target = Target {
+                id: self.key.mac("value", id.as_bytes()),
+                kind,
+            };
+            self.fields.places.push((target, place));
         }
     }
 
@@ -836,7 +840,6 @@ impl<'a> RequestEvidence<'a> {
 
     /// A page that repeats an address from the request offers nothing new.
     fn remember_address(&mut self, value: &str) {
-        super::planted::written(self.key, value, &mut self.written);
         let path = value.split_once("://").map_or(value, |(_, rest)| {
             rest.find('/')
                 .and_then(|at| rest.get(at..))

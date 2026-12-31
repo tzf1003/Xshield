@@ -211,11 +211,11 @@ impl<'a> Tag<'a> {
         let place = url
             .filter(|_| target.is_some())
             .and_then(|url| Place::link(reader.key, url, id));
-        let mark = url
+        let marks = url
             .filter(|_| row.is_none())
-            .and_then(|url| planted::mark(reader.key, url, verb, id));
-        if let Some(mark) = mark {
-            reader.add_link(id, mark, collection, place, actions);
+            .and_then(|url| planted::marks(reader.key, reader.document, url));
+        if let Some(marks) = marks {
+            reader.add_link(id, marks, collection, place, actions);
         } else {
             reader.add(id, collection, place, actions);
         }

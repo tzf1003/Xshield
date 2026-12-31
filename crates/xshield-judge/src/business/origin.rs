@@ -56,7 +56,7 @@ pub(super) struct Row {
 
 #[derive(Clone)]
 pub(super) struct Linked {
-    pub mark: Digest16,
+    pub marks: Vec<Digest16>,
     pub place: Option<Place>,
     pub actions: Actions,
 }
@@ -70,7 +70,7 @@ impl Row {
         }
         let mut row = self.clone();
         for link in std::mem::take(&mut row.links) {
-            if planted.contains(link.mark) {
+            if planted.contains(&link.marks) {
                 continue;
             }
             row.own = true;
@@ -189,6 +189,7 @@ impl OriginEvidence {
         let collection = route_kind(key, path);
         let mut reader = Reader {
             local: option_list,
+            document: obs.path,
             key,
             site,
             echoes: obs
@@ -315,6 +316,7 @@ fn page_resource(media: &str) -> bool {
 
 pub(super) struct Reader<'a> {
     local: bool,
+    pub document: &'a str,
     pub key: &'a ContextKey,
     pub site: &'a SiteSpec,
     echoes: HashSet<Digest16>,
@@ -470,7 +472,7 @@ impl Reader<'_> {
     pub(super) fn add_link(
         &mut self,
         id: &str,
-        mark: Digest16,
+        marks: Vec<Digest16>,
         hint: Option<Digest16>,
         place: Option<Place>,
         mut actions: Actions,
@@ -486,11 +488,11 @@ impl Reader<'_> {
         // A prohibition holds whoever wrote the link.
         let prohibited = actions.extract_if(.., |_, p| *p != Permission::Allow);
         row.merge(None, prohibited.collect());
-        if let Some(link) = row.links.iter_mut().find(|l| l.mark == mark) {
+        if let Some(link) = row.links.iter_mut().find(|l| l.marks == marks) {
             link.actions.extend(actions);
         } else if row.links.len() < PLACES {
             row.links.push(Linked {
-                mark,
+                marks,
                 place,
                 actions,
             });
