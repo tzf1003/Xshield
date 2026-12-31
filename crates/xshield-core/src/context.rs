@@ -12,6 +12,7 @@ pub mod learning;
 pub mod log;
 pub mod objects;
 pub mod position;
+pub mod risk;
 pub mod route;
 pub mod trace;
 

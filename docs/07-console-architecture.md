@@ -257,6 +257,7 @@ GET /api/patients ──响应里出现 id=7──┐
 | `session.continued` | 这次请求是第一个带着某个换发凭证来的：该凭证是源站在答复本会话的请求时下发的，已记为本会话的别名（`issued`，[01 1.2](01-request-flow.md#12-会话与上下文)）。同一个别名只写一次，没有时不写 |
 | `session.login_unbound` | 凭证建立会话时没有绑定到登录响应，原因为 `login_ambiguous`（对上多份暂存）、`login_expired`（暂存已过期）或 `login_unmatched`（没有对上）。没有时不写 |
 | `unrecognized_credential` | 请求带了凭证，而源站没有认过它（没有活会话），为真；没有凭证或凭证已被认可时不写。这种请求按没有凭证处理：非入口请求 401，不调用 Jev；入口请求按来源地址判定（[01 1.2](01-request-flow.md#12-会话与上下文)）。`session` 为空串时用它数“带了凭证却没有会话”的请求 |
+| `risk` | 被拒请求给攻击者评分加分时才有（[01 1.9](01-request-flow.md#19-攻击者评分只打分不封禁)）：`kinds` 为原因（`unseen_object`、`prohibited`、`public_only`、`attack`），`points` 是本次加分（都已记过时为 0），`score` 是本次登录与客户端地址两者中较高的累计分，`would_ban` 为假时省略。只记录，不据此拦截 |
 | `cache_source` | 缓存放行复用的那次 Jev 放行的请求 ID |
 | `function` | 请求到达管理档条目，或它的功能未知时才有（见 7.9.18 的“在判定中的使用”）：`key` 是传输方法、一个空格和路由模板，凭证已脱敏；`entry` 是命中的管理档条目的键；`tier` 为 `admin`；`attempt` 为 `over_privilege`（非管理员会话，即尝试越权）；`known` 为 `false`（功能表没有这个功能）。不适用的 `entry`、`tier`、`attempt`、`known` 省略 |
 | `timing` | `total_ms` 从收到请求头到响应写完；`judge_ms` 是判定耗时（含 Jev）；`origin_ms` 从发出上游请求到收到响应头 |
@@ -780,7 +781,7 @@ CREATE TABLE jev_prompts (
 
 ### 7.9.3 请求列表
 
-`GET /api/requests` 支持 `site`、`since_millis`、`until_millis`、`scope`、`outcome`（逗号分隔多选）、`decision_path`（多选）、`authorization_reason`（单值）、`method`、`status`（`404` 或 `4xx`）、`path`（精确匹配，末尾 `*` 表示前缀）、`object`（请求值的对象类别，精确匹配，读 `trace.values`，由 `decision_log_values_idx` 支持）、`session`、`client`、`request_id`、`jev_access`、`jev_attack`、`jev_failure`、`max_confidence`、`min_ms`、`site_version`、`entry`（`true`/`false`，读 `trace.entry`，没有索引，靠时间窗和其他条件缩小范围）、`cursor`、`limit`。
+`GET /api/requests` 支持 `site`、`since_millis`、`until_millis`、`scope`、`outcome`（逗号分隔多选）、`decision_path`（多选）、`authorization_reason`（单值）、`method`、`status`（`404` 或 `4xx`）、`path`（精确匹配，末尾 `*` 表示前缀）、`object`（请求值的对象类别，精确匹配，读 `trace.values`，由 `decision_log_values_idx` 支持）、`session`、`client`、`request_id`、`jev_access`、`jev_attack`、`jev_failure`、`max_confidence`、`min_ms`、`site_version`、`entry`（`true`/`false`，读 `trace.entry`，没有索引，靠时间窗和其他条件缩小范围）、`risk`（`scored` 为记过分的请求，`would_ban` 为本应封禁的请求，读 `trace.risk`，没有索引）、`cursor`、`limit`。
 
 `scope`：`judged`（缺省）不含 `bypass` 和 `unknown_site`（[7.4.1](#741-每个请求一条)）；`all` 含全部。`decision_path` 明确列出这两类之一时按列出的返回，不受 `scope` 限制。控制台按请求 ID、会话标签、精确路径查找时发 `scope=all`，避免第四轮试跑那种“查不到”（[06.4.3](06-console-ui.md#643-请求追溯)）。
 
