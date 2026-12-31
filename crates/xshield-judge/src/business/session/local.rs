@@ -50,6 +50,7 @@ impl Evidence {
                     seq: d.seq,
                     at: selected.at,
                     control: d.control,
+                    verified: false,
                 })
         });
         Proof {
@@ -69,6 +70,7 @@ impl Evidence {
                 || row.rights.values().any(|r| r.prohibited()),
             expired: offer.is_some() && !source.live(now),
             option_missing: offer.is_none(),
+            ..Proof::default()
         }
     }
 

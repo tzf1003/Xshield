@@ -39,6 +39,8 @@ pub(super) struct Submitted {
     pub(super) workflow: Option<Box<Workflow>>,
     pub form: Option<Digest16>,
     pub(super) selection: Option<Box<super::local::Selection>>,
+    // Where the request selects each target, for the typed input.
+    spots: Vec<(Target, String)>,
     names: Vec<Digest16>,
     shared: u32,
     rows: HashMap<Target, u32>,
@@ -76,6 +78,21 @@ impl Workflow {
 }
 
 impl Submitted {
+    pub(super) fn spot(&self, target: Target) -> Option<String> {
+        self.spots
+            .iter()
+            .find_map(|(other, at)| (*other == target).then(|| at.clone()))
+    }
+
+    /// Keep what is known about a target whose kind was read later.
+    fn requalify(&mut self, read: Target, target: Target) {
+        if read != target
+            && let Some(at) = self.spot(read)
+        {
+            self.spots.push((target, at));
+        }
+    }
+
     pub(super) fn workflow(
         key: &ContextKey,
         document: u128,
@@ -205,6 +222,8 @@ pub struct RequestEvidence<'a> {
     pub(super) form_target: Option<Target>,
     pub(super) dependency: Option<super::html::Dependency>,
     pub(super) fields: Submitted,
+    // Location of the value being read.
+    at: String,
     pub(super) input: BusinessInput,
     pub(super) candidate: Option<String>,
     pub(super) report: Option<Report>,
@@ -259,6 +278,7 @@ impl<'a> RequestEvidence<'a> {
             form_target: None,
             dependency: None,
             fields: Submitted::default(),
+            at: String::new(),
             candidate: None,
             input: BusinessInput {
                 hook: if report.is_some() && parsed.is_none() {
@@ -440,6 +460,7 @@ impl<'a> RequestEvidence<'a> {
             if is_header_at(&value.at) || value.at.ends_with("#name") {
                 continue;
             }
+            value.at.clone_into(&mut self.at);
             if login && self.read_login_field(value, controls) {
                 continue;
             }
@@ -456,7 +477,7 @@ impl<'a> RequestEvidence<'a> {
                     && !route.contains('.')
                     && !route.bytes().any(|c| c.is_ascii_digit())
                 {
-                    possible_path_target = Some((route, preceding));
+                    possible_path_target = Some((route, preceding, value.at.clone()));
                 }
                 self.path_part(&value.value, &mut preceding);
                 continue;
@@ -484,8 +505,9 @@ impl<'a> RequestEvidence<'a> {
             }
         }
         if self.targets.is_empty()
-            && let Some((value, hint)) = possible_path_target
+            && let Some((value, hint, at)) = possible_path_target
         {
+            self.at = at;
             self.add_target(value, hint);
         }
         self.qualify(document.as_ref(), values, collection, &guard);
@@ -710,6 +732,7 @@ impl<'a> RequestEvidence<'a> {
             let id = self.digest(value);
             if self.hints.len() < TARGETS {
                 self.hints.push(Target { id, kind });
+                self.spot(Target { id, kind });
             }
         }
     }
@@ -730,7 +753,12 @@ impl<'a> RequestEvidence<'a> {
             self.input.incomplete = true;
         } else {
             self.targets.push(target);
+            self.spot(target);
         }
+    }
+
+    fn spot(&mut self, target: Target) {
+        self.fields.spots.push((target, self.at.clone()));
     }
 }
 
@@ -800,7 +828,7 @@ fn leaf(field: &str) -> &str {
     name
 }
 
-pub(super) fn selector(field: &str) -> bool {
+pub(crate) fn selector(field: &str) -> bool {
     matches!(
         field.to_ascii_lowercase().as_str(),
         "action"

@@ -45,6 +45,7 @@ use crate::slots::{
     function_templates, identity_claims, origin_object, origin_tier, reliability_name,
     request_place, response_slot, route_template, tier_name,
 };
+use crate::state::typed;
 use crate::state::{
     Answers, Batched, JudgeError, Prompt, StateFunction, StateInput, StateValue,
     build_states_with_business, conclude, parse_response, request_body,
@@ -434,11 +435,23 @@ enum Verdict {
 
 /// The session context a Jev state and its trace are built from, copied out of
 /// the lock.
-#[derive(Default)]
 struct Snapshot {
     age: u64,
     entries: Vec<EntryPass>,
     recent: Vec<Recent>,
+    /// `admin`, `ordinary`, or `undeclared` while the origin has shown no role.
+    role: &'static str,
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            age: 0,
+            entries: Vec::new(),
+            recent: Vec::new(),
+            role: "undeclared",
+        }
+    }
 }
 
 /// The judging parameters in effect for one request: the code defaults, each
@@ -2114,6 +2127,14 @@ impl<J: JevPort> Judge<J> {
         }
         let logical =
             business_ai::display_path(Some(turn.spec), turn.resolved.logical_path(), turn.secret);
+        let typed = self.typed_frame(
+            turn,
+            &snapshot,
+            &values,
+            &trace.values,
+            &logical,
+            generation,
+        );
         let batched =
             match Self::model_batches(turn, &snapshot, values, &logical, authorization::rule(turn))
             {
@@ -2153,6 +2174,7 @@ impl<J: JevPort> Judge<J> {
             generation,
         );
         scope.local = turn.local;
+        scope.typed = typed.as_ref();
         scope.inspection = turn.inspection;
         let (verdict, mut row) = self
             .call_batches(&scope, batched, trace.business_ai.as_mut())
@@ -2169,6 +2191,66 @@ impl<J: JevPort> Judge<J> {
             return (Verdict::WouldRefuse, row);
         }
         (verdict, row)
+    }
+
+    /// The typed input for a model that declares it, or `None` for every other model.
+    /// `values` holds one entry per request value that is not inert, in request order.
+    fn typed_frame(
+        &self,
+        turn: &Turn<'_>,
+        snapshot: &Snapshot,
+        values: &[StateValue],
+        shown: &[TraceValue],
+        logical: &str,
+        generation: u64,
+    ) -> Option<typed::Frame> {
+        let business = turn.business?;
+        if typed::generation(&self.jev) != Some(generation) {
+            return None;
+        }
+        let references = turn
+            .extracted
+            .values
+            .iter()
+            .zip(turn.prepared_values)
+            .filter(|(value, _)| !value.inert)
+            .zip(values)
+            .map(|((raw, prepared), shown)| typed::Reference {
+                link: prepared.digest,
+                text: &raw.value,
+                key: raw.key.as_deref(),
+                shown,
+            })
+            .collect::<Vec<_>>();
+        let input = StateInput {
+            entry_matched: turn.entry,
+            session_age_seconds: snapshot.age,
+            entries_passed: &[],
+            recent: snapshot.recent.iter().collect(),
+            method: turn.request.method,
+            path: logical,
+            values: Vec::new(),
+            truncated: turn.extracted.truncated || turn.request.body_over_limit,
+            credential: turn.secret,
+            secret_words: turn.tuning.secret_words,
+            function: None,
+            authorization: None,
+        };
+        let function = match &turn.function {
+            Some(view) if view.attempt => "admin_only",
+            Some(view) if view.unknown => "unknown",
+            Some(_) => "known",
+            None => "undeclared",
+        };
+        let facts = typed::Facts {
+            path: shown
+                .iter()
+                .filter(|value| value.at.starts_with("path["))
+                .collect(),
+            role: snapshot.role,
+            function,
+        };
+        typed::Frame::build(&input, business, &references, &facts)
     }
 
     /// Makes one call per batch, at most [`JEV_PARALLEL_MAX`] at a time, and merges the answers
@@ -2324,6 +2406,13 @@ impl<J: JevPort> Judge<J> {
             && (business::local::generation(&self.jev) != Some(scope.generation)
                 || template.model != business::local::MODEL
                 || !local.attach(scope.generation, &mut body))
+        {
+            return None;
+        }
+        if let Some(typed) = scope.typed
+            && (template.model != typed::MODEL
+                || typed::generation(&self.jev) != Some(scope.generation)
+                || !typed.attach(&mut body))
         {
             return None;
         }
@@ -2527,6 +2616,11 @@ impl<J: JevPort> Judge<J> {
                         .into_iter()
                         .cloned()
                         .collect(),
+                    role: match session.identity().tag().and_then(|tag| tag.role) {
+                        Some(_) if session.identity().is_admin() => "admin",
+                        Some(_) => "ordinary",
+                        None => "undeclared",
+                    },
                 })
                 .unwrap_or_default();
             Ok::<_, &'static str>((origin, original_budget, snapshot))

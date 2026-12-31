@@ -1343,6 +1343,7 @@ mod tests {
                 origin: "unknown".into(),
                 page: "missing".into(),
                 conflict: false,
+                ..TargetEvidence::default()
             }],
             incomplete: true,
             ..BusinessInput::default()
@@ -1605,6 +1606,7 @@ mod tests {
             origin: "allow".into(),
             page: "disabled".into(),
             conflict: true,
+            ..TargetEvidence::default()
         };
         let mut input = BusinessInput {
             action: "edit".into(),
@@ -1823,6 +1825,7 @@ mod tests {
                 origin: "unknown".into(),
                 page: "missing".into(),
                 conflict: false,
+                ..TargetEvidence::default()
             }],
             form_choice: Some(TraceFormChoice {
                 source: request(2),

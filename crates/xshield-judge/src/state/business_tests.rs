@@ -13,6 +13,7 @@ fn operation(rows: usize) -> BusinessInput {
                 origin: "allow".into(),
                 page: "missing".into(),
                 conflict: false,
+                ..TargetEvidence::default()
             })
             .collect(),
         ..BusinessInput::default()

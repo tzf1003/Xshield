@@ -22,6 +22,7 @@ use xshield_core::kind::{kind_of, kind_words};
 pub(crate) use html::{navigation::document_template, style_digest, workflow::incomplete_editor};
 pub use origin::OriginEvidence;
 pub use request::RequestEvidence;
+pub(crate) use request::selector;
 pub(crate) use session::Evidence;
 
 /// Native choices are audit output only. Never expose them to the model.
