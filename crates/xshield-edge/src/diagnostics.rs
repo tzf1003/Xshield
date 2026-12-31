@@ -460,9 +460,7 @@ impl Reports {
             }
             seen
         });
-        if named > 0 && report.items.is_empty() {
-            return (None, "mismatch");
-        }
+        let foreign = named > 0 && report.items.is_empty() && report.button.is_none();
         let status = page.check(at, report.seq, DOCUMENT_LIFETIME);
         if !matches!(status, "matched" | "late") {
             return (None, status);
@@ -472,9 +470,12 @@ impl Reports {
         if page.binding.len() >= PAGE_SOURCES {
             page.binding.pop_front();
         }
-        // A report that arrives out of order says nothing about its own
-        // request, but the page will still name what that request returned.
+        // The page made this request even when its report does not count, and
+        // may name what it returned.
         page.binding.push_back(request_number(request_id));
+        if foreign {
+            return (None, "mismatch");
+        }
         if status != "matched" {
             return (None, status);
         }
