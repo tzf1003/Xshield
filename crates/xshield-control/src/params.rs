@@ -80,6 +80,21 @@ impl Params {
             .filter(|value| !value.is_empty())
     }
 
+    /// A text parameter of at most `max_chars` characters.
+    ///
+    /// # Errors
+    /// `INVALID_FILTER` naming the parameter when it is longer, or holds a NUL,
+    /// which PostgreSQL text cannot store.
+    pub fn bounded_text(&self, name: &str, max_chars: usize) -> ApiResult<Option<String>> {
+        match self.text(name) {
+            None => Ok(None),
+            Some(value) if value.contains('\0') || value.chars().count() > max_chars => {
+                Err(ApiError::invalid_filter(name))
+            }
+            Some(value) => Ok(Some(value.to_owned())),
+        }
+    }
+
     /// An integer parameter.
     ///
     /// # Errors

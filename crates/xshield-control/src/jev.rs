@@ -26,6 +26,7 @@ use crate::{
     ControlState,
     error::{ApiError, ApiResult},
     params::{MAX_WINDOW_MILLIS, Params, Window, now_millis, rfc3339},
+    stats::scope_from,
 };
 
 /// The window the health rule reads, in minutes.
@@ -253,14 +254,8 @@ pub async fn stats(
     Query(query): Query<BTreeMap<String, String>>,
 ) -> ApiResult<Json<JevStatsBody>> {
     let params = Params::from(query);
-    let window = params.window(now_millis())?;
-    let site = params.text("site").map(str::to_owned);
-    let timeout_ms = timeout_for(&state.pool, site.as_deref()).await?;
-    let scope = Scope {
-        site,
-        since_millis: window.since_millis,
-        until_millis: window.until_millis,
-    };
+    let (scope, window) = scope_from(&params, now_millis())?;
+    let timeout_ms = timeout_for(&state.pool, scope.site.as_deref()).await?;
     let totals = decision_stats::jev_stats(&state.pool, &scope).await?;
     let outcomes = decision_stats::jev_outcomes(&state.pool, &scope, HOUR_MILLIS).await?;
     let latency = decision_stats::jev_latency_histogram(&state.pool, &scope).await?;

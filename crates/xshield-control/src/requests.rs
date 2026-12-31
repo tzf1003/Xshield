@@ -107,14 +107,6 @@ fn window_around(times: &[i64]) -> Option<(i64, i64)> {
     ))
 }
 
-fn bounded_text(params: &Params, name: &str, max_chars: usize) -> ApiResult<Option<String>> {
-    match params.text(name) {
-        None => Ok(None),
-        Some(value) if value.chars().count() <= max_chars => Ok(Some(value.to_owned())),
-        Some(_) => Err(ApiError::invalid_filter(name)),
-    }
-}
-
 fn method_param(params: &Params) -> ApiResult<Option<String>> {
     match params.text("method") {
         None => Ok(None),
@@ -146,15 +138,15 @@ fn status_param(params: &Params) -> ApiResult<Option<StatusMatch>> {
 
 /// An exact path, or a prefix when the parameter ends in `*`.
 fn path_param(params: &Params) -> ApiResult<Option<PathMatch>> {
-    let Some(raw) = params.text("path") else {
+    let Some(raw) = params.bounded_text("path", PATH_MAX_CHARS)? else {
         return Ok(None);
     };
-    if !raw.starts_with('/') || raw.chars().count() > PATH_MAX_CHARS {
+    if !raw.starts_with('/') {
         return Err(ApiError::invalid_filter("path"));
     }
     Ok(Some(match raw.strip_suffix('*') {
         Some(prefix) => PathMatch::Prefix(prefix.to_owned()),
-        None => PathMatch::Exact(raw.to_owned()),
+        None => PathMatch::Exact(raw),
     }))
 }
 
@@ -164,7 +156,9 @@ fn api_param(params: &Params) -> ApiResult<Option<ApiMatch>> {
     match (params.text("api"), params.text("api_unknown")) {
         (None, None) => Ok(None),
         (Some(_), Some(_)) => Err(ApiError::invalid_filter("api")),
-        (Some(_), None) => Ok(bounded_text(params, "api", TEXT_MAX_CHARS)?.map(ApiMatch::Name)),
+        (Some(_), None) => Ok(params
+            .bounded_text("api", TEXT_MAX_CHARS)?
+            .map(ApiMatch::Name)),
         (None, Some("true")) => Ok(Some(ApiMatch::Unknown(None))),
         (None, Some(code)) if is_reason_code(code) => {
             Ok(Some(ApiMatch::Unknown(Some(code.to_owned()))))
@@ -211,7 +205,7 @@ fn min_ms_param(params: &Params) -> ApiResult<Option<i32>> {
 fn filter_from(params: &Params, now: i64) -> ApiResult<RequestFilter> {
     let window = params.window(now)?;
     let decision_paths = params.list("decision_path", DECISION_PATHS)?;
-    let authorization_reason = bounded_text(params, "authorization_reason", 32)?;
+    let authorization_reason = params.bounded_text("authorization_reason", 32)?;
     if authorization_reason.as_deref().is_some_and(|value| {
         value.is_empty() || !value.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
     }) {
@@ -226,7 +220,7 @@ fn filter_from(params: &Params, now: i64) -> ApiResult<RequestFilter> {
         .iter()
         .any(|path| HIDDEN_PATHS.contains(&path.as_str()));
     Ok(RequestFilter {
-        site: bounded_text(params, "site", SITE_MAX_CHARS)?,
+        site: params.bounded_text("site", SITE_MAX_CHARS)?,
         since_millis: window.since_millis,
         until_millis: window.until_millis,
         outcomes: params.list("outcome", OUTCOMES)?,
@@ -237,13 +231,13 @@ fn filter_from(params: &Params, now: i64) -> ApiResult<RequestFilter> {
         status: status_param(params)?,
         path: path_param(params)?,
         api: api_param(params)?,
-        object: bounded_text(params, "object", TEXT_MAX_CHARS)?,
-        session: bounded_text(params, "session", TEXT_MAX_CHARS)?,
-        client: bounded_text(params, "client", TEXT_MAX_CHARS)?,
-        request_id: bounded_text(params, "request_id", TEXT_MAX_CHARS)?,
-        jev_access: bounded_text(params, "jev_access", TEXT_MAX_CHARS)?,
-        jev_attack: bounded_text(params, "jev_attack", TEXT_MAX_CHARS)?,
-        jev_failure: bounded_text(params, "jev_failure", TEXT_MAX_CHARS)?,
+        object: params.bounded_text("object", TEXT_MAX_CHARS)?,
+        session: params.bounded_text("session", TEXT_MAX_CHARS)?,
+        client: params.bounded_text("client", TEXT_MAX_CHARS)?,
+        request_id: params.bounded_text("request_id", TEXT_MAX_CHARS)?,
+        jev_access: params.bounded_text("jev_access", TEXT_MAX_CHARS)?,
+        jev_attack: params.bounded_text("jev_attack", TEXT_MAX_CHARS)?,
+        jev_failure: params.bounded_text("jev_failure", TEXT_MAX_CHARS)?,
         max_confidence: confidence_param(params)?,
         min_ms: min_ms_param(params)?,
         min_jev_ms: None,
@@ -2178,6 +2172,16 @@ mod tests {
         assert_eq!(filter("doctor").unwrap().object.as_deref(), Some("doctor"));
         assert_eq!(filter("").unwrap().object, None);
         assert!(filter(&"d".repeat(TEXT_MAX_CHARS + 1)).is_err());
+    }
+
+    #[test]
+    fn a_nul_in_a_text_filter_is_refused_by_name() {
+        for name in ["site", "path", "object", "session", "request_id"] {
+            let query = BTreeMap::from([(name.to_owned(), "/a\0b".to_owned())]);
+            let error = filter_from(&Params::from(query), 1_800_000_000_000)
+                .expect_err("PostgreSQL text cannot hold a NUL");
+            assert_eq!(error.code(), "INVALID_FILTER", "{name}");
+        }
     }
 
     #[test]

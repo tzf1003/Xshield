@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 请求列表、会话和统计接口的文本筛选值含空字符（`%00`）时返回 400 `INVALID_FILTER` 并指出参数名，此前返回 500（#384）。Jev 统计接口的站点名超过 64 个字符时同样返回 400。
+
 - 请求列表的 `object:` 条件现在生效（#354，[docs/06](docs/06-console-ui.md) 6.4.3）：列表、快捷计数和导出只保留请求值里有这一类对象的请求。此前服务端忽略这个条件，结果不缩小，也没有提示。
 
 - 环境变量 `XSHIELD_JEV_ROUTE` 支持直接设为 `custom`（#381，[docs/03](docs/03-admin-config-audit.md#33-部署级环境变量)），配合 `XSHIELD_JEV_API_KEY`、`XSHIELD_JEV_ENDPOINT` 及可选 `XSHIELD_JEV_MODEL` 连接私有或本地 Jev 判定服务；未提供 `XSHIELD_JEV_ENDPOINT` 时返回 `JEV_CONFIG_ENDPOINT_INVALID`。`dev.sh` 同步支持 `custom` 路由。控制台保存的模型配置、请求协议与既有 `gateway`/`direct` 行为保持不变。
