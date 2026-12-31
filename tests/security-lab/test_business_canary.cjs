@@ -30,6 +30,9 @@ const app = `addEventListener('DOMContentLoaded', () => {
   const cached = style.sheet.cssRules[0].style;
   el('box').insertAdjacentHTML('afterend',
     '<div role=textbox id=note aria-readonly=true>note</div><button id=busy aria-busy=true>busy</button>');
+  el('box').insertAdjacentHTML('afterend',
+    '<select id=pick><option>a</option><option id=off2 disabled>b</option></select>' +
+    '<div id=editor contenteditable=true>text</div>');
   const made = () => Object.assign(document.createElement('button'), {textContent:'new'});
   window.enable = () => { el('del').disabled = false; };
   window.ways = [
@@ -57,6 +60,16 @@ const app = `addEventListener('DOMContentLoaded', () => {
     () => el('edit').attributeStyleMap.set('display', 'inline'),
     () => el('busy').ariaBusy = null,
     () => el('note').removeAttribute('aria-readonly'),
+    () => el('pick').add(new Option('c')),
+    () => el('pick').options.add(new Option('c')),
+    () => el('pick').options[2] = new Option('c'),
+    () => el('pick').length = 4,
+    () => { el('editor').focus(); document.execCommand('insertHTML', false, '<a href="/x">x</a>'); },
+    () => {
+      const body = document.createElement('body');
+      body.append(...document.body.childNodes, made());
+      document.body = body;
+    },
   ];
   el('ping').onclick = () => {
     const send = () => fetch('/api/ping');
@@ -137,7 +150,7 @@ async function main() {
   }
   try {
     // The page enabling its own controls, in the ways applications do.
-    for (let way = 0; way < 24; way++) {
+    for (let way = 0; way < 30; way++) {
       await expect('page way ' + way, [], tab => tab.page.evaluate(n => { window.way = window.ways[n]; }, way)
         .then(() => ping(tab.page)).then(() => tab.page.waitForTimeout(50)));
     }
@@ -182,6 +195,8 @@ async function main() {
       tab.cdp.send('DOM.removeAttribute', {nodeId:await tab.node('#del'), name:'disabled'}));
     await expect('elements panel html', ['dom_edit'], async tab =>
       tab.cdp.send('DOM.setOuterHTML', {nodeId:await tab.node('#del'), outerHTML:'<button id="del">del</button>'}));
+    await expect('elements panel lifts a choice', ['dom_edit'], async tab =>
+      tab.cdp.send('DOM.removeAttribute', {nodeId:await tab.node('#off2'), name:'disabled'}));
     // The first style element of the document holds the .off rule.
     await expect('elements panel removes a style', ['dom_edit'], async tab =>
       tab.cdp.send('DOM.removeNode', {nodeId:await tab.node('style')}));

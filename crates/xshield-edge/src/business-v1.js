@@ -202,6 +202,8 @@
   }
   setter(Element, 'innerHTML', el => wrote(el, 'children'));
   setter(Element, 'outerHTML', beside);
+  method(Element, 'setHTML', children);
+  setter(Document, 'body', document => wrote(document.documentElement, 'children'));
   setter(window.Attr, 'value', attr => { if (attr.ownerElement) attribute(attr.ownerElement, attr.name); });
 
   document.addEventListener('click', event => {
@@ -661,7 +663,8 @@
   // Styles that would let a control be used, as opposed to restyling it.
   const revealing = /(?:display|visibility|opacity|pointer-events|content-visibility)\s*:/i;
   const sheetNode = node => node.nodeName === 'STYLE' || (node.nodeName === 'LINK' && node.rel === 'stylesheet');
-  // A choice has no box of its own to measure; lifting one is enough.
+  // A choice has no box of its own to measure; lifting one is enough. Pages
+  // add choices in too many ways for adding one to mean anything.
   const choice = node => node.nodeName === 'OPTION' || node.nodeName === 'OPTGROUP';
   function inspect(records) {
     if (document.visibilityState === 'hidden') return;
@@ -700,9 +703,9 @@
         blame(target, cause, false, lifted);
         continue;
       }
-      const cause = foreign(target, 'children');
+      // What a person types or pastes into an editor is theirs, not a change.
+      const cause = target.isContentEditable ? undefined : foreign(target, 'children');
       for (const node of record.addedNodes) {
-        if (cause && choice(node)) taint(node, cause);
         if (cause && (target.nodeName === 'STYLE' ||
             (node.nodeName === 'STYLE' && revealing.test(node.textContent)))) styles ||= cause;
         blame(node, cause, true, false);
