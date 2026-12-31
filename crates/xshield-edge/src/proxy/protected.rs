@@ -380,20 +380,25 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         origin: &mut HttpSession,
     ) -> Result<Box<ResponseHeader>> {
         let mut chunk = session.as_downstream().get_retry_buffer();
-        loop {
+        let header = loop {
             let end = session.as_downstream_mut().is_body_done();
             self.send_chunk(session, ctx, origin, chunk, end).await?;
             if end {
-                return origin_read(final_header(origin)).await;
+                break origin_read(final_header(origin)).await?;
             }
             chunk = tokio::select! {
                 result = origin_read(final_header(origin)) => {
                     session.set_keepalive(None);
-                    return result;
+                    break result?;
                 }
                 result = session.as_downstream_mut().read_request_body() => result.map_err(Error::into_down)?,
             };
+        };
+        if let Some(site) = &ctx.site {
+            // An answer that is refused never reaches the response filter.
+            self.bound.learn(site.spec().name(), &header);
         }
+        Ok(header)
     }
 
     pub(super) async fn forward_protected(

@@ -1,6 +1,7 @@
 //! The Pingora `ProxyHttp` implementation: judge before forwarding, observe
 //! after the origin answers, log when the exchange ends (docs/01 section 1.4).
 
+mod bound;
 mod protected;
 
 use std::sync::Arc;
@@ -55,6 +56,7 @@ pub struct EdgeProxy<J: JevPort + 'static> {
     edge: String,
     preread: Preread,
     reports: Reports,
+    bound: bound::Bound,
 }
 
 type Inspector = dyn Fn(&str, &RequestHeader, &[u8]) -> SafetyVerdict + Send + Sync;
@@ -85,6 +87,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             sink,
             edge,
             reports: Reports::default(),
+            bound: bound::Bound::default(),
             preread: Preread {
                 slots: Arc::new(Semaphore::new(PREREAD_SLOTS)),
                 window: PREREAD_WINDOW,
@@ -1292,7 +1295,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
 
     async fn upstream_peer(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
         let site = ctx
@@ -1308,6 +1311,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         let mut peer = Box::new(HttpPeer::new(address, site.tls(), host.to_owned()));
         peer.options.connection_timeout = Some(ORIGIN_CONNECT_TIMEOUT);
         peer.options.read_timeout = Some(ORIGIN_READ_TIMEOUT);
+        peer.group_key = self.bound.group(site.spec().name(), session);
         Ok(peer)
     }
 
@@ -1423,6 +1427,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         let Some(site) = ctx.site.as_ref() else {
             return Ok(());
         };
+        self.bound.learn(site.spec().name(), response);
         ctx.status = response.status.as_u16();
         if response.status.is_informational()
             && response.status != http::StatusCode::SWITCHING_PROTOCOLS

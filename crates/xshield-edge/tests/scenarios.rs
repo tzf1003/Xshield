@@ -323,6 +323,41 @@ fn origin(hits: Arc<Mutex<Vec<(String, usize)>>>) -> u16 {
     port
 }
 
+/// An origin with Windows sign-in: whoever signs in on a connection is the one
+/// it answers from then on. Every answer names that person.
+fn signing_origin() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("origin bind");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut person: Option<String> = None;
+                while let Some((head, _)) = read_head(&mut stream) {
+                    if let Some(token) = header_of(&head, "authorization")
+                        .and_then(|value| value.strip_prefix("NTLM ").map(str::to_owned))
+                    {
+                        person = Some(token);
+                    }
+                    let (status, body) = person
+                        .as_deref()
+                        .map_or(("401 X\r\nWWW-Authenticate: NTLM", "nobody"), |p| {
+                            ("200 X", p)
+                        });
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if stream.write_all(reply.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
 fn site(name: &str, host: &str, origin_port: u16, extra: &str) -> Arc<EdgeSite> {
     let json = format!(
         r#"{{"name":"{name}","hosts":["{host}"],"origin":"http://127.0.0.1:{origin_port}",
@@ -376,6 +411,7 @@ fn harness() -> &'static Harness {
             ),
             site("observe", "observe.test", origin_port, ""),
             site("down", "down.test", closed_port, ""),
+            site("windows", "windows.test", signing_origin(), ""),
             site(
                 "lenient",
                 "lenient.test",
@@ -1351,4 +1387,33 @@ fn jev_receives_only_this_visitors_entry_history() {
         assert_eq!(state["session"]["entries_passed"], json!([path]));
         assert_eq!(state["recent"][0]["path"], path);
     }
+}
+
+/// One request on a connection that stays open.
+fn on(stream: &mut TcpStream, authorization: &str) -> String {
+    let request = format!(
+        "GET /api/home HTTP/1.1\r\nHost: windows.test\r\n{authorization}Content-Length: 0\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).expect("send");
+    let (head, _) = read_head(stream).expect("reply head");
+    let length = header_of(&head, "content-length").expect("length");
+    let mut body = vec![0; length.parse().expect("length")];
+    stream.read_exact(&mut body).expect("reply body");
+    String::from_utf8(body).expect("text")
+}
+
+#[test]
+fn a_connection_that_somebody_signed_in_on_serves_nobody_else() {
+    let connect = || TcpStream::connect(("127.0.0.1", harness().edge_port)).expect("connect");
+    let mut wang = connect();
+    // The very first request signs in, before the origin ever asked for it.
+    assert_eq!(on(&mut wang, "Authorization: NTLM wang\r\n"), "wang");
+    let mut li = connect();
+    assert_eq!(on(&mut li, ""), "nobody");
+    // The sign-in lasts for the connection of the person who made it.
+    assert_eq!(on(&mut wang, ""), "wang");
+    assert_eq!(on(&mut li, ""), "nobody");
+    drop(wang);
+    assert_eq!(on(&mut li, ""), "nobody");
+    assert_eq!(on(&mut connect(), ""), "nobody");
 }
