@@ -244,9 +244,42 @@
   document.addEventListener('click', event => {
     if (event.isTrusted && event.target.closest?.('a[href^="javascript:" i]')) linkRun = performance.now() + 1000;
   }, true);
+  // A listener or timer that something outside the page set up, the console
+  // say, is outside the page when it runs, and so is what its promises go on
+  // to do: a library that sends from one leaves only the page's own frames.
+  let foreignRun = 0;
+  const micro = queueMicrotask.bind(window);
+  // Outlasts the promise chain, and ends before the page's next listener.
+  const settle = ticks => { if (ticks) micro(() => settle(ticks - 1)); else foreignRun--; };
+  const asForeign = run => function(...args) {
+    foreignRun++;
+    try { return run.apply(this, args); } finally { settle(32); }
+  };
+  const acts = ['click', 'dblclick', 'contextmenu', 'mousedown', 'mouseup', 'pointerdown', 'pointerup',
+    'keydown', 'keyup', 'input', 'change', 'submit', 'drop', 'dragend'];
+  const standIns = new WeakMap();
+  const {addEventListener: listen, removeEventListener: unlisten} = EventTarget.prototype;
+  EventTarget.prototype.addEventListener = function(type, listener, ...rest) {
+    let used = listener;
+    try {
+      if (acts.includes(type) && (typeof listener === 'function' || typeof listener?.handleEvent === 'function') &&
+          !fromPage(capture().stack)) {
+        used = standIns.get(listener) || asForeign(typeof listener === 'function' ? listener :
+          event => listener.handleEvent(event));
+        standIns.set(listener, used);
+      }
+    } catch {}
+    return listen.call(this, type, used, ...rest);
+  };
+  EventTarget.prototype.removeEventListener = function(type, listener, ...rest) {
+    const used = listener && standIns.get(listener);
+    if (used) unlisten.call(this, type, used, ...rest);
+    return unlisten.call(this, type, listener, ...rest);
+  };
   for (const name of ['setTimeout', 'setInterval']) {
     const original = window[name];
     window[name] = function(handler, ...rest) {
+      if (typeof handler === 'function' && (foreignRun || !fromPage(capture().stack))) handler = asForeign(handler);
       // A page's string is evaluated from here, so its frames name this script
       // and that run alone is left unjudged.
       if (typeof handler === 'string' && fromPage(capture().stack)) {
@@ -1133,7 +1166,7 @@
   function report(prefetch) {
     if (seq >= 0xffffffff) return;
     // Called from the wrapped fetch and send, so the caller is on the stack.
-    const scripted = !fromPage(capture().stack);
+    const scripted = foreignRun > 0 || !fromPage(capture().stack);
     examine();
     const now = performance.now();
     if (now - interval >= 250) { scanCost = 0; interval = now; }

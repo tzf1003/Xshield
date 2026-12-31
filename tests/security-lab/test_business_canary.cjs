@@ -102,8 +102,18 @@ const app = `addEventListener('DOMContentLoaded', () => {
     () => el('op').classList.add('discharge'),
     () => el('other').cells[0].appendChild(el('op')),
     () => el('bare').dataset.id = '509',
+    () => {
+      const gone = () => sendSoon();
+      document.addEventListener('click', gone);
+      document.removeEventListener('click', gone);
+      el('del').addEventListener('click', {handleEvent() { this.seen = true; }});
+      el('del').click();
+    },
+    () => setTimeout(() => sendSoon(), 0),
   ];
   window.touch = () => { el('edit').style.color = 'red'; };
+  // As a client library sends: from a promise, with no caller left on the stack.
+  window.sendSoon = () => Promise.resolve().then(() => {}).then(() => fetch('/api/x'));
   el('ping').onclick = () => {
     const send = () => fetch('/api/ping');
     if (!window.way) return send();
@@ -185,7 +195,7 @@ async function main() {
   }
   try {
     // The page enabling its own controls, in the ways applications do.
-    for (let way = 0; way < 49; way++) {
+    for (let way = 0; way < 51; way++) {
       await expect('page way ' + way, [], tab => tab.page.evaluate(n => { window.way = window.ways[n]; }, way)
         .then(() => ping(tab.page)).then(() => tab.page.waitForTimeout(50)));
     }
@@ -285,6 +295,13 @@ async function main() {
     await expect('console fetch', ['scripted'], tab => tab.run("fetch('/api/x')"));
     await expect('console await fetch', ['scripted'], tab => tab.run("await fetch('/api/x')", true));
     await expect('console click', ['scripted'], tab => tab.run("document.getElementById('ping').click()"));
+    // What the console leaves behind stays the console's, however it sends.
+    await expect('console listener sends from a promise', ['scripted'], tab =>
+      tab.run("document.addEventListener('click', () => sendSoon(), {once:true})"));
+    await expect('console timer sends from a promise', ['scripted'], tab =>
+      tab.run("setTimeout(() => sendSoon(), 0)"));
+    await expect('console listener does not taint the page after it', [], tab =>
+      tab.run("window.addEventListener('click', () => Promise.resolve().then(() => {}), true)"));
     // A content script of an extension writes from its own JavaScript world.
     await expect('isolated world', ['dom_edit'], async tab => {
       const {frameTree} = await tab.cdp.send('Page.getFrameTree');
