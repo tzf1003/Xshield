@@ -337,6 +337,8 @@ impl<T> Page<T> {
 pub struct Reports {
     visitors: Mutex<BTreeMap<String, Page<String>>>,
     documents: Mutex<BTreeMap<String, Page<VecDeque<u128>>>>,
+    /// Sites seen redirecting a reported request to another host.
+    redirecting: Mutex<BTreeSet<String>>,
 }
 
 impl Reports {
@@ -372,6 +374,27 @@ impl Reports {
                 seen: 0,
             },
         );
+    }
+
+    /// Stop adding reports to XHR on a site that sends them elsewhere.
+    pub fn redirects_away(&self, site: &str) {
+        let mut sites = self
+            .redirecting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if sites.insert(site.to_owned()) {
+            eprintln!(
+                "xshield-edge: site {site} redirected a reported request to another host; pages stop reporting on XHR unless their policy keeps connections on the site"
+            );
+        }
+    }
+
+    pub fn may_report_xhr(&self, site: &str) -> bool {
+        !self
+            .redirecting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(site)
     }
 
     pub fn take_page(
@@ -528,6 +551,8 @@ pub struct Rewrite {
     declared: bool,
     business: bool,
     local_context: bool,
+    /// Report on XHR although no connect policy confines it.
+    report_xhr: bool,
 }
 
 fn transformable(headers: &http::HeaderMap) -> bool {
@@ -781,11 +806,20 @@ impl Rewrite {
             declared: media.to_ascii_lowercase().contains("charset"),
             business: true,
             local_context: false,
+            report_xhr: false,
         })
     }
 
     pub fn is_business(&self) -> bool {
         self.business
+    }
+
+    /// Report page state on XHR too, unless the site is known to redirect
+    /// such requests elsewhere.
+    #[must_use]
+    pub fn with_reported_xhr(mut self, enabled: bool) -> Self {
+        self.report_xhr = self.business && enabled;
+        self
     }
 
     /// Opt eligible business documents into closed-choice observations.
@@ -829,6 +863,7 @@ impl Rewrite {
             declared: false,
             business: Self::business(site, request, response).is_some(),
             local_context: false,
+            report_xhr: false,
         })
     }
 
@@ -923,6 +958,8 @@ impl Rewrite {
         };
         let xhr = if self.allowed.xhr {
             " data-xhr=\"self\""
+        } else if self.report_xhr {
+            " data-xhr=\"report\""
         } else {
             ""
         };

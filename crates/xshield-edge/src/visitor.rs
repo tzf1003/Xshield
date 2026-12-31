@@ -202,6 +202,30 @@ fn page_fetch(header: &RequestHeader, eligible: bool) -> PageFetch {
     }
 }
 
+/// Whether a redirect leads the browser to another host or port. An XHR follows
+/// it by itself and repeats its added headers there. The scheme is not compared:
+/// a gateway behind a TLS terminator sees plain HTTP for an HTTPS page.
+pub fn leaves_host(location: &str, host: &str) -> bool {
+    let Some((scheme, rest)) = location.split_once("//") else {
+        return false;
+    };
+    if !["", "http:", "https:"]
+        .iter()
+        .any(|known| scheme.eq_ignore_ascii_case(known))
+    {
+        return false;
+    }
+    let target = rest.split(['/', '?', '#', '\\']).next().unwrap_or_default();
+    let target = target.rsplit_once('@').map_or(target, |(_, host)| host);
+    let split = |value: &str| {
+        value.parse::<http::uri::Authority>().ok().map(|parsed| {
+            let port = parsed.port_u16().filter(|port| !matches!(port, 80 | 443));
+            (parsed.host().to_ascii_lowercase(), port)
+        })
+    };
+    split(target) != split(host)
+}
+
 fn authority(host: &str, tls: bool) -> Option<String> {
     let parsed = host.parse::<http::uri::Authority>().ok()?;
     let name = parsed.host();

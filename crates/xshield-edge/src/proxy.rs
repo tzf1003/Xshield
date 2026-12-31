@@ -135,6 +135,8 @@ struct Learning {
 /// Per-request state.
 pub struct RequestContext {
     page: Option<xshield_core::context::business::PageReport>,
+    /// The browser added a page report to this request.
+    reported: bool,
     hook: &'static str,
     request_id: String,
     started: Instant,
@@ -532,7 +534,9 @@ impl RequestContext {
                 && !asset
                 && !self.origin.authority.is_empty()
                 && self.record.as_ref().is_some_and(|r| {
-                    r.outcome == Outcome::Allowed
+                    // A page passed on in observe mode, or unjudged, is
+                    // observed too; the script only reports.
+                    r.outcome != Outcome::Blocked
                         && r.trace.body_bytes == 0
                         && !r.trace.body_over_limit
                 })
@@ -1220,6 +1224,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         RequestContext {
             page: None,
             hook: "missing",
+            reported: false,
             request_id: format!("req_{}", uuid::Uuid::now_v7().simple()),
             started: Instant::now(),
             site: None,
@@ -1269,6 +1274,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             &ctx.request_id,
             ctx.started,
         );
+        ctx.reported = ctx.page.is_some();
         let report = Report::take(
             session.req_header_mut(),
             site.as_deref().map(EdgeSite::spec),
@@ -1516,6 +1522,14 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         } else {
             None
         };
+        if ctx.reported
+            && (300..400).contains(&ctx.status)
+            && header_text(&response.headers, "location")
+                .zip(request_host(request))
+                .is_some_and(|(location, host)| visitor::leaves_host(location, &host))
+        {
+            self.reports.redirects_away(site.spec().name());
+        }
         let readable = unread.is_none()
             && content_type.as_deref().is_some_and(observable_type)
             && (200..300).contains(&ctx.status);
@@ -1537,7 +1551,10 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         if readable || ctx.visit.collect {
             let rewrite = ctx
                 .rewrite(site.spec(), request, response, readable, asset, sized)
-                .map(|r| r.with_local_context(self.judging.judge.local_context()));
+                .map(|r| {
+                    r.with_local_context(self.judging.judge.local_context())
+                        .with_reported_xhr(self.reports.may_report_xhr(site.spec().name()))
+                });
             if rewrite.is_some() {
                 Rewrite::prepare(response, request.version)?;
             }
