@@ -426,7 +426,7 @@ impl Reports {
         let Some(site) = site.filter(|s| s.spec().business_ai().is_some()) else {
             return (None, "missing");
         };
-        let Some(report) = value
+        let Some(mut report) = value
             .filter(|_| !repeated)
             .and_then(|v| parse_page(v.to_str().ok()?, site.spec().advanced().secret_fields()))
         else {
@@ -446,14 +446,25 @@ impl Reports {
             || page.version != site.version()
             || page.authority != authority
             || !canonical_id(request_id)
-            || report.items.iter().any(|item| {
-                item.source != report.page && !page.binding.contains(&request_number(&item.source))
-            })
         {
             return (None, "mismatch");
         }
+        // A control of a response this page was never seen to ask for says
+        // nothing. A report that names only such responses is not this page's.
+        let named = report.items.len();
+        report.items.retain(|item| {
+            let seen =
+                item.source == report.page || page.binding.contains(&request_number(&item.source));
+            if !seen {
+                report.tamper = report.tamper.or(item.tamper);
+            }
+            seen
+        });
+        if named > 0 && report.items.is_empty() {
+            return (None, "mismatch");
+        }
         let status = page.check(at, report.seq, DOCUMENT_LIFETIME);
-        if status != "matched" {
+        if !matches!(status, "matched" | "late") {
             return (None, status);
         }
         // Only gateway IDs go in this window. Whether a response actually
@@ -461,7 +472,12 @@ impl Reports {
         if page.binding.len() >= PAGE_SOURCES {
             page.binding.pop_front();
         }
+        // A report that arrives out of order says nothing about its own
+        // request, but the page will still name what that request returned.
         page.binding.push_back(request_number(request_id));
+        if status != "matched" {
+            return (None, status);
+        }
         (Some(report), "valid")
     }
 
@@ -1098,6 +1114,22 @@ mod tests {
         assert_eq!(take(&site, 7, &edit), (None, "duplicate"));
         edit["seq"] = json!(2);
         assert_eq!(take(&site, 8, &edit), (None, "late"));
+        // The late request's response can still be named. A source the page
+        // never asked for is left out and the rest of the report counts.
+        edit["seq"] = json!(4);
+        edit["items"] = json!([
+            {"source":id(8),"object":"1002","action":"edit","state":"enabled"},
+            {"source":id(99),"object":"1003","action":"edit","state":"enabled"}
+        ]);
+        let (accepted, status) = take(&site, 9, &edit);
+        assert_eq!(status, "valid");
+        let objects: Vec<_> = accepted
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.object)
+            .collect();
+        assert_eq!(objects, ["1002"]);
         edit["page"] = json!(id(2));
         edit["items"][0]["source"] = json!(id(2));
         assert_eq!(take(&site, 9, &edit).1, "valid");
