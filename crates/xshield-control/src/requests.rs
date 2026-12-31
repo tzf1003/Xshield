@@ -237,6 +237,7 @@ fn filter_from(params: &Params, now: i64) -> ApiResult<RequestFilter> {
         status: status_param(params)?,
         path: path_param(params)?,
         api: api_param(params)?,
+        object: bounded_text(params, "object", TEXT_MAX_CHARS)?,
         session: bounded_text(params, "session", TEXT_MAX_CHARS)?,
         client: bounded_text(params, "client", TEXT_MAX_CHARS)?,
         request_id: bounded_text(params, "request_id", TEXT_MAX_CHARS)?,
@@ -2166,6 +2167,17 @@ mod tests {
             Some("object_denied")
         );
         assert!(filter("unrecognized format").is_err());
+    }
+
+    #[test]
+    fn the_object_parameter_reaches_the_filter() {
+        let filter = |value: &str| {
+            let query = BTreeMap::from([("object".to_owned(), value.to_owned())]);
+            filter_from(&Params::from(query), 1_800_000_000_000)
+        };
+        assert_eq!(filter("doctor").unwrap().object.as_deref(), Some("doctor"));
+        assert_eq!(filter("").unwrap().object, None);
+        assert!(filter(&"d".repeat(TEXT_MAX_CHARS + 1)).is_err());
     }
 
     #[test]

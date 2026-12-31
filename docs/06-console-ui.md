@@ -252,7 +252,7 @@
 | `auth:` 授权原因，单个原因码精确匹配 | `auth:object_denied`、`auth:matched` | `authorization_reason` |
 | `path:` 路径，`*` 结尾为前缀，匹配逻辑路径 | `path:/rest/basket/*`、`path:/weixin/*` | `path` |
 | `api:` 接口名，精确匹配（区分大小写）；`unknown` 查取不到接口名的请求，`unknown:<原因>` 按原因查 | `api:saveBuriedPointList`、`api:unknown`、`api:unknown:missing` | `api`、`api_unknown` |
-| `object:` 类别：请求值里有这一类对象的请求（规划中，见下） | `object:doctor` | `object` |
+| `object:` 类别：请求值里有这一类对象的请求 | `object:doctor` | `object` |
 | `method:` | `method:POST` | `method` |
 | `status:` 状态码或类别 | `status:4xx`、`status:413` | `status` |
 | `session:` 会话标签 | `session:7c1e9a40d2b35f61` | `session` |
@@ -271,7 +271,7 @@
 
 “＋条件 → 授权原因”可选择或更换原因。路径下方显示原因说明，预览给出规则、操作和结论。若服务端返回了其他原因的记录，页面注明已加载的样本数，仅在这些记录中筛选，暂停展示快捷计数和导出。带授权依据或判定为授权拒绝的行不提供快捷登记入口或绕过。
 
-`object:` 当前不生效：控制台把它写进列表请求，但服务端列表接口不读取这个参数，结果不做过滤。在修复之前，这一行按规划中处理（代码缺口见 #354）。
+`object:` 精确匹配对象表给请求值定的类别，值的来源属于哪一类不算。对象表确认某个位置之前写下的记录没有类别，查不到。
 
 `filter-dsl.ts` 负责解析和序列化，二者往返一致（[07.10.8](07-console-architecture.md#7108-测试)）。
 

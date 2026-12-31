@@ -280,6 +280,8 @@ pub struct RequestFilter {
     pub path: Option<PathMatch>,
     /// The interface name the request was judged under, or an unknown interface.
     pub api: Option<ApiMatch>,
+    /// Object class that the object map gave one of the request's values.
+    pub object: Option<String>,
     /// Exact session label.
     pub session: Option<String>,
     /// Exact client address.
@@ -411,6 +413,12 @@ fn push_common_filter(query: &mut QueryBuilder<Postgres>, filter: &RequestFilter
                 .push_bind(code.clone());
         }
         None => {}
+    }
+    if let Some(object) = &filter.object {
+        // Containment, so that decision_log_values_idx can serve the query.
+        query
+            .push(" AND trace -> 'values' @> ")
+            .push_bind(serde_json::json!([{ "object": object }]));
     }
     if let Some(session) = &filter.session {
         // The literal condition lets the partial index decision_log_session_idx
@@ -1328,6 +1336,67 @@ mod tests {
         .await;
         let plan = explain_execute(&mut connection, &format!("probe({start}, {last}, 100)")).await;
         assert_plan_scans(&mut connection, "decision_log_jev_idx", &plan).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_URL)"]
+    async fn an_object_class_narrows_the_list_the_counts_and_the_export() {
+        let pool = connect_test_pool().await;
+        let day = NaiveDate::from_ymd_opt(2099, 8, 17).expect("date");
+        ensure_partition(&pool, day).await.expect("partition");
+        let (start, end) = day_bounds_millis(day).expect("bounds");
+        sqlx::query("DELETE FROM decision_log WHERE at_millis >= $1 AND at_millis < $2")
+            .bind(start)
+            .bind(end)
+            .execute(&pool)
+            .await
+            .expect("clear");
+        let source = json!([{"at": "path[1]", "sources": [{"object": "doctor"}]}]);
+        let traces = [
+            (
+                "both",
+                json!({"v": 1, "values": [{"object": "patient"}, {"object": "doctor"}]}),
+            ),
+            (
+                "patient",
+                json!({"v": 1, "values": [{"object": "patient"}]}),
+            ),
+            // The class of where a value was seen is not the class of the value.
+            ("source", json!({"v": 1, "values": source})),
+            ("old", json!({"v": 0})),
+        ];
+        for (offset, (id, trace)) in (0_i64..).zip(traces) {
+            sqlx::query(
+                "INSERT INTO decision_log (at_millis, request_id, edge, host, client, method, path,
+                    decision_path, outcome, trace)
+                 VALUES ($1, $2, 'edge-1', 'host', 'client', 'GET', '/', 'fast_allow', 'allowed', $3)",
+            )
+            .bind(start + offset)
+            .bind(id)
+            .bind(trace)
+            .execute(&pool)
+            .await
+            .expect("row");
+        }
+        for (object, expected) in [
+            ("doctor", vec!["both"]),
+            ("patient", vec!["patient", "both"]),
+            ("invoice", vec![]),
+        ] {
+            let filter = RequestFilter {
+                since_millis: start,
+                until_millis: end - 1,
+                object: Some(object.to_owned()),
+                ..RequestFilter::default()
+            };
+            let listed = list(&pool, &filter, None, 10).await.expect("list");
+            let ids: Vec<_> = listed.iter().map(|row| row.request_id.as_str()).collect();
+            assert_eq!(ids, expected, "{object}");
+            let counted = counts(&pool, &filter).await.expect("counts");
+            assert_eq!(usize::try_from(counted.judged), Ok(expected.len()));
+            let exported = export_page(&pool, &filter, None, 10).await.expect("export");
+            assert_eq!(exported.len(), expected.len());
+        }
     }
 
     /// The object drawer's examples find the rows that used one position through
