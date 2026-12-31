@@ -410,21 +410,33 @@ async function standalone(browser) {
     assert.equal(chosen.items.filter(item => item.clicked).length, 1);
     checks += 1;
   }
-  // Reading first, as an application that seals its requests does, leaves the
-  // click for the write. Nothing after the write carries it.
+  // One click answers for all it sets off: a key fetched first, the write,
+  // and what follows after a pause or a slow answer.
   await library.page.evaluate(() => {
+    document.querySelector('main').insertAdjacentHTML('beforeend', '<input id="note">');
     document.querySelector('#assign').onclick = async () => {
       await write('GET', '/key');
       await write('POST', '/assign');
+      await new Promise(resolve => setTimeout(resolve, 1500));
       await write('POST', '/later');
     };
   });
+  const carried = () => library.traffic.at(-1).report.items.some(item => item.clicked);
   const before = library.traffic.length;
   await after(() => library.page.click('#assign'), '/later');
   assert.deepEqual(library.traffic.slice(before).map(sent =>
     [sent.path, sent.report.items.some(item => item.clicked)]),
-  [['/key', true], ['/assign', true], ['/later', false]]);
-  checks += 1;
+  [['/key', true], ['/assign', true], ['/later', true]]);
+  // Typing is the person's next act, and a click left alone runs out.
+  await after(() => library.page.click('#assign'), '/later');
+  await library.page.fill('#note', 'x');
+  await after(() => library.page.evaluate(() => write('POST', '/typed')), '/typed');
+  assert.equal(carried(), false);
+  await after(() => library.page.click('#assign'), '/later');
+  await library.page.waitForTimeout(2200);
+  await after(() => library.page.evaluate(() => write('POST', '/idle')), '/idle');
+  assert.equal(carried(), false);
+  checks += 3;
   await library.page.click('#create');
   const added = await after(() => library.page.getByRole('button', {name:'保存'}).click(), '/dialog');
   assert.deepEqual(added.button, {action:'create', state:'enabled'});
@@ -600,6 +612,8 @@ async function standalone(browser) {
   ]);
   const invoiceDetail = await invoices.fetchPage('/invoices/311');
   compare(await invoices.fetchPage('/refreshed'), [[invoiceDetail.id,'311','edit','enabled']]);
+  // The person's next act ends the click on 311.
+  await invoices.page.mouse.click(1200, 700);
   // A table's first cell needs a unique JSON row. The two lists share 71.
   const desk = await invoices.fetchPage('/desk');
   await invoices.page.evaluate(() => {

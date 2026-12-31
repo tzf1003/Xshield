@@ -61,10 +61,12 @@
   }
   const gates = ['disabled', 'hidden', 'readonly', 'aria-disabled', 'aria-hidden', 'aria-readonly', 'aria-busy',
     'inert', 'class', 'style'];
+  // What a control is told to do, and the words it is known by.
+  const told = ['onclick', 'name', 'value', 'type', 'formaction', 'href', 'title', 'aria-label'];
   const rows = 'tr,[role=row],li,article';
   function attribute(node, name) {
     name = String(name).toLowerCase();
-    if (gates.includes(name) || name === 'id' || name.startsWith('data-')) wrote(node, name);
+    if (gates.includes(name) || told.includes(name) || name === 'id' || name.startsWith('data-')) wrote(node, name);
   }
   function method(type, name, note) {
     const original = type?.prototype[name];
@@ -102,6 +104,20 @@
   setter(Element, 'ariaBusy', el => wrote(el, 'aria-busy'));
   setter(Element, 'className', el => wrote(el, 'class'));
   setter(Element, 'id', el => { if (el.matches(rows)) wrote(el, 'id'); });
+  setter(HTMLElement, 'title', el => wrote(el, 'title'));
+  setter(Element, 'ariaLabel', el => wrote(el, 'aria-label'));
+  for (const [property, name] of [['name', 'name'], ['type', 'type'], ['formAction', 'formaction']]) {
+    setter(window.HTMLButtonElement, property, el => wrote(el, name));
+    setter(window.HTMLInputElement, property, el => wrote(el, name));
+  }
+  setter(window.HTMLButtonElement, 'value', el => wrote(el, 'value'));
+  // Elsewhere an input's value is what it holds now, not an attribute.
+  setter(window.HTMLInputElement, 'value', el => {
+    if (/^(?:button|submit|reset|image|hidden|checkbox|radio)$/.test(el.type)) wrote(el, 'value');
+  });
+  for (const name of ['href', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) {
+    setter(window.HTMLAnchorElement, name, el => wrote(el, 'href'));
+  }
   const owners = new WeakMap();
   const classList = Object.getOwnPropertyDescriptor(Element.prototype, 'classList');
   if (classList?.get) {
@@ -380,7 +396,6 @@
     sources.delete(id);
     if (sources.size >= 512) sources.delete(sources.keys().next().value);
     sources.set(id, candidates);
-    if (interaction?.item?.object === id) interaction = undefined;
     dirty = true;
   }
   function resolve(id, kind, shownAs) {
@@ -589,7 +604,44 @@
   }
   // Rows whose number was read, and those that something other than the
   // page's own code has given another one since.
-  const named = new WeakMap(), renamed = new WeakMap();
+  const named = new WeakMap(), renamed = new WeakMap(), shifted = new Set();
+  function shift(el, cause) {
+    renamed.set(el, cause);
+    if (shifted.size < maxControls) shifted.add(el);
+  }
+  // Attributes that something other than the page put on an element. Their
+  // later values are that program's own business.
+  const foreignOwn = new WeakMap();
+  // A value the page gave a control, changed by something else: what it sends
+  // or which operation it is may no longer be what the page put up.
+  function reword({target, attributeName:name, oldValue}) {
+    const value = target.getAttribute(name);
+    if (oldValue === value) return;
+    const data = name.startsWith('data-');
+    if (!data && name !== 'class' && !told.includes(name)) return;
+    if (oldValue === null) {
+      if (foreign(target, name)) foreignOwn.set(target, (foreignOwn.get(target) || new Set()).add(name));
+      return;
+    }
+    if (foreignOwn.get(target)?.has(name)) return;
+    const control = target.closest(controls);
+    if (name === 'class') {
+      // Only a class that other controls carry can tell the page what to do.
+      const before = oldValue.split(/\s+/);
+      const gained = (value || '').split(/\s+/).filter(word => word && !before.includes(word));
+      if (!control || !gained.length || ![...document.querySelectorAll(controls)].slice(0, maxControls)
+        .some(other => other !== control && gained.some(word => other.classList.contains(word)))) return;
+    } else if (name === 'title' || name === 'aria-label' ||
+        (name === 'value' && target.matches('input[type=button],input[type=submit],input[type=reset]'))) {
+      // A translator rewrites words. Only naming another operation counts.
+      if (action(oldValue) === action(value ?? '')) return;
+    }
+    let cause = foreign(target, name);
+    if (cause && data && writes.get(target)?.has('dataset')) cause = foreign(target, 'dataset');
+    if (!cause) return;
+    const held = control ? [control] : [...target.querySelectorAll(controls)].slice(0, maxControls);
+    for (const el of held) taint(el, cause);
+  }
   const identityName = name => name === 'id' || (name.startsWith('data-') && idKey(name.slice(5)));
   const identityOf = el => [...el.attributes].slice(0, 24).filter(attr => identityName(attr.name))
     .map(attr => attr.value).join(' ') || leading(el) || '';
@@ -604,18 +656,19 @@
     for (const record of records) {
       const target = record.target, name = record.attributeName;
       if (record.type === 'attributes') {
+        reword(record);
         // An element's own id numbers a record only on a row.
         if (!identityName(name) || record.oldValue === target.getAttribute(name) ||
             (name === 'id' && !target.matches(rows))) continue;
         let cause = foreign(target, name);
         if (cause && name.startsWith('data-') && writes.get(target)?.has('dataset')) cause = foreign(target, 'dataset');
-        if (cause) renamed.set(target, cause);
+        if (cause) shift(target, cause);
         continue;
       }
       const cause = foreign(target, record.type === 'characterData' ? 'text' : 'children');
       const row = (target.nodeType === 1 ? target : target.parentElement)?.closest(rows);
       if (row && named.has(row) && identityOf(row) !== named.get(row)) {
-        if (cause) renamed.set(row, cause);
+        if (cause) shift(row, cause);
         else named.set(row, identityOf(row));
       }
       if (!cause) for (const node of record.addedNodes || []) noteRows(node);
@@ -772,7 +825,14 @@
   }
 
   // Which controls became usable through a change the page did not make.
-  const tampered = new Map(), usable = new WeakMap();
+  const tampered = new Map(), usable = new WeakMap(), home = new WeakMap();
+  // The row or numbered box a control sits in.
+  function holderOf(el) {
+    for (let n = el, i = 0; n && i < 12; n = n.parentElement, i++) {
+      if (n.matches(rows) || [...n.attributes].slice(0, 24).some(attr =>
+        attr.name.startsWith('data-') && idKey(attr.name.slice(5)))) return n;
+    }
+  }
   const liftable = ['disabled', 'hidden', 'readonly', 'inert'];
   // Set when a mark found no room. It then holds for the whole page.
   let overflowed;
@@ -880,6 +940,12 @@
     for (const [el, {cause, added, lifted}] of causes) {
       const before = usable.get(el), now = availability(el);
       usable.set(el, now);
+      if (added) {
+        const holder = holderOf(el);
+        // Moved by something else, it now speaks for another record.
+        if (cause && home.has(el) && home.get(el) !== holder) taint(el, cause);
+        home.set(el, holder);
+      }
       // A control first seen already usable counts only if the change shows it was not.
       if (cause && now === 'enabled' && before !== 'enabled' && (before !== undefined || added || lifted)) {
         taint(el, cause);
@@ -896,6 +962,7 @@
     for (const el of [...document.querySelectorAll(controls)].slice(0, maxControls)) {
       const before = usable.get(el), now = availability(el);
       usable.set(el, now);
+      if (!home.has(el)) home.set(el, holderOf(el));
       if (check && before !== undefined && before !== 'enabled' && now === 'enabled') risen.push(el);
     }
     if (check && !risen.length) return;
@@ -987,7 +1054,7 @@
         const item = itemFor(el, el.closest('[role=menu]') ? scan() : new Map(), true);
         const at = performance.now();
         const within = el.closest(overlays);
-        if (item) interaction = {item:{...item, clicked:true}, at};
+        if (item) interaction = {item:{...item, clicked:true}, at, until:at + 2000};
         // The button of a confirmation or of a form in a dialog names no
         // record. It answers for the control that opened the dialog.
         else if (within && prior && at - prior.at < 600000) {
@@ -1006,10 +1073,10 @@
           const tamper = carried.tamper || tampered.get(el);
           delete carried.tamper;
           if (tamper && carried.state === 'enabled') carried.tamper = tamper;
-          interaction = {[held]: carried, at};
+          interaction = {[held]: carried, at, until:at + 2000};
         } else {
           const button = buttonFor(el);
-          if (button) interaction = {button, at};
+          if (button) interaction = {button, at, until:at + 2000};
         }
         // Anything chosen outside a dialog ends the one before it.
         if (!within || interaction) opened = interaction;
@@ -1017,6 +1084,11 @@
       mark();
     }, true);
   }
+  // Typing is the person's next act, so what follows is not the click's.
+  addEventListener('input', event => {
+    if (event.isTrusted && event.target.matches?.('textarea,[contenteditable=true],' +
+        'input:not([type=checkbox],[type=radio],[type=range],[type=file],[type=color])')) interaction = undefined;
+  }, true);
   function scan() {
     const found = new Map(), menus = new Map(), nodes = [];
     const walker = document.createTreeWalker(document, NodeFilter.SHOW_ELEMENT);
@@ -1058,27 +1130,31 @@
 
   // Coalesce DOM changes until actual traffic. Metadata-only reports still
   // link fresh origin responses to this document. No separate reporting IO.
-  function report(prefetch, method) {
+  function report(prefetch) {
     if (seq >= 0xffffffff) return;
     // Called from the wrapped fetch and send, so the caller is on the stack.
     const scripted = !fromPage(capture().stack);
     examine();
     const now = performance.now();
     if (now - interval >= 250) { scanCost = 0; interval = now; }
-    const clicked = interaction && now - interaction.at < 1000 ? interaction : undefined;
+    // Every request made while the click is being answered. One the page did
+    // not start says so beside it, for the gateway to weigh.
+    const clicked = interaction && now < interaction.until ? interaction : undefined;
     const current = clicked?.item;
     const unseen = observer.takeRecords();
     rename(unseen);
     if (unseen.length) dirty = true;
-    if (dirty && (clicked || scanCost < 16384)) scan();
-    // A read that runs ahead of the write, such as fetching a key to seal it
-    // with, leaves the click for the write.
-    if (!/^(?:get|head)$/i.test(method)) interaction = undefined;
+    if (dirty && ((clicked && now - clicked.at < 1000) || scanCost < 16384)) scan();
     const stamp = {v:1, page, seq:++seq, prefetch, items:[]};
     if (scripted) stamp.scripted = true;
     // The state at the click, as for a record's control.
     if (clicked?.button) stamp.button = clicked.button;
     if (overflowed) stamp.tamper = overflowed;
+    // A toolbar acts on rows that carry no control of their own.
+    for (const row of shifted) {
+      if (!row.isConnected) shifted.delete(row);
+      else stamp.tamper ||= renamed.get(row);
+    }
     // A changed control the report cannot tie to an object is noted for the page.
     for (const [el, cause] of tampered) {
       if (!el.isConnected) tampered.delete(el);
@@ -1096,8 +1172,9 @@
       // The state at the click counts. A menu closes and a button locks itself
       // before the request leaves.
       const known = snapshot.get(preferred), tamper = known?.tamper || current.tamper;
-      entries.unshift([preferred, {...current, ...(known?.state === 'unknown' && {state:'unknown'}),
-        ...(tamper && {tamper})}]);
+      // A later answer may have listed the record again.
+      entries.unshift([preferred, {...current, ...(known && {source:known.source}),
+        ...(known?.state === 'unknown' && {state:'unknown'}), ...(tamper && {tamper})}]);
     }
     for (const [key, item] of entries) {
       if (key === preferred && stamp.items.length) continue;
@@ -1116,7 +1193,12 @@
       stamp.items.push(item);
       if (!item.selection && snapshot.has(key)) sent.set(key, signature);
     }
-    return {encoded:encode(stamp), stamp:{seq, prefetch}};
+    return {encoded:encode(stamp), stamp:{seq, prefetch}, click:clicked};
+  }
+
+  // A click lasts while what it set off is still being answered.
+  function answered(click) {
+    if (click) click.until = Math.min(click.at + 10000, Math.max(click.until, performance.now() + 1000));
   }
 
   function local(url) {
@@ -1169,8 +1251,7 @@
       if (url && !init?.integrity && !request?.integrity && (!mode || ['cors','same-origin'].includes(mode))) {
         const headers = new Headers(init?.headers ?? request?.headers);
         if (![...headers.keys()].some(skip)) {
-          event = report(background(url, headers.get('purpose') || headers.get('x-purpose')),
-            init?.method ?? request?.method ?? 'GET');
+          event = report(background(url, headers.get('purpose') || headers.get('x-purpose')));
           if (event) {
             headers.set(header, event.encoded);
             next = {...init, headers, mode:'same-origin'};
@@ -1181,6 +1262,7 @@
     const result = fetch.call(this, input, next);
     if (!event) return result;
     return result.then(response => {
+      answered(event.click);
       try { track(response, event.stamp); } catch {}
       return response;
     });
@@ -1199,7 +1281,7 @@
     const result = open.call(this, method, url, ...args);
     try {
       const target = args.length <= 1 && local(url);
-      if (target) requests.set(this, {url:target, method, prefetch:background(target)});
+      if (target) requests.set(this, {url:target, prefetch:background(target)});
     } catch {}
     return result;
   };
@@ -1216,12 +1298,13 @@
     const state = requests.get(this);
     requests.delete(this);
     try {
-      const event = state && report(state.prefetch, state.method);
+      const event = state && report(state.prefetch);
       if (event) {
         setRequestHeader.call(this, header, event.encoded);
         const ready = () => {
           if (this.readyState !== 4 && this.readyState !== 1) return;
           this.removeEventListener('readystatechange', ready, true);
+          if (this.readyState === 4) answered(event.click);
           try {
             const url = local(this.responseURL);
             if (this.readyState !== 4 || this.status < 200 || this.status >= 300 ||

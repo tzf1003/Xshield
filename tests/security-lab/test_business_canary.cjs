@@ -38,6 +38,11 @@ const app = `addEventListener('DOMContentLoaded', () => {
   // Rows that name their record in an attribute and in the first cell.
   el('box').insertAdjacentHTML('afterend', '<table><tbody><tr id=r1 data-id="501"><td>x</td>' +
     '<td><button>edit</button></td></tr><tr><td id=c2>502</td><td><button>edit</button></td></tr></tbody></table>');
+  // Controls that say what they do, and a row that only says its number.
+  el('box').insertAdjacentHTML('afterend', '<table><tbody><tr data-id="505"><td>' +
+    '<button id=op class=act data-op=print title="打印">打印</button></td></tr>' +
+    '<tr id=other data-id="506"><td><button class="act discharge">x</button></td></tr>' +
+    '<tr id=bare data-id="507"><td>507</td></tr></tbody></table>');
   fetch('/api/rows').then(response => response.json());
   const sheet = () => Object.assign(document.createElement('link'), {rel:'stylesheet', href:'/reveal.css'});
   window.addSheet = () => document.head.appendChild(sheet());
@@ -91,6 +96,12 @@ const app = `addEventListener('DOMContentLoaded', () => {
     () => el('c2').closest('tbody').innerHTML = '<tr><td>503</td><td><button>edit</button></td></tr>',
     () => el('r1').id = 'row-503',
     () => { el('r1').cells[0].appendChild(document.createElement('input')).id = 'field-9'; },
+    () => el('op').setAttribute('data-op', 'discharge'),
+    () => el('op').dataset.op = 'discharge',
+    () => el('op').title = '删除',
+    () => el('op').classList.add('discharge'),
+    () => el('other').cells[0].appendChild(el('op')),
+    () => el('bare').dataset.id = '509',
   ];
   window.touch = () => { el('edit').style.color = 'red'; };
   el('ping').onclick = () => {
@@ -174,7 +185,7 @@ async function main() {
   }
   try {
     // The page enabling its own controls, in the ways applications do.
-    for (let way = 0; way < 43; way++) {
+    for (let way = 0; way < 49; way++) {
       await expect('page way ' + way, [], tab => tab.page.evaluate(n => { window.way = window.ways[n]; }, way)
         .then(() => ping(tab.page)).then(() => tab.page.waitForTimeout(50)));
     }
@@ -249,6 +260,28 @@ async function main() {
         {backendNodeIds:[node.children[0].backendNodeId]});
       await tab.cdp.send('DOM.setNodeValue', {nodeId:nodeIds[0], value:'503'});
     });
+    // What a control is told to do, rewritten or carried to another record.
+    const set = (selector, name, value) => async tab =>
+      tab.cdp.send('DOM.setAttributeValue', {nodeId:await tab.node(selector), name, value});
+    await expect('console rewrites an order', ['script'], tab => tab.run("document.getElementById('op').dataset.op = 'discharge'"));
+    await expect('elements panel rewrites an order', ['dom_edit'], set('#op', 'data-op', 'discharge'));
+    await expect('elements panel renames an operation', ['dom_edit'], set('#op', 'title', '删除'));
+    await expect('a translator rewrites words', [], set('#op', 'title', 'Print'));
+    await expect('an attribute of its own', [], async tab => {
+      await set('#op', 'data-extension', 'a')(tab);
+      await set('#op', 'data-extension', 'b')(tab);
+    });
+    await expect('a class of its own', [], set('#op', 'class', 'act translated'));
+    await expect('elements panel borrows a class', ['dom_edit'], set('#op', 'class', 'act discharge'));
+    await expect('elements panel moves a button to another row', ['dom_edit'], async tab => {
+      const {root} = await tab.cdp.send('DOM.getDocument', {depth:-1});
+      const [nodeId, targetNodeId] = await Promise.all(['#op', '#other td'].map(async selector =>
+        (await tab.cdp.send('DOM.querySelector', {nodeId:root.nodeId, selector})).nodeId));
+      await tab.cdp.send('DOM.moveTo', {nodeId, targetNodeId});
+    });
+    await expect('console moves a button to another row', ['script'], tab =>
+      tab.run("document.querySelector('#other td').append(document.getElementById('op'))"));
+    await expect('elements panel renumbers a row with no control', ['dom_edit'], set('#bare', 'data-id', '509'));
     await expect('console fetch', ['scripted'], tab => tab.run("fetch('/api/x')"));
     await expect('console await fetch', ['scripted'], tab => tab.run("await fetch('/api/x')", true));
     await expect('console click', ['scripted'], tab => tab.run("document.getElementById('ping').click()"));
