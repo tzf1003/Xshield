@@ -1273,7 +1273,11 @@ mod tests {
                     .render(html, &id(1))
                     .unwrap();
                 let output = std::str::from_utf8(&output).unwrap();
-                assert_eq!(output.contains(r#"data-xhr="report""#), expected, "{output}");
+                assert_eq!(
+                    output.contains(r#"data-xhr="report""#),
+                    expected,
+                    "{output}"
+                );
                 assert!(!output.contains(r#"data-xhr="self""#));
             }
             let enabled = rewrite.with_local_context(true);

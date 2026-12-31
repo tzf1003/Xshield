@@ -366,7 +366,7 @@ pub fn set(response: &mut ResponseHeader, tls: bool, token: Option<&str>) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::{leaves_host, Origin, RequestHeader, ResponseHeader, set, take};
+    use super::{Origin, RequestHeader, ResponseHeader, leaves_host, set, take};
 
     #[test]
     fn document_and_chat_share_the_full_origin_only_for_unambiguous_requests() {
