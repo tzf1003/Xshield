@@ -358,13 +358,13 @@ impl Object {
             Some(right) if right.place.is_some_and(|p| !p.conflicts(place)) => proof,
             Some(right) if right.place.is_none() && right.prohibited() => proof,
             _ => self.prove(
-                Right {
+                self.unplaced_bar(action).unwrap_or(Right {
                     source: seen.source,
                     interval: seen.since,
                     permission: None,
                     ui: None,
                     place: Some(seen.place),
-                },
+                }),
                 now,
             ),
         }
@@ -401,6 +401,13 @@ impl Object {
         dropped
     }
 
+    fn unplaced_bar(&self, action: Option<Action>) -> Option<Right> {
+        self.barred
+            .iter()
+            .find(|(barred, right)| Some(*barred) == action && right.place.is_none())
+            .map(|(_, right)| *right)
+    }
+
     /// Replace a right without losing another parent's prohibition.
     fn replace(&mut self, action: Action, right: Right) {
         self.barred.retain(|(barred, old)| {
@@ -415,8 +422,14 @@ impl Object {
             && let (Some(before), Some(after)) = (old.place, right.place)
             && before.conflicts(after)
         {
-            if self.barred.len() >= PLACES {
-                self.barred.remove(0);
+            if self.barred.len() >= PLACES
+                && let Some(index) = self.barred.iter().position(|(_, old)| old.place.is_some())
+            {
+                // Its parent is forgotten, so it holds below every parent.
+                let (action, old) = self.barred.remove(index);
+                if self.unplaced_bar(Some(action)).is_none() {
+                    self.barred.push((action, Right { place: None, ..old }));
+                }
             }
             self.barred.push((action, old));
         }

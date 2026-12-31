@@ -383,3 +383,74 @@ fn a_parameter_does_not_turn_an_offered_address_into_another_operation() {
         assert_ne!(origin(&input), "allow", "{path}");
     }
 }
+
+#[test]
+fn a_contributed_link_offers_nothing_whatever_surrounds_it() {
+    for (link, path) in [
+        (
+            r#"<a rel="ugc" data-url="/patients/999/delete">x</a>"#,
+            "/patients/999/delete",
+        ),
+        (
+            r#"<div data-patient-id="999"><a rel="nofollow" href="/patients/999/delete">x</a></div>"#,
+            "/patients/999/delete",
+        ),
+    ] {
+        for (html, shown) in [
+            (link.to_owned(), false),
+            (link.replace("nofollow", "x").replace("ugc", "x"), true),
+        ] {
+            let mut lab = Lab::new();
+            lab.fetch(1, "/patients", &format!("<html>{html}</html>"));
+            let input = lab.request(2, "POST", path, "", None);
+            assert_eq!(origin(&input) == "allow", shown, "{html}");
+        }
+    }
+}
+
+#[test]
+fn only_a_form_that_sends_a_request_offers_its_address() {
+    for (form, button, shown) in [
+        ("get", "", true),
+        ("dialog", "", false),
+        ("get", " formmethod=\"dialog\"", false),
+    ] {
+        let mut lab = Lab::new();
+        let page = format!(
+            r#"<html><form method="{form}" action="/patients/999"><button{button}>x</button></form></html>"#
+        );
+        lab.fetch(1, "/patients", &page);
+        let input = lab.request(2, "GET", "/patients/999", "", None);
+        assert_eq!(origin(&input) == "allow", shown, "{form}{button}");
+    }
+}
+
+#[test]
+fn only_the_exact_spelling_of_an_offered_address_counts() {
+    let mut lab = Lab::new();
+    lab.fetch(1, "/new", r#"{"redirect":"/bob/ops/issues/9/title/"}"#);
+    for (id, path, shown) in [
+        (2, "/bob/ops/issues/9/title/", true),
+        (3, "/bob/ops/issues/9/title", false),
+    ] {
+        let input = lab.request(id, "GET", path, "", None);
+        assert_eq!(origin(&input) == "allow", shown, "{path}");
+    }
+}
+
+#[test]
+fn a_redirect_counts_only_for_the_host_the_browser_opens() {
+    for (host, shown) in [
+        ("local.test", true),
+        ("local.test:8443", true),
+        ("local.test:pw@evil.test", false),
+        ("local.test@evil.test", false),
+        ("evil.test", false),
+    ] {
+        let mut lab = Lab::new();
+        let reply = format!(r#"{{"redirect":"https://{host}/patients/999"}}"#);
+        lab.fetch(1, "/new", &reply);
+        let input = lab.request(2, "GET", "/patients/999", "", None);
+        assert_eq!(origin(&input) == "allow", shown, "{host}");
+    }
+}

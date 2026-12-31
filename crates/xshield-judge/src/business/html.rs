@@ -157,9 +157,6 @@ impl<'a> Tag<'a> {
             .or_else(|| self.get("formaction"));
         let (verb, target) = if let Some(url) = url {
             let Some(pair) = link(url) else { return };
-            if row.is_none() && self.contributed() {
-                return;
-            }
             pair
         } else {
             (None, None)
@@ -200,6 +197,13 @@ impl<'a> Tag<'a> {
                 .or_else(|| (self.name == "a" && target.is_some()).then_some(Action::View));
             if let Some(action) = op {
                 record(&mut actions, action, Permission::Allow);
+            }
+        }
+        if self.contributed() {
+            // Whoever wrote the link cannot grant anything with it.
+            actions.retain(|_, permission| *permission == Permission::Deny);
+            if actions.is_empty() {
+                return;
             }
         }
         // A local action URL may be named for the operation's destination

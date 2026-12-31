@@ -190,3 +190,24 @@ fn a_repeated_listing_keeps_a_pending_decision_and_an_old_one_expires() {
     let old = action(&mut lab, 5, "PATCH", "/lin/ops/issues/1", None);
     assert_eq!(origins(&old), ["expired"]);
 }
+
+#[test]
+fn forgetting_the_parent_of_a_prohibition_keeps_the_prohibition() {
+    let mut lab = Lab::new();
+    // One denial for each parent, then a page that offers the first address.
+    let mut id = 0;
+    for a in 'a'..='c' {
+        for b in 'a'..='z' {
+            id += 1;
+            let page = format!(
+                r#"<html><a href="/lin/{a}{b}/issues/1" data-can-delete="false">First</a></html>"#
+            );
+            lab.fetch(id, &format!("/lin/{a}{b}/issues"), &page);
+        }
+    }
+    let path = "/lin/aa/issues/1/delete";
+    let page = format!(r#"<html><button data-url="{path}">x</button></html>"#);
+    lab.fetch(90, "/home", &page);
+    let input = action(&mut lab, 91, "POST", path, None);
+    assert_ne!(origins(&input), ["allow"]);
+}

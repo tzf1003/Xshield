@@ -37,7 +37,6 @@ pub(in crate::business) fn address(key: &ContextKey, method: &str, path: &str) -
         _ => return None,
     };
     let path = path.strip_prefix('/')?;
-    let path = path.strip_suffix('/').unwrap_or(path);
     let plain = path.len() <= 1024
         && !path.split('/').any(|s| matches!(s, "." | ".."))
         && !path.starts_with('/')
@@ -104,12 +103,15 @@ impl Offers {
             "base" => self.moved = true,
             "fieldset" => self.fieldsets.push(disabled),
             "form" => {
-                let post = tag
-                    .get("method")
-                    .is_some_and(|m| m.eq_ignore_ascii_case("post"));
+                let method = tag.get("method").unwrap_or_default();
+                // A dialog form closes its dialog and sends nothing.
+                let action = tag
+                    .get("action")
+                    .or(Some(""))
+                    .filter(|_| !method.eq_ignore_ascii_case("dialog"));
                 self.form = Some(Form {
-                    post,
-                    path: resolve(document, tag.get("action").unwrap_or_default()),
+                    post: method.eq_ignore_ascii_case("post"),
+                    path: action.and_then(|action| resolve(document, action)),
                     disabled,
                     submit: None,
                     fields: Vec::new(),
@@ -127,6 +129,9 @@ impl Offers {
                 }
             }
             _ => {}
+        }
+        if tag.contributed() {
+            return;
         }
         // A scripted control names its endpoint in a data attribute. Take it
         // only for an operation below an object, never for the object itself:
@@ -151,7 +156,10 @@ impl Offers {
         if (tag.name == "button" && matches!(ty.as_str(), "" | "submit"))
             || (tag.name == "input" && matches!(ty.as_str(), "submit" | "image"))
         {
-            let enabled = !disabled && !form.disabled && tag.get("formaction").is_none();
+            let enabled = !disabled
+                && !form.disabled
+                && tag.get("formaction").is_none()
+                && tag.get("formmethod").is_none();
             form.submit = Some(form.submit.unwrap_or_default() | enabled);
         }
         let Some(name) = tag.get("name").filter(|_| !disabled) else {

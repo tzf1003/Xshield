@@ -386,7 +386,10 @@ impl Reader<'_> {
         let Some(url) = url else { return };
         let url = url.split_once("://").map_or(Some(url), |(scheme, rest)| {
             let (authority, _) = rest.split_once('/')?;
-            let host = authority.split(':').next().unwrap_or_default();
+            let host = authority
+                .rsplit_once(':')
+                .filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()))
+                .map_or(authority, |(host, _)| host);
             let own = self.site.hosts().iter().any(|known| {
                 known.eq_ignore_ascii_case(authority) || known.eq_ignore_ascii_case(host)
             });
