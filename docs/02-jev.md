@@ -129,12 +129,12 @@
       "action": "edit", "declared_operation": null, "action_from": "route",
       "fields": ["title"], "entry": false, "complete": true
     },
-    "session": { "role": "ordinary", "evidence": "complete" },
+    "session": { "role": "ordinary", "evidence": "complete", "tamper": "unobserved", "report": "unobserved" },
     "targets": [{
       "at": "path[1]", "kind": "order", "shown": "same_kind",
       "shown_in": [{ "method": "GET", "route": "/orders", "field": "id", "kind": "order", "scope": "own" }],
       "grant": "undeclared", "fields_grant": "undeclared",
-      "page": "enabled", "page_from": "browser", "owner": "undeclared"
+      "page": "enabled", "page_from": "browser", "tamper": "unobserved", "owner": "undeclared"
     }],
     "function": "known",
     "recent": [{ "method": "GET", "route": "/orders", "status": 200 }]
@@ -161,10 +161,15 @@
 | `fields_grant` | `inside`、`outside`、`undeclared`，提交的字段是否都在源站给出的可写范围内 |
 | `page` | `enabled`、`disabled`、`hidden`、`unobserved`，看到控件但认不出状态时也是 `unobserved` |
 | `page_from` | `browser` 是页面脚本上报，可以伪造。`gateway` 是网关从源站页面读出。没有观察时为 `none` |
+| `targets[].tamper` | `none`、`dom_edit`、`script`、`unobserved`：这个对象、这个操作的控件是否被页面自身代码以外的途径改成可用（改动页面元素，或在控制台执行代码）。预留，目前总是 `unobserved` |
+| `session.tamper` | `none`、`other`、`unobserved`：本次登录是否在别的对象或操作上发生过篡改。预留，目前总是 `unobserved` |
+| `session.report` | `consistent`、`partial`、`conflict`、`missing`、`unobserved`：多条上报通道是否一致。`missing` 是该到的没到，`unobserved` 是没有启用多通道。预留，目前总是 `unobserved` |
 | `owner` | 预留，目前总是 `undeclared` |
 | `function` | `admin_only`、`known`、`unknown`、`undeclared`，来自功能表。`admin_only` 表示非管理员调用管理功能 |
 
 `access` 不含请求原文和对象编号。`attack` 含脱敏后的请求原文，长值按 [2.2](#22-调用内容) 的规则分片，合计最多 64 KiB，放不下或请求体没有完整解析时 `complete` 为 `false`。`template` 标出 GraphQL 文档，用户填写的内容在变量里。凭证和口令类字段两份里都只有 `<redacted>`。一个值里面还套着这类字段时（超过提取深度的 JSON、写成字符串的 JSON、GraphQL 文档里写死的口令、查询串或 XML），整个值换成 `<redacted>`，并把 `complete` 置为 `false`。`input` 不写入判定日志。
+
+篡改记录只供模型判断，网关不因它直接拦截，源站明确禁止等现有规则不变。`grant` 为 `allow` 时篡改不改变结论。`grant` 为 `undeclared` 且 `targets[].tamper` 为 `dom_edit` 或 `script` 时，按钮不能当授权，应判越权。`report` 为 `conflict` 且只能靠 `page` 作依据时，证据不足。`partial` 或 `session.tamper` 为 `other` 单独出现时不改变结论。这些记录来自浏览器，`none` 不能证明页面没有被改过。
 
 模型须先核对 `v`，不认识的版本或缺少 `input` 时两问都答 `UNKNOWN`。网关的放行复核不变，见[答复和执行](#答复和执行)。
 

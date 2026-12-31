@@ -136,6 +136,10 @@ fn access(
         "session": {
             "role": facts.role,
             "evidence": if business.gap { "gap" } else { "complete" },
+            // Reserved until the page script records tampering and reports
+            // over several channels.
+            "tamper": "unobserved",
+            "report": "unobserved",
         },
         "targets": targets,
         "function": facts.function,
@@ -176,6 +180,7 @@ fn target(item: &TargetEvidence, references: &[Reference<'_>]) -> Value {
         "fields_grant": detail.fields,
         "page": page,
         "page_from": page_from,
+        "tamper": "unobserved",
         // Reserved: the gateway cannot establish ownership yet.
         "owner": "undeclared",
     })

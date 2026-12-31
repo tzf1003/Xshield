@@ -131,6 +131,10 @@ async fn an_enabled_control_is_reported_as_browser_evidence_beside_an_undeclared
     assert_eq!(target["grant"], "undeclared");
     assert_eq!(target["page"], "enabled");
     assert_eq!(target["page_from"], "browser");
+    // Nothing records tampering yet, so its absence is not claimed.
+    assert_eq!(target["tamper"], "unobserved");
+    assert_eq!(access["session"]["tamper"], "unobserved");
+    assert_eq!(access["session"]["report"], "unobserved");
     assert_eq!(target["shown_in"][0]["route"], "/orders");
     assert!(!access.to_string().contains("1001"));
     // Request text reaches the attack input only, never the record, and a
