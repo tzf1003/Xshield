@@ -61,9 +61,10 @@
   }
   const gates = ['disabled', 'hidden', 'readonly', 'aria-disabled', 'aria-hidden', 'aria-readonly', 'aria-busy',
     'inert', 'class', 'style'];
+  const rows = 'tr,[role=row],li,article';
   function attribute(node, name) {
     name = String(name).toLowerCase();
-    if (gates.includes(name)) wrote(node, name);
+    if (gates.includes(name) || name === 'id' || name.startsWith('data-')) wrote(node, name);
   }
   function method(type, name, note) {
     const original = type?.prototype[name];
@@ -151,6 +152,13 @@
       style.set?.call(this, value);
     }});
   }
+  const dataset = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'dataset');
+  if (dataset?.get) {
+    Object.defineProperty(HTMLElement.prototype, 'dataset', {...dataset, get() {
+      wrote(this, 'dataset');
+      return dataset.get.call(this);
+    }});
+  }
   const typed = new WeakMap();
   for (const type of [HTMLElement, window.SVGElement]) {
     const map = type && Object.getOwnPropertyDescriptor(type.prototype, 'attributeStyleMap');
@@ -183,14 +191,17 @@
   for (const name of ['insertAdjacentHTML', 'insertAdjacentElement']) method(Element, name, around);
   method(Node, 'removeChild', children);
   method(Element, 'remove', beside);
-  // Text of a style element changed in place.
-  const styleText = node => { if (node.parentNode?.nodeName === 'STYLE') wrote(node.parentNode, 'text'); };
+  // Text of a style element or of a table row changed in place.
+  const styleText = node => {
+    if (node.parentNode?.nodeName === 'STYLE') wrote(node.parentNode, 'text');
+    else if (node.parentElement?.closest(rows)) wrote(node, 'text');
+  };
   for (const name of ['appendData', 'insertData', 'deleteData', 'replaceData']) {
     method(window.CharacterData, name, styleText);
   }
   setter(window.CharacterData, 'data', styleText);
   const rewritten = node => {
-    if (node.nodeName === 'STYLE') wrote(node, 'children');
+    if (node.nodeName === 'STYLE' || (node.nodeType === 1 && node.closest(rows))) wrote(node, 'children');
     else styleText(node);
   };
   setter(Node, 'textContent', rewritten);
@@ -575,8 +586,42 @@
       return;
     }
   }
+  // Rows whose number was read, and those that something other than the
+  // page's own code has given another one since.
+  const named = new WeakMap(), renamed = new WeakMap();
+  const identityName = name => name === 'id' || (name.startsWith('data-') && idKey(name.slice(5)));
+  const identityOf = el => [...el.attributes].slice(0, 24).filter(attr => identityName(attr.name))
+    .map(attr => attr.value).join(' ') || leading(el) || '';
+  // Remembers what a row the page puts up says, before anyone asks.
+  function noteRows(root) {
+    if (root.nodeType !== 1) return;
+    const found = root.matches(rows) ? [root] : [...root.querySelectorAll(rows)].slice(0, maxControls);
+    for (const row of found) named.set(row, identityOf(row));
+  }
+  function rename(records) {
+    if (!loaded) return;
+    for (const record of records) {
+      const target = record.target, name = record.attributeName;
+      if (record.type === 'attributes') {
+        if (!identityName(name) || record.oldValue === target.getAttribute(name)) continue;
+        let cause = foreign(target, name);
+        if (cause && name.startsWith('data-') && writes.get(target)?.has('dataset')) cause = foreign(target, 'dataset');
+        if (cause) renamed.set(target, cause);
+        continue;
+      }
+      const cause = foreign(target, record.type === 'characterData' ? 'text' : 'children');
+      const row = (target.nodeType === 1 ? target : target.parentElement)?.closest(rows);
+      if (row && named.has(row) && identityOf(row) !== named.get(row)) {
+        if (cause) renamed.set(row, cause);
+        else named.set(row, identityOf(row));
+      }
+      if (!cause) for (const node of record.addedNodes || []) noteRows(node);
+    }
+  }
   function objectIn(el) {
+    let moved;
     for (let n = 0; el && n < 12; n++, el = el.parentElement) {
+      moved ||= renamed.get(el);
       let id, kind = collection(el.getAttribute('data-object-type'));
       for (let i = 0; i < Math.min(24, el.attributes.length); i++) {
         const attr = el.attributes[i];
@@ -587,12 +632,17 @@
         id = value;
         kind ||= hint;
       }
-      if (id) return {id, kind};
-      if (el.matches('tr,[role=row],li,article')) {
+      if (id) {
+        const row = el.closest(rows);
+        if (row) named.set(row, identityOf(row));
+        return {id, kind, moved: moved || (row && renamed.get(row))};
+      }
+      if (el.matches(rows)) {
+        named.set(el, identityOf(el));
         const rowId = /^(?:row|item|record|order)[-_](.+)$/i.exec(el.id);
-        if (rowId && identifier(rowId[1])) return {id:rowId[1], kind};
+        if (rowId && identifier(rowId[1])) return {id:rowId[1], kind, moved};
         const number = leading(el);
-        if (number && number.length < 32 && sources.has(number)) return {id:number, kind, cell:true};
+        if (number && number.length < 32 && sources.has(number)) return {id:number, kind, cell:true, moved};
         break;
       }
     }
@@ -710,7 +760,7 @@
     if (!data) return;
     const state = availability(el);
     if (state === 'enabled' || state === 'disabled') data.shown = true;
-    const cause = state === 'enabled' && tampered.get(el);
+    const cause = state === 'enabled' && (ref?.moved || tampered.get(el));
     return {source: data.source, object, action: verb, state, ...(cause && {tamper: cause})};
   }
 
@@ -868,6 +918,7 @@
     canary.observe(document.documentElement, {...watched, childList:true});
     measure(false);
     loaded = true;
+    noteRows(document.documentElement);
   }
   addEventListener('visibilitychange', () => inspect(canary.takeRecords()), true);
   if (document.readyState === 'loading') addEventListener('DOMContentLoaded', watch, {once:true});
@@ -881,8 +932,9 @@
     interaction = opened = undefined;
     mark();
   };
-  const observer = new MutationObserver(mark);
-  observer.observe(document, {subtree:true, childList:true, attributes:true, characterData:true});
+  const observer = new MutationObserver(records => { rename(records); mark(); });
+  observer.observe(document, {subtree:true, childList:true, attributes:true, characterData:true,
+    attributeOldValue:true, characterDataOldValue:true});
   for (const name of ['hashchange','popstate','pageshow']) addEventListener(name, routeChanged, true);
   for (const method of ['pushState', 'replaceState']) {
     const original = history[method];
@@ -996,7 +1048,9 @@
     if (now - interval >= 250) { scanCost = 0; interval = now; }
     const clicked = interaction && now - interaction.at < 1000 ? interaction : undefined;
     const current = clicked?.item;
-    if (observer.takeRecords().length) dirty = true;
+    const unseen = observer.takeRecords();
+    rename(unseen);
+    if (unseen.length) dirty = true;
     if (dirty && (clicked || scanCost < 16384)) scan();
     interaction = undefined;
     const stamp = {v:1, page, seq:++seq, prefetch, items:[]};
@@ -1017,8 +1071,9 @@
     if (preferred) {
       // The state at the click counts. A menu closes and a button locks itself
       // before the request leaves.
-      const tamper = snapshot.get(preferred)?.tamper || current.tamper;
-      entries.unshift([preferred, {...current, ...(tamper && {tamper})}]);
+      const known = snapshot.get(preferred), tamper = known?.tamper || current.tamper;
+      entries.unshift([preferred, {...current, ...(known?.state === 'unknown' && {state:'unknown'}),
+        ...(tamper && {tamper})}]);
     }
     for (const [key, item] of entries) {
       if (key === preferred && stamp.items.length) continue;

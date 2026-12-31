@@ -35,6 +35,10 @@ const app = `addEventListener('DOMContentLoaded', () => {
     '<div id=editor contenteditable=true>text</div>');
   el('box').insertAdjacentHTML('afterend',
     '<button id=zero style="width:0;height:0;padding:0;border:0;overflow:hidden">zero</button>');
+  // Rows that name their record in an attribute and in the first cell.
+  el('box').insertAdjacentHTML('afterend', '<table><tbody><tr id=r1 data-id="501"><td>x</td>' +
+    '<td><button>edit</button></td></tr><tr><td id=c2>502</td><td><button>edit</button></td></tr></tbody></table>');
+  fetch('/api/rows').then(response => response.json());
   const sheet = () => Object.assign(document.createElement('link'), {rel:'stylesheet', href:'/reveal.css'});
   window.addSheet = () => document.head.appendChild(sheet());
   const made = () => Object.assign(document.createElement('button'), {textContent:'new'});
@@ -80,6 +84,11 @@ const app = `addEventListener('DOMContentLoaded', () => {
     () => style.disabled = true,
     () => style.sheet.disabled = true,
     () => text.disabled = true,
+    () => el('r1').setAttribute('data-id', '503'),
+    () => el('r1').dataset.id = '503',
+    () => el('c2').textContent = '503',
+    () => el('c2').firstChild.nodeValue = '503',
+    () => el('c2').closest('tbody').innerHTML = '<tr><td>503</td><td><button>edit</button></td></tr>',
   ];
   window.touch = () => { el('edit').style.color = 'red'; };
   el('ping').onclick = () => {
@@ -109,8 +118,9 @@ async function open(browser) {
     const [type, body] = url.pathname === '/' ? ['text/html', html]
       : url.pathname === '/_xshield/visitor-v1.js' ? ['text/javascript', hook]
       : url.pathname === '/reveal.css' ? ['text/css', '#off{display:inline}']
-      : url.pathname === '/app.js' ? ['text/javascript', app] : ['application/json', '{}'];
-    return route.fulfill({contentType:type, body});
+      : url.pathname === '/app.js' ? ['text/javascript', app]
+      : ['application/json', url.pathname === '/api/rows' ? '[{"id":502},{"id":503}]' : '{}'];
+    return route.fulfill({contentType:type, body, headers:{'X-Xshield-Request-Id':'req_' + '2'.padStart(32, '0')}});
   });
   await page.goto(origin + '/');
   await ping(page);
@@ -162,7 +172,7 @@ async function main() {
   }
   try {
     // The page enabling its own controls, in the ways applications do.
-    for (let way = 0; way < 36; way++) {
+    for (let way = 0; way < 41; way++) {
       await expect('page way ' + way, [], tab => tab.page.evaluate(n => { window.way = window.ways[n]; }, way)
         .then(() => ping(tab.page)).then(() => tab.page.waitForTimeout(50)));
     }
@@ -179,11 +189,12 @@ async function main() {
       tab.run("document.getElementById('edit').style.transform; document.getElementById('edit').style.cssText = ''"));
     // A page's own string timer must not excuse what comes after it.
     await expect('console after a string timer', ['script'], async tab => {
+      const kept = tab.reports.length;
       await tab.page.evaluate(() => { window.way = window.ways[7]; });
       await ping(tab.page);
       await tab.page.evaluate(() => document.getElementById('del').setAttribute('disabled', ''));
       await tab.page.waitForTimeout(50);
-      tab.reports.length = 0;
+      tab.reports.length = kept;
       await ping(tab.page);
       await tab.run(id + '.disabled = false');
     });
@@ -223,6 +234,18 @@ async function main() {
       await tab.cdp.send('DOM.removeAttribute', {nodeId:await tab.node('#del'), name:'disabled'});
       await tab.page.waitForTimeout(50);
       await show('visible');
+    });
+    // The number of a row, changed so that its usable button means another.
+    await expect('console renames a row', ['script'], tab => tab.run("document.getElementById('r1').dataset.id = '503'"));
+    await expect('elements panel renames a row', ['dom_edit'], async tab => tab.cdp.send('DOM.setAttributeValue',
+      {nodeId:await tab.node('#r1'), name:'data-id', value:'503'}));
+    await expect('elements panel replaces a number cell', ['dom_edit'], async tab =>
+      tab.cdp.send('DOM.setOuterHTML', {nodeId:await tab.node('#c2'), outerHTML:'<td id="c2">503</td>'}));
+    await expect('elements panel edits a number cell', ['dom_edit'], async tab => {
+      const {node} = await tab.cdp.send('DOM.describeNode', {nodeId:await tab.node('#c2'), depth:1});
+      const {nodeIds} = await tab.cdp.send('DOM.pushNodesByBackendIdsToFrontend',
+        {backendNodeIds:[node.children[0].backendNodeId]});
+      await tab.cdp.send('DOM.setNodeValue', {nodeId:nodeIds[0], value:'503'});
     });
     await expect('console fetch', ['scripted'], tab => tab.run("fetch('/api/x')"));
     await expect('console await fetch', ['scripted'], tab => tab.run("await fetch('/api/x')", true));
