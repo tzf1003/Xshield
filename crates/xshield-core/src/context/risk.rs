@@ -79,6 +79,8 @@ pub struct Fetch<'a> {
     pub dest: Option<&'a str>,
     /// `Origin`.
     pub origin: Option<&'a str>,
+    /// `Accept`.
+    pub accept: Option<&'a str>,
     /// The `Host` the request named.
     pub host: &'a str,
     /// Whether the client spoke TLS to the gateway.
@@ -100,7 +102,12 @@ impl Fetch<'_> {
             }
         }
         // Browsers send no `Sec-Fetch-*` over plain HTTP, so a read there may be a link.
-        write || self.tls
+        // Older browsers send none at all; their links and images ask for a page or a
+        // picture.
+        let navigation = self.accept.is_some_and(|accept| {
+            accept.contains("text/html") || accept.trim_start().starts_with("image/")
+        });
+        write || (self.tls && !navigation)
     }
 }
 
@@ -205,12 +212,14 @@ impl RiskLedger {
     ///
     /// `scope` names the set of sessions a release keeps (`SiteSpec::policy_scope`); it
     /// must be passed for every judged request, so the grace period starts when the
-    /// sessions do.
+    /// sessions do. `inspected_attack` says the request inspector found an attack: that
+    /// refusal asks no model, so the record holds no other sign of it yet.
     pub fn score(
         &mut self,
         record: &mut DecisionRecord,
         scope: &str,
         fetch: Fetch<'_>,
+        inspected_attack: bool,
         now_ms: u64,
     ) {
         let since = if let Some(since) = self.scopes.get(scope) {
@@ -220,7 +229,7 @@ impl RiskLedger {
             now_ms
         };
         let write = is_write(record);
-        let mut findings = findings(record, write);
+        let mut findings = findings(record, write, inspected_attack);
         if now_ms.saturating_sub(since) < GRACE_MS {
             findings.retain(|finding| finding.kind != RiskKind::UnseenObject);
         }
@@ -317,7 +326,7 @@ fn top(probabilities: &std::collections::BTreeMap<String, f64>) -> Option<&str> 
         .map(|(option, _)| option.as_str())
 }
 
-fn findings(record: &DecisionRecord, write: bool) -> Vec<Finding> {
+fn findings(record: &DecisionRecord, write: bool, inspected_attack: bool) -> Vec<Finding> {
     // Only a refusal by the rules or the model counts: a failed or missing model answer,
     // a spent call limit and a missing login do not.
     if !matches!(record.outcome, Outcome::Blocked | Outcome::WouldBlock)
@@ -374,7 +383,8 @@ fn findings(record: &DecisionRecord, write: bool) -> Vec<Finding> {
             ));
         }
     }
-    let attacked = jev.is_some_and(|row| top(&row.attack) == Some("ATTACK"))
+    let attacked = inspected_attack
+        || jev.is_some_and(|row| top(&row.attack) == Some("ATTACK"))
         || audit
             .and_then(|a| a.assessment)
             .is_some_and(|a| a.safety == SafetyVerdict::Attack);

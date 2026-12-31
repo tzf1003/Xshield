@@ -629,6 +629,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
                 inspect(&facts.request_id, header, body)
             });
         }
+        let inspected_attack = facts.inspection == Some(SafetyVerdict::Attack);
         let queued = Instant::now();
         let Some((judgement, visitor, permit)) = self.judging.judge(Arc::clone(site), facts).await
         else {
@@ -661,8 +662,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         ctx.resolved = Some(resolved);
         let mut record = judgement.record;
         // Before the deferred analysis, which marks its own audit partial.
-        let tls = session.digest().is_some_and(|d| d.ssl_digest.is_some());
-        self.score(session.req_header(), tls, spec, &mut record);
+        self.score(session, spec, inspected_attack, &mut record);
         if let Some(job) = judgement.analysis {
             ctx.observation_audit = self.judging.analyze(*job, &mut record, &self.sink);
         }
@@ -976,11 +976,13 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
     /// Adds what a judged request earned to the attacker scores and writes it to the row.
     fn score(
         &self,
-        header: &RequestHeader,
-        tls: bool,
+        session: &Session,
         spec: &SiteSpec,
+        inspected_attack: bool,
         record: &mut DecisionRecord,
     ) {
+        let header = session.req_header();
+        let tls = session.digest().is_some_and(|d| d.ssl_digest.is_some());
         let text = |name| header_text(&header.headers, name);
         let host = request_host(header).unwrap_or_default();
         self.risk
@@ -993,9 +995,11 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
                     site: text("sec-fetch-site"),
                     dest: text("sec-fetch-dest"),
                     origin: text("origin"),
+                    accept: text("accept"),
                     host: &host,
                     tls,
                 },
+                inspected_attack,
                 now_ms(),
             );
     }

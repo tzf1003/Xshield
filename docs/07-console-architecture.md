@@ -781,7 +781,7 @@ CREATE TABLE jev_prompts (
 
 ### 7.9.3 请求列表
 
-`GET /api/requests` 支持 `site`、`since_millis`、`until_millis`、`scope`、`outcome`（逗号分隔多选）、`decision_path`（多选）、`authorization_reason`（单值）、`method`、`status`（`404` 或 `4xx`）、`path`（精确匹配，末尾 `*` 表示前缀）、`object`（请求值的对象类别，精确匹配，读 `trace.values`，由 `decision_log_values_idx` 支持）、`session`、`client`、`request_id`、`jev_access`、`jev_attack`、`jev_failure`、`max_confidence`、`min_ms`、`site_version`、`entry`（`true`/`false`，读 `trace.entry`，没有索引，靠时间窗和其他条件缩小范围）、`risk`（`scored` 为记过分的请求，`would_ban` 为本应封禁的请求，读 `trace.risk`，没有索引）、`cursor`、`limit`。
+`GET /api/requests` 支持 `site`、`since_millis`、`until_millis`、`scope`、`outcome`（逗号分隔多选）、`decision_path`（多选）、`authorization_reason`（单值）、`method`、`status`（`404` 或 `4xx`）、`path`（精确匹配，末尾 `*` 表示前缀）、`object`（请求值的对象类别，精确匹配，读 `trace.values`，由 `decision_log_values_idx` 支持）、`session`、`client`、`request_id`、`jev_access`、`jev_attack`、`jev_failure`、`max_confidence`、`min_ms`、`site_version`、`entry`（`true`/`false`，读 `trace.entry`，没有索引，靠时间窗和其他条件缩小范围）、`risk`（`scored` 为有风险记录的请求（含加 0 分和未记分的），`would_ban` 为本应封禁的请求，读 `trace.risk`，没有索引）、`cursor`、`limit`。
 
 `scope`：`judged`（缺省）不含 `bypass` 和 `unknown_site`（[7.4.1](#741-每个请求一条)）；`all` 含全部。`decision_path` 明确列出这两类之一时按列出的返回，不受 `scope` 限制。控制台按请求 ID、会话标签、精确路径查找时发 `scope=all`，避免第四轮试跑那种“查不到”（[06.4.3](06-console-ui.md#643-请求追溯)）。
 

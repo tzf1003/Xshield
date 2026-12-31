@@ -12,6 +12,7 @@ fn script() -> Fetch<'static> {
         site: Some("same-origin"),
         dest: Some("empty"),
         origin: None,
+        accept: None,
         host: "app.test",
         tls: true,
     }
@@ -39,12 +40,18 @@ fn row(method: &str, action: &str, origin: &str, object: &str) -> DecisionRecord
 /// A ledger whose `emr` sessions started at 0.
 fn ledger() -> RiskLedger {
     let mut ledger = RiskLedger::default();
-    ledger.score(&mut row("GET", "view", "allow", "o0"), "emr", script(), 0);
+    ledger.score(
+        &mut row("GET", "view", "allow", "o0"),
+        "emr",
+        script(),
+        false,
+        0,
+    );
     ledger
 }
 
 fn scored(ledger: &mut RiskLedger, mut record: DecisionRecord, at: u64) -> Option<TraceRisk> {
-    ledger.score(&mut record, "emr", script(), at);
+    ledger.score(&mut record, "emr", script(), false, at);
     record.trace.risk
 }
 
@@ -144,7 +151,7 @@ fn an_excluded_request_is_recorded_but_adds_nothing() {
         ..script()
     };
     let mut record = row("DELETE", "delete", "deny", "o1");
-    ledger.score(&mut record, "emr", cross, LATER);
+    ledger.score(&mut record, "emr", cross, false, LATER);
     let risk = record.trace.risk.unwrap();
     assert_eq!((risk.excluded, risk.points, risk.score), (true, 0, 0));
     assert_eq!(risk.kinds, [RiskKind::Prohibited]);
@@ -160,6 +167,15 @@ fn observed_refusals_do_not_add_to_enforced_scores() {
     assert_eq!(scored(&mut ledger, observed, LATER).unwrap().score, 20);
     let enforced = scored(&mut ledger, row("DELETE", "delete", "deny", "o2"), LATER).unwrap();
     assert_eq!(enforced.score, 20);
+}
+
+#[test]
+fn an_attack_the_inspector_found_counts() {
+    let mut ledger = ledger();
+    let mut record = row("GET", "view", "allow", "o1");
+    ledger.score(&mut record, "emr", script(), true, LATER);
+    let risk = record.trace.risk.unwrap();
+    assert_eq!((risk.points, risk.kinds), (35, vec![RiskKind::Attack]));
 }
 
 #[test]
@@ -199,6 +215,13 @@ fn a_link_an_image_or_another_site_does_not_count() {
         ..page
     };
     assert!(countable(bare, false));
+    for accept in ["text/html,application/xhtml+xml", "image/avif,*/*"] {
+        let link = Fetch {
+            accept: Some(accept),
+            ..bare
+        };
+        assert!(!countable(link, false), "{accept}");
+    }
     let plain = Fetch { tls: false, ..bare };
     assert!(!countable(plain, false));
     assert!(countable(plain, true));
