@@ -7,6 +7,7 @@ pub(crate) mod local;
 mod origin;
 mod request;
 mod session;
+mod tamper;
 #[cfg(test)]
 mod tests;
 

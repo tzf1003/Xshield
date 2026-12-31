@@ -1,5 +1,6 @@
 use super::*;
 use crate::state::typed::MODEL;
+use xshield_core::context::business::Tamper;
 
 /// The test model behind the name and the address that ask for the typed input.
 struct TypedPort {
@@ -85,6 +86,8 @@ async fn open(judge: &Judge<TypedPort>, site: &SiteSpec, body: &[u8]) {
 
 fn report(seq: u32, items: &[(&str, &str, &str)]) -> PageReport {
     PageReport {
+        tamper: None,
+        scripted: false,
         v: 1,
         page: SHELL.into(),
         seq,
@@ -92,6 +95,7 @@ fn report(seq: u32, items: &[(&str, &str, &str)]) -> PageReport {
         items: items
             .iter()
             .map(|(object, action, state)| PageItem {
+                tamper: None,
                 source: A.into(),
                 object: (*object).into(),
                 action: (*action).into(),
@@ -131,9 +135,9 @@ async fn an_enabled_control_is_reported_as_browser_evidence_beside_an_undeclared
     assert_eq!(target["grant"], "undeclared");
     assert_eq!(target["page"], "enabled");
     assert_eq!(target["page_from"], "browser");
-    // Nothing records tampering yet, so its absence is not claimed.
-    assert_eq!(target["tamper"], "unobserved");
-    assert_eq!(access["session"]["tamper"], "unobserved");
+    // The script reported on this control and saw nothing made from outside.
+    assert_eq!(target["tamper"], "none");
+    assert_eq!(access["session"]["tamper"], "none");
     assert_eq!(access["session"]["report"], "unobserved");
     assert_eq!(target["shown_in"][0]["route"], "/orders");
     assert!(!access.to_string().contains("1001"));
@@ -144,6 +148,71 @@ async fn an_enabled_control_is_reported_as_browser_evidence_beside_an_undeclared
     assert!(!sent.to_string().contains("hunter2-value"));
     let record = serde_json::to_string(&decision.record).unwrap();
     assert!(!record.contains("<b>old</b>"));
+}
+
+#[tokio::test]
+async fn a_control_forced_open_stays_marked_after_a_clean_report() {
+    let site = policy("deny", "deny");
+    let judge = typed_judge(MODEL, LOCAL);
+    open(&judge, &site, br#"[{"id":1001},{"id":1002}]"#).await;
+    let body = br#"{"id":1001,"action":"delete"}"#;
+    let mut forced = report(2, &[("1001", "delete", "enabled")]);
+    forced.items[0].tamper = Some(Tamper::DomEdit);
+    let clean = report(3, &[("1001", "delete", "enabled")]);
+    for (request, page) in [(B, forced), (C, clean)] {
+        judge
+            .judge_with_page(&site, &save(request, body), None, Some(&page), "valid")
+            .await;
+        let access = last(&judge)["input"]["access"].clone();
+        assert_eq!(access["targets"][0]["tamper"], "dom_edit");
+        assert_eq!(access["session"]["tamper"], "none");
+    }
+    // Another object of the same login only learns that something was changed.
+    let other = br#"{"id":1002,"action":"delete"}"#;
+    let page = report(4, &[("1002", "delete", "enabled")]);
+    judge
+        .judge_with_page(&site, &save(D, other), None, Some(&page), "valid")
+        .await;
+    let access = last(&judge)["input"]["access"].clone();
+    assert_eq!(access["targets"][0]["tamper"], "none");
+    assert_eq!(access["session"]["tamper"], "other");
+}
+
+#[tokio::test]
+async fn a_request_started_outside_the_page_marks_writes_and_remembers_reads() {
+    let site = policy("deny", "deny");
+    let judge = typed_judge(MODEL, LOCAL);
+    open(&judge, &site, br#"[{"id":1001}]"#).await;
+    let mut read = report(2, &[]);
+    read.scripted = true;
+    judge
+        .judge_with_page(
+            &site,
+            &save(B, br#"{"id":1001,"action":"view"}"#),
+            None,
+            Some(&read),
+            "valid",
+        )
+        .await;
+    let access = last(&judge)["input"]["access"].clone();
+    assert_eq!(access["targets"][0]["tamper"], "unobserved");
+    assert_eq!(access["session"]["tamper"], "other");
+    let mut write = report(3, &[]);
+    write.scripted = true;
+    let decision = judge
+        .judge_with_page(
+            &site,
+            &save(C, br#"{"id":1001,"action":"delete"}"#),
+            None,
+            Some(&write),
+            "valid",
+        )
+        .await;
+    let access = last(&judge)["input"]["access"].clone();
+    assert_eq!(access["targets"][0]["tamper"], "script");
+    // The record keeps it for the log.
+    let record = serde_json::to_string(&decision.record).unwrap();
+    assert!(record.contains(r#""tamper":"script""#), "{record}");
 }
 
 #[tokio::test]

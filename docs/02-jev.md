@@ -161,8 +161,8 @@
 | `fields_grant` | `inside`、`outside`、`undeclared`，提交的字段是否都在源站给出的可写范围内 |
 | `page` | `enabled`、`disabled`、`hidden`、`unobserved`，看到控件但认不出状态时也是 `unobserved` |
 | `page_from` | `browser` 是页面脚本上报，可以伪造。`gateway` 是网关从源站页面读出。没有观察时为 `none` |
-| `targets[].tamper` | `none`、`dom_edit`、`script`、`response`、`unobserved`。`dom_edit`：这个对象、这个操作的控件被人改动页面元素后变成可用。`script`：被页面自身以外的代码改成可用，或这次写请求由这类代码（如控制台）直接发出。`response`：给出这个对象的响应离开网关后被改过。预留，目前总是 `unobserved` |
-| `session.tamper` | `none`、`other`、`unobserved`：本次登录是否在别的对象、操作或响应上发生过篡改。预留，目前总是 `unobserved` |
+| `targets[].tamper` | `none`、`dom_edit`、`script`、`response`、`unobserved`。`dom_edit`：这个对象、这个操作的控件被人改动页面元素后变成可用。`script`：被页面自身以外的代码改成可用，或这次写请求由这类代码（如控制台）直接发出。`response`：给出这个对象的响应离开网关后被改过，预留。页面脚本上报过这个控件且没有发现改动时为 `none` |
+| `session.tamper` | `none`、`other`、`unobserved`：本次登录是否在别的对象或操作上发生过篡改。页面脚本在本次登录上报过才会是 `none` |
 | `session.report` | `consistent`、`partial`、`conflict`、`missing`、`unobserved`：多条上报通道是否一致。`missing` 是该到的没到，`unobserved` 是没有启用多通道。预留，目前总是 `unobserved` |
 | `owner` | 预留，目前总是 `undeclared` |
 | `function` | `admin_only`、`known`、`unknown`、`undeclared`，来自功能表。`admin_only` 表示非管理员调用管理功能 |
@@ -170,6 +170,8 @@
 `access` 不含请求原文和对象编号。`attack` 含脱敏后的请求原文，长值按 [2.2](#22-调用内容) 的规则分片，合计最多 64 KiB，放不下或请求体没有完整解析时 `complete` 为 `false`。`template` 标出 GraphQL 文档，用户填写的内容在变量里。凭证和口令类字段两份里都只有 `<redacted>`。一个值里面出现敏感名称并带着赋值时，整个值换成 `<redacted>`，并把 `complete` 置为 `false`。能识别的写法包括 JSON（含超过提取深度的、写成字符串的和有重复键的）、GraphQL 写死的字面量、查询串（含 `password[]=`、`password[current]=`）、`名称=值` 和 `名称: 值` 的文本、XML 元素和属性、命令行参数，以及它们的百分号和 `\u` 编码。自由文本无法穷举：没有名称的口令（“口令是 abc”）、名称和值分开写的（`{"name":"password","value":"abc"}`）、Base64 或加密后的内容认不出来，仍会发出，所以 `input` 只能发给本机模型。识别宁可多遮：正文里写 `session: 3` 也会整段隐藏，用户可以借此让一段文字不送模型。因此 `complete` 为 `false` 时模型不得答 `BENIGN`，训练集必须覆盖这种情况。`input` 不写入判定日志。
 
 篡改记录只供模型判断，网关不因它直接拦截，源站明确禁止等现有规则不变。`grant` 为 `allow` 时篡改不改变结论。`grant` 为 `undeclared` 且 `targets[].tamper` 为 `dom_edit`、`script` 或 `response` 时，按钮不能当授权，应判越权。`report` 为 `conflict` 且只能靠 `page` 作依据时，证据不足。`partial` 或 `session.tamper` 为 `other` 单独出现时不改变结论。这些记录来自浏览器，`none` 不能证明页面没有被改过。
+
+篡改记录一经收到就记在这次登录上，之后的正常上报不会抹掉它。同一记录也进第 1 版输入和判定日志：看到改动时目标带 `tamper`，别处有过改动时带 `session_tamper: "other"`，没有时不出现这两个字段。页面脚本的识别范围见[逐次判定流程](01-request-flow.md#18-逐次判定流程)。
 
 模型须先核对 `v`，不认识的版本或缺少 `input` 时两问都答 `UNKNOWN`。网关的放行复核不变，见[答复和执行](#答复和执行)。
 

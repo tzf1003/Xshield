@@ -496,6 +496,7 @@ rtk python3 tests/security-lab/test_business_recovery.py --out target/business/r
 
 ```sh
 rtk node tests/security-lab/test_business_hook.cjs
+rtk node tests/security-lab/test_business_canary.cjs
 rtk python3 tests/security-lab/business_ai_lab.py --suite browser --out target/business/browser
 rtk npm --prefix web/console run test:e2e -- business-site.spec.ts business-audit.spec.ts business-hook.spec.ts
 ```

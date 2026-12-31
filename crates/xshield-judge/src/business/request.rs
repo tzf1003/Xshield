@@ -12,7 +12,7 @@ use crate::values::{
 };
 use serde_json::Value;
 use xshield_core::context::SiteSpec;
-use xshield_core::context::business::{BusinessInput, PageReport, SelectedState};
+use xshield_core::context::business::{BusinessInput, PageReport, SelectedState, Tamper};
 
 use super::{
     Action, Control, Evidence, Target, id_field, identifier, kind, operation, route_kind, secret,
@@ -142,9 +142,12 @@ pub(super) struct Item {
     pub id: Digest16,
     pub action: Action,
     pub state: Control,
+    pub tamper: Option<Tamper>,
 }
 
 pub(super) struct Report {
+    pub tamper: Option<Tamper>,
+    pub scripted: bool,
     pub page: u128,
     pub seq: u32,
     pub items: Vec<Item>,
@@ -193,9 +196,12 @@ impl Report {
                 id: key.mac("value", item.object.as_bytes()),
                 action,
                 state,
+                tamper: item.tamper,
             });
         }
         Some(Self {
+            tamper: report.tamper,
+            scripted: report.scripted,
             page,
             seq: report.seq,
             items,

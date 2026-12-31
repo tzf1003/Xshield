@@ -19,6 +19,12 @@ pub struct PageReport {
     /// Bounded observations, each attributed to a specific response.
     #[serde(default)]
     pub items: Vec<PageItem>,
+    /// A change the page did not make, on a control tied to no object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tamper: Option<Tamper>,
+    /// The request was started from outside the page's scripts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scripted: bool,
 }
 
 /// An individual control. The object value is transient and must not be logged.
@@ -36,6 +42,41 @@ pub struct PageItem {
     /// Current closed choice on an opted-in page, bound to this response and object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<PageSelection>,
+    /// This control was made usable by something other than the page's code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tamper: Option<Tamper>,
+}
+
+/// What the page script reported about the rest of this login.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionTamper {
+    /// The script has not reported, so the absence of tampering is unknown.
+    #[default]
+    Unobserved,
+    /// It reported and saw nothing elsewhere.
+    None,
+    /// Something else was changed from outside the page's code.
+    Other,
+}
+
+impl SessionTamper {
+    // Only a finding is part of the version 1 wire.
+    fn unremarkable(&self) -> bool {
+        *self != Self::Other
+    }
+}
+
+/// A change made from outside the page's own code, as the browser script saw
+/// it. It comes from the browser, so its absence proves nothing, and it never
+/// grants or by itself refuses anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tamper {
+    /// The document or its styles were edited, as in developer tools.
+    DomEdit,
+    /// Code outside the page's scripts ran, as in the console.
+    Script,
 }
 
 /// Untrusted page text and the opaque option reference for a single request.
@@ -141,6 +182,9 @@ pub struct BusinessInput {
     /// may have been shown. Not part of the version 1 wire.
     #[serde(skip)]
     pub gap: bool,
+    /// Tampering in this login that none of this request's targets account for.
+    #[serde(default, skip_serializing_if = "SessionTamper::unremarkable")]
+    pub session_tamper: SessionTamper,
 }
 
 impl Default for BusinessInput {
@@ -155,6 +199,7 @@ impl Default for BusinessInput {
             hook: "missing".into(),
             incomplete: false,
             gap: false,
+            session_tamper: SessionTamper::Unobserved,
         }
     }
 }
@@ -250,6 +295,10 @@ pub struct TargetEvidence {
     pub page: String,
     /// Whether the two sources give conflicting information.
     pub conflict: bool,
+    /// How this object's control for this operation was changed from outside
+    /// the page's code, if the script saw it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tamper: Option<Tamper>,
     /// Kept inside the gateway. Not part of the version 1 wire or the trace.
     #[serde(skip)]
     pub detail: TargetDetail,

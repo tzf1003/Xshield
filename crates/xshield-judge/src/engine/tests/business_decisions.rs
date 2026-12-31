@@ -683,6 +683,8 @@ async fn model_allow_is_scoped_to_the_presented_action_on_the_same_row() {
         html.bound,
     );
     let mut page = PageReport {
+        tamper: None,
+        scripted: false,
         v: 1,
         page: SHELL.into(),
         seq: 1,
@@ -706,11 +708,14 @@ async fn model_allow_is_scoped_to_the_presented_action_on_the_same_row() {
         list.bound,
     );
     page = PageReport {
+        tamper: None,
+        scripted: false,
         v: 1,
         seq: 2,
         page: SHELL.to_string(),
         prefetch: false,
         items: vec![PageItem {
+            tamper: None,
             source: A.into(),
             object: "1001".into(),
             action: "edit".into(),

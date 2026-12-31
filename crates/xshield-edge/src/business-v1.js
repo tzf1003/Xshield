@@ -9,6 +9,155 @@
       tag.src !== location.origin + '/_xshield/visitor-v1.js' || window.top !== window) return;
 
   const header = 'X-Xshield-Page';
+  // Front-end canary. Page code writes the DOM through the calls wrapped
+  // below. A control that becomes usable through any other write was changed
+  // from developer tools, the console or a userscript. This only observes:
+  // nothing is blocked and the page behaves the same.
+  const later = setTimeout.bind(window);
+  const capture = () => {
+    const limit = Error.stackTraceLimit;
+    Error.stackTraceLimit = 100;
+    const trace = new Error();
+    Error.stackTraceLimit = limit;
+    return trace;
+  };
+  // Old pages run strings through javascript: links and timers. Their stacks
+  // look like the console's, so those are not judged.
+  let linkRun = 0, stringTimers = false;
+  // The outermost frame says who started the work: a console expression that
+  // calls a page function still ends in the console. A stack with no script
+  // frame at all is left unjudged.
+  const fromPage = stack => {
+    const frames = String(stack).split('\n').filter(line => /:\d+/.test(line) &&
+      !line.includes(tag.src) && !/\((?:index \d+|native)\)|\(<anonymous>\)$/.test(line));
+    if (!frames.length) return true;
+    const first = frames[frames.length - 1];
+    return /(?:https?|blob|webpack[\w-]*):/.test(first) ||
+      ((stringTimers || performance.now() < linkRun) && !/-extension:/.test(first));
+  };
+  let writes = new Map(), forget = 0;
+  function wrote(node, what) {
+    if (!node) return;
+    let seen = writes.get(node);
+    if (!seen) writes.set(node, seen = new Map());
+    if (!seen.has(what)) seen.set(what, capture());
+    // Observer records are delivered before this task ends.
+    forget ||= later(() => { writes = new Map(); forget = 0; });
+  }
+  function foreign(node, what) {
+    const write = writes.get(node)?.get(what);
+    if (!write) return 'dom_edit';
+    return fromPage(write.stack) ? undefined : 'script';
+  }
+  const gates = ['disabled', 'hidden', 'readonly', 'aria-disabled', 'aria-hidden', 'inert', 'class', 'style'];
+  function attribute(node, name) {
+    name = String(name).toLowerCase();
+    if (gates.includes(name)) wrote(node, name);
+  }
+  function method(type, name, note) {
+    const original = type?.prototype[name];
+    if (typeof original !== 'function') return;
+    type.prototype[name] = function(...args) {
+      try { note(this, args); } catch {}
+      return original.apply(this, args);
+    };
+  }
+  function setter(type, property, note) {
+    const descriptor = type && Object.getOwnPropertyDescriptor(type.prototype, property);
+    if (!descriptor?.set) return;
+    Object.defineProperty(type.prototype, property, {...descriptor, set(value) {
+      try { note(this); } catch {}
+      descriptor.set.call(this, value);
+    }});
+  }
+  for (const name of ['setAttribute', 'removeAttribute', 'toggleAttribute']) {
+    method(Element, name, (el, args) => attribute(el, args[0]));
+  }
+  method(Element, 'setAttributeNS', (el, args) => attribute(el, args[1]));
+  method(Element, 'setAttributeNode', (el, args) => attribute(el, args[0]?.name));
+  method(Element, 'removeAttributeNode', (el, args) => attribute(el, args[0]?.name));
+  for (const type of [window.HTMLButtonElement, window.HTMLInputElement, window.HTMLSelectElement,
+    window.HTMLTextAreaElement, window.HTMLFieldSetElement, window.HTMLOptionElement, window.HTMLOptGroupElement]) {
+    setter(type, 'disabled', el => wrote(el, 'disabled'));
+  }
+  setter(window.HTMLInputElement, 'readOnly', el => wrote(el, 'readonly'));
+  setter(window.HTMLTextAreaElement, 'readOnly', el => wrote(el, 'readonly'));
+  setter(HTMLElement, 'hidden', el => wrote(el, 'hidden'));
+  setter(HTMLElement, 'inert', el => wrote(el, 'inert'));
+  setter(Element, 'ariaDisabled', el => wrote(el, 'aria-disabled'));
+  setter(Element, 'ariaHidden', el => wrote(el, 'aria-hidden'));
+  setter(Element, 'className', el => wrote(el, 'class'));
+  const owners = new WeakMap();
+  const classList = Object.getOwnPropertyDescriptor(Element.prototype, 'classList');
+  if (classList?.get) {
+    Object.defineProperty(Element.prototype, 'classList', {...classList, get() {
+      const tokens = classList.get.call(this);
+      owners.set(tokens, this);
+      return tokens;
+    }});
+    for (const name of ['add', 'remove', 'toggle', 'replace']) {
+      method(window.DOMTokenList, name, tokens => wrote(owners.get(tokens), 'class'));
+    }
+    setter(window.DOMTokenList, 'value', tokens => wrote(owners.get(tokens), 'class'));
+  }
+  // Assignments such as el.style.display cannot be wrapped on a prototype.
+  const style = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'style');
+  if (style?.get) {
+    const proxies = new WeakMap();
+    Object.defineProperty(HTMLElement.prototype, 'style', {...style, get() {
+      let proxy = proxies.get(this);
+      if (!proxy) {
+        const el = this, real = style.get.call(this);
+        proxy = new Proxy(real, {
+          get(target, key) {
+            const value = target[key];
+            if (typeof value !== 'function') return value;
+            return (...args) => { wrote(el, 'style'); return value.apply(target, args); };
+          },
+          set(target, key, value) { wrote(el, 'style'); target[key] = value; return true; },
+        });
+        proxies.set(this, proxy);
+      }
+      return proxy;
+    }, set(value) {
+      wrote(this, 'style');
+      style.set?.call(this, value);
+    }});
+  }
+  document.addEventListener('click', event => {
+    if (event.isTrusted && event.target.closest?.('a[href^="javascript:" i]')) linkRun = performance.now() + 1000;
+  }, true);
+  for (const name of ['setTimeout', 'setInterval']) {
+    const original = window[name];
+    window[name] = function(handler, ...rest) {
+      if (typeof handler === 'string' && fromPage(capture().stack)) stringTimers = true;
+      return original.call(window, handler, ...rest);
+    };
+  }
+  // Rule text the page changes itself. Anything else that changes it is the
+  // Styles panel.
+  let restyled = false;
+  const restyle = () => { restyled = true; };
+  for (const type of [window.CSSStyleSheet, window.CSSGroupingRule]) {
+    for (const name of ['insertRule', 'deleteRule', 'replace', 'replaceSync']) method(type, name, restyle);
+  }
+  const ruleStyle = window.CSSStyleRule && Object.getOwnPropertyDescriptor(window.CSSStyleRule.prototype, 'style');
+  if (ruleStyle?.get) {
+    Object.defineProperty(window.CSSStyleRule.prototype, 'style', {...ruleStyle, get() {
+      restyle();
+      return ruleStyle.get.call(this);
+    }});
+  }
+  document.addEventListener('load', event => { if (event.target.tagName === 'LINK') restyle(); }, true);
+  const children = (node, args) => wrote(node, 'children');
+  for (const name of ['appendChild', 'insertBefore', 'replaceChild', 'moveBefore']) method(Node, name, children);
+  for (const name of ['append', 'prepend', 'replaceChildren', 'insertAdjacentHTML', 'insertAdjacentElement', 'setHTMLUnsafe', 'moveBefore']) {
+    method(Element, name, children);
+  }
+  for (const name of ['replaceWith', 'before', 'after']) method(Element, name, el => wrote(el.parentNode, 'children'));
+  setter(Element, 'innerHTML', el => wrote(el, 'children'));
+  setter(Element, 'outerHTML', el => wrote(el.parentNode, 'children'));
+
   const localContext = tag.getAttribute('data-context') === '1';
   const maxBytes = 6144, maxItems = 32, maxControls = 256;
   const sourceWindow = 96; // Leave room in the edge's 128-request ring.
@@ -371,8 +520,107 @@
     if (!data) return;
     const state = availability(el);
     if (state === 'enabled' || state === 'disabled') data.shown = true;
-    return {source: data.source, object, action: verb, state};
+    const cause = state === 'enabled' && tampered.get(el);
+    return {source: data.source, object, action: verb, state, ...(cause && {tamper: cause})};
   }
+
+  // Which controls became usable through a change the page did not make.
+  const tampered = new Map(), usable = new WeakMap();
+  const liftable = ['disabled', 'hidden', 'readonly', 'inert'];
+  let rules = '';
+  function ruleText() {
+    let text = '';
+    for (const sheet of [...document.styleSheets, ...(document.adoptedStyleSheets || [])]) {
+      try { for (const rule of sheet.cssRules) text += rule.cssText; } catch {}
+    }
+    return text;
+  }
+  function taint(el, cause) {
+    if (tampered.size >= maxControls && !tampered.has(el)) return;
+    tampered.set(el, cause);
+    dirty = true;
+  }
+  function inspect(records) {
+    if (document.visibilityState === 'hidden') return;
+    const causes = new Map();
+    // The write nearest to a control explains it, so an unrelated write on an
+    // ancestor (a translator marking <html>) cannot override the page's own.
+    function blame(root, cause, added, lifted) {
+      if (root.nodeType !== 1) return;
+      const found = root.matches(controls) ? [root] : [];
+      for (const el of root.querySelectorAll(controls)) {
+        if (found.length >= maxControls) break;
+        found.push(el);
+      }
+      for (const el of found) {
+        if (causes.size >= maxControls && !causes.has(el)) continue;
+        let distance = 0;
+        for (let node = el; node && node !== root; node = node.parentElement) distance++;
+        const known = causes.get(el);
+        if (!known || distance < known.distance || (distance === known.distance && !known.cause)) {
+          causes.set(el, {distance, cause, added, lifted});
+        }
+      }
+    }
+    for (const record of records) {
+      const target = record.target;
+      if (record.type === 'attributes') {
+        const lifted = liftable.includes(record.attributeName) && record.oldValue !== null &&
+          !target.hasAttribute(record.attributeName);
+        blame(target, foreign(target, record.attributeName), false, lifted);
+        continue;
+      }
+      if (target.closest?.('head') || target.tagName === 'STYLE') restyle();
+      if (record.addedNodes.length) {
+        const cause = foreign(target, 'children');
+        for (const node of record.addedNodes) blame(node, cause, true, false);
+      }
+    }
+    for (const [el, {cause, added, lifted}] of causes) {
+      const before = usable.get(el), now = availability(el);
+      usable.set(el, now);
+      // A control first seen already usable counts only if the change shows it was not.
+      if (cause && now === 'enabled' && before !== 'enabled' && (before !== undefined || added || lifted)) {
+        taint(el, cause);
+      }
+    }
+  }
+  // Controls that became usable with no element change may have had their
+  // style rules edited.
+  function measure(check) {
+    const risen = [];
+    for (const el of [...document.querySelectorAll(controls)].slice(0, maxControls)) {
+      const before = usable.get(el), now = availability(el);
+      usable.set(el, now);
+      if (check && before !== undefined && before !== 'enabled' && now === 'enabled') risen.push(el);
+    }
+    if (check && !restyled && !risen.length) return;
+    const text = ruleText();
+    if (!restyled && text !== rules) for (const el of risen) taint(el, 'dom_edit');
+    rules = text;
+    restyled = false;
+  }
+  let loaded = false;
+  const canary = new MutationObserver(inspect);
+  const watched = {subtree:true, attributes:true, attributeFilter:gates, attributeOldValue:true};
+  function examine() {
+    if (!loaded || document.visibilityState === 'hidden') return;
+    inspect(canary.takeRecords());
+    measure(true);
+  }
+  // Parsing adds nodes and is not a change. Attributes are watched from the
+  // start, because extensions can run before the document is complete.
+  canary.observe(document.documentElement, watched);
+  function watch() {
+    inspect(canary.takeRecords());
+    canary.observe(document.documentElement, {...watched, childList:true});
+    measure(false);
+    loaded = true;
+  }
+  if (document.readyState === 'loading') addEventListener('DOMContentLoaded', watch, {once:true});
+  else watch();
+  // Styles may still settle until the load event.
+  addEventListener('load', () => { inspect(canary.takeRecords()); measure(false); }, {once:true});
 
   const mark = () => { dirty = true; };
   const routeChanged = () => {
@@ -434,6 +682,7 @@
         found.set(key, null);
         continue;
       }
+      if (other?.tamper) item.tamper ||= other.tamper;
       if (other && other.state !== item.state) {
         if (item.state === 'hidden') continue;
         if (other.state !== 'hidden') item.state = 'unknown';
@@ -451,6 +700,9 @@
   // link fresh origin responses to this document. No separate reporting IO.
   function report(prefetch) {
     if (seq >= 0xffffffff) return;
+    // Called from the wrapped fetch and send, so the caller is on the stack.
+    const scripted = !fromPage(capture().stack);
+    examine();
     const now = performance.now();
     if (now - interval >= 250) { scanCost = 0; interval = now; }
     const current = interaction && now - interaction.at < 1000 && interaction.item;
@@ -458,6 +710,12 @@
     if (dirty && (current || scanCost < 16384)) scan();
     interaction = undefined;
     const stamp = {v:1, page, seq:++seq, prefetch, items:[]};
+    if (scripted) stamp.scripted = true;
+    // A changed control the report cannot tie to an object is noted for the page.
+    for (const [el, cause] of tampered) {
+      if (!el.isConnected) tampered.delete(el);
+      else if (!itemFor(el, new Map())) stamp.tamper ||= cause;
+    }
     const encode = value => encodeURIComponent(JSON.stringify(value));
     let size = encode(stamp).length;
     const entries = dirty ? [] : [...snapshot];
@@ -474,7 +732,7 @@
         const ref = item.selection ? binding?.offer : binding;
         return ref?.source === item.source && seq - ref.seq < sourceWindow;
       }))) continue;
-      const signature = item.source + ':' + item.state;
+      const signature = item.source + ':' + item.state + ':' + (item.tamper || '');
       if (!item.selection && sent.get(key) === signature && key !== preferred) continue;
       if (stamp.items.length >= maxItems) break;
       size += encode(item).length + (stamp.items.length ? 3 : 0); // %2C

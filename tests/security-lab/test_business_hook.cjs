@@ -125,6 +125,11 @@ async function standalone(browser) {
       if (wire) {
         assert.equal(report.page, documentId);
         assert.equal(report.v, 1);
+        // These scenarios drive the page from page.evaluate, which the hook
+        // rightly reads as the console. test_business_canary.cjs covers that.
+        delete report.scripted;
+        delete report.tamper;
+        for (const item of report.items) delete item.tamper;
         assert.deepEqual(Object.keys(report).sort(), ['items','page','prefetch','seq','v']);
         for (const item of report.items) {
           if (item.action === 'option') {
