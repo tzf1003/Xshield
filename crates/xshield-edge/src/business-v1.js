@@ -1163,10 +1163,12 @@
 
   // Coalesce DOM changes until actual traffic. Metadata-only reports still
   // link fresh origin responses to this document. No separate reporting IO.
-  function report(prefetch) {
+  // Whether the code asking for a request now comes from outside the page.
+  // Called from the wrapped fetch and XHR, so the caller is on the stack.
+  const fromOutside = () => foreignRun > 0 || !fromPage(capture().stack);
+  function report(prefetch, outside) {
     if (seq >= 0xffffffff) return;
-    // Called from the wrapped fetch and send, so the caller is on the stack.
-    const scripted = foreignRun > 0 || !fromPage(capture().stack);
+    const scripted = outside || fromOutside();
     examine();
     const now = performance.now();
     if (now - interval >= 250) { scanCost = 0; interval = now; }
@@ -1314,7 +1316,9 @@
     const result = open.call(this, method, url, ...args);
     try {
       const target = args.length <= 1 && local(url);
-      if (target) requests.set(this, {url:target, prefetch:background(target)});
+      // A library may send from a later task; the call that opened it is
+      // still the caller's.
+      if (target) requests.set(this, {url:target, prefetch:background(target), outside:fromOutside()});
     } catch {}
     return result;
   };
@@ -1331,7 +1335,7 @@
     const state = requests.get(this);
     requests.delete(this);
     try {
-      const event = state && report(state.prefetch);
+      const event = state && report(state.prefetch, state.outside);
       if (event) {
         setRequestHeader.call(this, header, event.encoded);
         const ready = () => {
