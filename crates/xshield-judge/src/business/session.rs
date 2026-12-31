@@ -969,6 +969,25 @@ impl Evidence {
         }
     }
 
+    /// A request that operates no object is answered by the control that was
+    /// clicked for it. A click for another action says nothing here. The
+    /// report must be the newest of a known page. A list control it also names
+    /// may be stale; that says nothing about the click.
+    fn clicked_button(&self, report: Option<&Report>, input: &mut BusinessInput) {
+        if input.targets.is_empty()
+            && input.hook != "duplicate"
+            && let Some(report) = report
+            && self
+                .documents
+                .get(&report.page)
+                .is_some_and(|document| document.seq == report.seq)
+            && let Some(button) = report.button.as_ref()
+            && button.action == input.action
+        {
+            input.button = Some(button.clone());
+        }
+    }
+
     pub(super) fn prepare(
         &mut self,
         mut req: RequestEvidence<'_>,
@@ -1038,22 +1057,7 @@ impl Evidence {
         let page = req.report.as_ref().map(|report| report.page);
         self.tampering
             .apply(&mut req.input, &ids, action, page, scripted);
-        // A request that operates no object is answered by the control that
-        // was clicked for it. A click for another action says nothing here.
-        // The report must be the newest of a known page. A list control it
-        // also names may be stale; that says nothing about the click.
-        if req.input.targets.is_empty()
-            && req.input.hook != "duplicate"
-            && let Some(report) = req.report.as_ref()
-            && self
-                .documents
-                .get(&report.page)
-                .is_some_and(|document| document.seq == report.seq)
-            && let Some(button) = report.button.as_ref()
-            && button.action == req.input.action
-        {
-            req.input.button = Some(button.clone());
-        }
+        self.clicked_button(req.report.as_ref(), &mut req.input);
         if let (Some(capture), Some(selected)) = (capture, fields.selection.as_deref()) {
             capture.input = Some(self.snapshot(req.key, selected, &checks, &req.input));
         }

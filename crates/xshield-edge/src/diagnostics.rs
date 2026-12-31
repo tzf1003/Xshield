@@ -551,6 +551,15 @@ impl Reports {
     }
 }
 
+/// A script may report on XHR where the policy keeps connections on the site.
+fn xhr_attribute(allowed: &Allowed) -> &'static str {
+    if allowed.xhr {
+        " data-xhr=\"self\""
+    } else {
+        ""
+    }
+}
+
 /// Only a known, bounded representation can be held for the digest check.
 /// Headers go out before the body, so both the rewritten and original fallback
 /// representations use fresh framing and private caching.
@@ -563,7 +572,8 @@ pub struct Rewrite {
     business: bool,
     local_context: bool,
     /// Report on XHR although no connect policy confines it.
-    report_xhr: bool,
+    /// The `data-xhr` attribute that asks the script to report on XHR.
+    xhr: &'static str,
 }
 
 fn transformable(headers: &http::HeaderMap) -> bool {
@@ -810,14 +820,15 @@ impl Rewrite {
         {
             return None;
         }
+        let allowed = rewrite_policy(request, headers, true)?;
         Some(Self {
             sha256: String::new(),
             targets: String::new(),
-            allowed: rewrite_policy(request, headers, true)?,
+            xhr: xhr_attribute(&allowed),
+            allowed,
             declared: media.to_ascii_lowercase().contains("charset"),
             business: true,
             local_context: false,
-            report_xhr: false,
         })
     }
 
@@ -829,7 +840,9 @@ impl Rewrite {
     /// such requests elsewhere.
     #[must_use]
     pub fn with_reported_xhr(mut self, enabled: bool) -> Self {
-        self.report_xhr = self.business && enabled;
+        if enabled && self.business && self.xhr.is_empty() {
+            self.xhr = " data-xhr=\"report\"";
+        }
         self
     }
 
@@ -870,11 +883,11 @@ impl Rewrite {
         Some(Self {
             sha256: rule.from.html_sha256.clone(),
             targets,
+            xhr: xhr_attribute(&allowed),
             allowed,
             declared: false,
             business: Self::business(site, request, response).is_some(),
             local_context: false,
-            report_xhr: false,
         })
     }
 
@@ -967,13 +980,6 @@ impl Rewrite {
         } else {
             return None;
         };
-        let xhr = if self.allowed.xhr {
-            " data-xhr=\"self\""
-        } else if self.report_xhr {
-            " data-xhr=\"report\""
-        } else {
-            ""
-        };
         let mode = if self.local_context {
             r#" data-business="1" data-context="1""#
         } else if self.business {
@@ -988,7 +994,8 @@ impl Rewrite {
             .as_ref()
             .map_or_else(String::new, |nonce| format!(r#" nonce="{nonce}""#));
         let tag = format!(
-            r#"<script src="{SCRIPT}"{nonce} data-page="{id}" data-targets="{targets}"{xhr}{mode}></script>"#
+            r#"<script src="{SCRIPT}"{nonce} data-page="{id}" data-targets="{targets}"{}{mode}></script>"#,
+            self.xhr
         );
         // Keep encoding declarations in the browser's initial 1024 bytes.
         // Bound each scan even for malformed documents with no closing '>'.
