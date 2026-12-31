@@ -151,7 +151,7 @@
 |---|---|
 | `path` | 每个路径段是否在源站响应中出现过。编号可能只在上级对象内唯一，例如 `/lin/ops-notes/issues/1` 里 `1` 出现过而 `ops-notes` 没有，说明 `1` 属于另一个仓库 |
 | `action_from` | `graphql`、`declared`、`selector`、`route`，说明动作从哪里读出 |
-| `operation`、`operation_type` | GraphQL 的操作名和类型，类型为 `query`、`mutation`、`subscription`，取所选操作自己的类型，确定不了时为 `null` |
+| `operation`、`operation_type` | GraphQL 的操作名和类型，类型为 `query`、`mutation`、`subscription`，取所选操作自己的类型，确定不了时为 `null`。只读协议的顶层字段，变量里的同名字段和批量请求不算 |
 | `at` | 请求在哪个位置选中这个对象。同一个值出现在两个字段里时各算各的 |
 | `evidence` | `complete`，或 `gap`：本会话有响应没有完整读取，没见过的对象可能只是没读到 |
 | `role` | `admin`、`ordinary`、`undeclared`，来自站点声明的角色身份位置 |
