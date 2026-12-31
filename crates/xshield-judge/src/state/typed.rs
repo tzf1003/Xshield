@@ -216,13 +216,19 @@ fn route(path: &str) -> String {
 }
 
 /// The GraphQL operation the request names, and its type when the document states it.
+/// A batch names several, so none of them stands for the request.
 fn operation<'a>(
     input: &StateInput<'_>,
     references: &[Reference<'a>],
 ) -> Option<(&'a str, Option<&'static str>)> {
     let name = references
         .iter()
-        .find(|r| r.shown.at.rsplit('.').next() == Some("operationName"))
+        .find(|r| {
+            matches!(
+                r.shown.at.as_str(),
+                "body.operationName" | "query.operationName"
+            )
+        })
         .map(|r| r.text)
         .filter(|name| {
             name.len() <= OPERATION_BYTES_MAX
@@ -233,7 +239,7 @@ fn operation<'a>(
         })?;
     let kind = references
         .iter()
-        .find(|r| is_template(r))
+        .find(|r| r.shown.at == "body.query" && is_template(r))
         .and_then(|r| text::operation_type(r.text, name));
     Some((name, kind))
 }
@@ -241,8 +247,8 @@ fn operation<'a>(
 /// A GraphQL document. The client's code writes it, and the user's input travels in the variables.
 fn is_template(reference: &Reference<'_>) -> bool {
     let text = reference.text.trim_start();
-    reference.shown.at.rsplit('.').next() == Some("query")
-        && reference.shown.at.starts_with("body")
+    // Only protocol fields: a variable may have the same name.
+    matches!(reference.shown.at.as_str(), "body.query" | "body[].query")
         && text.contains('{')
         && ["query", "mutation", "subscription", "fragment", "{"]
             .iter()

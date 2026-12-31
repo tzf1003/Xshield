@@ -265,6 +265,28 @@ async fn a_graphql_operation_names_the_action_and_its_document_is_marked() {
 }
 
 #[tokio::test]
+async fn a_variable_called_like_a_graphql_field_names_no_operation() {
+    let site = policy("deny", "deny");
+    let judge = typed_judge(MODEL, LOCAL);
+    open(&judge, &site, br#"[{"id":1001}]"#).await;
+    let body = br#"{"query":"mutation Real($id: ID!) { updateOrder(id: $id) { id } }","variables":{"id":1001,"operationName":"Fake","query":"query Fake { a }"}}"#;
+    let request = RequestFacts {
+        path: "/graphql",
+        ..save(B, body)
+    };
+    judge.judge(&site, &request).await;
+    let input = last(&judge)["input"].clone();
+    let request = &input["access"]["request"];
+    assert_eq!(request["operation"], serde_json::Value::Null);
+    assert_eq!(request["operation_type"], serde_json::Value::Null);
+    assert_ne!(request["action_from"], "graphql");
+    let values = input["attack"]["values"].as_array().unwrap();
+    let marked = values.iter().filter(|value| value["template"] == true);
+    let marked: Vec<_> = marked.map(|value| value["at"].as_str().unwrap()).collect();
+    assert_eq!(marked, ["body.query"]);
+}
+
+#[tokio::test]
 async fn only_the_named_model_on_this_machine_receives_the_typed_input() {
     for (model, endpoint) in [
         ("generic", LOCAL),
