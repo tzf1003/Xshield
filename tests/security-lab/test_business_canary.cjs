@@ -22,6 +22,13 @@ const app = `addEventListener('DOMContentLoaded', () => {
   const el = id => document.getElementById(id);
   const style = document.head.appendChild(document.createElement('style'));
   style.sheet.insertRule('.hid{display:none}');
+  // Frameworks keep a comment or text node to insert beside.
+  const anchor = el('box').appendChild(document.createComment(''));
+  const text = document.head.appendChild(document.createElement('style'));
+  text.textContent = '.gone{display:none}';
+  el('box').insertAdjacentHTML('afterend', '<button id=gone class=gone>gone</button>');
+  const cached = style.sheet.cssRules[0].style;
+  const made = () => Object.assign(document.createElement('button'), {textContent:'new'});
   window.enable = () => { el('del').disabled = false; };
   window.ways = [
     () => el('del').disabled = false,
@@ -33,6 +40,15 @@ const app = `addEventListener('DOMContentLoaded', () => {
     () => style.sheet.insertRule('#sheet{display:inline !important}', 1),
     () => setTimeout('document.getElementById("del").disabled = false', 0),
     () => Promise.all([1].map(async () => { await 0; enable(); })),
+    () => anchor.before(made()),
+    () => anchor.after(made()),
+    () => anchor.replaceWith(made()),
+    () => style.sheet.addRule('#sheet', 'display:inline !important'),
+    () => text.firstChild.nodeValue = '',
+    () => text.textContent = '',
+    () => cached.display = 'inline',
+    () => CSSStyleDeclaration.prototype.setProperty.call(el('edit').style, 'display', ''),
+    () => { el('edit').style.transform = 'none'; el('edit').style.display = ''; },
   ];
   el('ping').onclick = () => {
     const send = () => fetch('/api/ping');
@@ -113,7 +129,7 @@ async function main() {
   }
   try {
     // The page enabling its own controls, in the ways applications do.
-    for (let way = 0; way < 9; way++) {
+    for (let way = 0; way < 18; way++) {
       await expect('page way ' + way, [], tab => tab.page.evaluate(n => { window.way = window.ways[n]; }, way)
         .then(() => ping(tab.page)).then(() => tab.page.waitForTimeout(50)));
     }
@@ -125,6 +141,9 @@ async function main() {
     await expect('console property', ['script'], tab => tab.run(id + '.disabled = false'));
     await expect('console attribute', ['script'], tab => tab.run(id + ".removeAttribute('disabled')"));
     await expect('console calls a page function', ['script'], tab => tab.run('enable()'));
+    await expect('console style', ['script'], tab => tab.run("document.getElementById('edit').style.display = ''"));
+    await expect('console style after a page write', ['script'], tab =>
+      tab.run("document.getElementById('edit').style.transform; document.getElementById('edit').style.cssText = ''"));
     await expect('console fetch', ['scripted'], tab => tab.run("fetch('/api/x')"));
     await expect('console await fetch', ['scripted'], tab => tab.run("await fetch('/api/x')", true));
     await expect('console click', ['scripted'], tab => tab.run("document.getElementById('ping').click()"));

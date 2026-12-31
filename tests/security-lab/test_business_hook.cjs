@@ -42,6 +42,8 @@ async function integration(browser, port) {
     const result = await response;
     const id = result.headers()['x-xshield-request-id'];
     const item = reports.at(-1)?.items.find(i => i.object === String(row) && i.action === 'edit');
+    // Rows rendered from page.evaluate are marked, as console renders are.
+    delete item?.tamper;
     assert.deepEqual(item, {source:sourceId, object:String(row), action:'edit', state:'enabled'});
     assert.equal(result.status(), 200);
     edits.push({id, object:row, source:sourceId});

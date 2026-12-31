@@ -179,6 +179,33 @@ async fn a_control_forced_open_stays_marked_after_a_clean_report() {
 }
 
 #[tokio::test]
+async fn a_reloaded_page_starts_without_the_mark_of_the_old_one() {
+    let site = policy("deny", "deny");
+    let judge = typed_judge(MODEL, LOCAL);
+    open(&judge, &site, br#"[{"id":1001}]"#).await;
+    let body = br#"{"id":1001,"action":"delete"}"#;
+    let mut forced = report(2, &[("1001", "delete", "enabled")]);
+    forced.items[0].tamper = Some(Tamper::DomEdit);
+    judge
+        .judge_with_page(&site, &save(B, body), None, Some(&forced), "valid")
+        .await;
+    let mut reloaded = report(3, &[("1001", "delete", "enabled")]);
+    reloaded.page = C.into();
+    judge
+        .judge_with_page(&site, &save(C, body), None, Some(&reloaded), "valid")
+        .await;
+    let access = last(&judge)["input"]["access"].clone();
+    assert_ne!(access["targets"][0]["tamper"], "dom_edit");
+    assert_eq!(access["session"]["tamper"], "other");
+    // A request that names no page is held to the whole login.
+    judge
+        .judge_with_page(&site, &save(D, body), None, None, "missing")
+        .await;
+    let access = last(&judge)["input"]["access"].clone();
+    assert_eq!(access["targets"][0]["tamper"], "dom_edit");
+}
+
+#[tokio::test]
 async fn a_request_started_outside_the_page_marks_writes_and_remembers_reads() {
     let site = policy("deny", "deny");
     let judge = typed_judge(MODEL, LOCAL);

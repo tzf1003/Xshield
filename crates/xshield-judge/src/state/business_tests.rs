@@ -299,7 +299,7 @@ fn opt_in_preserves_the_choice_wire_and_versions_both_structured_questions() {
     let old = Prompt::new();
     let new = Prompt::business_ai();
     assert_eq!(old.id(), "jq_255dca506373cf28");
-    assert_eq!(new.id(), "jq_834240d261241a62");
+    assert_eq!(new.id(), "jq_a4d7c767ec6519ae");
     assert_eq!(new.id(), Prompt::business_ai().id());
     let body = make_body(&new);
     let request = &body["state"]["request"];

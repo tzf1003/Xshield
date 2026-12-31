@@ -36,18 +36,22 @@
       ((stringTimers || performance.now() < linkRun) && !/-extension:/.test(first));
   };
   let writes = new Map(), forget = 0;
-  function wrote(node, what) {
-    if (!node) return;
+  // `judged` asks for the caller's stack. Writes that cannot make a control
+  // usable are only noted, because taking a stack costs time.
+  function wrote(node, what, judged = true) {
+    // Nothing is observed on a detached node; attaching it is its own write.
+    if (!node || node.isConnected === false) return;
     let seen = writes.get(node);
     if (!seen) writes.set(node, seen = new Map());
-    if (!seen.has(what)) seen.set(what, capture());
+    if (!seen.get(what)) seen.set(what, judged ? capture() : null);
     // Observer records are delivered before this task ends.
     forget ||= later(() => { writes = new Map(); forget = 0; });
   }
   function foreign(node, what) {
-    const write = writes.get(node)?.get(what);
-    if (!write) return 'dom_edit';
-    return fromPage(write.stack) ? undefined : 'script';
+    const seen = writes.get(node);
+    if (!seen?.has(what)) return 'dom_edit';
+    const write = seen.get(what);
+    return !write || fromPage(write.stack) ? undefined : 'script';
   }
   const gates = ['disabled', 'hidden', 'readonly', 'aria-disabled', 'aria-hidden', 'inert', 'class', 'style'];
   function attribute(node, name) {
@@ -100,30 +104,70 @@
     }
     setter(window.DOMTokenList, 'value', tokens => wrote(owners.get(tokens), 'class'));
   }
-  // Assignments such as el.style.display cannot be wrapped on a prototype.
+  // A style assignment reaches no prototype, so the properties that decide
+  // whether a control shows are redefined on each style object as it is read.
+  const usability = ['display', 'visibility', 'opacity', 'pointer-events', 'content-visibility'];
+  const layout = ['width', 'height', 'max-width', 'max-height', 'transform'];
+  const styled = new WeakMap();
+  const noteStyle = (declaration, name) => {
+    const el = styled.get(declaration);
+    if (el) wrote(el, 'style', name === undefined || usability.includes(String(name)));
+    else if (declaration.parentRule) restyle(declaration.parentRule.parentStyleSheet);
+  };
+  // `owner` is the element whose inline style this is, when it is one.
+  function redefine(declaration, owner) {
+    if (owner) styled.set(declaration, owner);
+    for (const name of [...usability, ...layout]) {
+      const camel = name.replace(/-(\w)/g, (_, letter) => letter.toUpperCase());
+      for (const key of new Set([name, camel])) {
+        try {
+          Object.defineProperty(declaration, key, {configurable:true, enumerable:true,
+            get: () => declaration.getPropertyValue(name),
+            set: value => { declaration.setProperty(name, value === null ? '' : value); }});
+        } catch {}
+      }
+    }
+  }
   const style = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'style');
   if (style?.get) {
-    const proxies = new WeakMap();
     Object.defineProperty(HTMLElement.prototype, 'style', {...style, get() {
-      let proxy = proxies.get(this);
-      if (!proxy) {
-        const el = this, real = style.get.call(this);
-        proxy = new Proxy(real, {
-          get(target, key) {
-            const value = target[key];
-            if (typeof value !== 'function') return value;
-            return (...args) => { wrote(el, 'style'); return value.apply(target, args); };
-          },
-          set(target, key, value) { wrote(el, 'style'); target[key] = value; return true; },
-        });
-        proxies.set(this, proxy);
-      }
-      return proxy;
+      const declaration = style.get.call(this);
+      if (!styled.has(declaration)) redefine(declaration, this);
+      // Reading the object is how a page script reaches the other properties.
+      wrote(this, 'style', false);
+      return declaration;
     }, set(value) {
       wrote(this, 'style');
       style.set?.call(this, value);
     }});
   }
+  method(window.CSSStyleDeclaration, 'setProperty', (declaration, args) => noteStyle(declaration, args[0]));
+  method(window.CSSStyleDeclaration, 'removeProperty', (declaration, args) => noteStyle(declaration, args[0]));
+  setter(window.CSSStyleDeclaration, 'cssText', declaration => noteStyle(declaration));
+  const children = (node, args) => wrote(node, 'children');
+  // These can also insert beside the element, into its parent.
+  const around = node => { wrote(node, 'children'); wrote(node.parentNode, 'children'); };
+  const beside = node => wrote(node.parentNode, 'children');
+  for (const name of ['appendChild', 'insertBefore', 'replaceChild', 'moveBefore']) method(Node, name, children);
+  for (const name of ['append', 'prepend', 'replaceChildren', 'setHTMLUnsafe', 'moveBefore']) {
+    method(Element, name, children);
+  }
+  for (const name of ['insertAdjacentHTML', 'insertAdjacentElement']) method(Element, name, around);
+  // Some frameworks insert beside a comment or text anchor.
+  for (const type of [Element, window.CharacterData]) {
+    for (const name of ['replaceWith', 'before', 'after']) method(type, name, beside);
+  }
+  for (const name of ['insertNode', 'surroundContents']) {
+    method(window.Range, name, range => {
+      const start = range.startContainer;
+      wrote(start, 'children');
+      wrote(start.parentNode, 'children');
+    });
+  }
+  setter(Element, 'innerHTML', el => wrote(el, 'children'));
+  setter(Element, 'outerHTML', beside);
+  setter(window.Attr, 'value', attr => { if (attr.ownerElement) attribute(attr.ownerElement, attr.name); });
+
   document.addEventListener('click', event => {
     if (event.isTrusted && event.target.closest?.('a[href^="javascript:" i]')) linkRun = performance.now() + 1000;
   }, true);
@@ -134,29 +178,60 @@
       return original.call(window, handler, ...rest);
     };
   }
-  // Rule text the page changes itself. Anything else that changes it is the
-  // Styles panel.
-  let restyled = false;
-  const restyle = () => { restyled = true; };
-  for (const type of [window.CSSStyleSheet, window.CSSGroupingRule]) {
-    for (const name of ['insertRule', 'deleteRule', 'replace', 'replaceSync']) method(type, name, restyle);
+  // Sheets the page changes in place. Replacing a style element's text makes a
+  // new sheet; only the Styles panel changes a sheet without any of these.
+  const sheetRules = new WeakMap(), written = new Set();
+  let writtenAll = false, relearn = 0;
+  const rulesOf = sheet => {
+    let text = '';
+    try { for (const rule of sheet.cssRules) text += rule.cssText; } catch { return; }
+    return text;
+  };
+  const sheets = () => [...document.styleSheets, ...(document.adoptedStyleSheets || [])];
+  // A media list does not say which sheet it belongs to.
+  function restyle(sheet) {
+    if (sheet) written.add(sheet);
+    else writtenAll = true;
+    relearn ||= later(() => {
+      for (const changed of writtenAll ? sheets() : written) sheetRules.set(changed, rulesOf(changed));
+      written.clear();
+      writtenAll = false;
+      relearn = 0;
+    }, 200);
   }
-  const ruleStyle = window.CSSStyleRule && Object.getOwnPropertyDescriptor(window.CSSStyleRule.prototype, 'style');
-  if (ruleStyle?.get) {
-    Object.defineProperty(window.CSSStyleRule.prototype, 'style', {...ruleStyle, get() {
-      restyle();
-      return ruleStyle.get.call(this);
+  // Records every sheet as it reads now. Returns whether one seen before reads
+  // differently without the page having written it.
+  function learnRules() {
+    let changed = false;
+    for (const sheet of sheets()) {
+      const text = rulesOf(sheet), before = sheetRules.get(sheet);
+      if (before !== undefined && before !== text && !writtenAll && !written.has(sheet)) changed = true;
+      sheetRules.set(sheet, text);
+    }
+    return changed;
+  }
+  for (const [type, names] of [[window.CSSStyleSheet, ['insertRule', 'deleteRule', 'addRule', 'removeRule', 'replace', 'replaceSync']],
+    [window.CSSGroupingRule, ['insertRule', 'deleteRule']], [window.CSSKeyframesRule, ['appendRule', 'deleteRule']]]) {
+    for (const name of names) method(type, name, target => restyle(target.parentStyleSheet || target));
+  }
+  for (const name of ['appendMedium', 'deleteMedium']) method(window.MediaList, name, () => restyle());
+  setter(window.MediaList, 'mediaText', () => restyle());
+  setter(window.CSSStyleRule, 'selectorText', rule => restyle(rule.parentStyleSheet));
+  const redefined = new WeakSet();
+  for (const property of ['style', 'styleMap']) {
+    const descriptor = window.CSSStyleRule && Object.getOwnPropertyDescriptor(CSSStyleRule.prototype, property);
+    if (!descriptor?.get) continue;
+    Object.defineProperty(CSSStyleRule.prototype, property, {...descriptor, get() {
+      const value = descriptor.get.call(this);
+      restyle(this.parentStyleSheet);
+      // A page may keep the object and assign to it much later.
+      if (property === 'style' && !redefined.has(value)) {
+        redefined.add(value);
+        redefine(value);
+      }
+      return value;
     }});
   }
-  document.addEventListener('load', event => { if (event.target.tagName === 'LINK') restyle(); }, true);
-  const children = (node, args) => wrote(node, 'children');
-  for (const name of ['appendChild', 'insertBefore', 'replaceChild', 'moveBefore']) method(Node, name, children);
-  for (const name of ['append', 'prepend', 'replaceChildren', 'insertAdjacentHTML', 'insertAdjacentElement', 'setHTMLUnsafe', 'moveBefore']) {
-    method(Element, name, children);
-  }
-  for (const name of ['replaceWith', 'before', 'after']) method(Element, name, el => wrote(el.parentNode, 'children'));
-  setter(Element, 'innerHTML', el => wrote(el, 'children'));
-  setter(Element, 'outerHTML', el => wrote(el.parentNode, 'children'));
 
   const localContext = tag.getAttribute('data-context') === '1';
   const maxBytes = 6144, maxItems = 32, maxControls = 256;
@@ -527,14 +602,6 @@
   // Which controls became usable through a change the page did not make.
   const tampered = new Map(), usable = new WeakMap();
   const liftable = ['disabled', 'hidden', 'readonly', 'inert'];
-  let rules = '';
-  function ruleText() {
-    let text = '';
-    for (const sheet of [...document.styleSheets, ...(document.adoptedStyleSheets || [])]) {
-      try { for (const rule of sheet.cssRules) text += rule.cssText; } catch {}
-    }
-    return text;
-  }
   function taint(el, cause) {
     if (tampered.size >= maxControls && !tampered.has(el)) return;
     tampered.set(el, cause);
@@ -570,7 +637,6 @@
         blame(target, foreign(target, record.attributeName), false, lifted);
         continue;
       }
-      if (target.closest?.('head') || target.tagName === 'STYLE') restyle();
       if (record.addedNodes.length) {
         const cause = foreign(target, 'children');
         for (const node of record.addedNodes) blame(node, cause, true, false);
@@ -594,18 +660,21 @@
       usable.set(el, now);
       if (check && before !== undefined && before !== 'enabled' && now === 'enabled') risen.push(el);
     }
-    if (check && !restyled && !risen.length) return;
-    const text = ruleText();
-    if (!restyled && text !== rules) for (const el of risen) taint(el, 'dom_edit');
-    rules = text;
-    restyled = false;
+    if (check && !risen.length) return;
+    if (learnRules() && check) for (const el of risen) taint(el, 'dom_edit');
   }
   let loaded = false;
   const canary = new MutationObserver(inspect);
   const watched = {subtree:true, attributes:true, attributeFilter:gates, attributeOldValue:true};
+  let measured = 0, acted = false;
   function examine() {
     if (!loaded || document.visibilityState === 'hidden') return;
     inspect(canary.takeRecords());
+    // Styles are read for every control, so polling pages are not charged each time.
+    const now = performance.now();
+    if (now - measured < 500 && !acted) return;
+    measured = now;
+    acted = false;
     measure(true);
   }
   // Parsing adds nodes and is not a change. Attributes are watched from the
@@ -647,6 +716,8 @@
       if (!event.isTrusted || (name === 'keydown' && !['Enter',' '].includes(event.key))) return;
       const el = event.composedPath().find(node => node instanceof Element && node.matches(controls));
       interaction = undefined;
+      // Whatever the user just did may be what a forced-open control is for.
+      acted = true;
       if (!el) return;
       // A menu may unmount before its handler starts the request. Capture
       // only the associated control while the original row is still present.

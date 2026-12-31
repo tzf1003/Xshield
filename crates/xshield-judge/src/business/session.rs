@@ -834,7 +834,9 @@ impl Evidence {
         }
         let ids: Vec<_> = checks.iter().map(|(target, _)| target.id).collect();
         let scripted = req.report.as_ref().is_some_and(|report| report.scripted);
-        self.tampering.apply(&mut req.input, &ids, action, scripted);
+        let page = req.report.as_ref().map(|report| report.page);
+        self.tampering
+            .apply(&mut req.input, &ids, action, page, scripted);
         if let (Some(capture), Some(selected)) = (capture, fields.selection.as_deref()) {
             capture.input = Some(self.snapshot(req.key, selected, &checks, &req.input));
         }
