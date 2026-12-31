@@ -108,6 +108,71 @@
 
 嵌入 Edge 的应用可用 `EdgeProxy::with_request_inspector` 对本协议的业务请求再加一道检查。回调依次借用网关为本次调用生成的请求号、转发头改写前的解析请求头和已读正文。并发检查按请求号关联，每笔独立完成，不能按到达顺序配对。检查须快速、无阻塞、无敏感数据留存。正文超限或遇到不支持的内容时保留未知。额外检查可以拒绝请求，不能补发缺失的服务回执。发行程序默认没有嵌入检查器。源站转发变换、未读字节和应用内部状态如需纳入判断，须另行取证。
 
+### 2.1.4 类型化输入（第 2 版）
+
+自研模型声明名称 `xshield-universal-jev-v2`，且 `custom` 路由指向本机 `http://127.0.0.1:<端口>/judge` 时，网关在逐次判定站点的同步调用里多发一个顶层字段 `input`。`state`、`questions` 和答复协议不变，其他模型和其他地址不会收到这个字段。确定拒绝后的异步分析不带 `input`，结果只供审计。
+
+`input` 分成两份，模型分别用来回答 `access` 和 `attack`：
+
+```json
+{
+  "v": 2,
+  "access": {
+    "request": {
+      "method": "POST", "route": "/orders/{id}/edit",
+      "path": [
+        { "at": "path[0]", "kind": "route", "shown": true },
+        { "at": "path[1]", "kind": "reference", "shown": true },
+        { "at": "path[2]", "kind": "route", "shown": false }
+      ],
+      "operation": null, "operation_type": null,
+      "action": "edit", "declared_operation": null, "action_from": "route",
+      "fields": ["title"], "entry": false, "complete": true
+    },
+    "session": { "role": "ordinary", "evidence": "complete", "tamper": "unobserved", "report": "unobserved" },
+    "targets": [{
+      "at": "path[1]", "kind": "order", "shown": "same_kind",
+      "shown_in": [{ "method": "GET", "route": "/orders", "field": "id", "kind": "order", "scope": "own" }],
+      "grant": "undeclared", "fields_grant": "undeclared",
+      "page": "enabled", "page_from": "browser", "tamper": "unobserved", "owner": "undeclared"
+    }],
+    "function": "known",
+    "recent": [{ "method": "GET", "route": "/orders", "status": 200 }]
+  },
+  "attack": {
+    "method": "POST", "route": "/orders/{id}/edit",
+    "values": [{ "at": "body.title", "text": "第三季度采购", "part": null, "template": false }],
+    "complete": true
+  }
+}
+```
+
+| 字段 | 取值和含义 |
+|---|---|
+| `path` | 每个路径段是否在源站响应中出现过。编号可能只在上级对象内唯一，例如 `/lin/ops-notes/issues/1` 里 `1` 出现过而 `ops-notes` 没有，说明 `1` 属于另一个仓库 |
+| `action_from` | `graphql`、`declared`、`selector`、`route`，说明动作从哪里读出 |
+| `operation`、`operation_type` | GraphQL 的操作名和类型，类型为 `query`、`mutation`、`subscription`，取所选操作自己的类型，确定不了时为 `null`。只读协议的顶层字段，变量里的同名字段和批量请求不算 |
+| `at` | 请求在哪个位置选中这个对象。同一个值出现在两个字段里时各算各的 |
+| `evidence` | `complete`，或 `gap`：本会话有响应没有完整读取，没见过的对象可能只是没读到 |
+| `role` | `admin`、`ordinary`、`undeclared`，来自站点声明的角色身份位置 |
+| `shown` | `same_kind`、`other_kind`、`never`、`ambiguous`、`expired`、`prefetched`，源站是否向本会话返回过这个对象 |
+| `scope` | 来源位置在对象表里的档位，没有标注时为 `undeclared` |
+| `grant` | `allow`、`deny`、`revoked`、`undeclared`，只取源站响应 |
+| `fields_grant` | `inside`、`outside`、`undeclared`，提交的字段是否都在源站给出的可写范围内 |
+| `page` | `enabled`、`disabled`、`hidden`、`unobserved`，看到控件但认不出状态时也是 `unobserved` |
+| `page_from` | `browser` 是页面脚本上报，可以伪造。`gateway` 是网关从源站页面读出。没有观察时为 `none` |
+| `targets[].tamper` | `none`、`dom_edit`、`script`、`response`、`unobserved`。`dom_edit`：这个对象、这个操作的控件被人改动页面元素后变成可用。`script`：被页面自身以外的代码改成可用，或这次写请求由这类代码（如控制台）直接发出。`response`：给出这个对象的响应离开网关后被改过。预留，目前总是 `unobserved` |
+| `session.tamper` | `none`、`other`、`unobserved`：本次登录是否在别的对象、操作或响应上发生过篡改。预留，目前总是 `unobserved` |
+| `session.report` | `consistent`、`partial`、`conflict`、`missing`、`unobserved`：多条上报通道是否一致。`missing` 是该到的没到，`unobserved` 是没有启用多通道。预留，目前总是 `unobserved` |
+| `owner` | 预留，目前总是 `undeclared` |
+| `function` | `admin_only`、`known`、`unknown`、`undeclared`，来自功能表。`admin_only` 表示非管理员调用管理功能 |
+
+`access` 不含请求原文和对象编号。`attack` 含脱敏后的请求原文，长值按 [2.2](#22-调用内容) 的规则分片，合计最多 64 KiB，放不下或请求体没有完整解析时 `complete` 为 `false`。`template` 标出 GraphQL 文档，用户填写的内容在变量里。凭证和口令类字段两份里都只有 `<redacted>`。一个值里面出现敏感名称并带着赋值时，整个值换成 `<redacted>`，并把 `complete` 置为 `false`。能识别的写法包括 JSON（含超过提取深度的、写成字符串的和有重复键的）、GraphQL 写死的字面量、查询串（含 `password[]=`、`password[current]=`）、`名称=值` 和 `名称: 值` 的文本、XML 元素和属性、命令行参数，以及它们的百分号和 `\u` 编码。自由文本无法穷举：没有名称的口令（“口令是 abc”）、名称和值分开写的（`{"name":"password","value":"abc"}`）、Base64 或加密后的内容认不出来，仍会发出，所以 `input` 只能发给本机模型。识别宁可多遮：正文里写 `session: 3` 也会整段隐藏，用户可以借此让一段文字不送模型。因此 `complete` 为 `false` 时模型不得答 `BENIGN`，训练集必须覆盖这种情况。`input` 不写入判定日志。
+
+篡改记录只供模型判断，网关不因它直接拦截，源站明确禁止等现有规则不变。`grant` 为 `allow` 时篡改不改变结论。`grant` 为 `undeclared` 且 `targets[].tamper` 为 `dom_edit`、`script` 或 `response` 时，按钮不能当授权，应判越权。`report` 为 `conflict` 且只能靠 `page` 作依据时，证据不足。`partial` 或 `session.tamper` 为 `other` 单独出现时不改变结论。这些记录来自浏览器，`none` 不能证明页面没有被改过。
+
+模型须先核对 `v`，不认识的版本或缺少 `input` 时两问都答 `UNKNOWN`。网关的放行复核不变，见[答复和执行](#答复和执行)。
+
 ## 2.2 调用内容
 
 命中已确认操作且仍需送判时，`state.request.authorization` 携带 `v: 1`、`action`、`high_risk` 与 `reason`。`verified` 只列出已通过的条件类型，如 `session`、`role`、`tenant`、`object_source`、`write_fields` 和 `flow`。`response_check_pending` 表示尚待检查响应。上述字段省略对象明文、角色名称及来源列表。普通 `request.values` 等仍按下文的脱敏规则处理，部署前需检查业务数据边界。旧站点沿用原有问题和状态格式。

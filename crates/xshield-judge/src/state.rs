@@ -1400,6 +1400,8 @@ pub fn conclude(answers: &Answers) -> Conclusion {
     }
 }
 
+pub(crate) mod typed;
+
 #[cfg(test)]
 mod business_tests;
 

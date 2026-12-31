@@ -38,6 +38,7 @@ pub(super) struct CallScope<'a> {
     pub(super) inspection: Option<xshield_core::context::trace::SafetyVerdict>,
     pub(super) template: &'a JevRecord,
     pub(super) local: Option<&'a business::local::Frame>,
+    pub(super) typed: Option<&'a crate::state::typed::Frame>,
     pub(super) timeout: Duration,
     pub(super) request_id: Option<&'a str>,
     pub(super) sent: AtomicU64,
@@ -65,6 +66,7 @@ impl<'a> CallScope<'a> {
             started_batches: AtomicU32::new(0),
             on_start: None,
             local: None,
+            typed: None,
         }
     }
 

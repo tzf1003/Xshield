@@ -137,6 +137,10 @@ pub struct BusinessInput {
     pub hook: String,
     /// True when the request cannot be covered in its entirety.
     pub incomplete: bool,
+    /// A response of this session was not read in full, so an absent object
+    /// may have been shown. Not part of the version 1 wire.
+    #[serde(skip)]
+    pub gap: bool,
 }
 
 impl Default for BusinessInput {
@@ -150,8 +154,86 @@ impl Default for BusinessInput {
             targets: Vec::new(),
             hook: "missing".into(),
             incomplete: false,
+            gap: false,
         }
     }
+}
+
+/// How this session's origin responses relate to a requested object.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Shown {
+    /// Returned as the kind of object the request selects.
+    SameKind,
+    /// The value was returned, only as another kind of object.
+    OtherKind,
+    /// Never returned in this session.
+    #[default]
+    Never,
+    /// Several returned objects match.
+    Ambiguous,
+    /// Returned, but the evidence is past its lifetime.
+    Expired,
+    /// Only fetched in the background and not yet displayed.
+    Prefetched,
+}
+
+/// What the origin declared, before page observations are taken into account.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Grant {
+    /// The operation is offered.
+    Allow,
+    /// The operation is refused.
+    Deny,
+    /// An earlier permission was withdrawn.
+    Revoked,
+    /// The origin said nothing about the operation.
+    #[default]
+    Undeclared,
+}
+
+/// The submitted fields against the fields the origin declared writable.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldsGrant {
+    /// Every submitted field is writable.
+    Inside,
+    /// At least one submitted field is not.
+    Outside,
+    /// The origin listed no writable fields.
+    #[default]
+    Undeclared,
+}
+
+/// Who observed the control state in `page`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageFrom {
+    /// Reported by the browser script. A signed-in user can forge it.
+    Browser,
+    /// Read by the gateway from the origin's own page.
+    Gateway,
+    /// There is no observation.
+    #[default]
+    None,
+}
+
+/// Unmerged evidence behind one [`TargetEvidence`], for the typed model input.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TargetDetail {
+    /// Keyed digest of the request value, only to find it again.
+    pub link: [u8; 16],
+    /// Where the request selects the object.
+    pub at: Option<String>,
+    /// Whether and how the origin showed the object.
+    pub shown: Shown,
+    /// Operation permission declared by the origin.
+    pub grant: Grant,
+    /// Field permission declared by the origin.
+    pub fields: FieldsGrant,
+    /// Source of the control state.
+    pub page_from: PageFrom,
 }
 
 /// Separate origin and page evidence about a single object and operation.
@@ -168,4 +250,7 @@ pub struct TargetEvidence {
     pub page: String,
     /// Whether the two sources give conflicting information.
     pub conflict: bool,
+    /// Kept inside the gateway. Not part of the version 1 wire or the trace.
+    #[serde(skip)]
+    pub detail: TargetDetail,
 }

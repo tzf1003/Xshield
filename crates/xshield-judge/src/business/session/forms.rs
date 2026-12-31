@@ -541,6 +541,7 @@ impl Bound {
                 seq: 0,
                 at: source.acquired,
                 control: Control::Disabled,
+                verified: true,
             });
         }
         if ui.is_some_and(|u| u.control == Control::Enabled) {
