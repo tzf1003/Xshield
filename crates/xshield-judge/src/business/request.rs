@@ -323,7 +323,7 @@ impl<'a> RequestEvidence<'a> {
             },
             report: parsed,
             sent: HashSet::new(),
-            written: super::planted::read(key, req),
+            written: super::planted::read(key, site.hosts(), req),
             landing: None,
             query: req
                 .query

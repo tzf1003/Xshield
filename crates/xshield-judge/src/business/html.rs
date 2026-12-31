@@ -10,7 +10,7 @@ pub(super) mod pair;
 pub(super) mod radio;
 pub(super) mod workflow;
 pub(super) use forms::{Binding, is_form, submission};
-pub(super) use offers::{Offer, address, redirected};
+pub(super) use offers::{Offer, address, redirected, resolve};
 
 use super::origin::Reader;
 use super::place::Place;

@@ -22,6 +22,17 @@ const PLACES: usize = 8192;
 
 /// What precedes an address in common markup, even a relative one.
 const MARKS: [&str; 4] = ["](", "[[", "]:", "link:"];
+
+/// Whether markup goes on like this after an address without a slash. In
+/// `[note]: 5 beds` the number is part of the text.
+fn closes(before: &str, after: &str) -> bool {
+    match before {
+        "[[" => after.starts_with(['|', ']']),
+        "]:" => after.trim_start_matches([' ', '>']).is_empty() || after.starts_with(['\r', '\n']),
+        "link:" => after.starts_with('['),
+        _ => true,
+    }
+}
 const ATTRIBUTES: [&str; 3] = ["href", "action", "-url"];
 
 fn ends(c: char) -> bool {
@@ -34,6 +45,8 @@ fn ends(c: char) -> bool {
 enum Reach {
     Whole,
     Tail,
+    /// A complete path whose query was too long to read.
+    Cut,
 }
 
 /// Read an address as a browser would: `/a/./b/%39` is `a/b/9`.
@@ -73,7 +86,11 @@ fn mark(
     let id = id
         .filter(|id| !path.iter().any(|part| part == id))
         .unwrap_or_default();
-    let start = if reach == Reach::Whole { "/" } else { "" };
+    let start = match reach {
+        Reach::Whole => "/",
+        Reach::Tail => "",
+        Reach::Cut => "?",
+    };
     let path = path.join("/");
     key.mac(
         "business.planted",
@@ -107,6 +124,7 @@ pub(super) fn marks(key: &ContextKey, document: &str, url: &str) -> Option<Vec<D
             .chain(tails)
             .filter(|(_, path)| names_object(path, id.as_deref()))
             .map(|(reach, path)| mark(key, reach, path, action, id.as_deref()))
+            .chain([mark(key, Reach::Cut, &segments, None, None)])
             .collect(),
     )
 }
@@ -115,7 +133,7 @@ pub(super) fn marks(key: &ContextKey, document: &str, url: &str) -> Option<Vec<D
 #[derive(Default)]
 pub(super) struct Links {
     found: Vec<Written>,
-    /// There were too many to read, or one was too long.
+    /// There were too many to read.
     full: bool,
 }
 
@@ -128,9 +146,10 @@ struct Written {
 }
 
 /// Every text that a request submits, as its author typed it.
-pub(super) fn read(key: &ContextKey, request: &RequestFacts<'_>) -> Links {
+pub(super) fn read(key: &ContextKey, hosts: &[String], request: &RequestFacts<'_>) -> Links {
     let mut found = Found {
         key,
+        hosts,
         seen: HashSet::new(),
         places: 0,
         links: Links::default(),
@@ -155,6 +174,7 @@ pub(super) fn read(key: &ContextKey, request: &RequestFacts<'_>) -> Links {
 
 struct Found<'a> {
     key: &'a ContextKey,
+    hosts: &'a [String],
     seen: HashSet<Digest16>,
     places: usize,
     links: Links,
@@ -179,14 +199,14 @@ impl Found<'_> {
         for before in MARKS {
             for (at, _) in lower.match_indices(before) {
                 let rest = text.get(at + before.len()..).unwrap_or_default();
-                self.markup(rest);
+                self.markup(before, rest);
             }
         }
         for before in ATTRIBUTES {
             for (at, _) in lower.match_indices(before) {
                 let rest = text.get(at + before.len()..).unwrap_or_default();
                 if let Some(rest) = prefix(rest).trim_start().strip_prefix('=') {
-                    self.markup(rest);
+                    self.markup(before, rest);
                 }
             }
         }
@@ -195,7 +215,14 @@ impl Found<'_> {
     /// An address in running text.
     fn plain(&mut self, part: &str) {
         if let Some((_, rest)) = part.split_once("//") {
-            if let Some(at) = rest.find('/') {
+            // A link to another site leads to no record of this one.
+            if let Some(at) = rest.find('/')
+                && let Some(host) = rest[..at].rsplit('@').next()
+                && self
+                    .hosts
+                    .iter()
+                    .any(|own| own.eq_ignore_ascii_case(host.split(':').next().unwrap_or_default()))
+            {
                 self.link(&rest[at..]);
             }
             return;
@@ -217,7 +244,7 @@ impl Found<'_> {
     }
 
     /// An address where markup expects one, even without a slash.
-    fn markup(&mut self, rest: &str) {
+    fn markup(&mut self, before: &str, rest: &str) {
         self.places += 1;
         if self.places > PLACES {
             self.links.full = true;
@@ -232,14 +259,24 @@ impl Found<'_> {
             let url = url.replace(['\t', '\r', '\n'], "");
             self.link(url.trim());
         } else {
-            self.link(rest.split(ends).next().unwrap_or_default());
+            let url = rest.split(ends).next().unwrap_or_default();
+            if url.contains('/') || closes(before, &rest[url.len()..]) {
+                self.link(url);
+            }
         }
     }
 
     fn link(&mut self, url: &str) {
         let short = prefix(url);
-        // The query decides what a link does, so it must be read to its end.
-        self.links.full |= short.len() < url.len() && short.contains('?');
+        // The query decides what a link does. Without its end, the path counts
+        // for whatever the query says.
+        if short.len() < url.len()
+            && let Some((path, _)) = short.split_once('?')
+            && path.starts_with('/')
+        {
+            let mark = mark(self.key, Reach::Cut, &segments(path), None, None);
+            self.push(mark, [None; 2], None);
+        }
         // No address that can be evidence contains a colon.
         let url = short.split(':').next().unwrap_or_default();
         self.address(url);
@@ -265,6 +302,19 @@ impl Found<'_> {
             Reach::Tail
         };
         let mark = mark(self.key, reach, &read, action, id.as_deref());
+        let whole = reach == Reach::Whole && numbered(path);
+        let addresses =
+            ["GET", "POST"].map(|method| whole.then(|| address(self.key, method, path)).flatten());
+        let selected = id
+            .filter(|_| !numbered(path) && matches!(action, None | Some(Action::View)))
+            .map(|id| Target {
+                id: self.key.mac("value", id.as_bytes()),
+                kind: route_kind(self.key, path),
+            });
+        self.push(mark, addresses, selected);
+    }
+
+    fn push(&mut self, mark: Digest16, addresses: [Option<Digest16>; 2], selected: Option<Target>) {
         if !self.seen.insert(mark) {
             return;
         }
@@ -272,17 +322,10 @@ impl Found<'_> {
             self.links.full = true;
             return;
         }
-        let whole = reach == Reach::Whole && numbered(path);
         self.links.found.push(Written {
             mark,
-            addresses: ["GET", "POST"]
-                .map(|method| whole.then(|| address(self.key, method, path)).flatten()),
-            selected: id
-                .filter(|_| !numbered(path) && matches!(action, None | Some(Action::View)))
-                .map(|id| Target {
-                    id: self.key.mac("value", id.as_bytes()),
-                    kind: route_kind(self.key, path),
-                }),
+            addresses,
+            selected,
         });
     }
 }

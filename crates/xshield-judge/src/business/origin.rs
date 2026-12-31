@@ -206,7 +206,10 @@ impl OriginEvidence {
         };
         if moved {
             reader.data.body = Body::Moved;
-            reader.lead_to(obs.location);
+            // Unlike an address in JSON, this one may be relative to the request.
+            let page = obs.location.filter(|url| !url.contains("//"));
+            let page = page.and_then(|url| html::resolve(obs.path, url));
+            reader.lead_to(page.as_deref().or(obs.location));
             return data;
         }
         if is_json_media(&media) {

@@ -50,7 +50,7 @@ pub(in crate::business) fn address(key: &ContextKey, method: &str, path: &str) -
 }
 
 /// The path a relative or site-local reference leads to.
-fn resolve(document: &str, url: &str) -> Option<String> {
+pub(in crate::business) fn resolve(document: &str, url: &str) -> Option<String> {
     let url = url.trim().split(['?', '#']).next().unwrap_or_default();
     if url.contains([':', '\\']) || url.starts_with("//") {
         return None;

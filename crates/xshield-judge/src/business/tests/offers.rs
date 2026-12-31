@@ -178,6 +178,8 @@ fn a_redirect_of_the_origin_leads_to_its_page() {
             "absent",
         ),
         (5, "/new?next=/lin/ops/issues/5", page, "absent"),
+        (10, "/lin/ops/issues/new", Some("5?tab=1"), "allow"),
+        (11, "/lin/ops/other/new", Some("5"), "absent"),
         (6, "/new?issue_id=5", page, "absent"),
         (7, "/new", None, "absent"),
         (8, "/open/5", page, "absent"),
@@ -207,7 +209,7 @@ fn a_redirect_of_the_origin_leads_to_its_page() {
             password: false,
         };
         OriginEvidence::extract(&lab.key, &lab.site, &obs).publish(lab.session());
-        let input = lab.request(9, "GET", "/lin/ops/issues/5", "", None);
+        let input = lab.request(20, "GET", "/lin/ops/issues/5", "", None);
         assert_eq!(origin(&input), expected, "{sent} {location:?}");
         assert!(!input.gap);
     }
@@ -216,6 +218,7 @@ fn a_redirect_of_the_origin_leads_to_its_page() {
 #[test]
 fn a_link_that_the_login_wrote_itself_proves_nothing() {
     let page = |link: &str| format!("<html><p>{link}</p></html>");
+    let long = format!("/patients/999?x={}", "a".repeat(1100));
     let many = (0..64).fold(String::new(), |s, i| format!("{s} /p/{i}")) + " /patients/999";
     let link = r#"<a href="/patients/999">x</a>"#;
     for (text, link) in [
@@ -223,6 +226,8 @@ fn a_link_that_the_login_wrote_itself_proves_nothing() {
         ("LINK:/patients/999:END", link),
         ("[x](/patients/999)", link),
         (many.as_str(), link),
+        (long.as_str(), link),
+        ("[x][1]\n\n[1]: 999", r#"<a href="999">x</a>"#),
         (r#"<a href="https://local.test/patients/999">x</a>"#, link),
         // An address may be spelled in other ways, or shortened.
         ("[x](&#47;patients&#x2F;999)", link),
@@ -326,6 +331,17 @@ fn a_fraction_or_a_date_is_no_link_to_a_record() {
     let mut lab = Lab::new();
     let body = r#"{"text":"3/5, 4/5 分, 第 1/5 页, see /5, 日期 2026/12/31","score":"3/5"}"#;
     lab.request(1, "POST", "/api/notes", body, None);
+    // Neither is a remark, a link to another site, or a long one elsewhere.
+    let long = "a".repeat(1100);
+    for (id, text) in [
+        (11, "[ERROR]: 5 retries, [[5,6]], link: 5".to_owned()),
+        (12, format!("https://maps.example/place?data={long}")),
+        (13, format!("/search?data={long}")),
+        (14, "https://maps.example/patients/5".to_owned()),
+    ] {
+        let body = serde_json::json!({ "text": text }).to_string();
+        lab.request(id, "POST", "/api/notes", &body, None);
+    }
     lab.fetch(
         2,
         "/home",
