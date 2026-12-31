@@ -77,7 +77,11 @@ const app = `addEventListener('DOMContentLoaded', () => {
     () => window.addSheet(),
     () => { el('zero').style.width = '40px'; el('zero').style.height = '20px'; },
     () => { el('zero').style.padding = '4px 9px'; el('zero').style.setProperty('width', 'auto'); },
+    () => style.disabled = true,
+    () => style.sheet.disabled = true,
+    () => text.disabled = true,
   ];
+  window.touch = () => { el('edit').style.color = 'red'; };
   el('ping').onclick = () => {
     const send = () => fetch('/api/ping');
     if (!window.way) return send();
@@ -158,7 +162,7 @@ async function main() {
   }
   try {
     // The page enabling its own controls, in the ways applications do.
-    for (let way = 0; way < 33; way++) {
+    for (let way = 0; way < 36; way++) {
       await expect('page way ' + way, [], tab => tab.page.evaluate(n => { window.way = window.ways[n]; }, way)
         .then(() => ping(tab.page)).then(() => tab.page.waitForTimeout(50)));
     }
@@ -190,6 +194,19 @@ async function main() {
     await expect('console style map', ['script'], tab => tab.run(rule + ".styleMap.set('display', 'inline')"));
     await expect('console insert rule', ['script'], tab =>
       tab.run("document.styleSheets[0].insertRule('#off{display:inline}', 1)"));
+    await expect('console write after a page helper', ['script'], tab =>
+      tab.run("touch(); document.getElementById('edit').style.display = ''"));
+    await expect('console disables a style element', ['script'], tab =>
+      tab.run("document.querySelector('style').disabled = true"));
+    await expect('console disables a sheet', ['script'], tab => tab.run('document.styleSheets[0].disabled = true'));
+    // Marks of controls that are gone must not crowd out the next one.
+    await expect('console after many forced controls', ['script'], async tab => {
+      await tab.run("for (let i = 0; i < 300; i++) document.querySelector('main')" +
+        ".insertAdjacentHTML('beforeend', '<button class=many disabled>n</button>')");
+      await tab.run("for (const el of document.querySelectorAll('.many')) el.disabled = false");
+      await tab.run("for (const el of document.querySelectorAll('.many')) el.remove()");
+      await tab.run(id + '.disabled = false');
+    });
     await expect('console adds a stylesheet link', ['script'], tab => tab.run(
       "document.head.insertAdjacentHTML('beforeend', '<link rel=stylesheet href=/reveal.css>')"));
     await expect('console sizes a control with no box', ['script'], tab => tab.run(

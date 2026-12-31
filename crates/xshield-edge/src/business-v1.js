@@ -227,7 +227,8 @@
   const sheetRules = new WeakMap(), written = new Set();
   let writtenAll = false, relearn = 0;
   const rulesOf = sheet => {
-    let text = '';
+    // Switching a sheet off, or to other media, shows what its rules hid.
+    let text = sheet.disabled + ' ' + sheet.media?.mediaText;
     try { for (const rule of sheet.cssRules) text += rule.cssText; } catch { return; }
     return text;
   };
@@ -265,6 +266,12 @@
     [window.CSSGroupingRule, ['insertRule', 'deleteRule']], [window.CSSKeyframesRule, ['appendRule', 'deleteRule']]]) {
     for (const name of names) method(type, name, target => restyle(target.parentStyleSheet || target));
   }
+  setter(window.StyleSheet, 'disabled', sheet => restyle(sheet));
+  setter(window.HTMLStyleElement, 'disabled', el => restyle(el.sheet));
+  setter(window.HTMLStyleElement, 'media', el => restyle(el.sheet));
+  setter(window.HTMLLinkElement, 'media', el => restyle(el.sheet));
+  // Switching a link off removes its sheet, so the element's record decides.
+  setter(window.HTMLLinkElement, 'disabled', el => wrote(el, 'disabled'));
   for (const name of ['appendMedium', 'deleteMedium']) method(window.MediaList, name, () => restyle());
   setter(window.MediaList, 'mediaText', () => restyle());
   setter(window.CSSStyleRule, 'selectorText', rule => restyle(rule.parentStyleSheet));
@@ -656,8 +663,16 @@
   // Which controls became usable through a change the page did not make.
   const tampered = new Map(), usable = new WeakMap();
   const liftable = ['disabled', 'hidden', 'readonly', 'inert'];
+  // Set when a mark found no room. It then holds for the whole page.
+  let overflowed;
   function taint(el, cause) {
-    if (tampered.size >= maxControls && !tampered.has(el)) return;
+    if (tampered.size >= maxControls && !tampered.has(el)) {
+      for (const marked of tampered.keys()) if (!marked.isConnected) tampered.delete(marked);
+      if (tampered.size >= maxControls) {
+        overflowed ||= cause;
+        return;
+      }
+    }
     tampered.set(el, cause);
     dirty = true;
   }
@@ -710,6 +725,10 @@
         continue;
       }
       if (record.type === 'attributes') {
+        if (record.attributeName === 'disabled' && sheetNode(target)) {
+          styles ||= foreign(target, 'disabled');
+          continue;
+        }
         const lifted = liftable.includes(record.attributeName) && record.oldValue !== null &&
           !target.hasAttribute(record.attributeName);
         const cause = foreign(target, record.attributeName);
@@ -738,6 +757,7 @@
           pending.delete(el);
           usable.delete(el);
         } else if (pending.size < maxControls || pending.has(el)) pending.set(el, found);
+        else overflowed ||= found.cause;
       }
       pendingStyles ||= styles;
       return;
@@ -892,6 +912,7 @@
     interaction = undefined;
     const stamp = {v:1, page, seq:++seq, prefetch, items:[]};
     if (scripted) stamp.scripted = true;
+    if (overflowed) stamp.tamper = overflowed;
     // A changed control the report cannot tie to an object is noted for the page.
     for (const [el, cause] of tampered) {
       if (!el.isConnected) tampered.delete(el);
