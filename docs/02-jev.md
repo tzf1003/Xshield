@@ -119,7 +119,13 @@
   "v": 2,
   "access": {
     "request": {
-      "method": "POST", "route": "/orders/{id}/edit", "operation": null, "operation_type": null,
+      "method": "POST", "route": "/orders/{id}/edit",
+      "path": [
+        { "at": "path[0]", "kind": "route", "shown": true },
+        { "at": "path[1]", "kind": "reference", "shown": true },
+        { "at": "path[2]", "kind": "route", "shown": false }
+      ],
+      "operation": null, "operation_type": null,
       "action": "edit", "declared_operation": null, "action_from": "route",
       "fields": ["title"], "entry": false, "complete": true
     },
@@ -143,6 +149,7 @@
 
 | 字段 | 取值和含义 |
 |---|---|
+| `path` | 每个路径段是否在源站响应中出现过。编号可能只在上级对象内唯一，例如 `/lin/ops-notes/issues/1` 里 `1` 出现过而 `ops-notes` 没有，说明 `1` 属于另一个仓库 |
 | `action_from` | `graphql`、`declared`、`selector`、`route`，说明动作从哪里读出 |
 | `operation`、`operation_type` | GraphQL 的操作名和类型，类型为 `query`、`mutation`、`subscription` |
 | `evidence` | `complete`，或 `gap`：本会话有响应没有完整读取，没见过的对象可能只是没读到 |

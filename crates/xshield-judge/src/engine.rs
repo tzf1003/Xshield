@@ -2127,7 +2127,14 @@ impl<J: JevPort> Judge<J> {
         }
         let logical =
             business_ai::display_path(Some(turn.spec), turn.resolved.logical_path(), turn.secret);
-        let typed = self.typed_frame(turn, &snapshot, &values, &logical, generation);
+        let typed = self.typed_frame(
+            turn,
+            &snapshot,
+            &values,
+            &trace.values,
+            &logical,
+            generation,
+        );
         let batched =
             match Self::model_batches(turn, &snapshot, values, &logical, authorization::rule(turn))
             {
@@ -2193,6 +2200,7 @@ impl<J: JevPort> Judge<J> {
         turn: &Turn<'_>,
         snapshot: &Snapshot,
         values: &[StateValue],
+        shown: &[TraceValue],
         logical: &str,
         generation: u64,
     ) -> Option<typed::Frame> {
@@ -2234,7 +2242,15 @@ impl<J: JevPort> Judge<J> {
             Some(_) => "known",
             None => "undeclared",
         };
-        typed::Frame::build(&input, business, &references, snapshot.role, function)
+        let facts = typed::Facts {
+            path: shown
+                .iter()
+                .filter(|value| value.at.starts_with("path["))
+                .collect(),
+            role: snapshot.role,
+            function,
+        };
+        typed::Frame::build(&input, business, &references, &facts)
     }
 
     /// Makes one call per batch, at most [`JEV_PARALLEL_MAX`] at a time, and merges the answers

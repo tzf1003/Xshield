@@ -217,3 +217,20 @@ async fn text_past_the_limit_is_reported_as_left_out() {
     let input: serde_json::Value = serde_json::from_str(sent.last().unwrap()).unwrap();
     assert_eq!(input["input"]["attack"]["complete"], false);
 }
+
+#[tokio::test]
+async fn a_known_number_under_an_unseen_parent_keeps_the_parent_visible() {
+    let site = policy("deny", "deny");
+    let judge = typed_judge(MODEL, LOCAL);
+    open(&judge, &site, br#"[{"id":1001,"repo":"billing"}]"#).await;
+    for (id, path, shown) in [
+        (B, "/lin/billing/issues/1001", true),
+        (C, "/lin/ops-notes/issues/1001", false),
+    ] {
+        judge.judge(&site, &read(id, path, 150)).await;
+        let request = last(&judge)["input"]["access"]["request"].clone();
+        assert_eq!(request["path"][1]["shown"], shown);
+        assert_eq!(request["path"][3]["shown"], true);
+        assert!(!request["path"].to_string().contains("billing"));
+    }
+}

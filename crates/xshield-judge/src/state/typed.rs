@@ -6,6 +6,7 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 use xshield_core::context::business::{BusinessInput, PageFrom, TargetEvidence};
+use xshield_core::context::trace::TraceValue;
 use xshield_core::path_template::function_template;
 
 use super::{REDACTED, StateInput, StateValue, business_context, business_secret, value_pieces};
@@ -38,6 +39,14 @@ pub(crate) struct Reference<'a> {
     pub(crate) shown: &'a StateValue,
 }
 
+/// What the gateway knows about the request besides its objects.
+pub(crate) struct Facts<'a> {
+    /// Every path segment, the fixed words of the route included.
+    pub(crate) path: Vec<&'a TraceValue>,
+    pub(crate) role: &'a str,
+    pub(crate) function: &'a str,
+}
+
 /// The serialized input of one request.
 pub(crate) struct Frame(Vec<u8>);
 
@@ -46,12 +55,11 @@ impl Frame {
         input: &StateInput<'_>,
         business: &BusinessInput,
         references: &[Reference<'_>],
-        role: &str,
-        function: &str,
+        facts: &Facts<'_>,
     ) -> Option<Self> {
         let value = json!({
             "v": 2,
-            "access": access(input, business, references, role, function)?,
+            "access": access(input, business, references, facts)?,
             "attack": attack(input, references),
         });
         let text = scrubbed(&value.to_string(), input.credential).into_owned();
@@ -75,8 +83,7 @@ fn access(
     input: &StateInput<'_>,
     business: &BusinessInput,
     references: &[Reference<'_>],
-    role: &str,
-    function: &str,
+    facts: &Facts<'_>,
 ) -> Option<Value> {
     // The version 1 filter decides which names may leave the gateway.
     let safe = business_context(input, business).ok()?;
@@ -103,10 +110,18 @@ fn access(
         .iter()
         .map(|item| json!({"method": item.method, "route": route(&item.path), "status": item.status}))
         .collect();
+    // An identifier can be unique only inside its parent. A parent segment the
+    // origin never returned tells the same number of another parent apart.
+    let path: Vec<Value> = facts
+        .path
+        .iter()
+        .map(|value| json!({"at": value.at, "kind": value.kind, "shown": value.seen}))
+        .collect();
     Some(json!({
         "request": {
             "method": input.method,
             "route": input.path,
+            "path": path,
             "operation": operation.map(|(name, _)| name),
             "operation_type": operation.and_then(|(_, kind)| kind),
             "action": safe["action"],
@@ -117,11 +132,11 @@ fn access(
             "complete": safe["incomplete"] == false,
         },
         "session": {
-            "role": role,
+            "role": facts.role,
             "evidence": if business.gap { "gap" } else { "complete" },
         },
         "targets": targets,
-        "function": function,
+        "function": facts.function,
         "recent": recent,
     }))
 }
