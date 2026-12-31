@@ -400,6 +400,7 @@ export interface TraceRisk {
   score: number;
   /** A ban would have followed; absent when not. */
   would_ban?: boolean;
+  excluded?: boolean;
 }
 
 export interface TraceBusinessAi {

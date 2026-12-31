@@ -64,6 +64,10 @@ pub struct TraceRisk {
     /// The score reached [`RISK_THRESHOLD`] with hard evidence: a ban would follow.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub would_ban: bool,
+    /// The request's headers say a link or another site may have sent it, so nothing was
+    /// added to any score. A script can send such headers too; this counts how many do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub excluded: bool,
 }
 
 /// The request headers that tell a page script from a navigation or another site.
@@ -216,9 +220,6 @@ impl RiskLedger {
             now_ms
         };
         let write = is_write(record);
-        if !fetch.countable(write) {
-            return;
-        }
         let mut findings = findings(record, write);
         if now_ms.saturating_sub(since) < GRACE_MS {
             findings.retain(|finding| finding.kind != RiskKind::UnseenObject);
@@ -226,13 +227,36 @@ impl RiskLedger {
         if findings.is_empty() {
             return;
         }
+        let mut named = HashSet::new();
+        let kinds = findings
+            .iter()
+            .map(|finding| finding.kind)
+            .filter(|kind| named.insert(*kind as u8))
+            .collect();
+        if !fetch.countable(write) {
+            record.trace.risk = Some(TraceRisk {
+                kinds,
+                points: 0,
+                score: 0,
+                would_ban: false,
+                excluded: true,
+            });
+            return;
+        }
+        // Refusals a site only observes are expected to hold mistakes, so they are summed
+        // apart and never add to the score on a site that enforces.
+        let mode = if record.outcome == Outcome::WouldBlock {
+            "observed:"
+        } else {
+            ""
+        };
         let mut subjects = Vec::with_capacity(2);
         if !record.session.is_empty() {
             let site = record.site.as_deref().unwrap_or_default();
-            subjects.push(format!("session:{site}:{}", record.session));
+            subjects.push(format!("{mode}session:{site}:{}", record.session));
         }
         if !record.client.is_empty() {
-            subjects.push(format!("address:{}", address_group(&record.client)));
+            subjects.push(format!("{mode}address:{}", address_group(&record.client)));
         }
         let (mut points, mut highest, mut would_ban) = (0, 0, false);
         for name in subjects {
@@ -245,16 +269,12 @@ impl RiskLedger {
             highest = highest.max(subject.rounded());
             would_ban |= subject.would_ban(now_ms);
         }
-        let mut named = HashSet::new();
         record.trace.risk = Some(TraceRisk {
-            kinds: findings
-                .iter()
-                .map(|finding| finding.kind)
-                .filter(|kind| named.insert(*kind as u8))
-                .collect(),
+            kinds,
             points,
             score: highest,
             would_ban,
+            excluded: false,
         });
     }
 

@@ -44,6 +44,23 @@ async function serveBasketDetail(
   );
 }
 
+test("the head says what a refusal added to the attacker score", async ({ page }) => {
+  await useFixtures(page);
+  await serveBasketDetail(page, (detail) => {
+    detail.trace.risk = { kinds: ["unseen_object"], points: 20, score: 100, would_ban: true };
+  });
+  await openBasket(page);
+  await expect(
+    page.getByText("风险分 +20，累计 100（访问没展示过的对象），本应封禁（未执行）"),
+  ).toBeVisible();
+
+  await serveBasketDetail(page, (detail) => {
+    detail.trace.risk = { kinds: ["prohibited"], points: 0, score: 0, excluded: true };
+  });
+  await page.reload();
+  await expect(page.getByText("风险分未记（操作源站禁止的对象）")).toBeVisible();
+});
+
 /** A choice of the Jev view control. antd hides its radio, so the visible label is what gets clicked. */
 function viewChoice(page: Page, name: string) {
   return page.getByRole("tabpanel").getByText(name, { exact: true });

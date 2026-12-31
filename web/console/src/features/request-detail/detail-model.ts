@@ -266,6 +266,9 @@ const RISK_KIND_LABEL: Record<TraceRisk["kinds"][number], string> = {
 /** What a refused request added to the attacker score (docs/01 section 1.9). Nothing was banned. */
 export function riskNote(risk: TraceRisk): string {
   const kinds = risk.kinds.map((kind) => RISK_KIND_LABEL[kind]).join("、");
+  if (risk.excluded === true) {
+    return `风险分未记（${kinds}）：请求头表明可能来自链接或其他站点`;
+  }
   const ban = risk.would_ban === true ? "，本应封禁（未执行）" : "";
   return `风险分 +${risk.points}，累计 ${risk.score}（${kinds}）${ban}`;
 }

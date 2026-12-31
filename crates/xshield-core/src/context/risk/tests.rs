@@ -137,6 +137,32 @@ fn a_model_attack_alone_never_bans() {
 }
 
 #[test]
+fn an_excluded_request_is_recorded_but_adds_nothing() {
+    let mut ledger = ledger();
+    let cross = Fetch {
+        site: Some("cross-site"),
+        ..script()
+    };
+    let mut record = row("DELETE", "delete", "deny", "o1");
+    ledger.score(&mut record, "emr", cross, LATER);
+    let risk = record.trace.risk.unwrap();
+    assert_eq!((risk.excluded, risk.points, risk.score), (true, 0, 0));
+    assert_eq!(risk.kinds, [RiskKind::Prohibited]);
+    let next = scored(&mut ledger, row("DELETE", "delete", "deny", "o1"), LATER).unwrap();
+    assert_eq!((next.points, next.score), (20, 20));
+}
+
+#[test]
+fn observed_refusals_do_not_add_to_enforced_scores() {
+    let mut ledger = ledger();
+    let mut observed = row("DELETE", "delete", "deny", "o1");
+    observed.outcome = Outcome::WouldBlock;
+    assert_eq!(scored(&mut ledger, observed, LATER).unwrap().score, 20);
+    let enforced = scored(&mut ledger, row("DELETE", "delete", "deny", "o2"), LATER).unwrap();
+    assert_eq!(enforced.score, 20);
+}
+
+#[test]
 fn an_address_keeps_the_score_a_new_login_loses() {
     let mut ledger = ledger();
     scored(&mut ledger, row("DELETE", "delete", "deny", "o1"), LATER);

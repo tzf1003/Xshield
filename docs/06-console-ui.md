@@ -264,7 +264,7 @@
 | `ms>` 总耗时下限 | `ms>1000` | `min_ms` |
 | `version:` 配置版本 | `version:7` | `site_version` |
 | `entry:` 是否命中入口 | `entry:true` | `entry` |
-| `risk:` 攻击者评分 | `risk:would_ban`（本应封禁）、`risk:scored`（记过分） | `risk` |
+| `risk:` 攻击者评分 | `risk:would_ban`（本应封禁）、`risk:scored`（有风险记录，含按来源未记分的） | `risk` |
 | `site:` 站点 | `site:juice` | `site`（与顶栏站点范围同步） |
 | 不带键的词 | `/rest/basket/6`、`req_…`、`7c1e9a40d2b35f61`、`GET` | 按形状识别为路径、请求 ID、会话或方法 |
 
