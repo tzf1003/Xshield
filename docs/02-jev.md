@@ -108,6 +108,58 @@
 
 嵌入 Edge 的应用可用 `EdgeProxy::with_request_inspector` 对本协议的业务请求再加一道检查。回调依次借用网关为本次调用生成的请求号、转发头改写前的解析请求头和已读正文。并发检查按请求号关联，每笔独立完成，不能按到达顺序配对。检查须快速、无阻塞、无敏感数据留存。正文超限或遇到不支持的内容时保留未知。额外检查可以拒绝请求，不能补发缺失的服务回执。发行程序默认没有嵌入检查器。源站转发变换、未读字节和应用内部状态如需纳入判断，须另行取证。
 
+### 2.1.4 类型化输入（第 2 版）
+
+自研模型声明名称 `xshield-universal-jev-v2`，且 `custom` 路由指向本机 `http://127.0.0.1:<端口>/judge` 时，网关在逐次判定站点的同步调用里多发一个顶层字段 `input`。`state`、`questions` 和答复协议不变，其他模型和其他地址不会收到这个字段。确定拒绝后的异步分析不带 `input`，结果只供审计。
+
+`input` 分成两份，模型分别用来回答 `access` 和 `attack`：
+
+```json
+{
+  "v": 2,
+  "access": {
+    "request": {
+      "method": "POST", "route": "/orders/{id}/edit", "operation": null, "operation_type": null,
+      "action": "edit", "declared_operation": null, "action_from": "route",
+      "fields": ["title"], "entry": false, "complete": true
+    },
+    "session": { "role": "ordinary", "evidence": "complete" },
+    "targets": [{
+      "at": "path[1]", "kind": "order", "shown": "same_kind",
+      "shown_in": [{ "method": "GET", "route": "/orders", "field": "id", "kind": "order", "scope": "own" }],
+      "grant": "undeclared", "fields_grant": "undeclared",
+      "page": "enabled", "page_from": "browser", "owner": "undeclared"
+    }],
+    "function": "known",
+    "recent": [{ "method": "GET", "route": "/orders", "status": 200 }]
+  },
+  "attack": {
+    "method": "POST", "route": "/orders/{id}/edit",
+    "values": [{ "at": "body.title", "text": "第三季度采购", "part": null, "template": false }],
+    "complete": true
+  }
+}
+```
+
+| 字段 | 取值和含义 |
+|---|---|
+| `action_from` | `graphql`、`declared`、`selector`、`route`，说明动作从哪里读出 |
+| `operation`、`operation_type` | GraphQL 的操作名和类型，类型为 `query`、`mutation`、`subscription` |
+| `evidence` | `complete`，或 `gap`：本会话有响应没有完整读取，没见过的对象可能只是没读到 |
+| `role` | `admin`、`ordinary`、`undeclared`，来自站点声明的角色身份位置 |
+| `shown` | `same_kind`、`other_kind`、`never`、`ambiguous`、`expired`、`prefetched`，源站是否向本会话返回过这个对象 |
+| `scope` | 来源位置在对象表里的档位，没有标注时为 `undeclared` |
+| `grant` | `allow`、`deny`、`revoked`、`undeclared`，只取源站响应 |
+| `fields_grant` | `inside`、`outside`、`undeclared`，提交的字段是否都在源站给出的可写范围内 |
+| `page` | `enabled`、`disabled`、`hidden`、`unobserved`，看到控件但认不出状态时也是 `unobserved` |
+| `page_from` | `browser` 是页面脚本上报，可以伪造。`gateway` 是网关从源站页面读出。没有观察时为 `none` |
+| `owner` | 预留，目前总是 `undeclared` |
+| `function` | `admin_only`、`known`、`unknown`、`undeclared`，来自功能表。`admin_only` 表示非管理员调用管理功能 |
+
+`access` 不含请求原文和对象编号。`attack` 含脱敏后的请求原文，长值按 [2.2](#22-调用内容) 的规则分片，合计最多 64 KiB，放不下或请求体没有完整解析时 `complete` 为 `false`。`template` 标出 GraphQL 文档，用户填写的内容在变量里。凭证和口令类字段两份里都只有 `<redacted>`。`input` 不写入判定日志。
+
+模型须先核对 `v`，不认识的版本或缺少 `input` 时两问都答 `UNKNOWN`。网关的放行复核不变，见[答复和执行](#答复和执行)。
+
 ## 2.2 调用内容
 
 命中已确认操作且仍需送判时，`state.request.authorization` 携带 `v: 1`、`action`、`high_risk` 与 `reason`。`verified` 只列出已通过的条件类型，如 `session`、`role`、`tenant`、`object_source`、`write_fields` 和 `flow`。`response_check_pending` 表示尚待检查响应。上述字段省略对象明文、角色名称及来源列表。普通 `request.values` 等仍按下文的脱敏规则处理，部署前需检查业务数据边界。旧站点沿用原有问题和状态格式。

@@ -1,0 +1,219 @@
+use super::*;
+use crate::state::typed::MODEL;
+
+/// The test model behind the name and the address that ask for the typed input.
+struct TypedPort {
+    fake: FakeJev,
+    model: &'static str,
+    endpoint: &'static str,
+}
+
+#[async_trait]
+impl JevPort for TypedPort {
+    fn model(&self) -> String {
+        self.model.into()
+    }
+
+    fn route(&self) -> String {
+        "custom".into()
+    }
+
+    fn endpoint(&self) -> String {
+        self.endpoint.into()
+    }
+
+    fn endpoint_host(&self) -> String {
+        "127.0.0.1".into()
+    }
+
+    fn default_timeout(&self) -> Duration {
+        self.fake.default_timeout()
+    }
+
+    async fn ask(&self, body: Vec<u8>, timeout: Duration) -> Result<Vec<u8>, JevFailure> {
+        self.fake.ask(body, timeout).await
+    }
+}
+
+const LOCAL: &str = "http://127.0.0.1:18888/judge";
+
+fn typed_judge(model: &'static str, endpoint: &'static str) -> Judge<TypedPort> {
+    Judge::new(
+        ContextKey::new(vec![1; 32]),
+        TypedPort {
+            fake: FakeJev::new(),
+            model,
+            endpoint,
+        },
+    )
+}
+
+/// Opens the page and its list, which returns `body` as the origin's answer.
+async fn open(judge: &Judge<TypedPort>, site: &SiteSpec, body: &[u8]) {
+    let html = judge.judge(site, &read(SHELL, "/", 90)).await;
+    judge.observe_bound(
+        site,
+        &Observation {
+            path: "/",
+            request_id: SHELL,
+            content_type: Some("text/html"),
+            body: b"<html></html>",
+            ..list_response("desk-session", 91)
+        },
+        None,
+        false,
+        html.bound,
+    );
+    let mut page = report(1, &[]);
+    page.items.clear();
+    let list = judge
+        .judge_with_page(site, &read(A, "/orders", 100), None, Some(&page), "valid")
+        .await;
+    judge.observe_bound(
+        site,
+        &Observation {
+            path: "/orders",
+            request_id: A,
+            body,
+            ..list_response("desk-session", 101)
+        },
+        None,
+        false,
+        list.bound,
+    );
+}
+
+fn report(seq: u32, items: &[(&str, &str, &str)]) -> PageReport {
+    PageReport {
+        v: 1,
+        page: SHELL.into(),
+        seq,
+        prefetch: false,
+        items: items
+            .iter()
+            .map(|(object, action, state)| PageItem {
+                source: A.into(),
+                object: (*object).into(),
+                action: (*action).into(),
+                state: (*state).into(),
+                selection: None,
+            })
+            .collect(),
+    }
+}
+
+/// The body of the last call.
+fn last(judge: &Judge<TypedPort>) -> serde_json::Value {
+    serde_json::from_str(judge.jev().fake.sent.lock().unwrap().last().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn an_enabled_control_is_reported_as_browser_evidence_beside_an_undeclared_grant() {
+    let site = policy("deny", "deny");
+    let judge = typed_judge(MODEL, LOCAL);
+    open(&judge, &site, br#"[{"id":1001},{"id":1002}]"#).await;
+    let body = br#"{"id":1001,"action":"delete","reason":"<b>old</b>","password":"hunter2-value"}"#;
+    let page = report(2, &[("1001", "delete", "enabled")]);
+    let decision = judge
+        .judge_with_page(&site, &save(B, body), None, Some(&page), "valid")
+        .await;
+    // The owner's rule: the control counts when the origin declares nothing.
+    assert!(decision.forward);
+    let sent = last(&judge);
+    let input = &sent["input"];
+    assert_eq!(input["v"], 2);
+    let access = &input["access"];
+    assert_eq!(access["request"]["action"], "delete");
+    assert_eq!(access["session"]["evidence"], "complete");
+    let target = &access["targets"][0];
+    assert_eq!(target["at"], "body.id");
+    assert_eq!(target["shown"], "same_kind");
+    assert_eq!(target["grant"], "undeclared");
+    assert_eq!(target["page"], "enabled");
+    assert_eq!(target["page_from"], "browser");
+    assert_eq!(target["shown_in"][0]["route"], "/orders");
+    assert!(!access.to_string().contains("1001"));
+    // Request text reaches the attack input only, never the record, and a
+    // password reaches neither.
+    assert!(input["attack"].to_string().contains("<b>old</b>"));
+    assert!(!sent["state"].to_string().contains("<b>old</b>"));
+    assert!(!sent.to_string().contains("hunter2-value"));
+    let record = serde_json::to_string(&decision.record).unwrap();
+    assert!(!record.contains("<b>old</b>"));
+}
+
+#[tokio::test]
+async fn an_object_never_shown_differs_from_one_that_could_not_be_checked() {
+    for (list, evidence) in [
+        (br#"[{"id":1001}]"#.as_slice(), "complete"),
+        (br#"[{"id":1001},"#.as_slice(), "gap"),
+    ] {
+        let site = policy("deny", "deny");
+        let judge = typed_judge(MODEL, LOCAL);
+        open(&judge, &site, list).await;
+        // A forged report cannot supply an object the origin never returned.
+        let page = report(2, &[("1002", "edit", "enabled")]);
+        let decision = judge
+            .judge_with_page(&site, &save(B, OTHER), None, Some(&page), "valid")
+            .await;
+        assert!(!decision.forward);
+        let input = last(&judge)["input"].clone();
+        assert_eq!(input["access"]["session"]["evidence"], evidence);
+        let target = &input["access"]["targets"][0];
+        assert_eq!(target["shown"], "never");
+        assert_eq!(target["page"], "unobserved");
+        assert_eq!(target["page_from"], "none");
+    }
+}
+
+#[tokio::test]
+async fn a_graphql_operation_names_the_action_and_its_document_is_marked() {
+    let site = policy("deny", "deny");
+    let judge = typed_judge(MODEL, LOCAL);
+    open(&judge, &site, br#"[{"id":1001}]"#).await;
+    let body = br#"{"operationName":"UpdateOrder","query":"mutation UpdateOrder($id: ID!) { updateOrder(id: $id) { id } }","variables":{"id":1001,"title":"Q3 plan"}}"#;
+    let request = RequestFacts {
+        path: "/graphql",
+        ..save(B, body)
+    };
+    judge.judge(&site, &request).await;
+    let input = last(&judge)["input"].clone();
+    let request = &input["access"]["request"];
+    assert_eq!(request["operation"], "UpdateOrder");
+    assert_eq!(request["operation_type"], "mutation");
+    assert_eq!(request["action_from"], "graphql");
+    let values = input["attack"]["values"].as_array().unwrap();
+    let templates: Vec<_> = values
+        .iter()
+        .filter(|value| value["template"] == true)
+        .map(|value| value["at"].as_str().unwrap())
+        .collect();
+    assert_eq!(templates, ["body.query"]);
+}
+
+#[tokio::test]
+async fn only_the_named_model_on_this_machine_receives_the_typed_input() {
+    for (model, endpoint) in [
+        ("generic", LOCAL),
+        (MODEL, "http://jev.internal:18888/judge"),
+    ] {
+        let site = policy("deny", "deny");
+        let judge = typed_judge(model, endpoint);
+        open(&judge, &site, br#"[{"id":1001}]"#).await;
+        judge.judge(&site, &save(B, EDIT)).await;
+        assert!(last(&judge).get("input").is_none());
+    }
+}
+
+#[tokio::test]
+async fn text_past_the_limit_is_reported_as_left_out() {
+    let site = policy("deny", "deny");
+    let judge = typed_judge(MODEL, LOCAL);
+    open(&judge, &site, br#"[{"id":1001}]"#).await;
+    let text = "long text ".repeat(8000);
+    let body = format!(r#"{{"id":1001,"action":"edit","title":"{text}"}}"#);
+    judge.judge(&site, &save(B, body.as_bytes())).await;
+    let sent = judge.jev().fake.sent.lock().unwrap().clone();
+    let input: serde_json::Value = serde_json::from_str(sent.last().unwrap()).unwrap();
+    assert_eq!(input["input"]["attack"]["complete"], false);
+}

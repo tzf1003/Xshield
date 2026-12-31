@@ -800,7 +800,7 @@ fn leaf(field: &str) -> &str {
     name
 }
 
-pub(super) fn selector(field: &str) -> bool {
+pub(crate) fn selector(field: &str) -> bool {
     matches!(
         field.to_ascii_lowercase().as_str(),
         "action"

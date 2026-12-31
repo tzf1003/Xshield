@@ -7,7 +7,9 @@ mod pairs;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::context::{Digest16, SessionContext, label, request_text};
-use xshield_core::context::business::{BusinessInput, TargetEvidence};
+use xshield_core::context::business::{
+    BusinessInput, FieldsGrant, Grant, PageFrom, Shown, TargetDetail, TargetEvidence,
+};
 
 use super::kinds::Scope;
 use super::origin::{Body, Identity, Row};
@@ -44,6 +46,8 @@ struct Ui {
     seq: u32,
     at: u64,
     control: Control,
+    // Read by the gateway from the origin's page. Never set from a report.
+    verified: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +102,11 @@ struct Proof {
     ambiguous: bool,
     expired: bool,
     option_missing: bool,
+    // Explanations for the typed input. `current` does not compare them:
+    // they repeat what `right` and `kind` already decide.
+    absent: Shown,
+    declared: Option<Permission>,
+    fields: FieldsGrant,
 }
 
 impl Proof {
@@ -123,12 +132,46 @@ impl Proof {
         }
     }
 
-    fn describe(self, object: String) -> TargetEvidence {
+    fn detail(self, link: Digest16) -> TargetDetail {
+        let shown = match self.right {
+            _ if self.ambiguous => Shown::Ambiguous,
+            None => self.absent,
+            Some(_) if self.expired => Shown::Expired,
+            Some(right) if right.source.prefetch && !right.prohibited() => Shown::Prefetched,
+            Some(_) => Shown::SameKind,
+        };
+        let declared = if self.fields == FieldsGrant::Outside {
+            self.declared
+        } else {
+            self.right.and_then(|right| right.permission)
+        };
+        TargetDetail {
+            link,
+            shown,
+            grant: match declared {
+                Some(Permission::Allow) => Grant::Allow,
+                Some(Permission::Deny) => Grant::Deny,
+                Some(Permission::Revoked) => Grant::Revoked,
+                None => Grant::Undeclared,
+            },
+            fields: self.fields,
+            page_from: match self.right.and_then(|right| right.ui) {
+                _ if self.expired => PageFrom::None,
+                Some(ui) if ui.verified => PageFrom::Gateway,
+                Some(_) => PageFrom::Browser,
+                None => PageFrom::None,
+            },
+        }
+    }
+
+    fn describe(self, object: String, link: Digest16) -> TargetEvidence {
+        let detail = self.detail(link);
         let Some(right) = self.right else {
             return TargetEvidence {
                 object,
                 origin: "absent".into(),
                 page: "missing".into(),
+                detail,
                 ..TargetEvidence::default()
             };
         };
@@ -148,6 +191,7 @@ impl Proof {
             page: if self.expired { "missing" } else { page }.into(),
             conflict: (origin == "allow" && matches!(page, "disabled" | "hidden"))
                 || (right.prohibited() && page == "enabled"),
+            detail,
         }
     }
 }
@@ -203,8 +247,11 @@ impl Object {
         {
             // Look up fields by the same collection and subtype used during extraction.
             if let Some(since) = fields.permitted_since(target, &scope.allowed) {
+                proof.fields = FieldsGrant::Inside;
                 right.interval = right.interval.max(since);
             } else {
+                proof.fields = FieldsGrant::Outside;
+                proof.declared = right.permission;
                 *right = Right {
                     source: scope.source,
                     interval: scope.source.request,
@@ -232,6 +279,7 @@ impl Object {
             expired: !right.prohibited() && !right.source.live(now),
             ambiguous: false,
             option_missing: false,
+            ..Proof::default()
         }
     }
 
@@ -637,7 +685,11 @@ impl Evidence {
         if fields.form.is_some() && form.map(forms::Bound::action) != action {
             return Proof::default();
         }
-        object.map_or_else(Proof::default, |row| {
+        let other_kind = Proof {
+            absent: Shown::OtherKind,
+            ..Proof::default()
+        };
+        object.map_or(other_kind, |row| {
             if let Some(selection) = fields.selection.as_deref() {
                 self.option_proof(target, row, selection, document, now)
             } else {
@@ -657,7 +709,9 @@ impl Evidence {
         let display = req.visit.as_ref().and_then(|v| v.display(&req.targets));
         for target in &req.targets {
             let object = opaque(req.key, req.id, display.unwrap_or(*target));
-            req.input.targets.push(Proof::default().describe(object));
+            req.input
+                .targets
+                .push(Proof::default().describe(object, target.id));
         }
         req.input
     }
@@ -745,6 +799,7 @@ impl Evidence {
             .map(|name| Action::declared(req.key, name))
             .or_else(|| Action::parse(&req.input.action));
         let mut checks = Vec::with_capacity(req.targets.len());
+        req.input.gap = self.gap;
         let display = req.visit.as_ref().and_then(|v| v.display(&req.targets));
         for target in req.targets {
             let proof = self.lookup(target, action, &fields, document, now);
@@ -757,7 +812,7 @@ impl Evidence {
                     ..target
                 }),
             );
-            let evidence = proof.describe(object);
+            let evidence = proof.describe(object, target.id);
             if evidence.conflict {
                 req.input.hook = "conflict".into();
             }
@@ -870,6 +925,7 @@ impl Evidence {
                     seq: report.seq,
                     at: now,
                     control: item.state,
+                    verified: false,
                 },
                 detail,
             );

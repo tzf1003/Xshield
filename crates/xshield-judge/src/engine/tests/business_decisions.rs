@@ -122,6 +122,7 @@ mod dir_pair;
 mod pairs;
 mod radio;
 mod styles;
+mod typed;
 
 const EDITOR: &str = "/orders/1001/edit";
 
