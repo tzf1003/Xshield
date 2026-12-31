@@ -220,10 +220,12 @@ pub enum PageFrom {
 }
 
 /// Unmerged evidence behind one [`TargetEvidence`], for the typed model input.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TargetDetail {
-    /// Keyed digest of the request value, only to find its location again.
+    /// Keyed digest of the request value, only to find it again.
     pub link: [u8; 16],
+    /// Where the request selects the object.
+    pub at: Option<String>,
     /// Whether and how the origin showed the object.
     pub shown: Shown,
     /// Operation permission declared by the origin.

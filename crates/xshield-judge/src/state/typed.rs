@@ -2,6 +2,8 @@
 //! (docs/02 section 2.1.4). It travels beside `state` in the same call, only to
 //! a model on this machine that declares it. It is never copied to a record:
 //! `attack` holds request text that a business site keeps out of its log.
+mod text;
+
 use std::collections::HashSet;
 
 use serde_json::{Value, json};
@@ -145,7 +147,12 @@ fn target(item: &TargetEvidence, references: &[Reference<'_>]) -> Value {
     let detail = &item.detail;
     let reference = references
         .iter()
-        .find(|r| r.link == detail.link && r.shown.value != REDACTED)
+        .find(|r| {
+            // Two selectors can share a value: `orderId` and `userId`.
+            r.link == detail.link
+                && detail.at.as_ref() == Some(&r.shown.at)
+                && r.shown.value != REDACTED
+        })
         .map(|r| r.shown);
     let shown_in: Vec<Value> = reference.map_or_else(Vec::new, |value| {
         value
@@ -215,13 +222,10 @@ fn operation<'a>(
                 && !business_secret(name, input.secret_words)
                 && !carries_credential(name, input.credential)
         })?;
-    let kind = references.iter().find(|r| is_template(r)).map(|r| {
-        let text = r.text.trim_start();
-        ["mutation", "subscription"]
-            .into_iter()
-            .find(|word| text.starts_with(word))
-            .unwrap_or("query")
-    });
+    let kind = references
+        .iter()
+        .find(|r| is_template(r))
+        .and_then(|r| text::operation_type(r.text, name));
     Some((name, kind))
 }
 
@@ -253,8 +257,17 @@ fn attack(input: &StateInput<'_>, references: &[Reference<'_>]) -> Value {
             // An unparsed body can hold a password under any spelling.
             || (reference.shown.at == "body" && input.truncated)
             || carries_credential(reference.text, input.credential);
+        // A value can contain fields the extractor never named, for example
+        // below its depth limit. Leave such a value out as a whole.
+        let unread = !hidden && text::holds_secret(reference.text, input.secret_words);
+        complete &= !unread;
         let whole = StateValue {
-            value: if hidden { REDACTED } else { reference.text }.to_owned(),
+            value: if hidden || unread {
+                REDACTED
+            } else {
+                reference.text
+            }
+            .to_owned(),
             ..reference.shown.clone()
         };
         for piece in value_pieces(input, &whole) {

@@ -151,7 +151,8 @@
 |---|---|
 | `path` | 每个路径段是否在源站响应中出现过。编号可能只在上级对象内唯一，例如 `/lin/ops-notes/issues/1` 里 `1` 出现过而 `ops-notes` 没有，说明 `1` 属于另一个仓库 |
 | `action_from` | `graphql`、`declared`、`selector`、`route`，说明动作从哪里读出 |
-| `operation`、`operation_type` | GraphQL 的操作名和类型，类型为 `query`、`mutation`、`subscription` |
+| `operation`、`operation_type` | GraphQL 的操作名和类型，类型为 `query`、`mutation`、`subscription`，取所选操作自己的类型，确定不了时为 `null` |
+| `at` | 请求在哪个位置选中这个对象。同一个值出现在两个字段里时各算各的 |
 | `evidence` | `complete`，或 `gap`：本会话有响应没有完整读取，没见过的对象可能只是没读到 |
 | `role` | `admin`、`ordinary`、`undeclared`，来自站点声明的角色身份位置 |
 | `shown` | `same_kind`、`other_kind`、`never`、`ambiguous`、`expired`、`prefetched`，源站是否向本会话返回过这个对象 |
@@ -163,7 +164,7 @@
 | `owner` | 预留，目前总是 `undeclared` |
 | `function` | `admin_only`、`known`、`unknown`、`undeclared`，来自功能表。`admin_only` 表示非管理员调用管理功能 |
 
-`access` 不含请求原文和对象编号。`attack` 含脱敏后的请求原文，长值按 [2.2](#22-调用内容) 的规则分片，合计最多 64 KiB，放不下或请求体没有完整解析时 `complete` 为 `false`。`template` 标出 GraphQL 文档，用户填写的内容在变量里。凭证和口令类字段两份里都只有 `<redacted>`。`input` 不写入判定日志。
+`access` 不含请求原文和对象编号。`attack` 含脱敏后的请求原文，长值按 [2.2](#22-调用内容) 的规则分片，合计最多 64 KiB，放不下或请求体没有完整解析时 `complete` 为 `false`。`template` 标出 GraphQL 文档，用户填写的内容在变量里。凭证和口令类字段两份里都只有 `<redacted>`。一个值里面还套着这类字段时（超过提取深度的 JSON、写成字符串的 JSON、GraphQL 文档里写死的口令、查询串或 XML），整个值换成 `<redacted>`，并把 `complete` 置为 `false`。`input` 不写入判定日志。
 
 模型须先核对 `v`，不认识的版本或缺少 `input` 时两问都答 `UNKNOWN`。网关的放行复核不变，见[答复和执行](#答复和执行)。
 

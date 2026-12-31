@@ -250,6 +250,15 @@ const MEDIA: &str = r#"{
     "films":[{"id":19,"canEdit":true,"editableFields":["length"]}]
 }"#;
 
+/// The targets without the location that selected them in the request.
+fn evidence(input: &BusinessInput) -> Vec<xshield_core::context::business::TargetEvidence> {
+    let mut targets = input.targets.clone();
+    for target in &mut targets {
+        assert!(target.detail.at.take().is_some());
+    }
+    targets
+}
+
 #[test]
 fn named_batches_keep_equal_ids_and_their_write_sets_separate() {
     let mut lab = Lab::new();
@@ -271,8 +280,8 @@ fn named_batches_keep_equal_ids_and_their_write_sets_separate() {
         assert!(!edit.incomplete);
         assert_eq!(edit.fields, ["books[].title", "films[].length"]);
         assert_eq!(
-            edit.targets,
-            [book.targets[0].clone(), film.targets[0].clone()]
+            evidence(&edit),
+            [evidence(&book).remove(0), evidence(&film).remove(0)]
         );
         assert!(edit.targets.iter().all(|t| t.origin == "allow"));
         assert!(lab.valid(id));
@@ -513,7 +522,7 @@ fn a_business_number_identifies_the_row_and_not_its_page_or_contact_number() {
     let other = lab.request(4, "PATCH", "/invoices/412", "{}", None);
     assert_ne!(other.targets[0].origin, "allow");
     let by_number = lab.request(5, "GET", "/detail?invoiceNumber=311", "", None);
-    assert_eq!(by_number.targets, edit.targets);
+    assert_eq!(evidence(&by_number), evidence(&edit));
     for (i, path) in ["/phones/45678", "/pages/7"].iter().enumerate() {
         let query = lab.request(i as u128 + 6, "GET", path, "", None);
         assert_eq!(query.targets[0].origin, "absent");

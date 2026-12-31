@@ -234,3 +234,43 @@ async fn a_known_number_under_an_unseen_parent_keeps_the_parent_visible() {
         assert!(!request["path"].to_string().contains("billing"));
     }
 }
+
+#[tokio::test]
+async fn a_password_inside_an_unread_value_is_left_out_and_reported() {
+    let deep = format!(
+        r#"{}{{"password":"hunter2-value"}}{}"#,
+        r#"{"a":"#.repeat(24),
+        "}".repeat(24)
+    );
+    for field in [
+        format!(r#""data":{deep}"#),
+        r#""data":"{\"password\":\"hunter2-value\"}""#.to_owned(),
+        r#""query":"mutation { login(password: \"hunter2-value\") { id } }""#.to_owned(),
+    ] {
+        let site = policy("deny", "deny");
+        let judge = typed_judge(MODEL, LOCAL);
+        open(&judge, &site, br#"[{"id":1001}]"#).await;
+        let body = format!(r#"{{"id":1001,"action":"edit","title":"Q3 plan",{field}}}"#);
+        judge.judge(&site, &save(B, body.as_bytes())).await;
+        let sent = last(&judge);
+        assert!(!sent.to_string().contains("hunter2-value"), "{field}");
+        let attack = &sent["input"]["attack"];
+        assert_eq!(attack["complete"], false, "{field}");
+        assert!(attack.to_string().contains("Q3 plan"));
+    }
+}
+
+#[tokio::test]
+async fn two_selectors_with_one_value_keep_their_own_location_and_sources() {
+    let site = policy("deny", "deny");
+    let judge = typed_judge(MODEL, LOCAL);
+    open(&judge, &site, br#"[{"orderId":1001}]"#).await;
+    let body = br#"{"orderId":1001,"userId":1001,"action":"edit","title":"Q3 plan"}"#;
+    judge.judge(&site, &save(B, body)).await;
+    let targets = last(&judge)["input"]["access"]["targets"].clone();
+    assert_eq!(targets[0]["at"], "body.orderId");
+    assert_eq!(targets[0]["shown"], "same_kind");
+    assert_eq!(targets[0]["shown_in"][0]["field"], "orderId");
+    assert_eq!(targets[1]["at"], "body.userId");
+    assert_eq!(targets[1]["shown"], "other_kind");
+}

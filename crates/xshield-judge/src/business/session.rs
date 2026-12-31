@@ -132,7 +132,7 @@ impl Proof {
         }
     }
 
-    fn detail(self, link: Digest16) -> TargetDetail {
+    fn detail(self, link: Digest16, at: Option<String>) -> TargetDetail {
         let shown = match self.right {
             _ if self.ambiguous => Shown::Ambiguous,
             None => self.absent,
@@ -147,6 +147,7 @@ impl Proof {
         };
         TargetDetail {
             link,
+            at,
             shown,
             grant: match declared {
                 Some(Permission::Allow) => Grant::Allow,
@@ -164,8 +165,8 @@ impl Proof {
         }
     }
 
-    fn describe(self, object: String, link: Digest16) -> TargetEvidence {
-        let detail = self.detail(link);
+    fn describe(self, object: String, link: Digest16, at: Option<String>) -> TargetEvidence {
+        let detail = self.detail(link, at);
         let Some(right) = self.right else {
             return TargetEvidence {
                 object,
@@ -676,20 +677,25 @@ impl Evidence {
                 ..Proof::default()
             };
         }
+        // The object is known, but nothing explains this submission.
+        let unexplained = Proof {
+            absent: if object.is_some() {
+                Shown::SameKind
+            } else {
+                Shown::OtherKind
+            },
+            ..Proof::default()
+        };
         if let Some(workflow) = fields.workflow.as_deref() {
             return self
                 .workflow_proof(workflow, target, fields, now)
-                .unwrap_or_default();
+                .unwrap_or(unexplained);
         }
         let form = fields.form.and_then(|s| self.form(s, document, now));
         if fields.form.is_some() && form.map(forms::Bound::action) != action {
-            return Proof::default();
+            return unexplained;
         }
-        let other_kind = Proof {
-            absent: Shown::OtherKind,
-            ..Proof::default()
-        };
-        object.map_or(other_kind, |row| {
+        object.map_or(unexplained, |row| {
             if let Some(selection) = fields.selection.as_deref() {
                 self.option_proof(target, row, selection, document, now)
             } else {
@@ -709,9 +715,11 @@ impl Evidence {
         let display = req.visit.as_ref().and_then(|v| v.display(&req.targets));
         for target in &req.targets {
             let object = opaque(req.key, req.id, display.unwrap_or(*target));
-            req.input
-                .targets
-                .push(Proof::default().describe(object, target.id));
+            req.input.targets.push(Proof::default().describe(
+                object,
+                target.id,
+                req.fields.spot(*target),
+            ));
         }
         req.input
     }
@@ -812,7 +820,7 @@ impl Evidence {
                     ..target
                 }),
             );
-            let evidence = proof.describe(object, target.id);
+            let evidence = proof.describe(object, target.id, fields.spot(target));
             if evidence.conflict {
                 req.input.hook = "conflict".into();
             }
