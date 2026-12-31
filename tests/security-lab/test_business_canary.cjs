@@ -110,10 +110,19 @@ const app = `addEventListener('DOMContentLoaded', () => {
       el('del').click();
     },
     () => setTimeout(() => sendSoon(), 0),
+    () => sendLater(),
   ];
   window.touch = () => { el('edit').style.color = 'red'; };
   // As a client library sends: from a promise, with no caller left on the stack.
   window.sendSoon = () => Promise.resolve().then(() => {}).then(() => fetch('/api/x'));
+  // As axios sends: the request is opened at once and sent in a later task.
+  window.sendLater = () => {
+    const request = new XMLHttpRequest();
+    request.open('POST', '/api/x');
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => request.send();
+    channel.port2.postMessage(0);
+  };
   el('ping').onclick = () => {
     const send = () => fetch('/api/ping');
     if (!window.way) return send();
@@ -123,7 +132,7 @@ const app = `addEventListener('DOMContentLoaded', () => {
   };
 });`;
 const html = `<!doctype html><html><head><meta charset=utf-8>
-<script src="/_xshield/visitor-v1.js" data-page="${page_}" data-business="1"></script>
+<script src="/_xshield/visitor-v1.js" data-page="${page_}" data-business="1" data-xhr="self"></script>
 <style>.off{display:none}.menu .pop{display:none}.menu:hover .pop{display:block}</style>
 <script src="/app.js"></script></head><body><main></main></body></html>`;
 
@@ -195,7 +204,7 @@ async function main() {
   }
   try {
     // The page enabling its own controls, in the ways applications do.
-    for (let way = 0; way < 51; way++) {
+    for (let way = 0; way < 52; way++) {
       await expect('page way ' + way, [], tab => tab.page.evaluate(n => { window.way = window.ways[n]; }, way)
         .then(() => ping(tab.page)).then(() => tab.page.waitForTimeout(50)));
     }
@@ -298,6 +307,8 @@ async function main() {
     // What the console leaves behind stays the console's, however it sends.
     await expect('console listener sends from a promise', ['scripted'], tab =>
       tab.run("document.addEventListener('click', () => sendSoon(), {once:true})"));
+    await expect('console listener sends from a later task', ['scripted'], tab =>
+      tab.run("document.addEventListener('click', () => sendLater(), {once:true})"));
     await expect('console timer sends from a promise', ['scripted'], tab =>
       tab.run("setTimeout(() => sendSoon(), 0)"));
     await expect('console listener does not taint the page after it', [], tab =>
