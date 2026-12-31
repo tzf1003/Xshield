@@ -278,3 +278,16 @@ async fn two_selectors_with_one_value_keep_their_own_location_and_sources() {
     assert_eq!(targets[1]["at"], "body.userId");
     assert_eq!(targets[1]["shown"], "other_kind");
 }
+
+#[tokio::test]
+async fn a_typed_row_keeps_the_location_it_was_read_from() {
+    let site = policy("deny", "deny");
+    let judge = typed_judge(MODEL, LOCAL);
+    open(&judge, &site, br#"[{"type":"book","id":1001}]"#).await;
+    let body = br#"{"type":"book","id":1001,"action":"edit","title":"Q3 plan"}"#;
+    judge.judge(&site, &save(B, body)).await;
+    let target = last(&judge)["input"]["access"]["targets"][0].clone();
+    assert_eq!(target["at"], "body.id");
+    assert_eq!(target["shown"], "same_kind");
+    assert_eq!(target["shown_in"][0]["field"], "id");
+}

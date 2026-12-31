@@ -3,25 +3,67 @@
 use serde_json::Value;
 
 use super::super::business_secret;
+use crate::values::percent_decode;
 
 /// Strings may hold further documents. Deeper ones count as unread.
 const NESTING_MAX: usize = 4;
 
 /// Whether the text carries a secret field that name checks on the value's own
-/// location cannot see, or an aggregate whose fields cannot be read.
+/// location cannot see. Free text has no complete grammar, so a secret name
+/// followed by an assignment is enough: hiding too much is reported as
+/// incomplete, sending a password is not recoverable.
 pub(super) fn holds_secret(text: &str, words: &[String]) -> bool {
     nested(text, words, 0)
 }
 
 fn nested(text: &str, words: &[String], depth: usize) -> bool {
-    let start = text.trim_start();
-    let aggregate = start.starts_with(['{', '[', '"']);
-    if aggregate && let Ok(value) = serde_json::from_str::<Value>(text) {
-        // A string that reads as a bare JSON string is one more layer.
-        return depth >= NESTING_MAX || member(&value, words, depth);
+    // The parsed form drops repeated names, so the text is read as well.
+    if labelled(text, words) {
+        return true;
     }
-    // An unreadable JSON document can spell a name with escapes.
-    (aggregate && text.contains("\\u")) || labelled(text, words)
+    let mut plain = text.to_owned();
+    for _ in 0..NESTING_MAX {
+        let next = decoded(&plain);
+        if next == plain {
+            break;
+        }
+        if labelled(&next, words) {
+            return true;
+        }
+        plain = next;
+    }
+    text.trim_start().starts_with(['{', '[', '"'])
+        && serde_json::from_str::<Value>(text)
+            .is_ok_and(|value| depth >= NESTING_MAX || member(&value, words, depth))
+}
+
+/// Undoes one layer of the escapes that can spell a field name.
+fn decoded(text: &str) -> String {
+    let text = if text.contains('%') {
+        percent_decode(text, false)
+    } else {
+        text.to_owned()
+    };
+    let text = text
+        .replace("&quot;", "\"")
+        .replace("&#34;", "\"")
+        .replace("&amp;", "&");
+    let mut parts = text.split("\\u");
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let escaped = part
+            .get(..4)
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .and_then(char::from_u32);
+        if let (Some(c), Some(rest)) = (escaped, part.get(4..)) {
+            out.push(c);
+            out.push_str(rest);
+        } else {
+            out.push_str("\\u");
+            out.push_str(part);
+        }
+    }
+    out
 }
 
 fn member(value: &Value, words: &[String], depth: usize) -> bool {
@@ -39,11 +81,13 @@ fn name_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-' | '.')
 }
 
-/// A name followed by its value: `"password": x`, `login(password: "x")`,
-/// `?password=x` or `<password>x`. A plain sentence or a SQL comparison is not one.
+/// A secret name that is given a value, in any notation that writes the name
+/// first: `"password": x`, `user[password]=x`, `password="x"`, `--password x`,
+/// `<password>x`.
 fn labelled(text: &str, words: &[String]) -> bool {
-    // Braces make bare names fields: GraphQL, or JSON with unquoted names.
-    let braces = text.contains('{');
+    let graphql = ["query", "mutation", "subscription", "fragment"]
+        .iter()
+        .any(|word| text.trim_start().starts_with(word));
     let mut rest = text;
     let mut before = None;
     while let Some(start) = rest.find(name_char) {
@@ -53,7 +97,11 @@ fn labelled(text: &str, words: &[String]) -> bool {
         let tail = rest.get(start..).unwrap_or_default();
         let end = tail.find(|c| !name_char(c)).unwrap_or(tail.len());
         let (name, after) = tail.split_at(end);
-        if business_secret(name, words) && assigned(before, after, braces) {
+        if business_secret(name.trim_start_matches('-'), words)
+            && (name.starts_with('-')
+                || element(before, name, after, text)
+                || assigned(after, before == Some('$'), graphql))
+        {
             return true;
         }
         before = name.chars().next_back();
@@ -62,30 +110,30 @@ fn labelled(text: &str, words: &[String]) -> bool {
     false
 }
 
-fn assigned(before: Option<char>, after: &str, braces: bool) -> bool {
-    let quoted = matches!(before, Some('"' | '\''));
-    let next = after
-        .trim_start_matches(['\\', '"', '\''])
-        .trim_start()
-        .chars()
-        .next();
-    match before {
-        // A GraphQL variable: `$password: String!` holds no value, a default does.
-        Some('$') => after
-            .trim_start()
-            .strip_prefix(':')
-            .map(|kind| kind.trim_start_matches(|c: char| name_char(c) || "[]! \t\r\n".contains(c)))
-            .is_some_and(|rest| rest.starts_with('=')),
-        Some('<' | ':') if after.starts_with(['>', ' ']) => true,
-        None | Some('?' | '&' | ';' | '#') if next == Some('=') => true,
-        _ if quoted => next == Some(':'),
-        _ if braces && next == Some(':') => !after
-            .trim_start()
-            .trim_start_matches(':')
-            .trim_start()
-            .starts_with('$'),
-        _ => false,
+/// `<password>x`, or `<password type="t">x</password>`.
+fn element(before: Option<char>, name: &str, after: &str, text: &str) -> bool {
+    matches!(before, Some('<' | ':'))
+        && (after.starts_with('>')
+            || (after.starts_with(char::is_whitespace) && text.contains(&format!("{name}>"))))
+}
+
+fn assigned(after: &str, variable: bool, graphql: bool) -> bool {
+    let after = after
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '\\' | '"' | '\'' | ']'));
+    let Some(value) = after.strip_prefix(['=', ':', '\u{ff1a}', '\u{ff1d}']) else {
+        return false;
+    };
+    if !graphql {
+        return true;
     }
+    let value = value.trim_start();
+    if variable {
+        // `$password: String!` holds no value, a default does.
+        return value
+            .trim_start_matches(|c: char| name_char(c) || "[]!".contains(c) || c.is_whitespace())
+            .starts_with('=');
+    }
+    !value.starts_with('$')
 }
 
 /// The type of the operation called `name`, when the document defines it once.
@@ -164,21 +212,39 @@ mod tests {
             r#"{"pass\u0077ord":"x"}"#,
             r#"{"a":"{\"password\":\"x\"}"}"#,
             r#"{"password":"x""#,
+            r#"{"a":{"password":"x"},"a":1}"#,
+            r#"{"a":{"pass\u0077ord":"x"},"a":1}"#,
             r#"prefix {\"password\": \"x\"}"#,
             r#"mutation { login(name: "a", password: "x") { id } }"#,
             r#"mutation L($password: String = "x") { login(password: $password) { id } }"#,
             "password=x&next=1",
             "/login?next=1&password=x",
+            "/login?user[password]=x",
+            "user%5Bpassword%5D=x",
+            "next=%2Flogin%3Fpassword%3Dx",
+            "next=%252Flogin%253Fpassword%253Dx",
             "<login><password>x</password></login>",
+            r#"<password type="text">x</password>"#,
+            r#"<login user="a" password="x"/>"#,
+            "&quot;password&quot;: &quot;x&quot;",
+            "A=1\nPASSWORD=x",
+            "host=db user=a password=x",
+            "Server=db; Password=x",
+            "password: x\nuser: a",
+            "curl --password=x",
+            "curl --password x",
+            "'password' => 'x'",
             "{password: 'x'}",
+            "{password: $x}",
         ] {
             assert!(holds_secret(text, &[]), "{text}");
         }
         for text in [
             "mutation L($password: String!) { login(password: $password) { id } }",
-            "' OR password='a' --",
-            "Please reset my password: it is late",
-            r#"{"title":"Q3 plan"}"#,
+            "I forgot my password again",
+            "a <pin the note>",
+            "<input type=password name=q>",
+            r#"{"title":"Q3 plan","note":"100% \\user"}"#,
             "admin' AND 1=1",
             "",
         ] {

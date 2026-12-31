@@ -84,6 +84,15 @@ impl Submitted {
             .find_map(|(other, at)| (*other == target).then(|| at.clone()))
     }
 
+    /// Keep what is known about a target whose kind was read later.
+    fn requalify(&mut self, read: Target, target: Target) {
+        if read != target
+            && let Some(at) = self.spot(read)
+        {
+            self.spots.push((target, at));
+        }
+    }
+
     pub(super) fn workflow(
         key: &ContextKey,
         document: u128,

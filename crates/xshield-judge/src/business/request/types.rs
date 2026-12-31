@@ -105,25 +105,29 @@ impl RequestEvidence<'_> {
         }
         for target in std::mem::take(&mut self.targets) {
             if target.kind.is_some() && target.kind != collection {
-                self.push_qualified(target);
+                self.push_qualified(target, target);
                 continue;
             }
             let mut matched = false;
             for row in typed.rows.iter().filter(|row| row.id == target.id) {
                 matched = true;
-                self.push_qualified(*row);
+                self.push_qualified(target, *row);
             }
             if !matched {
                 let hint = labels.resolve(self.key, "id", target.kind.or(collection)).0;
-                self.push_qualified(Target {
-                    kind: hint,
-                    ..target
-                });
+                self.push_qualified(
+                    target,
+                    Target {
+                        kind: hint,
+                        ..target
+                    },
+                );
             }
         }
     }
 
-    fn push_qualified(&mut self, target: Target) {
+    fn push_qualified(&mut self, read: Target, target: Target) {
+        self.fields.requalify(read, target);
         if !self.targets.contains(&target) {
             if self.targets.len() < TARGETS {
                 self.targets.push(target);
