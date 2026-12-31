@@ -231,17 +231,16 @@ fn same_origin(text: &str, origin_header: bool, tls: bool, expected: &str) -> bo
 
 /// A single media type with at most one UTF-8 charset declaration.
 pub fn utf8_media(mime: &str, expected: &str) -> bool {
-    let (kind, charset) = mime
-        .split_once(';')
-        .map_or((mime, None), |(k, c)| (k, Some(c)));
-    kind.trim().eq_ignore_ascii_case(expected)
-        && charset.is_none_or(|param| {
-            param.split_once('=').is_some_and(|(key, value)| {
-                key.trim().eq_ignore_ascii_case("charset")
-                    && ["utf-8", "\"utf-8\""]
-                        .iter()
-                        .any(|v| value.trim().eq_ignore_ascii_case(v))
-            })
+    let mut parts = mime.split(';');
+    parts
+        .next()
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case(expected))
+        && parts.all(|param| {
+            let (key, value) = param.split_once('=').unwrap_or((param, ""));
+            !key.trim().eq_ignore_ascii_case("charset")
+                || ["utf-8", "\"utf-8\""]
+                    .iter()
+                    .any(|v| value.trim().eq_ignore_ascii_case(v))
         })
 }
 

@@ -523,7 +523,9 @@ impl Reports {
 pub struct Rewrite {
     sha256: String,
     targets: String,
-    xhr: bool,
+    allowed: Allowed,
+    /// The response header names the encoding, so the page's own tag is moot.
+    declared: bool,
     business: bool,
     local_context: bool,
 }
@@ -554,32 +556,94 @@ fn no_transform(headers: &http::HeaderMap) -> bool {
     })
 }
 
-fn compatible_policy(headers: &http::HeaderMap, business: bool) -> Option<bool> {
-    let mut xhr = false;
-    for header in headers.get_all("content-security-policy") {
+/// What the origin's policies leave to the page script.
+#[derive(Default)]
+struct Allowed {
+    /// An XHR cannot leave the site, so it may carry a report.
+    xhr: bool,
+    /// The origin accepts scripts by this nonce, not by address.
+    nonce: Option<String>,
+}
+
+fn compatible_policy(headers: &http::HeaderMap, business: bool) -> Option<Allowed> {
+    let mut allowed = Allowed::default();
+    let policies = headers.get_all("content-security-policy");
+    if business {
+        for header in policies {
+            for policy in header.to_str().ok()?.split(',') {
+                business_policy(policy, &mut allowed)?;
+            }
+        }
+        return Some(allowed);
+    }
+    for header in policies {
         for directive in header.to_str().ok()?.split(';').map(str::trim) {
             match directive {
                 "" | "script-src 'self'" => {}
-                "default-src 'self'" => xhr |= business,
-                "frame-ancestors 'none'"
-                | "frame-ancestors 'self'"
-                | "object-src 'none'"
-                | "base-uri 'none'"
-                | "base-uri 'self'"
-                    if business => {}
-                "connect-src 'self'" => xhr = true,
+                "connect-src 'self'" => allowed.xhr = true,
                 _ => return None,
             }
         }
     }
-    Some(xhr)
+    Some(allowed)
+}
+
+/// Every policy of a page applies, so each one must let the script load.
+fn business_policy(policy: &str, allowed: &mut Allowed) -> Option<()> {
+    let mut directives: Vec<(String, Vec<&str>)> = Vec::new();
+    for directive in policy.split(';') {
+        let mut words = directive.split_ascii_whitespace();
+        let Some(name) = words.next().map(str::to_ascii_lowercase) else {
+            continue;
+        };
+        if matches!(
+            name.as_str(),
+            "sandbox" | "trusted-types" | "require-trusted-types-for" | "require-sri-for"
+        ) {
+            return None;
+        }
+        // A browser reads the first of two directives of one name.
+        if !directives.iter().any(|(known, _)| *known == name) {
+            directives.push((name, words.collect()));
+        }
+    }
+    let list = |names: &[&str]| {
+        names.iter().find_map(|name| {
+            let (_, words) = directives.iter().find(|(known, _)| known == name)?;
+            Some(words.as_slice())
+        })
+    };
+    if let Some(words) = list(&["connect-src", "default-src"]) {
+        allowed.xhr |= words.len() == 1 && words[0].eq_ignore_ascii_case("'self'");
+    }
+    let Some(words) = list(&["script-src-elem", "script-src", "default-src"]) else {
+        return Some(());
+    };
+    let has = |word: &str| words.iter().any(|known| known.eq_ignore_ascii_case(word));
+    if has("'self'") && !has("'strict-dynamic'") {
+        return Some(());
+    }
+    let nonce = words.iter().find_map(|word| {
+        let value = word.strip_prefix("'nonce-")?.strip_suffix('\'')?;
+        (!value.is_empty()
+            && value.len() <= 256
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+/-_=".contains(&b)))
+        .then_some(value)
+    })?;
+    if allowed.nonce.as_deref().is_some_and(|known| known != nonce) {
+        return None;
+    }
+    allowed.nonce = Some(nonce.to_owned());
+    Some(())
 }
 
 fn rewrite_policy(
     request: &RequestHeader,
     headers: &http::HeaderMap,
     business: bool,
-) -> Option<bool> {
+) -> Option<Allowed> {
     if !matches!(
         request.version,
         http::Version::HTTP_11 | http::Version::HTTP_2
@@ -606,6 +670,22 @@ fn rewrite_policy(
         return None;
     }
     compatible_policy(headers, business)
+}
+
+/// A base address inside the site. The script's own address is absolute.
+fn own_base(tag: &str) -> bool {
+    tag.strip_prefix("<base href=")
+        .and_then(|rest| {
+            let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            let (href, end) = rest.get(1..)?.split_once(quote)?;
+            Some(
+                href.starts_with('/')
+                    && !href.starts_with("//")
+                    && !href.contains(['\\', '&', '<', '\n', '\r', '\t'])
+                    && matches!(end.split_once('>')?.0.trim(), "" | "/"),
+            )
+        })
+        .unwrap_or(false)
 }
 
 /// A blocking script at a document boundary observes a SPA's initial requests.
@@ -643,6 +723,22 @@ fn document_start(lower: &str) -> Option<usize> {
     .then_some(lower.len() - rest.len())
 }
 
+/// A page load of a window or of a frame inside the site. A service worker
+/// that fetches the page on the browser's behalf leaves the destination empty,
+/// but only a real navigation carries this mode.
+fn navigation(headers: &http::HeaderMap) -> bool {
+    let text = |name| headers.get(name).map(http::HeaderValue::as_bytes);
+    let mode = text("sec-fetch-mode");
+    let inside = text("sec-fetch-site") == Some(b"same-origin");
+    mode.is_none_or(|mode| mode == b"navigate")
+        && match text("sec-fetch-dest") {
+            None | Some(b"document") => true,
+            Some(b"empty") => mode.is_some() && inside,
+            Some(b"iframe" | b"frame") => inside,
+            Some(_) => false,
+        }
+}
+
 impl Rewrite {
     pub fn business(
         site: &SiteSpec,
@@ -663,16 +759,10 @@ impl Rewrite {
                     && (1..=RESPONSE_PARSE_MAX).contains(&length.parse().ok()?)
             }
         };
+        let media = headers.get("content-type")?.to_str().ok()?;
         if request.method != http::Method::GET
             || response.status != http::StatusCode::OK
-            || request
-                .headers
-                .get("sec-fetch-dest")
-                .is_some_and(|dest| dest != "document")
-            || request
-                .headers
-                .get("sec-fetch-mode")
-                .is_some_and(|mode| mode != "navigate")
+            || !navigation(&request.headers)
             || request.headers.contains_key("transfer-encoding")
             || request
                 .headers
@@ -680,14 +770,15 @@ impl Rewrite {
                 .is_some_and(|value| value != "0")
             || !framed
             || headers.get_all("content-type").iter().count() != 1
-            || !utf8_media(headers.get("content-type")?.to_str().ok()?, "text/html")
+            || !utf8_media(media, "text/html")
         {
             return None;
         }
         Some(Self {
             sha256: String::new(),
             targets: String::new(),
-            xhr: rewrite_policy(request, headers, true)?,
+            allowed: rewrite_policy(request, headers, true)?,
+            declared: media.to_ascii_lowercase().contains("charset"),
             business: true,
             local_context: false,
         })
@@ -716,7 +807,7 @@ impl Rewrite {
         if !visitor_enabled(site) || site.action_conflict(rule) {
             return None;
         }
-        let xhr = rewrite_policy(request, &response.headers, false)?;
+        let allowed = rewrite_policy(request, &response.headers, false)?;
         let targets = rules
             .iter()
             .enumerate()
@@ -734,7 +825,8 @@ impl Rewrite {
         Some(Self {
             sha256: rule.from.html_sha256.clone(),
             targets,
-            xhr,
+            allowed,
+            declared: false,
             business: Self::business(site, request, response).is_some(),
             local_context: false,
         })
@@ -786,25 +878,32 @@ impl Rewrite {
             return None;
         }
         let lower = html.to_ascii_lowercase();
-        if lower.contains("content-security-policy")
+        // The script goes before any policy the page itself declares, and a
+        // policy applies to what follows it.
+        if !self.business && lower.contains("content-security-policy")
             || lower.contains('\0')
             || lower.split("<meta").skip(1).any(|part| {
                 let tag = part.split('>').next().unwrap_or_default();
                 (self.business && tag.contains("http-equiv") && tag.contains('&'))
-                    || tag.contains("charset")
+                    || !self.declared
+                        && tag.contains("charset")
                         && !["charset=\"utf-8\"", "charset='utf-8'", "charset=utf-8"]
                             .iter()
                             .any(|item| tag.contains(item))
             })
             || lower.contains(SCRIPT)
             || lower.match_indices("<base").any(|(index, _)| {
+                let tag = &lower[index..];
+                if self.business {
+                    return !own_base(tag);
+                }
                 ![
                     "<base href=\"/\">",
                     "<base href='/'>",
                     "<base href=\"/\" />",
                 ]
                 .iter()
-                .any(|tag| lower[index..].starts_with(tag))
+                .any(|known| tag.starts_with(known))
             })
         {
             return None;
@@ -822,7 +921,11 @@ impl Rewrite {
         } else {
             return None;
         };
-        let xhr = if self.xhr { " data-xhr=\"self\"" } else { "" };
+        let xhr = if self.allowed.xhr {
+            " data-xhr=\"self\""
+        } else {
+            ""
+        };
         let mode = if self.local_context {
             r#" data-business="1" data-context="1""#
         } else if self.business {
@@ -831,8 +934,13 @@ impl Rewrite {
             " defer"
         };
         let targets = if visitor { self.targets.as_str() } else { "" };
+        let nonce = self
+            .allowed
+            .nonce
+            .as_ref()
+            .map_or_else(String::new, |nonce| format!(r#" nonce="{nonce}""#));
         let tag = format!(
-            r#"<script src="{SCRIPT}" data-page="{id}" data-targets="{targets}"{xhr}{mode}></script>"#
+            r#"<script src="{SCRIPT}"{nonce} data-page="{id}" data-targets="{targets}"{xhr}{mode}></script>"#
         );
         // Keep encoding declarations in the browser's initial 1024 bytes.
         // Bound each scan even for malformed documents with no closing '>'.
@@ -842,7 +950,9 @@ impl Rewrite {
                 let close = part.iter().take(4096).position(|&b| b == b'>')?;
                 let meta = lower.get(index + 5..index + close)?;
                 if meta.contains('<')
-                    || meta.contains("charset") && index + close + 1 + tag.len() > 1024
+                    || !self.declared
+                        && meta.contains("charset")
+                        && index + close + 1 + tag.len() > 1024
                 {
                     return None;
                 }
@@ -1163,16 +1273,98 @@ mod tests {
         }
         let rewrite = Rewrite::business(site.spec(), &request, &response).unwrap();
         for html in [
-            "<html><head><meta http-equiv=content-security-policy></head></html>",
             "<head><meta charset='gbk'></head>",
-            "<body><base href='/other/'></body>",
+            "<body><base href='//other.test/'></body>",
+            "<body><base href='https://other.test/'></body>",
             "<script src='/_xshield/visitor-v1.js'></script>",
             "<html><head title='a>b'>",
         ] {
             assert!(rewrite.render(html.as_bytes(), &id(1)).is_none());
         }
+        for html in [
+            "<html><head><base href=\"/admin/\" /></head></html>",
+            "<html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'self'\">",
+        ] {
+            let page = rewrite.render(html.as_bytes(), &id(1)).unwrap();
+            assert!(page.starts_with(b"<html><head><script src="));
+        }
+        let late = format!("<html><head>{}<meta charset='gbk'>", " ".repeat(1100));
+        assert!(rewrite.render(late.as_bytes(), &id(1)).is_none());
+        response
+            .insert_header("Content-Type", "text/html; Language=UTF-8;charset=UTF-8")
+            .unwrap();
+        let declared = Rewrite::business(site.spec(), &request, &response).unwrap();
+        assert!(declared.render(late.as_bytes(), &id(1)).is_some());
         request.append_header("Sec-Fetch-Dest", "iframe").unwrap();
         assert!(Rewrite::business(site.spec(), &request, &response).is_none());
+    }
+
+    #[test]
+    fn business_pages_keep_the_origins_script_policy() {
+        let site = app();
+        let request = RequestHeader::build("GET", b"/", None).unwrap();
+        for (policy, expected) in [
+            ("frame-src 'self'", Some((false, None))),
+            (
+                "default-src 'none'; connect-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.test; img-src * data:",
+                Some((true, None)),
+            ),
+            ("script-src 'self' 'nonce-aZ09+/=='", Some((false, None))),
+            (
+                "script-src http: https: 'nonce-aZ09' 'strict-dynamic'; object-src 'none'",
+                Some((false, Some("aZ09"))),
+            ),
+            ("connect-src 'self' https://api.test", Some((false, None))),
+            ("SCRIPT-SRC 'none'; script-src 'self'", None),
+            ("script-src https://cdn.test", None),
+            ("script-src 'self'; script-src-elem 'none'", None),
+            ("script-src 'nonce-a\"b'", None),
+            (
+                "script-src 'self', script-src 'nonce-one'",
+                Some((false, Some("one"))),
+            ),
+            ("script-src 'nonce-one', script-src 'nonce-two'", None),
+            ("sandbox allow-scripts", None),
+            ("require-trusted-types-for 'script'", None),
+        ] {
+            let mut response = ResponseHeader::build(200, None).unwrap();
+            response.insert_header("Content-Type", "text/html").unwrap();
+            response
+                .insert_header("Content-Security-Policy", policy)
+                .unwrap();
+            let rewrite = Rewrite::business(site.spec(), &request, &response);
+            let found = rewrite
+                .as_ref()
+                .map(|r| (r.allowed.xhr, r.allowed.nonce.as_deref()));
+            assert_eq!(found, expected, "{policy}");
+            if let Some((_, Some(nonce))) = expected {
+                let page = rewrite.unwrap().render(b"<html><head>", &id(1)).unwrap();
+                let nonce = format!("visitor-v1.js\" nonce=\"{nonce}\"");
+                assert!(std::str::from_utf8(&page).unwrap().contains(&nonce));
+            }
+        }
+    }
+
+    #[test]
+    fn page_loads_of_frames_and_service_workers_are_navigations() {
+        for (dest, mode, site, expected) in [
+            ("document", "navigate", "none", true),
+            ("iframe", "navigate", "same-origin", true),
+            ("iframe", "navigate", "cross-site", false),
+            ("empty", "navigate", "same-origin", true),
+            ("empty", "cors", "same-origin", false),
+            ("object", "navigate", "same-origin", false),
+        ] {
+            let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+            request.insert_header("Sec-Fetch-Dest", dest).unwrap();
+            request.insert_header("Sec-Fetch-Mode", mode).unwrap();
+            request.insert_header("Sec-Fetch-Site", site).unwrap();
+            assert_eq!(
+                navigation(&request.headers),
+                expected,
+                "{dest} {mode} {site}"
+            );
+        }
     }
 
     #[test]

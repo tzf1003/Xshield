@@ -6,7 +6,13 @@
   const page = tag?.dataset.page;
   const requestId = /^req_(?!0{32}$)[0-9a-f]{32}$/;
   if (tag?.dataset.business !== '1' || !requestId.test(page) ||
-      tag.src !== location.origin + '/_xshield/visitor-v1.js' || window.top !== window) return;
+      tag.src !== location.origin + '/_xshield/visitor-v1.js') return;
+  // Observe frames of the site itself, never a page that another site embeds.
+  try {
+    for (let view = window; view !== window.top; view = view.parent) {
+      if (view.parent.location.origin !== location.origin) return;
+    }
+  } catch { return; }
 
   const header = 'X-Xshield-Page';
   // Front-end canary. Page code writes the DOM through the calls wrapped
