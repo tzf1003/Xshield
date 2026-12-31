@@ -12,7 +12,9 @@ use crate::values::{
 };
 use serde_json::Value;
 use xshield_core::context::SiteSpec;
-use xshield_core::context::business::{BusinessInput, PageItem, PageReport, SelectedState, Tamper};
+use xshield_core::context::business::{
+    BusinessInput, PageButton, PageItem, PageReport, SelectedState, Tamper,
+};
 
 use super::place::Place;
 use super::{
@@ -182,6 +184,8 @@ pub(super) struct Report {
     pub selections: Vec<(Digest16, Digest16)>,
     /// Objects whose selection control was changed from outside the page.
     pub forced: Vec<(Digest16, Tamper)>,
+    /// The clicked control when it names no object.
+    pub button: Option<PageButton>,
 }
 
 impl Report {
@@ -242,6 +246,7 @@ impl Report {
             items,
             selections,
             forced,
+            button: report.button.clone(),
         })
     }
 }

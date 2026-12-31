@@ -1038,6 +1038,15 @@ impl Evidence {
         let page = req.report.as_ref().map(|report| report.page);
         self.tampering
             .apply(&mut req.input, &ids, action, page, scripted);
+        // A request that operates no object is answered by the control that
+        // was clicked for it. A click for another action says nothing here.
+        if req.input.targets.is_empty()
+            && req.input.hook == "valid"
+            && let Some(button) = req.report.as_ref().and_then(|report| report.button.as_ref())
+            && button.action == req.input.action
+        {
+            req.input.button = Some(button.clone());
+        }
         if let (Some(capture), Some(selected)) = (capture, fields.selection.as_deref()) {
             capture.input = Some(self.snapshot(req.key, selected, &checks, &req.input));
         }

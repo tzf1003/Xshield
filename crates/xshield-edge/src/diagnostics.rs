@@ -267,6 +267,17 @@ fn parse_page(encoded: &str, site_words: &[String]) -> Option<PageReport> {
     {
         return None;
     }
+    if report.button.as_ref().is_some_and(|button| {
+        !matches!(
+            button.action.as_str(),
+            "view" | "edit" | "delete" | "approve" | "export" | "create"
+        ) || !matches!(
+            button.state.as_str(),
+            "enabled" | "disabled" | "hidden" | "unknown"
+        )
+    }) {
+        return None;
+    }
     let mut controls = BTreeSet::new();
     for item in &report.items {
         if !canonical_id(&item.source)
