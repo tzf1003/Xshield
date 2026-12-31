@@ -244,6 +244,10 @@ def check_assessment(schema: dict, sample: dict) -> None:
     trace = dict(v=1, timing={'judge_ms': 0}, business_ai=audit)
     allowed = dict(sample, jev=jev, trace=trace)
     check('decision_log:checked_allow', valid(schema, allowed))
+    target = dict(object='0' * 16, source=None, origin='unknown', page='enabled', conflict=False,
+                  tamper='dom_edit')
+    marked = dict(audit, targets=[target], sent_by='script')
+    check('decision_log:page_tamper', valid(schema, dict(allowed, trace=dict(trace, business_ai=marked))))
     for reason, change in (
         ('missing', dict(assessment=None)),
         ('unverified', dict(assessment=dict(receipt, scope='unverified'))),

@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 pub use pair::TraceFormPair;
 pub use radio::{TraceFormChoice, TraceFormDetail, TraceFormHint, TraceFormSubmission};
 
-use super::business::{BusinessInput, TargetEvidence};
+use super::business::{BusinessInput, SentBy, TargetEvidence};
 use super::log::Conclusion;
 use super::objects::{Reliability, Tier};
 
@@ -94,6 +94,9 @@ pub struct TraceBusinessAi {
     pub mode: String,
     /// Canonical operation candidate.
     pub action: String,
+    /// Set when the page script saw code outside the page send the request.
+    #[serde(skip_serializing_if = "SentBy::unremarkable")]
+    pub sent_by: SentBy,
     /// Scoped digests and evidence states from the original snapshot.
     pub targets: Vec<TargetEvidence>,
     /// Targets omitted from the audit sample, independent of model coverage.
@@ -188,6 +191,7 @@ impl TraceBusinessAi {
         let mut audit = Self {
             mode: mode.into(),
             action: input.action.clone(),
+            sent_by: input.sent_by.clone(),
             targets: input
                 .targets
                 .iter()

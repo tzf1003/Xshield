@@ -206,7 +206,7 @@ async fn a_reloaded_page_starts_without_the_mark_of_the_old_one() {
 }
 
 #[tokio::test]
-async fn a_request_started_outside_the_page_marks_writes_and_remembers_reads() {
+async fn a_request_sent_from_outside_the_page_is_marked_apart_from_its_control() {
     let site = policy("deny", "deny");
     let judge = typed_judge(MODEL, LOCAL);
     open(&judge, &site, br#"[{"id":1001}]"#).await;
@@ -222,24 +222,39 @@ async fn a_request_started_outside_the_page_marks_writes_and_remembers_reads() {
         )
         .await;
     let access = last(&judge)["input"]["access"].clone();
-    assert_eq!(access["targets"][0]["tamper"], "unobserved");
-    assert_eq!(access["session"]["tamper"], "other");
-    let mut write = report(3, &[]);
+    assert_eq!(access["request"]["sent_by"], "script");
+    assert_eq!(access["request"]["click"], "unobserved");
+    assert_eq!(access["request"]["body"], "unobserved");
+    assert_eq!(access["session"]["tamper"], "none");
+    // The control itself was not forced; who sent the write is its own field.
+    let mut write = report(3, &[("1001", "delete", "enabled")]);
     write.scripted = true;
+    let body = br#"{"id":1001,"action":"delete"}"#;
     let decision = judge
-        .judge_with_page(
-            &site,
-            &save(C, br#"{"id":1001,"action":"delete"}"#),
-            None,
-            Some(&write),
-            "valid",
-        )
+        .judge_with_page(&site, &save(C, body), None, Some(&write), "valid")
         .await;
     let access = last(&judge)["input"]["access"].clone();
-    assert_eq!(access["targets"][0]["tamper"], "script");
-    // The record keeps it for the log.
+    assert_eq!(access["request"]["sent_by"], "script");
+    assert_eq!(access["targets"][0]["tamper"], "none");
+    assert_eq!(access["session"]["tamper"], "none");
+    // The record keeps it for the log, and the version 1 wire leaves it out.
+    assert!(last(&judge)["state"]["request"]["business_ai"]["sent_by"].is_null());
     let record = serde_json::to_string(&decision.record).unwrap();
-    assert!(record.contains(r#""tamper":"script""#), "{record}");
+    assert!(record.contains(r#""sent_by":"script""#), "{record}");
+    // The page's own request, and one with no report.
+    let page = report(4, &[("1001", "delete", "enabled")]);
+    judge
+        .judge_with_page(&site, &save(D, body), None, Some(&page), "valid")
+        .await;
+    assert_eq!(
+        last(&judge)["input"]["access"]["request"]["sent_by"],
+        "page"
+    );
+    judge
+        .judge_with_page(&site, &save(D, body), None, None, "missing")
+        .await;
+    let sent = last(&judge)["input"]["access"]["request"]["sent_by"].clone();
+    assert_eq!(sent, "unobserved");
 }
 
 #[tokio::test]

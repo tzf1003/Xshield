@@ -67,6 +67,27 @@ impl SessionTamper {
     }
 }
 
+/// Which code sent the request, as the page script saw it. It comes from the
+/// browser and is no proof on its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SentBy {
+    /// The request carried no page report.
+    #[default]
+    Unobserved,
+    /// The page's own scripts.
+    Page,
+    /// Code outside the page's scripts, as in the console.
+    Script,
+}
+
+impl SentBy {
+    // Only `script` is worth a place in the decision record.
+    pub(super) fn unremarkable(&self) -> bool {
+        *self != Self::Script
+    }
+}
+
 /// A change made from outside the page's own code, as the browser script saw
 /// it. It comes from the browser, so its absence proves nothing, and it never
 /// grants or by itself refuses anything.
@@ -75,7 +96,7 @@ impl SessionTamper {
 pub enum Tamper {
     /// The document or its styles were edited, as in developer tools.
     DomEdit,
-    /// Code outside the page's scripts ran, as in the console.
+    /// Code outside the page's scripts changed the control.
     Script,
 }
 
@@ -185,6 +206,9 @@ pub struct BusinessInput {
     /// Tampering in this login that none of this request's targets account for.
     #[serde(default, skip_serializing_if = "SessionTamper::unremarkable")]
     pub session_tamper: SessionTamper,
+    /// Which code sent this request.
+    #[serde(default, skip_serializing_if = "SentBy::unremarkable")]
+    pub sent_by: SentBy,
 }
 
 impl Default for BusinessInput {
@@ -200,6 +224,7 @@ impl Default for BusinessInput {
             incomplete: false,
             gap: false,
             session_tamper: SessionTamper::Unobserved,
+            sent_by: SentBy::Unobserved,
         }
     }
 }

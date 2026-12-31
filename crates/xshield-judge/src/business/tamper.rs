@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use xshield_core::context::business::{BusinessInput, SessionTamper, Tamper};
+use xshield_core::context::business::{BusinessInput, SentBy, SessionTamper, Tamper};
 
 use super::{Action, request::Report};
 use crate::context::Digest16;
@@ -59,19 +59,11 @@ impl Tampering {
         scripted: bool,
     ) {
         let here = |seen: u128| page.is_none_or(|page| page == seen);
-        // A write sent from the console is the same as using a control that
-        // is not there. A read is only worth remembering.
-        let write = action.filter(|action| *action != Action::View);
-        if scripted {
-            match write {
-                Some(action) if !ids.is_empty() => {
-                    for &id in ids {
-                        self.keep((page.unwrap_or_default(), id, action), Tamper::Script);
-                    }
-                }
-                _ => self.other = true,
-            }
-        }
+        input.sent_by = match page {
+            None => SentBy::Unobserved,
+            Some(_) if scripted => SentBy::Script,
+            Some(_) => SentBy::Page,
+        };
         for (target, &id) in input.targets.iter_mut().zip(ids) {
             target.tamper = self
                 .controls

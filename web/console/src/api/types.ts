@@ -394,12 +394,15 @@ export interface TraceBusinessAi {
   version: 1;
   mode: "sync" | "async" | "static";
   action: string;
+  /** Present when code outside the page sent the request, as the page script saw it. */
+  sent_by?: "script";
   targets: Array<{
     object: string;
     source: RequestId | null;
     origin: "allow" | "deny" | "unknown" | "absent" | "prefetch" | "expired" | "revoked";
     page: "enabled" | "disabled" | "hidden" | "unknown" | "missing";
     conflict: boolean;
+    tamper?: "dom_edit" | "script";
   }>;
   targets_omitted: number;
   hook: string;

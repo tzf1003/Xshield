@@ -144,6 +144,7 @@
         "version": {"const": 1},
         "mode": {"enum": ["sync", "async", "static"]},
         "action": {"enum": ["view", "edit", "delete", "approve", "export", "create", "list", "entry", "grant", "declared", "option", "unknown"]},
+        "sent_by": {"const": "script", "description": "页面脚本看到这次请求由页面以外的代码发出。只记录，不改变结论。"},
         "targets": {
           "type": "array", "maxItems": 16,
           "items": {
@@ -154,7 +155,8 @@
               "source": {"type": ["string", "null"], "pattern": "^req_[0-9a-f]{32}$"},
               "origin": {"enum": ["allow", "deny", "unknown", "absent", "prefetch", "expired", "revoked"]},
               "page": {"enum": ["enabled", "disabled", "hidden", "unknown", "missing"]},
-              "conflict": {"type": "boolean"}
+              "conflict": {"type": "boolean"},
+              "tamper": {"enum": ["dom_edit", "script"], "description": "页面脚本看到控件被页面以外的改动变成可用。没有时省略。"}
             }
           }
         },

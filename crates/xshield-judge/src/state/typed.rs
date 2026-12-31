@@ -132,6 +132,10 @@ fn access(
             "fields": safe["fields"],
             "entry": input.entry_matched,
             "complete": safe["incomplete"] == false,
+            "sent_by": business.sent_by,
+            // Reserved: the page script does not observe these yet.
+            "click": "unobserved",
+            "body": "unobserved",
         },
         "session": {
             "role": facts.role,
