@@ -246,7 +246,7 @@ def check_assessment(schema: dict, sample: dict) -> None:
     check('decision_log:checked_allow', valid(schema, allowed))
     target = dict(object='0' * 16, source=None, origin='unknown', page='enabled', conflict=False,
                   tamper='dom_edit')
-    marked = dict(audit, targets=[target], sent_by='script')
+    marked = dict(audit, targets=[target], sent_by='script', session_tamper='other')
     check('decision_log:page_tamper', valid(schema, dict(allowed, trace=dict(trace, business_ai=marked))))
     for reason, change in (
         ('missing', dict(assessment=None)),

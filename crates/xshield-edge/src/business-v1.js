@@ -114,7 +114,8 @@
   const styled = new WeakMap();
   const noteStyle = (declaration, name) => {
     const el = styled.get(declaration);
-    if (el) wrote(el, 'style', name === undefined || usability.includes(String(name)));
+    // Any property can give a hidden control a box, so those are all judged.
+    if (el) wrote(el, 'style', name === undefined || usability.includes(String(name)) || usable.get(el) === 'hidden');
     else if (declaration.parentRule) restyle(declaration.parentRule.parentStyleSheet);
   };
   // `owner` is the element whose inline style this is, when it is one.
@@ -137,7 +138,7 @@
       const declaration = style.get.call(this);
       if (!styled.has(declaration)) redefine(declaration, this);
       // Reading the object is how a page script reaches the other properties.
-      wrote(this, 'style', false);
+      wrote(this, 'style', usable.get(this) === 'hidden');
       return declaration;
     }, set(value) {
       wrote(this, 'style');
@@ -666,8 +667,21 @@
   // A choice has no box of its own to measure; lifting one is enough. Pages
   // add choices in too many ways for adding one to mean anything.
   const choice = node => node.nodeName === 'OPTION' || node.nodeName === 'OPTGROUP';
+  // Nothing can be measured in a hidden tab, so findings wait until it shows.
+  const pending = new Map();
+  let pendingStyles;
+  // Styles changed from outside: whatever rose since it was last measured.
+  function revealed(cause) {
+    if (document.visibilityState === 'hidden') {
+      pendingStyles ||= cause;
+      return;
+    }
+    for (const el of [...document.querySelectorAll(controls)].slice(0, maxControls)) {
+      const before = usable.get(el);
+      if (before !== undefined && before !== 'enabled' && availability(el) === 'enabled') taint(el, cause);
+    }
+  }
   function inspect(records) {
-    if (document.visibilityState === 'hidden') return;
     const causes = new Map();
     let styles;
     // The write nearest to a control explains it, so an unrelated write on an
@@ -706,6 +720,9 @@
       // What a person types or pastes into an editor is theirs, not a change.
       const cause = target.isContentEditable ? undefined : foreign(target, 'children');
       for (const node of record.addedNodes) {
+        if (cause && node.nodeName === 'LINK' && node.rel === 'stylesheet') {
+          node.addEventListener('load', () => revealed(cause), {once:true});
+        }
         if (cause && (target.nodeName === 'STYLE' ||
             (node.nodeName === 'STYLE' && revealing.test(node.textContent)))) styles ||= cause;
         blame(node, cause, true, false);
@@ -714,13 +731,21 @@
         if (cause && (sheetNode(node) || target.nodeName === 'STYLE')) styles ||= cause;
       }
     }
-    // Loaded guards the parser, whose style elements are not changes.
-    if (styles && loaded) {
-      for (const el of [...document.querySelectorAll(controls)].slice(0, maxControls)) {
-        const before = usable.get(el);
-        if (before !== undefined && before !== 'enabled' && availability(el) === 'enabled') taint(el, styles);
+    if (document.visibilityState === 'hidden') {
+      for (const [el, found] of causes) {
+        if (!found.cause) {
+          // The page's own change: forget the old state, not blame it later.
+          pending.delete(el);
+          usable.delete(el);
+        } else if (pending.size < maxControls || pending.has(el)) pending.set(el, found);
       }
+      pendingStyles ||= styles;
+      return;
     }
+    for (const [el, found] of pending) if (!causes.has(el)) causes.set(el, found);
+    pending.clear();
+    styles ||= pendingStyles;
+    pendingStyles = undefined;
     for (const [el, {cause, added, lifted}] of causes) {
       const before = usable.get(el), now = availability(el);
       usable.set(el, now);
@@ -729,6 +754,9 @@
         taint(el, cause);
       }
     }
+    // Loaded guards the parser, whose style elements are not changes. This runs
+    // after the page's own changes are recorded, so they are not blamed here.
+    if (styles && loaded) revealed(styles);
   }
   // Controls that became usable with no element change may have had their
   // style rules edited.
@@ -767,6 +795,7 @@
     measure(false);
     loaded = true;
   }
+  addEventListener('visibilitychange', () => inspect(canary.takeRecords()), true);
   if (document.readyState === 'loading') addEventListener('DOMContentLoaded', watch, {once:true});
   else watch();
   // Styles may still settle until the load event.

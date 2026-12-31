@@ -396,6 +396,8 @@ export interface TraceBusinessAi {
   action: string;
   /** Present when code outside the page sent the request, as the page script saw it. */
   sent_by?: "script";
+  /** Present when this login changed something none of the targets account for. */
+  session_tamper?: "other";
   targets: Array<{
     object: string;
     source: RequestId | null;

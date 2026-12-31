@@ -33,6 +33,10 @@ const app = `addEventListener('DOMContentLoaded', () => {
   el('box').insertAdjacentHTML('afterend',
     '<select id=pick><option>a</option><option id=off2 disabled>b</option></select>' +
     '<div id=editor contenteditable=true>text</div>');
+  el('box').insertAdjacentHTML('afterend',
+    '<button id=zero style="width:0;height:0;padding:0;border:0;overflow:hidden">zero</button>');
+  const sheet = () => Object.assign(document.createElement('link'), {rel:'stylesheet', href:'/reveal.css'});
+  window.addSheet = () => document.head.appendChild(sheet());
   const made = () => Object.assign(document.createElement('button'), {textContent:'new'});
   window.enable = () => { el('del').disabled = false; };
   window.ways = [
@@ -70,6 +74,9 @@ const app = `addEventListener('DOMContentLoaded', () => {
       body.append(...document.body.childNodes, made());
       document.body = body;
     },
+    () => window.addSheet(),
+    () => { el('zero').style.width = '40px'; el('zero').style.height = '20px'; },
+    () => { el('zero').style.padding = '4px 9px'; el('zero').style.setProperty('width', 'auto'); },
   ];
   el('ping').onclick = () => {
     const send = () => fetch('/api/ping');
@@ -97,6 +104,7 @@ async function open(browser) {
     if (line) reports.push(JSON.parse(decodeURIComponent(line)));
     const [type, body] = url.pathname === '/' ? ['text/html', html]
       : url.pathname === '/_xshield/visitor-v1.js' ? ['text/javascript', hook]
+      : url.pathname === '/reveal.css' ? ['text/css', '#off{display:inline}']
       : url.pathname === '/app.js' ? ['text/javascript', app] : ['application/json', '{}'];
     return route.fulfill({contentType:type, body});
   });
@@ -150,7 +158,7 @@ async function main() {
   }
   try {
     // The page enabling its own controls, in the ways applications do.
-    for (let way = 0; way < 30; way++) {
+    for (let way = 0; way < 33; way++) {
       await expect('page way ' + way, [], tab => tab.page.evaluate(n => { window.way = window.ways[n]; }, way)
         .then(() => ping(tab.page)).then(() => tab.page.waitForTimeout(50)));
     }
@@ -182,6 +190,23 @@ async function main() {
     await expect('console style map', ['script'], tab => tab.run(rule + ".styleMap.set('display', 'inline')"));
     await expect('console insert rule', ['script'], tab =>
       tab.run("document.styleSheets[0].insertRule('#off{display:inline}', 1)"));
+    await expect('console adds a stylesheet link', ['script'], tab => tab.run(
+      "document.head.insertAdjacentHTML('beforeend', '<link rel=stylesheet href=/reveal.css>')"));
+    await expect('console sizes a control with no box', ['script'], tab => tab.run(
+      "document.getElementById('zero').style.width = '40px'; document.getElementById('zero').style.height = '20px'"));
+    await expect('console pads a control with no box', ['script'], tab =>
+      tab.run("document.getElementById('zero').style.padding = '4px 9px'"));
+    // A change made while the tab is in the background counts once it shows.
+    await expect('elements panel while hidden', ['dom_edit'], async tab => {
+      const show = state => tab.page.evaluate(value => {
+        Object.defineProperty(document, 'visibilityState', {configurable:true, get:() => value});
+        document.dispatchEvent(new Event('visibilitychange'));
+      }, state);
+      await show('hidden');
+      await tab.cdp.send('DOM.removeAttribute', {nodeId:await tab.node('#del'), name:'disabled'});
+      await tab.page.waitForTimeout(50);
+      await show('visible');
+    });
     await expect('console fetch', ['scripted'], tab => tab.run("fetch('/api/x')"));
     await expect('console await fetch', ['scripted'], tab => tab.run("await fetch('/api/x')", true));
     await expect('console click', ['scripted'], tab => tab.run("document.getElementById('ping').click()"));

@@ -170,9 +170,11 @@ async fn a_control_forced_open_stays_marked_after_a_clean_report() {
     // Another object of the same login only learns that something was changed.
     let other = br#"{"id":1002,"action":"delete"}"#;
     let page = report(4, &[("1002", "delete", "enabled")]);
-    judge
+    let decision = judge
         .judge_with_page(&site, &save(D, other), None, Some(&page), "valid")
         .await;
+    let record = serde_json::to_string(&decision.record).unwrap();
+    assert!(record.contains(r#""session_tamper":"other""#), "{record}");
     let access = last(&judge)["input"]["access"].clone();
     assert_eq!(access["targets"][0]["tamper"], "none");
     assert_eq!(access["session"]["tamper"], "other");

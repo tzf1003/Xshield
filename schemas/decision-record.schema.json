@@ -145,6 +145,7 @@
         "mode": {"enum": ["sync", "async", "static"]},
         "action": {"enum": ["view", "edit", "delete", "approve", "export", "create", "list", "entry", "grant", "declared", "option", "unknown"]},
         "sent_by": {"const": "script", "description": "页面脚本看到这次请求由页面以外的代码发出。只记录，不改变结论。"},
+        "session_tamper": {"const": "other", "description": "本次登录在本请求目标之外发生过篡改。没有时省略。"},
         "targets": {
           "type": "array", "maxItems": 16,
           "items": {

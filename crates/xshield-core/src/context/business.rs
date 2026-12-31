@@ -61,8 +61,8 @@ pub enum SessionTamper {
 }
 
 impl SessionTamper {
-    // Only a finding is part of the version 1 wire.
-    fn unremarkable(&self) -> bool {
+    // Only a finding is part of the version 1 wire and the decision record.
+    pub(super) fn unremarkable(&self) -> bool {
         *self != Self::Other
     }
 }
