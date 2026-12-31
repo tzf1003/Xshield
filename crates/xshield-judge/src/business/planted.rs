@@ -26,10 +26,15 @@ const MARKS: [&str; 4] = ["](", "[[", "]:", "link:"];
 /// Whether markup goes on like this after an address without a slash. In
 /// `[note]: 5 beds` the number is part of the text.
 fn closes(before: &str, after: &str) -> bool {
+    let next = after.trim_start_matches([' ', '\t']);
     match before {
-        "[[" => after.starts_with(['|', ']']),
-        "]:" => after.trim_start_matches([' ', '>']).is_empty() || after.starts_with(['\r', '\n']),
-        "link:" => after.starts_with('['),
+        "[[" => next.starts_with(['|', ']']),
+        // `[1]: 999 "Title"`
+        "]:" => {
+            let next = next.trim_start_matches(['>', ' ', '\t']);
+            next.is_empty() || next.starts_with(['\r', '\n', '"', '\'', '('])
+        }
+        "link:" => next.starts_with('['),
         _ => true,
     }
 }
@@ -218,10 +223,9 @@ impl Found<'_> {
             // A link to another site leads to no record of this one.
             if let Some(at) = rest.find('/')
                 && let Some(host) = rest[..at].rsplit('@').next()
-                && self
-                    .hosts
-                    .iter()
-                    .any(|own| own.eq_ignore_ascii_case(host.split(':').next().unwrap_or_default()))
+                && let Some(host) = host.split(':').next()
+                && let host = host.trim_end_matches('.')
+                && self.hosts.iter().any(|own| own.eq_ignore_ascii_case(host))
             {
                 self.link(&rest[at..]);
             }
@@ -250,7 +254,7 @@ impl Found<'_> {
             self.links.full = true;
             return;
         }
-        let rest = prefix(rest).trim_start_matches([' ', '<']);
+        let rest = prefix(rest).trim_start_matches(|c: char| c.is_whitespace() || c == '<');
         let quoted = ['"', '\'']
             .into_iter()
             .find_map(|quote| rest.strip_prefix(quote)?.split(quote).next());

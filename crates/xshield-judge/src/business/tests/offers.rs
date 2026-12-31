@@ -228,6 +228,9 @@ fn a_link_that_the_login_wrote_itself_proves_nothing() {
         (many.as_str(), link),
         (long.as_str(), link),
         ("[x][1]\n\n[1]: 999", r#"<a href="999">x</a>"#),
+        ("[x][1]\n[1]:\t<999> 't'", r#"<a href="999">x</a>"#),
+        ("[1]: 999 \"t\"\n[x][1]", r#"<a href="999">x</a>"#),
+        ("[[999 ]] or [[ 999 | x]]", r#"<a href="999">x</a>"#),
         (r#"<a href="https://local.test/patients/999">x</a>"#, link),
         // An address may be spelled in other ways, or shortened.
         ("[x](&#47;patients&#x2F;999)", link),
