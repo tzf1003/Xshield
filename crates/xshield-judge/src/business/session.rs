@@ -1040,9 +1040,16 @@ impl Evidence {
             .apply(&mut req.input, &ids, action, page, scripted);
         // A request that operates no object is answered by the control that
         // was clicked for it. A click for another action says nothing here.
+        // The report must be the newest of a known page. A list control it
+        // also names may be stale; that says nothing about the click.
         if req.input.targets.is_empty()
-            && req.input.hook == "valid"
-            && let Some(button) = req.report.as_ref().and_then(|report| report.button.as_ref())
+            && req.input.hook != "duplicate"
+            && let Some(report) = req.report.as_ref()
+            && self
+                .documents
+                .get(&report.page)
+                .is_some_and(|document| document.seq == report.seq)
+            && let Some(button) = report.button.as_ref()
             && button.action == req.input.action
         {
             req.input.button = Some(button.clone());
