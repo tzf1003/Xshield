@@ -18,6 +18,8 @@ const app = `addEventListener('DOMContentLoaded', () => {
   main.innerHTML = '<button id=ping>ping</button><span id=box><button id=del disabled>del</button></span>' +
     '<button id=edit style="display:none">edit</button><button id=off class=off>off</button>' +
     '<button id=sheet class=hid>sheet</button><a id=link href="javascript:enable()">link</a>' +
+    '<a id=blank href="javascript:;">blank</a><button id=grey class="l-btn-disabled">grey</button>' +
+    '<button id=cursor style="cursor:not-allowed" onclick="sendSoon()">cursor</button>' +
     '<div class=menu><span id=menu>menu</span><div class=pop><button id=hover>hover</button></div></div>';
   const el = id => document.getElementById(id);
   const style = document.head.appendChild(document.createElement('style'));
@@ -193,6 +195,8 @@ async function marks(tab, act) {
   await act(tab);
   await tab.page.waitForTimeout(50);
   await ping(tab.page);
+  // A request opened in the click's own task may still send in a later one.
+  await tab.page.waitForTimeout(50);
   const found = new Set();
   for (const report of tab.reports.slice(from)) {
     if (report.scripted) found.add('scripted');
@@ -221,6 +225,19 @@ async function main() {
         .then(() => ping(tab.page)).then(() => tab.page.waitForTimeout(50)), true);
     }
     await expect('javascript link', [], tab => tab.page.click('#link'));
+    // The window a scripted link opens for its own code must not linger long
+    // enough for an unrelated console request to borrow it.
+    await expect('console request well after a scripted link stays scripted', ['scripted'], async tab => {
+      await tab.page.click('#link');
+      await tab.page.waitForTimeout(80);
+      await tab.run("fetch('/api/x')");
+    });
+    // A link with no real code (bare, `#`, `void(0)`) runs nothing, so it
+    // must not open that window at all.
+    await expect('a link with no real code opens no window', ['scripted'], async tab => {
+      await tab.page.click('#blank');
+      await tab.run("fetch('/api/x')");
+    });
     await expect('hover menu', [], tab => tab.page.hover('#menu'));
     await expect('nothing changed', [], async () => {});
 
@@ -353,6 +370,22 @@ async function main() {
       tab.cdp.send('DOM.setOuterHTML', {nodeId:await tab.node('#del'), outerHTML:'<button id="del">del</button>'}));
     await expect('elements panel lifts a choice', ['dom_edit'], async tab =>
       tab.cdp.send('DOM.removeAttribute', {nodeId:await tab.node('#off2'), name:'disabled'}));
+    // A class-only "disabled" look (EasyUI, LayUI, a home-grown admin panel).
+    await expect('elements panel lifts a class-only disabled look', ['dom_edit'], async tab =>
+      tab.cdp.send('DOM.removeAttribute', {nodeId:await tab.node('#grey'), name:'class'}));
+    // A home-grown panel that only greys text out with a cursor style, no
+    // class or attribute of its own.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#cursor');
+      await sent;
+      assert.equal(tab.reports.at(-1).button.state, 'disabled', 'a cursor-only grey button reports disabled');
+      await tab.context.close();
+      checks++;
+    }
+    await expect('elements panel lifts a cursor-only disabled look', ['dom_edit'], async tab =>
+      tab.cdp.send('DOM.removeAttribute', {nodeId:await tab.node('#cursor'), name:'style'}));
     // The first style element of the document holds the .off rule.
     await expect('elements panel removes a style', ['dom_edit'], async tab =>
       tab.cdp.send('DOM.removeNode', {nodeId:await tab.node('style')}));

@@ -773,6 +773,9 @@ async function checkSelections(open) {
   for (const [target, change, state] of [
     ['<select ', '<select disabled ', 'disabled'],
     ['<button ', '<button disabled ', 'disabled'],
+    // A library that greys a button out with a class, no disabled attribute
+    // of its own (EasyUI, LayUI, and home-grown admin panels).
+    ['<button ', '<button class="l-btn-disabled" ', 'disabled'],
     ['<option ', '<option selected disabled ', 'disabled'],
     ['<fieldset>', '<fieldset hidden>', 'hidden'],
     ['<button ', '<button aria-busy="true" ', 'unknown'],

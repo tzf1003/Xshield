@@ -15,6 +15,7 @@
   } catch { return; }
 
   const header = 'X-Xshield-Page';
+  const cookieSet = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie').set;
   // Front-end canary. Page code writes the DOM through the calls wrapped
   // below. A control that becomes usable through any other write was changed
   // from developer tools, the console or a userscript. This only observes:
@@ -269,7 +270,10 @@
   setter(window.Attr, 'value', attr => { if (attr.ownerElement) attribute(attr.ownerElement, attr.name); });
 
   document.addEventListener('click', event => {
-    if (event.isTrusted && event.target.closest?.('a[href^="javascript:" i]')) linkRun = performance.now() + 1000;
+    // A link with no real code (bare, `#`, `void(0)`) runs nothing, and opens
+    // no window; one that does is given just long enough to finish running.
+    const link = event.isTrusted && event.target.closest?.('a[href^="javascript:" i]');
+    if (link && !bare(link)) linkRun = performance.now() + 50;
   }, true);
   // A listener or timer that something outside the page set up, the console
   // say, is outside the page when it runs, and so is what its promises go on
@@ -798,6 +802,12 @@
       }
     }
   }
+  // A class-only "disabled" look: no attribute of its own, just a word the
+  // page's own stylesheet happens to grey out by (EasyUI, LayUI, home-grown).
+  function disabledClass(el) {
+    for (const token of el.classList) if (/(?:^|[-_])disabled$/i.test(token)) return true;
+    return false;
+  }
   function availability(el) {
     let disabled = el.matches(':disabled,[readonly],[aria-readonly=true]');
     let pending = false;
@@ -810,7 +820,8 @@
       const style = getComputedStyle(el);
       if (el.matches('[hidden],[aria-hidden=true]') || style.visibility !== 'visible' ||
           style.display === 'none' || style.opacity === '0' || style.contentVisibility === 'hidden') return 'hidden';
-      disabled ||= el.matches('[disabled],[inert],[aria-disabled=true]') || style.pointerEvents === 'none';
+      disabled ||= el.matches('[disabled],[inert],[aria-disabled=true]') || style.pointerEvents === 'none' ||
+        style.cursor === 'not-allowed' || disabledClass(el);
       pending ||= el.matches('[aria-busy=true]');
     }
     return pending ? 'unknown' : disabled ? 'disabled' : 'enabled';
@@ -1303,10 +1314,96 @@
     return {encoded:encode(stamp), stamp:{seq, prefetch}, click:clicked};
   }
 
+  // A same-origin sibling frame of this tab, asking for this document's most
+  // recent click. Only reachable through the frame tree, never across tabs.
+  try { window.__xshieldClick = () => {
+    const now = performance.now();
+    return interaction && now < interaction.until ? report(false) : undefined;
+  }; } catch {}
+  // The nearest click held by a sibling frame, when this document has none.
+  function borrowedClick() {
+    const seen = new Set([window]), queue = [window.top];
+    for (let i = 0; i < 24 && queue.length; i++) {
+      const view = queue.shift();
+      if (!view || seen.has(view)) continue;
+      seen.add(view);
+      try {
+        const lent = view.__xshieldClick?.();
+        if (lent) return {encoded: lent.encoded};
+      } catch {}
+      try { for (let j = 0; j < view.frames.length && j < 8; j++) queue.push(view.frames[j]); } catch {}
+    }
+  }
   // A click lasts while what it set off is still being answered.
   function answered(click) {
     if (click) click.until = Math.min(click.at + 10000, Math.max(click.until, performance.now() + 1000));
   }
+
+  // Carried only on a top-level navigation the page script cannot otherwise
+  // report: a script-built address, a submitted form, a new tab or window.
+  function navCookie(event, to) {
+    try {
+      if (!event || !to || to.length > 2048 || event.encoded.length > 3800) return;
+      const secure = location.protocol === 'https:' ? ';Secure' : '';
+      cookieSet.call(document, '_pgc=' + event.encoded + ':' + encodeURIComponent(to) +
+        ';Path=/;Max-Age=10;SameSite=Strict' + secure);
+    } catch {}
+  }
+  function destination(url) {
+    try {
+      const parsed = new URL(url, document.baseURI);
+      if (parsed.origin === location.origin) return parsed.pathname + parsed.search;
+    } catch {}
+  }
+  // A target naming a frame of this tab, not a window or this document itself.
+  function targetsFrame(target) {
+    if (!target || /^_(?:self|blank|parent|top)$/i.test(target)) return false;
+    try { return !!window.frames[target]; } catch { return false; }
+  }
+  if (window.navigation) {
+    navigation.addEventListener('navigate', ev => {
+      if (ev.hashChange || ev.destination?.sameDocument || ev.navigationType === 'reload' || !ev.canIntercept) return;
+      const to = destination(ev.destination?.url);
+      if (!to) return;
+      // A submission leaves no useful stack; the wrapped `submit` judged it already.
+      const outside = ev.formData ? formForeign : !fromPage(capture().stack);
+      navCookie(report(false, outside), to);
+    });
+  }
+  const originalSubmit = window.HTMLFormElement.prototype.submit;
+  let formForeign = false;
+  window.HTMLFormElement.prototype.submit = function(...args) {
+    formForeign = foreignRun > 0 || !fromPage(capture().stack);
+    try { return originalSubmit.apply(this, args); } finally { formForeign = false; }
+  };
+  const originalOpen = window.open;
+  window.open = function(url, ...rest) {
+    navCookie(report(false, foreignRun > 0 || !fromPage(capture().stack)), destination(url));
+    return originalOpen.call(this, url, ...rest);
+  };
+  // A form aimed at a frame of this tab navigates that frame, not this
+  // document; its own `navigate` event never reaches us.
+  addEventListener('submit', event => {
+    const form = event.target;
+    if (form instanceof HTMLFormElement && targetsFrame(form.target)) {
+      navCookie(report(false, foreignRun > 0 || !fromPage(capture().stack)), destination(form.action));
+    }
+  }, true);
+  // Loading a frame by address is a navigation of its own.
+  {
+    const descriptor = Object.getOwnPropertyDescriptor(window.HTMLIFrameElement.prototype, 'src');
+    if (descriptor?.set) {
+      Object.defineProperty(window.HTMLIFrameElement.prototype, 'src', {...descriptor, set(value) {
+        navCookie(report(false, foreignRun > 0 || !fromPage(capture().stack)), destination(value));
+        descriptor.set.call(this, value);
+      }});
+    }
+  }
+  method(window.HTMLIFrameElement, 'setAttribute', (el, args) => {
+    if (String(args[0]).toLowerCase() === 'src') {
+      navCookie(report(false, foreignRun > 0 || !fromPage(capture().stack)), destination(args[1]));
+    }
+  });
 
   function local(url) {
     if (!(typeof url === 'string' || url instanceof URL)) return;
@@ -1359,6 +1456,7 @@
         const headers = new Headers(init?.headers ?? request?.headers);
         if (![...headers.keys()].some(skip)) {
           event = report(background(url, headers.get('purpose') || headers.get('x-purpose')));
+          if (!event?.click) event = borrowedClick() || event;
           if (event) {
             headers.set(header, event.encoded);
             next = {...init, headers, mode:'same-origin'};
@@ -1369,8 +1467,8 @@
     const result = fetch.call(this, input, next);
     if (!event) return result;
     return result.then(response => {
-      answered(event.click);
-      try { track(response, event.stamp); } catch {}
+      if (event.click) answered(event.click);
+      if (event.stamp) try { track(response, event.stamp); } catch {}
       return response;
     });
   };
@@ -1407,13 +1505,14 @@
     const state = requests.get(this);
     requests.delete(this);
     try {
-      const event = state && report(state.prefetch, state.outside);
+      let event = state && report(state.prefetch, state.outside);
+      if (event && !event.click) event = borrowedClick() || event;
       if (event) {
         setRequestHeader.call(this, header, event.encoded);
         const ready = () => {
           if (this.readyState !== 4 && this.readyState !== 1) return;
           this.removeEventListener('readystatechange', ready, true);
-          if (this.readyState === 4) answered(event.click);
+          if (this.readyState === 4 && event.click) answered(event.click);
           try {
             const url = local(this.responseURL);
             if (this.readyState !== 4 || this.status < 200 || this.status >= 300 ||
