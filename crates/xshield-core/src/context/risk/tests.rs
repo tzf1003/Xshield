@@ -191,6 +191,55 @@ fn a_full_memory_of_findings_stops_adding() {
 }
 
 #[test]
+fn another_operation_on_the_same_value_counts_again() {
+    let mut ledger = ledger();
+    let refused = |method: &str| {
+        let mut record = row(method, "edit", "allow", "o1");
+        let value: TraceValue = serde_json::from_value(serde_json::json!({
+            "at": "query.id", "key": "id", "value": "7", "kind": "reference",
+            "inert": false, "seen": true, "verified": false, "sources": [],
+            "attempt": "over_privilege",
+        }))
+        .unwrap();
+        record.trace.values = vec![value];
+        record
+    };
+    assert_eq!(
+        scored(&mut ledger, refused("PUT"), LATER).unwrap().points,
+        20
+    );
+    assert_eq!(
+        scored(&mut ledger, refused("DELETE"), LATER)
+            .unwrap()
+            .points,
+        20
+    );
+    assert_eq!(
+        scored(&mut ledger, refused("DELETE"), LATER)
+            .unwrap()
+            .points,
+        0
+    );
+}
+
+#[test]
+fn a_full_ledger_drops_its_lowest_tenth() {
+    let mut ledger = ledger();
+    for n in 0..SUBJECTS_MAX {
+        let mut record = row("DELETE", "delete", "deny", "o1");
+        record.session = format!("s{n}");
+        record.client = String::new();
+        ledger.score(&mut record, "emr", script(), false, LATER);
+    }
+    assert_eq!(ledger.subjects.len(), SUBJECTS_MAX);
+    let mut record = row("DELETE", "delete", "deny", "o1");
+    record.session = "new".into();
+    scored(&mut ledger, record, LATER);
+    // Room for the tenth, less the session and the address just added.
+    assert_eq!(ledger.subjects.len(), SUBJECTS_MAX - SUBJECTS_MAX / 10 + 2);
+}
+
+#[test]
 fn an_address_keeps_the_score_a_new_login_loses() {
     let mut ledger = ledger();
     scored(&mut ledger, row("DELETE", "delete", "deny", "o1"), LATER);

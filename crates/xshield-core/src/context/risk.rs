@@ -292,22 +292,24 @@ impl RiskLedger {
         });
     }
 
+    /// Drops the lowest tenth of a full ledger at once, so that a stream of new
+    /// identities does not scan all of it for each of them.
     fn make_room(&mut self, name: &str, now_ms: u64) {
         if self.subjects.len() < SUBJECTS_MAX || self.subjects.contains_key(name) {
             return;
         }
-        self.subjects.retain(|_, subject| {
-            subject.decay(now_ms);
-            subject.score >= 1.0
-        });
-        if self.subjects.len() >= SUBJECTS_MAX
-            && let Some(lowest) = self
-                .subjects
-                .iter()
-                .min_by(|a, b| a.1.score.total_cmp(&b.1.score))
-                .map(|(name, _)| name.clone())
-        {
-            self.subjects.remove(&lowest);
+        let mut ranked: Vec<(f64, String)> = self
+            .subjects
+            .iter_mut()
+            .map(|(name, subject)| {
+                subject.decay(now_ms);
+                (subject.score, name.clone())
+            })
+            .collect();
+        let cut = SUBJECTS_MAX / 10;
+        ranked.select_nth_unstable_by(cut, |a, b| a.0.total_cmp(&b.0));
+        for (_, name) in &ranked[..cut] {
+            self.subjects.remove(name);
         }
     }
 }
@@ -350,6 +352,8 @@ fn findings(record: &DecisionRecord, write: bool, inspected_attack: bool) -> Vec
         window_ms: OBJECT_WINDOW_MS,
     };
     let mut found = Vec::new();
+    // The same value refused by another operation is another finding.
+    let operation = format!("{}:{}", record.method, position_template(&record.path));
     let audit = record.trace.business_ai.as_ref();
     let jev = record.jev.as_ref();
     if let Some(audit) = audit {
@@ -375,7 +379,7 @@ fn findings(record: &DecisionRecord, write: bool, inspected_attack: bool) -> Vec
                 let at = value.slot.as_deref().unwrap_or(&value.at);
                 found.push(access(
                     RiskKind::UnseenObject,
-                    format!("value:{at}:{}", value.value),
+                    format!("value:{operation}:{at}:{}", value.value),
                 ));
             }
         }
@@ -384,7 +388,7 @@ fn findings(record: &DecisionRecord, write: bool, inspected_attack: bool) -> Vec
         if value.attempt == Some(Attempt::OverPrivilege) {
             found.push(access(
                 RiskKind::PublicOnly,
-                format!("public:{}:{}", value.at, value.value),
+                format!("public:{operation}:{}:{}", value.at, value.value),
             ));
         }
     }
@@ -397,11 +401,7 @@ fn findings(record: &DecisionRecord, write: bool, inspected_attack: bool) -> Vec
         found.push(Finding {
             kind: RiskKind::Attack,
             points: ATTACK_POINTS,
-            key: format!(
-                "attack:{}:{}",
-                record.method,
-                position_template(&record.path)
-            ),
+            key: format!("attack:{operation}"),
             window_ms: ATTACK_WINDOW_MS,
         });
     }
