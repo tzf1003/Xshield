@@ -246,7 +246,7 @@ impl Evidence {
             .find_map(|(&source, doc)| {
                 (source > id
                     && now < doc.expires
-                    && doc.details.get(&target) == Some(&source)
+                    && doc.details.get(&target).is_some_and(|d| d.0 == source)
                     && doc.forms.as_ref()?.links.contains(&Link::Exact(path)))
                 .then_some(source)
             })
@@ -558,6 +558,7 @@ impl Bound {
             interval,
             ui,
             permission: self.binding.enabled.then_some(Permission::Allow),
+            place: prior.place,
         });
     }
 }

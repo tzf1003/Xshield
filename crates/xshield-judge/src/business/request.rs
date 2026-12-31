@@ -14,6 +14,7 @@ use serde_json::Value;
 use xshield_core::context::SiteSpec;
 use xshield_core::context::business::{BusinessInput, PageReport, SelectedState};
 
+use super::place::Place;
 use super::{
     Action, Control, Evidence, Target, id_field, identifier, kind, operation, route_kind, secret,
 };
@@ -41,6 +42,7 @@ pub(super) struct Submitted {
     pub(super) selection: Option<Box<super::local::Selection>>,
     // Where the request selects each target, for the typed input.
     spots: Vec<(Target, String)>,
+    places: Vec<(Target, Place)>,
     names: Vec<Digest16>,
     shared: u32,
     rows: HashMap<Target, u32>,
@@ -91,6 +93,17 @@ impl Submitted {
         {
             self.spots.push((target, at));
         }
+        if let Some(place) = self.place(read)
+            && self.place(target).is_none()
+        {
+            self.places.push((target, place));
+        }
+    }
+
+    pub(super) fn place(&self, target: Target) -> Option<Place> {
+        self.places
+            .iter()
+            .find_map(|(other, place)| (*other == target).then_some(*place))
     }
 
     pub(super) fn workflow(
@@ -456,6 +469,7 @@ impl<'a> RequestEvidence<'a> {
             .is_some_and(|root| root.get("jsonrpc").is_some());
         let mut preceding = None;
         let mut possible_path_target = None;
+        let mut trail: Vec<&str> = Vec::new();
         for value in values.values.iter().chain(&Self::empty_form_fields(req)) {
             if is_header_at(&value.at) || value.at.ends_with("#name") {
                 continue;
@@ -471,15 +485,12 @@ impl<'a> RequestEvidence<'a> {
                 if preceding.is_some()
                     && !registered
                     && value.value == route
-                    && operation(route).is_none()
-                    && identifier(route)
-                    && (route.len() <= 2 || kind(self.key, route).is_some())
-                    && !route.contains('.')
-                    && !route.bytes().any(|c| c.is_ascii_digit())
+                    && self.may_name_object(route)
                 {
                     possible_path_target = Some((route, preceding, value.at.clone()));
                 }
-                self.path_part(&value.value, &mut preceding);
+                self.path_part(&value.value, &mut preceding, &trail);
+                trail.push(&value.value);
                 continue;
             }
             let field = value.at.split_once('.').map_or("", |(_, name)| name);
@@ -525,6 +536,15 @@ impl<'a> RequestEvidence<'a> {
             self.input.incomplete = true;
         }
         self.suppress |= self.input.incomplete;
+    }
+
+    /// A last path word without digits can still be an object's name.
+    fn may_name_object(&self, route: &str) -> bool {
+        operation(route).is_none()
+            && identifier(route)
+            && (route.len() <= 2 || kind(self.key, route).is_some())
+            && !route.contains('.')
+            && !route.bytes().any(|c| c.is_ascii_digit())
     }
 
     fn read_document(
@@ -667,7 +687,7 @@ impl<'a> RequestEvidence<'a> {
         }
     }
 
-    fn path_part(&mut self, value: &str, previous: &mut Option<Digest16>) {
+    fn path_part(&mut self, value: &str, previous: &mut Option<Digest16>, trail: &[&str]) {
         if !identifier(value) {
             self.input.incomplete = true;
             return;
@@ -677,6 +697,15 @@ impl<'a> RequestEvidence<'a> {
             .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()));
         if !version && value.bytes().any(|b| b.is_ascii_digit()) {
             self.add_target(value, *previous);
+            if let Some(place) = Place::read(self.key, trail)
+                && self.fields.places.len() < TARGETS
+            {
+                let target = Target {
+                    id: self.key.mac("value", value.as_bytes()),
+                    kind: *previous,
+                };
+                self.fields.places.push((target, place));
+            }
         } else {
             if previous.is_some() && operation(value).is_none() && !version {
                 self.hint(value, *previous);

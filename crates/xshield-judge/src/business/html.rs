@@ -11,6 +11,7 @@ pub(super) mod workflow;
 pub(super) use forms::{Binding, is_form, submission};
 
 use super::origin::Reader;
+use super::place::Place;
 use super::{
     Action, Actions, Permission, id_field, identifier, operation, record, route_kind, secret,
 };
@@ -189,7 +190,10 @@ impl<'a> Tag<'a> {
             || url.and_then(|s| route_kind(reader.key, s.split('?').next().unwrap_or_default())),
             |row| row.kind,
         );
-        reader.add(id, collection, actions);
+        let place = url
+            .filter(|_| target.is_some())
+            .and_then(|url| Place::link(reader.key, url, id));
+        reader.add(id, collection, place, actions);
     }
 }
 

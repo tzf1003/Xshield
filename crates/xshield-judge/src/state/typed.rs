@@ -7,7 +7,7 @@ mod text;
 use std::collections::HashSet;
 
 use serde_json::{Value, json};
-use xshield_core::context::business::{BusinessInput, PageFrom, TargetEvidence};
+use xshield_core::context::business::{BusinessInput, PageFrom, Shown, TargetEvidence};
 use xshield_core::context::trace::TraceValue;
 use xshield_core::path_template::function_template;
 
@@ -158,7 +158,9 @@ fn target(item: &TargetEvidence, references: &[Reference<'_>]) -> Value {
                 && r.shown.value != REDACTED
         })
         .map(|r| r.shown);
-    let shown_in: Vec<Value> = reference.map_or_else(Vec::new, |value| {
+    // The value alone may have been returned below another parent.
+    let known = reference.filter(|_| detail.shown != Shown::Never);
+    let shown_in: Vec<Value> = known.map_or_else(Vec::new, |value| {
         value
             .seen_as
             .iter()

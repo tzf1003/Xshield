@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::kinds::{Labels, Scope};
+use super::place::Place;
 use crate::context::{ContextKey, Digest16, SessionContext, request_number};
 use crate::engine::Observation;
 use crate::trace::carries_credential;
@@ -18,6 +19,9 @@ use super::{
 };
 
 type Object = Map<String, Value>;
+
+/// Parents retained for one identifier, in a response and in a session.
+pub(super) const PLACES: usize = 64;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct Identity(pub [Option<Digest16>; 3]);
@@ -38,6 +42,18 @@ pub(super) struct Row {
     pub position: usize,
     pub options: Option<super::local::Offers>,
     pub echoed: bool,
+    pub places: Vec<Place>,
+}
+
+impl Row {
+    /// Permissions of a row merged from several parents belong to none of them.
+    pub fn place(&self) -> Option<Place> {
+        let several = self.places.iter().enumerate().any(|(index, place)| {
+            let mut rest = self.places.iter().skip(index + 1);
+            rest.any(|other| other.conflicts(*place))
+        });
+        self.places.first().copied().filter(|_| !several)
+    }
 }
 
 /// Bounded, hashed observations from one origin response. Only successful,
@@ -138,6 +154,7 @@ impl OriginEvidence {
                 .collect(),
             credentials: [obs.credential, obs.issued_credential],
             positions: HashMap::new(),
+            place: Place::listing(key, path),
             data: &mut data,
         };
         if is_json_media(&media) {
@@ -215,6 +232,8 @@ pub(super) struct Reader<'a> {
     echoes: HashSet<Digest16>,
     credentials: [Option<&'a str>; 2],
     positions: HashMap<Target, usize>,
+    // Parents of the rows in the collection named by the response path.
+    place: Option<Place>,
     data: &'a mut OriginEvidence,
 }
 
@@ -241,6 +260,7 @@ impl Reader<'_> {
                 if !self.echoes.contains(&named.name) && !self.echoes.contains(&named.parent) {
                     self.add_target(
                         named.target,
+                        None,
                         Actions::from([(Action::View, Permission::Allow)]),
                     );
                 }
@@ -303,7 +323,13 @@ impl Reader<'_> {
         }
     }
 
-    pub(super) fn add(&mut self, id: &str, hint: Option<Digest16>, actions: Actions) {
+    pub(super) fn add(
+        &mut self,
+        id: &str,
+        hint: Option<Digest16>,
+        place: Option<Place>,
+        actions: Actions,
+    ) {
         if !identifier(id) || self.sensitive(id) {
             return;
         }
@@ -311,12 +337,18 @@ impl Reader<'_> {
             id: self.key.mac("value", id.as_bytes()),
             kind: hint,
         };
-        self.add_target(target, actions);
+        self.add_target(target, place, actions);
     }
 
-    fn add_target(&mut self, target: Target, actions: Actions) {
+    fn add_target(&mut self, target: Target, place: Option<Place>, actions: Actions) {
         if let Some(index) = self.positions.get(&target) {
             if let Some(row) = self.data.rows.get_mut(*index) {
+                if let Some(place) = place
+                    && row.places.len() < PLACES
+                    && !row.places.contains(&place)
+                {
+                    row.places.push(place);
+                }
                 for (action, permission) in actions {
                     record(&mut row.actions, action, permission);
                     if row.actions.len() > Action::ALL.len() + super::DECLARED_MAX {
@@ -338,6 +370,7 @@ impl Reader<'_> {
                 position,
                 options: None,
                 echoed: self.echoes.contains(&target.id),
+                places: place.into_iter().collect(),
             });
         }
     }
@@ -371,7 +404,8 @@ impl Reader<'_> {
                             id: self.key.mac("value", id.as_bytes()),
                             kind: hint,
                         });
-                    self.add(&id, hint, rights);
+                    let place = self.place.filter(|p| hint == Some(p.collection()));
+                    self.add(&id, hint, place, rights);
                     if self.local && name == "orderId" && named_array {
                         if duplicate {
                             self.incomplete();

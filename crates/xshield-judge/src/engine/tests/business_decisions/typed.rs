@@ -313,3 +313,33 @@ async fn a_typed_row_keeps_the_location_it_was_read_from() {
     assert_eq!(target["shown"], "same_kind");
     assert_eq!(target["shown_in"][0]["field"], "id");
 }
+
+#[tokio::test]
+async fn a_permissive_model_cannot_open_the_same_number_of_an_unseen_parent() {
+    let site = policy("deny", "deny");
+    let judge = typed_judge(MODEL, LOCAL);
+    let home = judge.judge(&site, &read(SHELL, "/", 90)).await;
+    judge.observe_bound(
+        &site,
+        &Observation {
+            path: "/",
+            request_id: SHELL,
+            content_type: Some("text/html"),
+            body: br#"<html><a href="/lin/billing/issues/7">First</a></html>"#,
+            ..list_response("desk-session", 91)
+        },
+        None,
+        false,
+        home.bound,
+    );
+    for (id, path, allowed) in [
+        (B, "/lin/billing/issues/7", true),
+        (C, "/lin/ops-notes/issues/7", false),
+    ] {
+        let decision = judge.judge(&site, &read(id, path, 150)).await;
+        assert_eq!(decision.forward, allowed, "{path}");
+        let target = last(&judge)["input"]["access"]["targets"][0].clone();
+        assert_eq!(target["shown"], if allowed { "same_kind" } else { "never" });
+        assert_eq!(target["shown_in"].as_array().unwrap().is_empty(), !allowed);
+    }
+}

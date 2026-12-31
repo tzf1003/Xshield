@@ -5,6 +5,7 @@ mod html;
 mod kinds;
 pub(crate) mod local;
 mod origin;
+mod place;
 mod request;
 mod session;
 #[cfg(test)]
