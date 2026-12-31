@@ -432,7 +432,9 @@ impl<J: JevPort> Judge<J> {
             let unsupported = turn
                 .business
                 .is_some_and(|input| unsupported(input, turn.local.is_some()));
-            if unsupported || audit.partial {
+            // Neither the gateway nor the model knows what this request does.
+            let unread = excepted && turn.business.is_some_and(|input| input.incomplete);
+            if unsupported || unread || audit.partial {
                 audit.reason_source = "gateway".into();
                 audit.policy = if unsupported {
                     "missing_evidence"

@@ -17,8 +17,24 @@ const PLANTED: usize = 4096;
 const ADDRESS: usize = 1024;
 const SEGMENTS: usize = 16;
 
+/// Bounds the places in one request where markup may hold an address.
+const PLACES: usize = 8192;
+
 /// What precedes an address in common markup, even a relative one.
-const MARKS: [&str; 7] = ["](", "[[", "]:", "href=", "action=", "-url=", "link:"];
+const MARKS: [&str; 4] = ["](", "[[", "]:", "link:"];
+const ATTRIBUTES: [&str; 3] = ["href", "action", "-url"];
+
+fn ends(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || "\"'<>()[]{}|`,\\\u{fffd}".contains(c)
+}
+
+/// Whether a login wrote a complete path, or one that a browser resolves
+/// against the page that shows it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Whole,
+    Tail,
+}
 
 /// Read an address as a browser would: `/a/./b/%39` is `a/b/9`.
 fn segments(path: &str) -> Vec<String> {
@@ -43,19 +59,25 @@ fn names_object(path: &[String], id: Option<&str>) -> bool {
             .any(|part| part.bytes().any(|b| b.is_ascii_digit()))
 }
 
-/// What following one link would do. The path may be only the end of the
-/// whole address, because a login can write a relative one.
-fn mark(key: &ContextKey, path: &[String], action: Option<Action>, id: Option<&str>) -> Digest16 {
+/// What following one link would do.
+fn mark(
+    key: &ContextKey,
+    reach: Reach,
+    path: &[String],
+    action: Option<Action>,
+    id: Option<&str>,
+) -> Digest16 {
     let action = action
         .filter(|a| *a != Action::View)
         .map_or("", Action::name);
     let id = id
         .filter(|id| !path.iter().any(|part| part == id))
         .unwrap_or_default();
+    let start = if reach == Reach::Whole { "/" } else { "" };
     let path = path.join("/");
     key.mac(
         "business.planted",
-        format!("{path}\0{action}\0{id}").as_bytes(),
+        format!("{start}{path}\0{action}\0{id}").as_bytes(),
     )
 }
 
@@ -77,16 +99,27 @@ pub(super) fn marks(key: &ContextKey, document: &str, url: &str) -> Option<Vec<D
     let (action, id) = link(url).unwrap_or_default();
     let segments = segments(&full);
     let starts = segments.len().saturating_sub(SEGMENTS)..=segments.len();
+    let tails = starts
+        .filter_map(|at| segments.get(at..))
+        .map(|tail| (Reach::Tail, tail));
     Some(
-        starts
-            .filter_map(|at| segments.get(at..))
-            .filter(|tail| names_object(tail, id.as_deref()))
-            .map(|tail| mark(key, tail, action, id.as_deref()))
+        std::iter::once((Reach::Whole, segments.as_slice()))
+            .chain(tails)
+            .filter(|(_, path)| names_object(path, id.as_deref()))
+            .map(|(reach, path)| mark(key, reach, path, action, id.as_deref()))
             .collect(),
     )
 }
 
-pub(super) struct Written {
+/// The links that one request submits.
+#[derive(Default)]
+pub(super) struct Links {
+    found: Vec<Written>,
+    /// There were too many to read, or one was too long.
+    full: bool,
+}
+
+struct Written {
     mark: Digest16,
     // The requests a link or a form at this whole address would send.
     addresses: [Option<Digest16>; 2],
@@ -95,11 +128,12 @@ pub(super) struct Written {
 }
 
 /// Every text that a request submits, as its author typed it.
-pub(super) fn read(key: &ContextKey, request: &RequestFacts<'_>) -> Vec<Written> {
+pub(super) fn read(key: &ContextKey, request: &RequestFacts<'_>) -> Links {
     let mut found = Found {
         key,
         seen: HashSet::new(),
-        links: Vec::new(),
+        places: 0,
+        links: Links::default(),
     };
     for pair in request.query.unwrap_or_default().split('&') {
         let value = pair.split_once('=').map_or(pair, |(_, value)| value);
@@ -122,7 +156,8 @@ pub(super) fn read(key: &ContextKey, request: &RequestFacts<'_>) -> Vec<Written>
 struct Found<'a> {
     key: &'a ContextKey,
     seen: HashSet<Digest16>,
-    links: Vec<Written>,
+    places: usize,
+    links: Links,
 }
 
 impl Found<'_> {
@@ -137,33 +172,76 @@ impl Found<'_> {
 
     fn text(&mut self, text: &str) {
         let text = unescape(text).replace("\\/", "/");
-        let ends =
-            |c: char| c.is_whitespace() || c.is_control() || "\"'<>()[]{}|`,\\\u{fffd}".contains(c);
         for part in text.split(ends).filter(|part| part.contains('/')) {
-            let part = part.trim_end_matches(['.', ';', '!', '。', '，', '；', '、']);
-            let rest = part.split_once("//").map(|(_, rest)| rest);
-            let local = rest.unwrap_or(part);
-            if let Some(at) = local.find('/') {
-                self.link(&local[at..]);
-            }
-            if rest.is_none() {
-                // `href=patients/9` is relative, `x:/patients/9` is not.
-                self.link(part.rsplit(['=', ':']).next().unwrap_or_default());
-            }
+            self.plain(part.trim_end_matches(['.', ';', '!', '。', '，', '；', '、']));
         }
         let lower = text.to_ascii_lowercase();
         for before in MARKS {
             for (at, _) in lower.match_indices(before) {
                 let rest = text.get(at + before.len()..).unwrap_or_default();
-                let rest = rest.trim_start_matches([' ', '"', '\'', '<']);
-                self.link(rest.split(ends).next().unwrap_or_default());
+                self.markup(rest);
+            }
+        }
+        for before in ATTRIBUTES {
+            for (at, _) in lower.match_indices(before) {
+                let rest = text.get(at + before.len()..).unwrap_or_default();
+                if let Some(rest) = prefix(rest).trim_start().strip_prefix('=') {
+                    self.markup(rest);
+                }
             }
         }
     }
 
+    /// An address in running text.
+    fn plain(&mut self, part: &str) {
+        if let Some((_, rest)) = part.split_once("//") {
+            if let Some(at) = rest.find('/') {
+                self.link(&rest[at..]);
+            }
+            return;
+        }
+        // `x=/patients/9` holds a whole path, `patients/9` and `3/5` do not.
+        let word = |c: char| c.is_ascii_alphanumeric() || "/._-%~".contains(c);
+        let whole = part
+            .match_indices('/')
+            .find(|(at, _)| !part[..*at].ends_with(word));
+        if let Some((at, _)) = whole {
+            self.link(&part[at..]);
+        }
+        let part = part.rsplit(['=', ':']).next().unwrap_or_default();
+        // A fraction or a date is no address.
+        let folder = part.rsplit_once('/').map_or("", |(folder, _)| folder);
+        if part.starts_with('.') || folder.contains(char::is_alphabetic) {
+            self.link(part);
+        }
+    }
+
+    /// An address where markup expects one, even without a slash.
+    fn markup(&mut self, rest: &str) {
+        self.places += 1;
+        if self.places > PLACES {
+            self.links.full = true;
+            return;
+        }
+        let rest = prefix(rest).trim_start_matches([' ', '<']);
+        let quoted = ['"', '\'']
+            .into_iter()
+            .find_map(|quote| rest.strip_prefix(quote)?.split(quote).next());
+        if let Some(url) = quoted {
+            // Browsers drop these characters inside an address.
+            let url = url.replace(['\t', '\r', '\n'], "");
+            self.link(url.trim());
+        } else {
+            self.link(rest.split(ends).next().unwrap_or_default());
+        }
+    }
+
     fn link(&mut self, url: &str) {
+        let short = prefix(url);
+        // The query decides what a link does, so it must be read to its end.
+        self.links.full |= short.len() < url.len() && short.contains('?');
         // No address that can be evidence contains a colon.
-        let url = url.split(':').next().unwrap_or_default();
+        let url = short.split(':').next().unwrap_or_default();
         self.address(url);
         if let Some((path, _)) = url.split_once(['?', '#']) {
             self.address(path);
@@ -172,7 +250,7 @@ impl Found<'_> {
 
     fn address(&mut self, url: &str) {
         let numbered = |text: &str| text.bytes().any(|b| b.is_ascii_digit() || b == b'%');
-        if url.len() > ADDRESS || !numbered(url) || self.links.len() >= WRITTEN {
+        if !numbered(url) || self.links.full {
             return;
         }
         let path = url.split(['?', '#']).next().unwrap_or_default();
@@ -181,12 +259,21 @@ impl Found<'_> {
         if !names_object(&read, id.as_deref()) {
             return;
         }
-        let mark = mark(self.key, &read, action, id.as_deref());
+        let reach = if path.starts_with('/') {
+            Reach::Whole
+        } else {
+            Reach::Tail
+        };
+        let mark = mark(self.key, reach, &read, action, id.as_deref());
         if !self.seen.insert(mark) {
             return;
         }
-        let whole = path.starts_with('/') && numbered(path);
-        self.links.push(Written {
+        if self.links.found.len() >= WRITTEN {
+            self.links.full = true;
+            return;
+        }
+        let whole = reach == Reach::Whole && numbered(path);
+        self.links.found.push(Written {
             mark,
             addresses: ["GET", "POST"]
                 .map(|method| whole.then(|| address(self.key, method, path)).flatten()),
@@ -200,6 +287,14 @@ impl Found<'_> {
     }
 }
 
+/// As much of a text as one address may fill.
+fn prefix(text: &str) -> &str {
+    let end = (0..=ADDRESS.min(text.len()))
+        .rev()
+        .find(|end| text.is_char_boundary(*end));
+    text.get(..end.unwrap_or_default()).unwrap_or_default()
+}
+
 /// Resolve the character references that can spell an address.
 fn unescape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -209,10 +304,12 @@ fn unescape(text: &str) -> String {
         out.push_str(before);
         let end = tail.bytes().take(12).position(|b| b == b';');
         let name = end.and_then(|end| tail.get(1..end)).unwrap_or_default();
-        let number = name.strip_prefix('#').and_then(|n| {
-            n.strip_prefix(['x', 'X'])
-                .map_or_else(|| n.parse().ok(), |hex| u32::from_str_radix(hex, 16).ok())
-        });
+        if let Some((c, used)) = numeric(tail) {
+            // Browsers drop a tab or a line break inside an address.
+            out.extend(Some(c).filter(|c| !matches!(c, '\t' | '\r' | '\n')));
+            rest = tail.get(used..).unwrap_or_default();
+            continue;
+        }
         let found = match name {
             "amp" => Some('&'),
             "sol" => Some('/'),
@@ -222,7 +319,7 @@ fn unescape(text: &str) -> String {
             "quot" => Some('"'),
             "lt" => Some('<'),
             "gt" => Some('>'),
-            _ => number.and_then(char::from_u32),
+            _ => None,
         };
         out.push(found.unwrap_or('&'));
         let used = found.and(end).map_or(1, |end| end + 1);
@@ -230,6 +327,25 @@ fn unescape(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// `&#47;`, `&#x2f;`, and both without the semicolon.
+fn numeric(text: &str) -> Option<(char, usize)> {
+    let digits = text.strip_prefix("&#")?;
+    let (digits, radix) = digits
+        .strip_prefix(['x', 'X'])
+        .map_or((digits, 10), |hex| (hex, 16));
+    let length = digits
+        .bytes()
+        .take(12)
+        .take_while(|b| char::from(*b).is_digit(radix))
+        .count();
+    let c = char::from_u32(u32::from_str_radix(digits.get(..length)?, radix).ok()?)?;
+    let end = text.len() - digits.len() + length;
+    Some((
+        c,
+        end + usize::from(text.as_bytes().get(end) == Some(&b';')),
+    ))
 }
 
 #[derive(Debug, Default)]
@@ -243,12 +359,12 @@ impl Planted {
     /// Remember the links that this session had not been offered before.
     pub(super) fn record(
         &mut self,
-        written: &[Written],
+        written: &Links,
         offered: impl Fn(Digest16) -> bool,
         known: impl Fn(Target) -> bool,
     ) {
-        self.full |= written.len() >= WRITTEN;
-        for link in written {
+        self.full |= written.full;
+        for link in &written.found {
             if link.addresses.into_iter().flatten().any(&offered)
                 || link.selected.is_some_and(&known)
             {

@@ -19,6 +19,8 @@ struct Parent {
 pub(super) struct Place {
     collection: Digest16,
     parents: [Option<Parent>; PARENTS],
+    // Everything above the parents, zero if there is nothing.
+    above: u64,
     depth: usize,
 }
 
@@ -69,9 +71,20 @@ impl Place {
                 plural: plural(word),
             });
         }
+        let above = rest
+            .len()
+            .checked_sub(PARENTS)
+            .and_then(|end| rest.get(..end))
+            .filter(|above| !above.is_empty())
+            .map_or(0, |above| {
+                let above: Vec<_> = above.iter().map(AsRef::as_ref).collect();
+                let digest = u128::from_be_bytes(key.mac("value", above.join("/").as_bytes()));
+                u64::try_from(digest >> 64).unwrap_or_default()
+            });
         Some(Self {
             collection,
             parents,
+            above,
             depth: rest.len(),
         })
     }
@@ -120,8 +133,8 @@ impl Place {
             return None;
         }
         let mut same = false;
-        let mut differs = false;
         let mut certain = self.depth == other.depth;
+        let mut differs = certain && self.above != other.above;
         for (index, pair) in self.parents.iter().zip(&other.parents).enumerate() {
             let (Some(left), Some(right)) = pair else {
                 break;

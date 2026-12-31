@@ -257,7 +257,7 @@ pub struct RequestEvidence<'a> {
     pub(super) word: Option<String>,
     pub(super) report: Option<Report>,
     pub(super) sent: HashSet<Digest16>,
-    pub(super) written: Vec<super::planted::Written>,
+    pub(super) written: super::planted::Links,
     pub(super) query: Option<Digest16>,
     landing: Option<Target>,
     pub(super) background: bool,
@@ -602,7 +602,9 @@ impl<'a> RequestEvidence<'a> {
             || req
                 .route
                 .is_some_and(|route| route.logical_path() != req.path)
-            || post && (self.input.incomplete || verbs.selected())
+            // The page offered the address, not what a parameter makes of it.
+            || verbs.selected()
+            || post && self.input.incomplete
         {
             return;
         }

@@ -46,6 +46,23 @@ fn a_link_below_one_named_parent_does_not_show_the_same_number_below_another() {
 }
 
 #[test]
+fn a_parent_far_above_the_record_still_counts() {
+    let mut lab = Lab::new();
+    lab.fetch(
+        1,
+        "/home",
+        r#"<html><a href="/t/acme/a/b/c/d/issues/1">First</a></html>"#,
+    );
+    for (id, path, expected) in [
+        (2, "/t/acme/a/b/c/d/issues/1/title", "allow"),
+        (3, "/t/other/a/b/c/d/issues/1/title", "absent"),
+    ] {
+        let input = action(&mut lab, id, "GET", path, None);
+        assert_eq!(origins(&input), [expected], "{path}");
+    }
+}
+
+#[test]
 fn a_nested_collection_binds_its_rows_to_the_parent_in_its_path() {
     let mut lab = Lab::new();
     lab.fetch(1, "/api/projects", r#"[{"id":7},{"id":8}]"#);

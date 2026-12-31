@@ -1004,3 +1004,21 @@ async fn a_redirect_proves_its_page_and_an_exception_proves_nothing() {
         assert_eq!(next.forward, allowed, "{unknown} {answer} {path}");
     }
 }
+
+#[tokio::test]
+async fn an_exception_does_not_cover_a_request_that_was_not_read() {
+    let site = policy("allow", "deny");
+    let judge = open_editor("ordinary", &site).await;
+    judge.jev.fake.answer("UNKNOWN", "BENIGN");
+    for (body, allowed) in [
+        (&br#"{"title":"new"}"#[..], true),
+        // Encrypted by the application.
+        (
+            br#"{"encryptData":"q83vEjRWeJCrze8SNFZ4kKvN7xI0VniQ"}"#,
+            false,
+        ),
+    ] {
+        let result = judge.judge(&site, &save(C, body)).await;
+        assert_eq!(result.forward, allowed, "{:?}", result.record.trace);
+    }
+}

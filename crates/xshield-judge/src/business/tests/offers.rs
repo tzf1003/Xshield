@@ -229,6 +229,9 @@ fn a_link_that_the_login_wrote_itself_proves_nothing() {
         ("[x](/patients/%39%39%39)", link),
         ("[x](/a/../patients/./999)", link),
         ("[x](999)", r#"<a href="999">x</a>"#),
+        ("<a href = '999'>", r#"<a href="999">x</a>"#),
+        ("[x](&#47patients&#47;999)", link),
+        ("<a href='/patients/9&#9;9\n9'>", link),
         ("[x](./999)", link),
         ("[[../patients/999]]", r#"<a href="./999">x</a>"#),
         (
@@ -315,5 +318,49 @@ fn a_batch_in_the_path_belongs_to_the_parent_that_the_path_names() {
         assert!(!input.targets.is_empty());
         let seen = input.targets.iter().all(|t| t.origin == "allow");
         assert_eq!(seen, shown, "{path}");
+    }
+}
+
+#[test]
+fn a_fraction_or_a_date_is_no_link_to_a_record() {
+    let mut lab = Lab::new();
+    let body = r#"{"text":"3/5, 4/5 分, 第 1/5 页, see /5, 日期 2026/12/31","score":"3/5"}"#;
+    lab.request(1, "POST", "/api/notes", body, None);
+    lab.fetch(
+        2,
+        "/home",
+        r#"<html><a href="/patients/5">a</a><a href="/orders/12/31">b</a></html>"#,
+    );
+    for path in ["/patients/5", "/orders/12/31"] {
+        let input = lab.request(3, "GET", path, "", None);
+        assert_eq!(origin(&input), "allow", "{path}");
+    }
+}
+
+#[test]
+fn a_large_body_of_unfinished_links_is_read_in_linear_time() {
+    let started = std::time::Instant::now();
+    for text in ["href=", "](", "link:/1?", "&#47", "/%39"] {
+        let mut lab = Lab::new();
+        let body = text.repeat(1024 * 1024 / text.len());
+        lab.send(1, "POST", "/api/notes", &body, "text/plain", None);
+    }
+    // It took minutes when each link was read to the end of the body.
+    assert!(started.elapsed().as_secs() < 60);
+}
+
+#[test]
+fn a_parameter_does_not_turn_an_offered_address_into_another_operation() {
+    let mut lab = Lab::new();
+    lab.fetch(
+        1,
+        "/patients",
+        r#"<html><a href="/patients/101">a</a><form action="/patients/102">
+        <input type="hidden" name="action" value="view"><button>Open</button></form></html>"#,
+    );
+    for path in ["/patients/101?action=delete", "/patients/102?action=delete"] {
+        let input = lab.request(2, "GET", path, "", None);
+        assert_eq!(input.action, "delete");
+        assert_ne!(origin(&input), "allow", "{path}");
     }
 }
