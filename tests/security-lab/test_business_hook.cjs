@@ -103,7 +103,7 @@ async function standalone(browser) {
     const page = await context.newPage();
     page.setDefaultTimeout(4000);
     const documentId = req(++counter), traffic = [];
-    const xhr = options.xhr ? ' data-xhr="self"' : '';
+    const xhr = options.xhr ? ' data-xhr="' + (options.xhr === 'report' ? 'report' : 'self') + '"' : '';
     const visitor = options.visitor ? ' data-targets="1:/chat:"' : '';
     const business = options.legacy ? '' : ' data-business="1"';
     const localContext = options.context ? ' data-context="' + options.context + '"' : '';
@@ -117,7 +117,7 @@ async function standalone(browser) {
       const url = new URL(request.url());
       const id = req(++counter);
       if (request.isNavigationRequest()) {
-        const headers = options.xhr ? {'Content-Security-Policy':"default-src 'self'; connect-src 'self'"} : {};
+        const headers = options.xhr === true ? {'Content-Security-Policy':"default-src 'self'; connect-src 'self'"} : {};
         return route.fulfill({contentType:'text/html', body:html, headers});
       }
       if (url.pathname === scriptPath) return route.fulfill({contentType:'text/javascript', body:source});
@@ -131,8 +131,11 @@ async function standalone(browser) {
         // rightly reads as the console. test_business_canary.cjs covers that.
         delete report.scripted;
         delete report.tamper;
+        delete report.button?.tamper;
         for (const item of report.items) delete item.tamper;
-        assert.deepEqual(Object.keys(report).sort(), ['items','page','prefetch','seq','v']);
+        assert.deepEqual(Object.keys(report).filter(key => key !== 'button').sort(),
+          ['items','page','prefetch','seq','v']);
+        if (report.button) assert.deepEqual(Object.keys(report.button).sort(), ['action','state']);
         for (const item of report.items) {
           if (item.action === 'option') {
             assert.equal(options.context, '1');
@@ -154,6 +157,7 @@ async function standalone(browser) {
         '/withdrawn': {orders:[{orderId:8101,options:[{...choices[0],right:'withdrawn'}]}]},
         '/duplicate-choice': {orders:[{orderId:8101,options:[choices[0],choices[0]]}]},
         '/duplicate-order': {orders:[{orderId:8101,options:choices},{orderId:8101,options:choices}]},
+        '/system/user/list': {rows:[{userId:114,deptId:100},{userId:115,deptId:100}]},
         '/orders': [{id:1001},{id:1002},{id:1003},{id:1004},{id:1005},{id:1006}],
         '/xhr': [{orderId:2001}],
         '/xhr-text': [{orderId:2002}],
@@ -317,6 +321,52 @@ async function standalone(browser) {
   });
   const newer = traffic.find(r => r.path === '/newer');
   compare(await fetchPage('/after-race'), [[newer.id,'3001','edit','disabled']]);
+  // A component library keeps the row number in the first cell, names icon
+  // buttons with a tooltip, and confirms in a dialog outside the table.
+  const library = await open({xhr:'report'});
+  const accounts = await library.fetchPage('/system/user/list');
+  await library.page.evaluate(() => {
+    window.write = (method, url) => new Promise(resolve => {
+      const request = new XMLHttpRequest();
+      request.open(method, url);
+      request.onload = resolve;
+      request.send();
+    });
+    document.querySelector('main').innerHTML =
+      '<button id="export"><span>导 出</span></button><button id="create">新 增</button>' +
+      '<table><tbody><tr><td><div class="cell"><!---->114<!----></div></td>' +
+      '<td><div class="el-switch"><input type="checkbox" role="switch" style="width:0;opacity:0">' +
+      '<span style="display:inline-block;width:40px;height:20px"></span></div></td>' +
+      '<td><button id="remove" aria-describedby="tip"><svg width="14" height="14"></svg></button></td>' +
+      '</tr></tbody></table><div role="tooltip" id="tip">删除</div>';
+    document.querySelector('#export').onclick = () => write('POST', '/system/user/export');
+    document.querySelector('#remove').onclick = () => {
+      document.body.insertAdjacentHTML('beforeend',
+        '<div role="dialog" aria-modal="true" id="ask"><button>确 定</button></div>');
+      document.querySelector('#ask button').onclick = () => {
+        document.querySelector('#ask').remove();
+        write('DELETE', '/system/user/114');
+      };
+    };
+  });
+  compare(await library.fetchPage('/observe'),
+    [[accounts.id,'114','delete','enabled'],[accounts.id,'114','edit','enabled']]);
+  async function after(click, path) {
+    const response = library.page.waitForResponse(r => r.url().endsWith(path));
+    await click();
+    await response;
+    return library.traffic.at(-1).report;
+  }
+  // A control of no object is described by what it does.
+  const exported = await after(() => library.page.click('#export'), '/system/user/export');
+  assert.deepEqual(exported.button, {action:'export', state:'enabled'});
+  await library.page.click('#remove');
+  const removed = await after(() => library.page.getByRole('button', {name:'确 定'}).click(),
+    '/system/user/114');
+  assert.deepEqual(removed.items[0],
+    {source:accounts.id, object:'114', action:'delete', state:'enabled'});
+  assert.equal(removed.button, undefined);
+  checks += 2;
   const collision = await open({xhr:true});
   const orders = await collision.fetchPage('/api/orders?page=1');
   const loans = await collision.fetchPage('/api/loans?page=1');

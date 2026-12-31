@@ -318,6 +318,7 @@ fn detail_control_uses_the_original_list_deadline_and_document() {
     lab.fetch(2, "/", "<html></html>");
     lab.fetch(3, "/invoices", r#"[{"invoiceNumber":311,"canView":true}]"#);
     let opened = PageReport {
+        button: None,
         tamper: None,
         scripted: false,
         v: 1,

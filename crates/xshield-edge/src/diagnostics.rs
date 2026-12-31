@@ -1160,6 +1160,15 @@ mod tests {
         let mut extra = valid.clone();
         extra["items"][0]["text"] = json!("unnecessary");
         check(page_request(&extra), "invalid");
+        for button in [
+            json!({"action":"save","state":"enabled"}),
+            json!({"action":"edit","state":"open"}),
+            json!({"action":"edit","state":"enabled","label":"保存"}),
+        ] {
+            let mut bad = valid.clone();
+            bad["button"] = button;
+            check(page_request(&bad), "invalid");
+        }
         check(page_request(&valid), "valid");
     }
 
@@ -1254,6 +1263,19 @@ mod tests {
             assert!(output.contains(r#"data-xhr="self""#));
             assert!(output.find(SCRIPT).unwrap() < output.find("/app.js").unwrap());
             assert!(rewrite.render(output.as_bytes(), &id(2)).is_none());
+            // A policy that leaves XHR unrestricted: reports go on it until the
+            // site is seen redirecting such a request to another host.
+            response.remove_header("Content-Security-Policy");
+            for (reported, expected) in [(true, true), (false, false)] {
+                let output = Rewrite::business(site.spec(), &request, &response)
+                    .unwrap()
+                    .with_reported_xhr(reported)
+                    .render(html, &id(1))
+                    .unwrap();
+                let output = std::str::from_utf8(&output).unwrap();
+                assert_eq!(output.contains(r#"data-xhr="report""#), expected, "{output}");
+                assert!(!output.contains(r#"data-xhr="self""#));
+            }
             let enabled = rewrite.with_local_context(true);
             let opted_in = enabled.render(html, &id(1)).unwrap();
             assert!(

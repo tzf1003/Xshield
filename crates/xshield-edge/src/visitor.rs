@@ -366,7 +366,7 @@ pub fn set(response: &mut ResponseHeader, tls: bool, token: Option<&str>) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::{Origin, RequestHeader, ResponseHeader, set, take};
+    use super::{leaves_host, Origin, RequestHeader, ResponseHeader, set, take};
 
     #[test]
     fn document_and_chat_share_the_full_origin_only_for_unambiguous_requests() {
@@ -477,5 +477,22 @@ mod tests {
         assert_eq!(request.headers["cookie"], "theme=dark");
         request.append_header("Cookie", pair).unwrap();
         assert_eq!(take(&mut request, true).unwrap(), Some(synthetic));
+    }
+
+    #[test]
+    fn only_a_redirect_to_another_host_leaves_the_site() {
+        for (location, leaves) in [
+            ("/login", false),
+            ("next?from=//other.test", false),
+            ("https://app.test/login", false),
+            ("http://APP.test:80/login", false),
+            ("//app.test:443/", false),
+            ("https://sso.test/login", true),
+            ("//app.test:8443/", true),
+            ("https://app.test@sso.test/", true),
+            ("ftp://sso.test/", false),
+        ] {
+            assert_eq!(leaves_host(location, "app.test"), leaves, "{location}");
+        }
     }
 }
