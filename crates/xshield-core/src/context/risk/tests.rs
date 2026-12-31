@@ -179,6 +179,18 @@ fn an_attack_the_inspector_found_counts() {
 }
 
 #[test]
+fn a_full_memory_of_findings_stops_adding() {
+    let mut ledger = ledger();
+    let delete = |n: usize| row("DELETE", "delete", "deny", &format!("o{n}"));
+    for n in 1..=SEEN_MAX {
+        assert_eq!(scored(&mut ledger, delete(n), LATER).unwrap().points, 20);
+    }
+    let over = || delete(SEEN_MAX + 1);
+    assert_eq!(scored(&mut ledger, over(), LATER).unwrap().points, 0);
+    assert_eq!(scored(&mut ledger, over(), LATER).unwrap().points, 0);
+}
+
+#[test]
 fn an_address_keeps_the_score_a_new_login_loses() {
     let mut ledger = ledger();
     scored(&mut ledger, row("DELETE", "delete", "deny", "o1"), LATER);
@@ -189,7 +201,7 @@ fn an_address_keeps_the_score_a_new_login_loses() {
 
 #[test]
 fn a_link_an_image_or_another_site_does_not_count() {
-    let countable = |fetch: Fetch<'_>, write| fetch.countable(write);
+    let countable = |fetch: Fetch<'_>, write| fetch.countable("GET", write);
     let page = script();
     assert!(countable(page, false));
     assert!(countable(page, true));
@@ -221,6 +233,8 @@ fn a_link_an_image_or_another_site_does_not_count() {
             ..bare
         };
         assert!(!countable(link, false), "{accept}");
+        assert!(!countable(link, true), "{accept}");
+        assert!(link.countable("POST", true), "{accept}");
     }
     let plain = Fetch { tls: false, ..bare };
     assert!(!countable(plain, false));

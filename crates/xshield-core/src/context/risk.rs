@@ -90,7 +90,7 @@ pub struct Fetch<'a> {
 impl Fetch<'_> {
     /// Whether a refusal of this request may count. A link, an image or another site's form
     /// can make someone else's browser send a request, so those do not.
-    fn countable(&self, write: bool) -> bool {
+    fn countable(&self, method: &str, write: bool) -> bool {
         if let Some(site) = self.site {
             // A page script's `fetch` or XHR has an empty destination.
             return site == "same-origin" && (write || self.dest == Some("empty"));
@@ -102,12 +102,13 @@ impl Fetch<'_> {
             }
         }
         // Browsers send no `Sec-Fetch-*` over plain HTTP, so a read there may be a link.
-        // Older browsers send none at all; their links and images ask for a page or a
-        // picture.
-        let navigation = self.accept.is_some_and(|accept| {
-            accept.contains("text/html") || accept.trim_start().starts_with("image/")
-        });
-        write || (self.tls && !navigation)
+        // Older browsers send none at all; their links and images are a GET asking for a
+        // page or a picture, whatever that GET does.
+        let navigation = matches!(method, "GET" | "HEAD")
+            && self.accept.is_some_and(|accept| {
+                accept.contains("text/html") || accept.trim_start().starts_with("image/")
+            });
+        !navigation && (write || self.tls)
     }
 }
 
@@ -176,10 +177,12 @@ impl Subject {
             if self.seen.len() >= SEEN_MAX {
                 self.seen.retain(|_, until| *until > now_ms);
             }
-            if self.seen.len() < SEEN_MAX {
-                self.seen
-                    .insert(finding.key.clone(), now_ms + finding.window_ms);
+            // What cannot be remembered would count again on every repeat.
+            if self.seen.len() >= SEEN_MAX {
+                continue;
             }
+            self.seen
+                .insert(finding.key.clone(), now_ms + finding.window_ms);
             added += finding.points;
         }
         self.score += f64::from(added);
@@ -242,7 +245,7 @@ impl RiskLedger {
             .map(|finding| finding.kind)
             .filter(|kind| named.insert(*kind as u8))
             .collect();
-        if !fetch.countable(write) {
+        if !fetch.countable(&record.method, write) {
             record.trace.risk = Some(TraceRisk {
                 kinds,
                 points: 0,
