@@ -40,11 +40,7 @@ const RETENTION_MILLIS: i64 = 7 * DAY_MILLIS;
 /// `WINDOW_TOO_LARGE` for a window over seven days.
 pub(crate) fn scope_from(params: &Params, now: i64) -> ApiResult<(Scope, Window)> {
     let window = params.window(now)?;
-    let site = match params.text("site") {
-        None => None,
-        Some(site) if site.chars().count() <= SITE_MAX_CHARS => Some(site.to_owned()),
-        Some(_) => return Err(ApiError::invalid_filter("site")),
-    };
+    let site = params.bounded_text("site", SITE_MAX_CHARS)?;
     let scope = Scope {
         site,
         since_millis: window.since_millis,
