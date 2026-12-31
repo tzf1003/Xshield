@@ -141,7 +141,11 @@ async function standalone(browser) {
             assert.equal(options.context, '1');
             assert.deepEqual(Object.keys(item).sort(), ['action','object','selection','source','state']);
             assert.deepEqual(Object.keys(item.selection).sort(), ['hint','label','op','panel']);
-          } else assert.deepEqual(Object.keys(item).sort(), ['action','object','source','state']);
+          } else {
+            assert.deepEqual(Object.keys(item).filter(key => key !== 'clicked').sort(),
+              ['action','object','source','state']);
+            assert.notEqual(item.clicked, false);
+          }
         }
         assert.ok(report.items.length <= 32 && Buffer.byteLength(wire) <= 6144);
         assert.doesNotMatch(decodeURIComponent(wire), /PRIVATE|CONFIDENTIAL|synthetic|secret|payload|free text|session/i);
@@ -250,7 +254,9 @@ async function standalone(browser) {
   const saving = page.waitForResponse(r => r.url().endsWith('/save'));
   await page.getByRole('menuitem').press('Enter');
   await saving;
-  compare(traffic.at(-1), [[list.id,'1001','edit','enabled'],[list.id,'1002','approve','enabled']]);
+  compare(traffic.at(-1), [[list.id,'1001','edit','enabled'],[list.id,'1002','approve','enabled'],
+    // Sent before, and again beside the clicked control of the same record.
+    [list.id,'1002','view','enabled']]);
   // The button in a confirmation names no object. The control that opened
   // the dialog was usable when it was clicked, and is hidden by now.
   await page.evaluate(() => {
@@ -272,7 +278,8 @@ async function standalone(browser) {
   const confirmed = page.waitForResponse(r => r.url().endsWith('/confirmed'));
   await page.getByRole('button', {name:'OK'}).click();
   await confirmed;
-  assert.deepEqual(traffic.at(-1).report.items[0], {source:list.id, object:'1003', action:'delete', state:'enabled'});
+  assert.deepEqual(traffic.at(-1).report.items[0], {source:list.id, object:'1003', action:'delete', state:'enabled',
+    clicked:true});
   const cache = await fetchPage('/prefetched?page=2&prefetch=1');
   assert.equal(cache.report.prefetch, true);
   assert.ok(!cache.report.items.some(i => i.object === '1018'));
@@ -365,10 +372,64 @@ async function standalone(browser) {
   await library.page.click('#remove');
   const removed = await after(() => library.page.getByRole('button', {name:'确 定'}).click(),
     '/system/user/114');
-  assert.deepEqual(removed.items[0],
-    {source:accounts.id, object:'114', action:'delete', state:'enabled'});
+  const row = (action, state, clicked) => ({source:accounts.id, object:'114', action, state,
+    ...(clicked && {clicked})});
+  // The row's other controls travel with the clicked one, already sent or not.
+  assert.deepEqual(removed.items,
+    [row('delete', 'enabled', true), row('edit', 'enabled')]);
   assert.equal(removed.button, undefined);
   checks += 2;
+  // A click counts even when the words name nothing, and a button inside a
+  // record's dialog speaks for that record.
+  await library.page.evaluate(() => {
+    document.querySelector('main').innerHTML = '<button id="create">新 增</button><table><tbody>' +
+      '<tr data-id="114"><td><button id="assign">指派</button><button disabled>审批</button>' +
+      '<button id="open">查看</button></td></tr></tbody></table>';
+    const dialog = words => {
+      document.body.insertAdjacentHTML('beforeend', '<div role="dialog" aria-modal="true" id="ask">' +
+        words.map(word => '<button>' + word + '</button>').join('') + '</div>');
+      for (const button of document.querySelectorAll('#ask button')) button.onclick = () => {
+        document.querySelector('#ask').remove();
+        write('POST', '/dialog');
+      };
+    };
+    document.querySelector('#assign').onclick = () => write('POST', '/assign');
+    document.querySelector('#open').onclick = () => dialog(['删除', '保存', '确 定', '审批']);
+    document.querySelector('#create').onclick = () => dialog(['保存']);
+  });
+  const assigned = await after(() => library.page.click('#assign'), '/assign');
+  assert.deepEqual(assigned.items[0], row('unknown', 'enabled', true));
+  assert.deepEqual(assigned.items.slice(1).map(item => [item.action, item.state, item.clicked]),
+    [['approve', 'disabled', undefined], ['view', 'enabled', undefined]]);
+  checks += 2;
+  for (const [word, action, state] of [['删除', 'delete', 'enabled'], ['保存', 'edit', 'enabled'],
+    ['确 定', 'view', 'enabled'], ['审批', 'approve', 'disabled']]) {
+    await library.page.click('#open');
+    const chosen = await after(() => library.page.getByRole('button', {name:word}).last().click(), '/dialog');
+    assert.deepEqual(chosen.items[0], row(action, state, true));
+    assert.equal(chosen.items.filter(item => item.clicked).length, 1);
+    checks += 1;
+  }
+  // Reading first, as an application that seals its requests does, leaves the
+  // click for the write. Nothing after the write carries it.
+  await library.page.evaluate(() => {
+    document.querySelector('#assign').onclick = async () => {
+      await write('GET', '/key');
+      await write('POST', '/assign');
+      await write('POST', '/later');
+    };
+  });
+  const before = library.traffic.length;
+  await after(() => library.page.click('#assign'), '/later');
+  assert.deepEqual(library.traffic.slice(before).map(sent =>
+    [sent.path, sent.report.items.some(item => item.clicked)]),
+  [['/key', true], ['/assign', true], ['/later', false]]);
+  checks += 1;
+  await library.page.click('#create');
+  const added = await after(() => library.page.getByRole('button', {name:'保存'}).click(), '/dialog');
+  assert.deepEqual(added.button, {action:'create', state:'enabled'});
+  assert.ok(added.items.every(item => !item.clicked));
+  checks += 1;
   // Links that go nowhere are row actions; "account" and "author" are
   // ordinary record names.
   const links = await open({xhr:true});
@@ -755,7 +816,10 @@ async function checkSelections(open) {
   await pending;
   const bounded = traffic.at(-1).report.items;
   assert.ok(bounded.length < 20);
-  assert.deepEqual(bounded[0], item(0,'enabled','5019',many.id));
+  // The button pressed comes first, then what the form beside it offered.
+  assert.deepEqual(bounded.slice(0, 2), [
+    {source:many.id, object:'5019', action:'unknown', state:'enabled', clicked:true},
+    item(0,'enabled','5019',many.id)]);
   // A later receipt can reference an order, but cannot renew its list window.
   await render(tab, '');
   await fetchPage('/choices');

@@ -745,11 +745,15 @@
   // number of the page it sits on.
   const bare = el => el.matches('a') &&
     /^\s*(?:#|javascript:\s*(?:void\s*\(?\s*0\s*\)?)?;?)?\s*$/i.test(el.getAttribute('href') || '');
-  function itemFor(el, menus) {
+  // What a person presses, as opposed to a field or a way to another page.
+  const pressable = el => bare(el) || el.matches('button,[role=button],[role=menuitem],[role=switch],' +
+    'input[type=button],input[type=submit],[data-action],[data-operation]');
+  // A clicked control counts even when its words name no action.
+  function itemFor(el, menus, clicked) {
     if (localContext && el.matches('form[data-order-id] select[name=option]')) return;
     const target = bare(el) ? undefined : link(el);
     if (el.matches('a[href]') && !target && !bare(el)) return;
-    const verb = controlAction(el, target);
+    const verb = controlAction(el, target) || (clicked && pressable(el) ? 'unknown' : undefined);
     if (!verb) return;
     const row = objectIn(el);
     if (row === null) return;
@@ -955,8 +959,7 @@
   function buttonFor(el) {
     if (!(el.matches('button,[role=button],[role=menuitem],input[type=button],input[type=submit]') ||
         bare(el)) || objectIn(el) !== undefined) return;
-    const action = controlAction(el);
-    if (!action) return;
+    const action = controlAction(el) || 'unknown';
     const state = availability(el), tamper = state === 'enabled' && tampered.get(el);
     return {action, state, ...(tamper && {tamper})};
   }
@@ -981,16 +984,29 @@
       // A menu may unmount before its handler starts the request. Capture
       // only the associated control while the original row is still present.
       try {
-        const item = itemFor(el, el.closest('[role=menu]') ? scan() : new Map());
+        const item = itemFor(el, el.closest('[role=menu]') ? scan() : new Map(), true);
         const at = performance.now();
         const within = el.closest(overlays);
-        if (item) interaction = {item, at};
+        if (item) interaction = {item:{...item, clicked:true}, at};
         // The button of a confirmation or of a form in a dialog names no
         // record. It answers for the control that opened the dialog.
         else if (within && prior && at - prior.at < 600000) {
-          const tamper = tampered.get(el);
           const held = prior.item ? 'item' : 'button';
-          interaction = {[held]: {...prior[held], ...(tamper && availability(el) === 'enabled' && {tamper})}, at};
+          const carried = {...prior[held]};
+          if (pressable(el)) {
+            // Its own words count when they name something. A word that only
+            // confirms, or saves what is being created, keeps the opener's.
+            const verb = controlAction(el);
+            if (verb && !(verb === 'edit' && carried.action === 'create')) carried.action = verb;
+            carried.state = availability(el);
+            // The record's own greyed control for this action still says no.
+            if (carried.action !== prior[held].action &&
+                snapshot.get(carried.object + ':' + carried.action)?.state === 'disabled') carried.state = 'disabled';
+          }
+          const tamper = carried.tamper || tampered.get(el);
+          delete carried.tamper;
+          if (tamper && carried.state === 'enabled') carried.tamper = tamper;
+          interaction = {[held]: carried, at};
         } else {
           const button = buttonFor(el);
           if (button) interaction = {button, at};
@@ -1042,7 +1058,7 @@
 
   // Coalesce DOM changes until actual traffic. Metadata-only reports still
   // link fresh origin responses to this document. No separate reporting IO.
-  function report(prefetch) {
+  function report(prefetch, method) {
     if (seq >= 0xffffffff) return;
     // Called from the wrapped fetch and send, so the caller is on the stack.
     const scripted = !fromPage(capture().stack);
@@ -1055,7 +1071,9 @@
     rename(unseen);
     if (unseen.length) dirty = true;
     if (dirty && (clicked || scanCost < 16384)) scan();
-    interaction = undefined;
+    // A read that runs ahead of the write, such as fetching a key to seal it
+    // with, leaves the click for the write.
+    if (!/^(?:get|head)$/i.test(method)) interaction = undefined;
     const stamp = {v:1, page, seq:++seq, prefetch, items:[]};
     if (scripted) stamp.scripted = true;
     // The state at the click, as for a record's control.
@@ -1071,6 +1089,9 @@
     const entries = dirty ? [] : [...snapshot];
     if (localContext) entries.unshift(...selections());
     const preferred = current && current.object + ':' + current.action;
+    // The clicked record's other controls, greyed ones above all, travel with it.
+    const beside = item => item.object === current?.object;
+    if (current) entries.sort(([, a], [, b]) => beside(b) - beside(a));
     if (preferred) {
       // The state at the click counts. A menu closes and a button locks itself
       // before the request leaves.
@@ -1088,7 +1109,7 @@
         return ref?.source === item.source && seq - ref.seq < sourceWindow;
       }))) continue;
       const signature = item.source + ':' + item.state + ':' + (item.tamper || '');
-      if (!item.selection && sent.get(key) === signature && key !== preferred) continue;
+      if (!item.selection && sent.get(key) === signature && !beside(item)) continue;
       if (stamp.items.length >= maxItems) break;
       size += encode(item).length + (stamp.items.length ? 3 : 0); // %2C
       if (size > maxBytes) break;
@@ -1148,7 +1169,8 @@
       if (url && !init?.integrity && !request?.integrity && (!mode || ['cors','same-origin'].includes(mode))) {
         const headers = new Headers(init?.headers ?? request?.headers);
         if (![...headers.keys()].some(skip)) {
-          event = report(background(url, headers.get('purpose') || headers.get('x-purpose')));
+          event = report(background(url, headers.get('purpose') || headers.get('x-purpose')),
+            init?.method ?? request?.method ?? 'GET');
           if (event) {
             headers.set(header, event.encoded);
             next = {...init, headers, mode:'same-origin'};
@@ -1177,7 +1199,7 @@
     const result = open.call(this, method, url, ...args);
     try {
       const target = args.length <= 1 && local(url);
-      if (target) requests.set(this, {url:target, prefetch:background(target)});
+      if (target) requests.set(this, {url:target, method, prefetch:background(target)});
     } catch {}
     return result;
   };
@@ -1194,7 +1216,7 @@
     const state = requests.get(this);
     requests.delete(this);
     try {
-      const event = state && report(state.prefetch);
+      const event = state && report(state.prefetch, state.method);
       if (event) {
         setRequestHeader.call(this, header, event.encoded);
         const ready = () => {

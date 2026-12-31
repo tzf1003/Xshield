@@ -219,6 +219,10 @@ impl Report {
                 forced.extend(item.tamper.map(|cause| (id, cause)));
                 continue;
             }
+            // A clicked control whose words name no action is not yet used.
+            if item.clicked && item.action == "unknown" {
+                continue;
+            }
             let action = Action::parse(&item.action)?;
             if source == 0 || item.action != action.name() || !identifier(&item.object) {
                 return None;

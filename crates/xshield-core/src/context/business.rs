@@ -52,7 +52,7 @@ pub struct PageItem {
     pub source: String,
     /// Candidate identifier, matched against an object the origin returned.
     pub object: String,
-    /// Action observed on this object.
+    /// Action observed on this object; `unknown` only for a clicked control.
     pub action: String,
     /// Availability at observation time.
     pub state: String,
@@ -62,6 +62,9 @@ pub struct PageItem {
     /// This control was made usable by something other than the page's code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tamper: Option<Tamper>,
+    /// The request was made by clicking this control.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clicked: bool,
 }
 
 /// What the page script reported about the rest of this login.

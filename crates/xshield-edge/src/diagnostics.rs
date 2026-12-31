@@ -270,12 +270,17 @@ fn parse_page(encoded: &str, site_words: &[String]) -> Option<PageReport> {
     if report.button.as_ref().is_some_and(|button| {
         !matches!(
             button.action.as_str(),
-            "view" | "edit" | "delete" | "approve" | "export" | "create"
+            "view" | "edit" | "delete" | "approve" | "export" | "create" | "unknown"
         ) || !matches!(
             button.state.as_str(),
             "enabled" | "disabled" | "hidden" | "unknown"
         )
     }) {
+        return None;
+    }
+    // One click made the request, on a record's control or on one that names none.
+    let clicks = report.items.iter().filter(|item| item.clicked).count();
+    if clicks + usize::from(report.button.is_some()) > 1 {
         return None;
     }
     let mut controls = BTreeSet::new();
@@ -296,6 +301,7 @@ fn parse_page(encoded: &str, site_words: &[String]) -> Option<PageReport> {
         }
         match (item.action.as_str(), &item.selection) {
             ("view" | "edit" | "delete" | "approve" | "export" | "create", None) => {}
+            ("unknown", None) if item.clicked => {}
             ("option", Some(choice))
                 if item.source != report.page
                     && choice.op.strip_prefix("op_").is_some_and(|op| {
@@ -1209,6 +1215,21 @@ mod tests {
             bad["button"] = button;
             check(page_request(&bad), "invalid");
         }
+        // Only the clicked control may leave its action unnamed, and one
+        // click makes a request.
+        let mut clicked = valid.clone();
+        clicked["items"][0]["action"] = json!("unknown");
+        check(page_request(&clicked), "invalid");
+        clicked["items"][0]["clicked"] = json!(true);
+        assert!(parse_page(&encoded(&clicked), &[]).is_some());
+        let mut with_button = clicked.clone();
+        with_button["button"] = json!({"action":"unknown","state":"enabled"});
+        check(page_request(&with_button), "invalid");
+        let mut twice = clicked.clone();
+        let mut second = twice["items"][0].clone();
+        second["object"] = json!("8102");
+        twice["items"].as_array_mut().unwrap().push(second);
+        check(page_request(&twice), "invalid");
         check(page_request(&valid), "valid");
     }
 
