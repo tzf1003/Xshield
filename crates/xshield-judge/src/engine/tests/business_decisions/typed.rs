@@ -97,6 +97,7 @@ fn report(seq: u32, items: &[(&str, &str, &str)]) -> PageReport {
             .iter()
             .map(|(object, action, state)| PageItem {
                 tamper: None,
+                clicked: false,
                 source: A.into(),
                 object: (*object).into(),
                 action: (*action).into(),

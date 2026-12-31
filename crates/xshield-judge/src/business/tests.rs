@@ -50,6 +50,7 @@ fn report(document: u128, seq: u32, source: u128, id: &str, state: &str) -> Page
         prefetch: false,
         items: vec![PageItem {
             tamper: None,
+            clicked: false,
             source: rid(source),
             object: id.into(),
             action: "edit".into(),
