@@ -407,6 +407,7 @@ mod tests {
         let login = Observation {
             request_id: "req_00000000000000000000000000000001",
             credential: Some("synthetic-session"),
+            location: None,
             issued_credential: None,
             client: "192.0.2.1",
             method: "POST",

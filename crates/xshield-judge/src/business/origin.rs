@@ -29,11 +29,16 @@ pub(super) struct Identity(pub [Option<Digest16>; 3]);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Body {
     Skip,
-    Gap { option_list: bool },
+    Gap {
+        option_list: bool,
+    },
     Json,
     Html,
+    /// A redirect: no rows, only the address the origin leads to.
+    Moved,
 }
 
+#[derive(Clone)]
 pub(super) struct Row {
     pub target: Target,
     pub actions: Actions,
@@ -43,9 +48,49 @@ pub(super) struct Row {
     pub options: Option<super::local::Offers>,
     pub echoed: bool,
     pub places: Vec<Place>,
+    /// Whether something other than a link's address names the object.
+    pub own: bool,
+    /// What each link to the object alone would prove.
+    pub links: Vec<Linked>,
+}
+
+#[derive(Clone)]
+pub(super) struct Linked {
+    pub mark: Digest16,
+    pub place: Option<Place>,
+    pub actions: Actions,
 }
 
 impl Row {
+    /// Add what the links prove, except for those this login wrote itself.
+    pub fn settle(&self, planted: &super::planted::Planted) -> Option<std::borrow::Cow<'_, Self>> {
+        use std::borrow::Cow;
+        if self.links.is_empty() {
+            return Some(Cow::Borrowed(self));
+        }
+        let mut row = self.clone();
+        for link in std::mem::take(&mut row.links) {
+            if planted.contains(link.mark) {
+                continue;
+            }
+            row.own = true;
+            row.merge(link.place, link.actions);
+        }
+        row.own.then_some(Cow::Owned(row))
+    }
+
+    fn merge(&mut self, place: Option<Place>, actions: Actions) {
+        if let Some(place) = place
+            && self.places.len() < PLACES
+            && !self.places.contains(&place)
+        {
+            self.places.push(place);
+        }
+        for (action, permission) in actions {
+            record(&mut self.actions, action, permission);
+        }
+    }
+
     /// Permissions of a row merged from several parents belong to none of them.
     pub fn place(&self) -> Option<Place> {
         let several = self.places.iter().enumerate().any(|(index, place)| {
@@ -125,23 +170,19 @@ impl OriginEvidence {
             envelope: Identity::default(),
             envelope_ids: [None; 3],
         };
-        if data.ttl == 0
-            || data.id == 0
-            || obs.would_block
-            || obs.skip_learning
-            || !(200..300).contains(&obs.status)
-            || obs.status == 204
-            || obs.method == "HEAD"
-        {
+        let moved = redirected(obs);
+        if data.ttl == 0 || data.id == 0 || !(moved || representation(obs)) {
             return data;
         }
         let option_list = local && obs.method == "GET" && obs.path == "/orders";
         let media = obs.content_type.map(media_kind).unwrap_or_default();
-        if !option_list && page_resource(&media) {
+        if !moved && !option_list && page_resource(&media) {
             return data;
         }
         data.body = Body::Gap { option_list };
-        if obs.unread.is_some() || obs.status == 206 || obs.body.len() > RESPONSE_PARSE_MAX {
+        if !moved
+            && (obs.unread.is_some() || obs.status == 206 || obs.body.len() > RESPONSE_PARSE_MAX)
+        {
             return data;
         }
         let path = obs.route.map_or(obs.path, |r| r.logical_path());
@@ -162,6 +203,11 @@ impl OriginEvidence {
             place: Place::listing(key, path),
             data: &mut data,
         };
+        if moved {
+            reader.data.body = Body::Moved;
+            reader.lead_to(obs.location);
+            return data;
+        }
         if is_json_media(&media) {
             if let Some(root) = business_document(obs.body) {
                 if reader.local && !root.get("orders").is_some_and(Value::is_array) {
@@ -192,15 +238,19 @@ impl OriginEvidence {
                 obs.method == "GET" && path == obs.path && media == "text/html",
             );
         }
-        // Page reports identify a source and ID only. A mixed response
-        // stays ambiguous even after a different response refreshes one row.
+        data.mark_mixed();
+        data
+    }
+
+    /// Page reports identify a source and ID only. A mixed response
+    /// stays ambiguous even after a different response refreshes one row.
+    fn mark_mixed(&mut self) {
         let mut ids = HashSet::new();
-        for row in &data.rows {
+        for row in &self.rows {
             if !ids.insert(row.target.id) {
-                data.mixed_ids.insert(row.target.id);
+                self.mixed_ids.insert(row.target.id);
             }
         }
-        data
     }
 
     pub(crate) fn visitor_styles(&self) -> &[Digest16] {
@@ -209,6 +259,10 @@ impl OriginEvidence {
         } else {
             &[]
         }
+    }
+
+    pub(crate) fn is_redirect(&self) -> bool {
+        self.body == Body::Moved
     }
 
     /// Apply after the engine has established the response's live recipient
@@ -229,6 +283,18 @@ impl OriginEvidence {
         }
         Evidence::for_session(session, &self.policy, self.id).learn(self);
     }
+}
+
+fn taught(obs: &Observation<'_>) -> bool {
+    !obs.would_block && !obs.skip_learning && obs.method != "HEAD"
+}
+
+fn redirected(obs: &Observation<'_>) -> bool {
+    taught(obs) && obs.location.is_some() && matches!(obs.status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn representation(obs: &Observation<'_>) -> bool {
+    taught(obs) && (200..300).contains(&obs.status) && obs.status != 204
 }
 
 /// Styles, scripts and pictures of a page. They return no business rows, so
@@ -307,6 +373,22 @@ impl Reader<'_> {
         let url = ["redirect", "redirect_url", "redirectUrl", "location"]
             .iter()
             .find_map(|name| root.get(name)?.as_str());
+        self.lead_to(url);
+    }
+
+    /// The origin itself sent this login to a page of the same site.
+    fn lead_to(&mut self, url: Option<&str>) {
+        let Some(url) = url else { return };
+        let url = url.split_once("://").map_or(Some(url), |(scheme, rest)| {
+            let (authority, _) = rest.split_once('/')?;
+            let host = authority.split(':').next().unwrap_or_default();
+            let own = self.site.hosts().iter().any(|known| {
+                known.eq_ignore_ascii_case(authority) || known.eq_ignore_ascii_case(host)
+            });
+            (own && matches!(scheme, "http" | "https"))
+                .then(|| rest.get(authority.len()..))
+                .flatten()
+        });
         if let Some(url) = url {
             self.data.offers = html::redirected(self, url);
         }
@@ -377,38 +459,77 @@ impl Reader<'_> {
     }
 
     fn add_target(&mut self, target: Target, place: Option<Place>, actions: Actions) {
-        if let Some(index) = self.positions.get(&target) {
-            if let Some(row) = self.data.rows.get_mut(*index) {
-                if let Some(place) = place
-                    && row.places.len() < PLACES
-                    && !row.places.contains(&place)
-                {
-                    row.places.push(place);
-                }
-                for (action, permission) in actions {
-                    record(&mut row.actions, action, permission);
-                    if row.actions.len() > Action::ALL.len() + super::DECLARED_MAX {
-                        self.incomplete();
-                        return;
-                    }
-                }
-            }
-        } else if self.data.rows.len() >= RESPONSE_VALUES_MAX {
+        if let Some(row) = self.row(target) {
+            row.own = true;
+            row.merge(place, actions);
+            self.check_actions(target);
+        }
+    }
+
+    /// An object that the page names only in the address of a link.
+    pub(super) fn add_link(
+        &mut self,
+        id: &str,
+        mark: Digest16,
+        hint: Option<Digest16>,
+        place: Option<Place>,
+        mut actions: Actions,
+    ) {
+        if !identifier(id) || self.sensitive(id) {
+            return;
+        }
+        let target = Target {
+            id: self.key.mac("value", id.as_bytes()),
+            kind: hint,
+        };
+        let Some(row) = self.row(target) else { return };
+        // A prohibition holds whoever wrote the link.
+        let prohibited = actions.extract_if(.., |_, p| *p != Permission::Allow);
+        row.merge(None, prohibited.collect());
+        if let Some(link) = row.links.iter_mut().find(|l| l.mark == mark) {
+            link.actions.extend(actions);
+        } else if row.links.len() < PLACES {
+            row.links.push(Linked {
+                mark,
+                place,
+                actions,
+            });
+        }
+        self.check_actions(target);
+    }
+
+    fn check_actions(&mut self, target: Target) {
+        if self
+            .row(target)
+            .is_some_and(|row| row.actions.len() > Action::ALL.len() + super::DECLARED_MAX)
+        {
             self.incomplete();
-        } else {
+        }
+    }
+
+    fn row(&mut self, target: Target) -> Option<&mut Row> {
+        if !self.positions.contains_key(&target) {
+            if self.data.rows.len() >= RESPONSE_VALUES_MAX {
+                self.incomplete();
+                return None;
+            }
             let position = self.data.rows.len();
             self.positions.insert(target, position);
             self.data.rows.push(Row {
                 target,
-                actions,
+                actions: Actions::new(),
                 revoked: false,
                 write_fields: None,
                 position,
                 options: None,
                 echoed: self.echoes.contains(&target.id),
-                places: place.into_iter().collect(),
+                places: Vec::new(),
+                own: false,
+                links: Vec::new(),
             });
         }
+        let index = *self.positions.get(&target)?;
+        self.data.rows.get_mut(index)
     }
 
     fn walk(&mut self, value: &Value, collection: Option<Digest16>, named_array: bool) {

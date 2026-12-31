@@ -14,6 +14,7 @@ pub(super) use offers::{Offer, address, redirected};
 
 use super::origin::Reader;
 use super::place::Place;
+use super::planted;
 use super::{
     Action, Actions, Permission, id_field, identifier, operation, record, route_kind, secret,
 };
@@ -136,6 +137,18 @@ impl<'a> Tag<'a> {
         ids.next().is_none().then_some(first)
     }
 
+    /// The origin marks links that its users wrote.
+    fn contributed(&self) -> bool {
+        self.name == "a"
+            && self.get("rel").is_some_and(|rel| {
+                rel.split_ascii_whitespace().any(|word| {
+                    ["ugc", "nofollow"]
+                        .iter()
+                        .any(|w| word.eq_ignore_ascii_case(w))
+                })
+            })
+    }
+
     fn control(&self, reader: &mut Reader<'_>, owner: Option<forms::Owner<'_>>, caption: &str) {
         let row = owner.map(|row| row.id);
         let url = self
@@ -144,6 +157,9 @@ impl<'a> Tag<'a> {
             .or_else(|| self.get("formaction"));
         let (verb, target) = if let Some(url) = url {
             let Some(pair) = link(url) else { return };
+            if row.is_none() && self.contributed() {
+                return;
+            }
             pair
         } else {
             (None, None)
@@ -195,7 +211,14 @@ impl<'a> Tag<'a> {
         let place = url
             .filter(|_| target.is_some())
             .and_then(|url| Place::link(reader.key, url, id));
-        reader.add(id, collection, place, actions);
+        let mark = url
+            .filter(|_| row.is_none())
+            .and_then(|url| planted::mark(reader.key, url, verb, id));
+        if let Some(mark) = mark {
+            reader.add_link(id, mark, collection, place, actions);
+        } else {
+            reader.add(id, collection, place, actions);
+        }
     }
 }
 

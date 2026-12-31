@@ -115,7 +115,9 @@ impl Offers {
             }
             "input" | "select" | "textarea" | "button" => self.control(reader, tag, disabled),
             "a" => {
-                if let Some(path) = tag.get("href").filter(|href| !href.starts_with('#'))
+                if let Some(path) = tag
+                    .get("href")
+                    .filter(|href| !href.starts_with('#') && !tag.contributed())
                     && let Some(path) = resolve(document, path)
                 {
                     self.offer(reader, "GET", &path, !disabled, Some(Vec::new()), false);

@@ -963,3 +963,44 @@ async fn a_resolved_rpc_selector_still_checks_the_advertised_operation() {
     assert!(result.forward, "{:?}", result.record.trace.business_ai);
     assert_eq!(result.record.trace.business_ai.unwrap().action, "declared");
 }
+
+#[tokio::test]
+async fn a_redirect_proves_its_page_and_an_exception_proves_nothing() {
+    for (unknown, answer, location, path, allowed) in [
+        ("deny", "ALLOW", Some("/orders/77"), "/orders/77", true),
+        ("deny", "ALLOW", Some("/orders/77"), "/orders/78", false),
+        ("deny", "ALLOW", None, "/orders/77", false),
+        // The model abstains, and the site lets such requests pass.
+        ("allow", "UNKNOWN", Some("/orders/77"), "/orders/77", true),
+        ("allow", "UNKNOWN", Some("/orders/77"), "/orders/78", false),
+        ("deny", "UNKNOWN", Some("/orders/77"), "/orders/77", false),
+    ] {
+        let site = policy(unknown, "deny");
+        let judge = open_editor("ordinary", &site).await;
+        let mut create = save(C, br#"{"title":"new"}"#);
+        create.path = "/orders/new";
+        let made = judge.judge(&site, &create).await;
+        assert!(made.forward, "{:?}", made.record.trace.business_ai);
+        judge.observe_bound(
+            &site,
+            &Observation {
+                request_id: C,
+                method: "POST",
+                path: "/orders/new",
+                status: 303,
+                location,
+                body: b"",
+                sent: &made.sent,
+                typed: &made.typed,
+                echo: &made.echo,
+                ..list_response("desk-session", 151)
+            },
+            None,
+            false,
+            made.bound,
+        );
+        judge.jev.fake.answer(answer, "BENIGN");
+        let next = judge.judge(&site, &read(D, path, 160)).await;
+        assert_eq!(next.forward, allowed, "{unknown} {answer} {path}");
+    }
+}

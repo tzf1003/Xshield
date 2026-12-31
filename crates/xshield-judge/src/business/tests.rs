@@ -135,6 +135,7 @@ impl Lab {
         let obs = Observation {
             request_id: &rid(id),
             credential: None,
+            location: None,
             issued_credential: None,
             client: "",
             method: "GET",

@@ -15,6 +15,7 @@ use xshield_core::context::business::{
 use super::kinds::Scope;
 use super::origin::{Body, Identity, PLACES, Row};
 use super::place::Place;
+use super::planted::Planted;
 use super::request::{Item, Report, Submitted};
 use super::{Action, Actions, Control, OriginEvidence, Permission, RequestEvidence, Target};
 
@@ -673,6 +674,7 @@ impl Lease {
 
 #[derive(Debug, Default)]
 pub(crate) struct Evidence {
+    planted: Planted,
     policy: Vec<u8>,
     generation: u128,
     identity: Identity,
@@ -962,6 +964,7 @@ impl Evidence {
         self.bootstrap = false;
         let now = req.now;
         self.pending.retain(|_, lease| lease.until > now);
+        self.record_written(&req);
         let document = self.observe_document(&mut req);
         let matched = self.take_radio(&req);
         let editor_link = self.prepare_editor(&mut req);
@@ -1222,6 +1225,7 @@ impl Evidence {
                 identity,
                 claim_at: self.claim_at,
                 policy: obs.policy.clone(),
+                planted: std::mem::take(&mut self.planted),
                 ..Self::default()
             };
         }
@@ -1253,7 +1257,9 @@ impl Evidence {
             prefetch: obs.prefetch || lease.as_ref().is_some_and(|r| r.prefetch),
         };
         let restrict = obs.background || lease.as_ref().is_some_and(|r| r.suppress || r.background);
-        for row in &obs.rows {
+        let planted = std::mem::take(&mut self.planted);
+        for row in obs.rows.iter().filter_map(|row| row.settle(&planted)) {
+            let row = row.as_ref();
             let echo = row.echoed
                 || lease
                     .as_ref()
@@ -1269,32 +1275,43 @@ impl Evidence {
                 && let Some((bound, proof)) = lease.bound_row(target)
             {
                 target = bound;
-                let page = if obs.body == Body::Html {
-                    Some(obs.id)
-                } else {
-                    lease.document
-                };
-                if lease.action == Some(Action::View)
-                    && !restrict
-                    && !source.mixed
-                    && !source.prefetch
-                    && proof.right.is_some_and(|r| {
-                        !r.prohibited() && !r.source.prefetch && r.source.live(obs.now)
-                    })
-                    && let Some(doc) = page.and_then(|id| self.documents.get_mut(&id))
-                    && (doc.details.len() < OBJECTS || doc.details.contains_key(&target))
-                {
-                    let detail = doc.details.entry(target).or_default();
-                    if obs.id >= detail.0 {
-                        *detail = (obs.id, lease.place(target.id));
-                    }
+                if !restrict && !source.mixed && !source.prefetch {
+                    self.remember_detail(obs, lease, target, &proof);
                 }
             }
             let scope = target.kind.and_then(|hint| obs.scopes.get(&hint).copied());
             self.store(target, scope, row, source, restrict || echo);
         }
+        self.planted = planted;
         self.bind_forms(obs, lease.as_ref(), source, restrict);
         self.learn_offers(obs, lease.as_ref(), source, restrict);
+    }
+
+    /// A view of a proven object lets this document explain its controls.
+    fn remember_detail(
+        &mut self,
+        obs: &OriginEvidence,
+        lease: &Lease,
+        target: Target,
+        proof: &Proof,
+    ) {
+        let page = if obs.body == Body::Html {
+            Some(obs.id)
+        } else {
+            lease.document
+        };
+        if lease.action == Some(Action::View)
+            && proof
+                .right
+                .is_some_and(|r| !r.prohibited() && !r.source.prefetch && r.source.live(obs.now))
+            && let Some(doc) = page.and_then(|id| self.documents.get_mut(&id))
+            && (doc.details.len() < OBJECTS || doc.details.contains_key(&target))
+        {
+            let detail = doc.details.entry(target).or_default();
+            if obs.id >= detail.0 {
+                *detail = (obs.id, lease.place(target.id));
+            }
+        }
     }
 
     fn store(

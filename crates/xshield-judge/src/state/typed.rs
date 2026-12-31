@@ -62,7 +62,7 @@ impl Frame {
         let value = json!({
             "v": 2,
             "access": access(input, business, references, facts)?,
-            "attack": attack(input, references),
+            "attack": attack(input, business.sealed, references),
         });
         let text = scrubbed(&value.to_string(), input.credential).into_owned();
         Some(Self(text.into_bytes()))
@@ -253,9 +253,9 @@ fn is_template(reference: &Reference<'_>) -> bool {
             .any(|start| text.starts_with(start))
 }
 
-fn attack(input: &StateInput<'_>, references: &[Reference<'_>]) -> Value {
+fn attack(input: &StateInput<'_>, sealed: bool, references: &[Reference<'_>]) -> Value {
     let mut seen = HashSet::new();
-    let mut complete = !input.truncated;
+    let mut complete = !input.truncated && !sealed;
     let mut left = ATTACK_BYTES_MAX;
     let mut values = Vec::new();
     for reference in references {

@@ -135,6 +135,7 @@ fn page_resources_leave_no_gap_in_the_evidence() {
         let obs = Observation {
             request_id: &rid(2),
             credential: None,
+            location: None,
             issued_credential: None,
             client: "",
             method: "GET",
@@ -157,4 +158,104 @@ fn page_resources_leave_no_gap_in_the_evidence() {
         assert_eq!((input.gap, input.incomplete), (gap, gap), "{media}");
         assert_eq!(origin(&input), "absent");
     }
+}
+
+#[test]
+fn a_redirect_of_the_origin_leads_to_its_page() {
+    let page = Some("/lin/ops/issues/5");
+    for (id, sent, location, expected) in [
+        (2, "/new", Some("/lin/ops/issues/5?tab=1"), "allow"),
+        (
+            3,
+            "/new",
+            Some("https://LOCAL.test:8443/lin/ops/issues/5"),
+            "allow",
+        ),
+        (
+            4,
+            "/new",
+            Some("https://other.test/lin/ops/issues/5"),
+            "absent",
+        ),
+        (5, "/new?next=/lin/ops/issues/5", page, "absent"),
+        (6, "/new?issue_id=5", page, "absent"),
+        (7, "/new", None, "absent"),
+        (8, "/open/5", page, "absent"),
+    ] {
+        let mut lab = Lab::new();
+        lab.fetch(1, "/orders", r#"[{"id":7}]"#);
+        lab.request(id, "GET", sent, "", None);
+        let obs = Observation {
+            request_id: &rid(id),
+            credential: None,
+            issued_credential: None,
+            location,
+            client: "",
+            method: "GET",
+            path: sent.split('?').next().unwrap(),
+            status: 303,
+            route: None,
+            content_type: None,
+            body: b"",
+            unread: None,
+            would_block: false,
+            now_ms: lab.now,
+            sent: &[],
+            typed: &[],
+            echo: &[],
+            skip_learning: false,
+            password: false,
+        };
+        OriginEvidence::extract(&lab.key, &lab.site, &obs).publish(lab.session());
+        let input = lab.request(9, "GET", "/lin/ops/issues/5", "", None);
+        assert_eq!(origin(&input), expected, "{sent} {location:?}");
+        assert!(!input.gap);
+    }
+}
+
+#[test]
+fn a_link_that_the_login_wrote_itself_proves_nothing() {
+    let page = |link: &str| format!("<html><p>{link}</p></html>");
+    for (text, link) in [
+        ("see /patients/999", r#"<a href="/patients/999">x</a>"#),
+        ("LINK:/patients/999:END", r#"<a href="/patients/999">x</a>"#),
+        ("[x](/patients/999)", r#"<a href="/patients/999">x</a>"#),
+        (
+            r#"<a href="https://local.test/patients/999">x</a>"#,
+            r#"<a href="/patients/999">x</a>"#,
+        ),
+        (
+            "<a href='/patient?id=999'>",
+            r#"<a href="/patient?id=999">x</a>"#,
+        ),
+        ("", r#"<a rel="noopener UGC" href="/patients/999">x</a>"#),
+    ] {
+        for own in [false, true] {
+            let mut lab = Lab::new();
+            lab.fetch(1, "/patients", r#"[{"id":101}]"#);
+            if own {
+                let body = serde_json::json!({ "text": text }).to_string();
+                lab.request(2, "POST", "/api/comments", &body, None);
+            }
+            lab.fetch(3, "/comments", &page(link));
+            let input = lab.request(4, "GET", "/patients/999", "", None);
+            let shown = !own && !link.contains("UGC");
+            if link.contains("?id") {
+                assert_eq!(origin(&input) != "absent", shown, "{text} {own}");
+            } else {
+                assert_eq!(origin(&input) == "allow", shown, "{text} {own}");
+            }
+        }
+    }
+    // Neither can a login add an operation to a record it may see.
+    let mut lab = Lab::new();
+    lab.fetch(1, "/patients", r#"<a href="/patients/101">First</a>"#);
+    let body = r#"{"text":"/patients/101/delete and /patients/101"}"#;
+    lab.request(2, "POST", "/api/comments", body, None);
+    let links = r#"<a href="/patients/101">a</a><a href="/patients/101/delete">b</a>"#;
+    lab.fetch(3, "/comments", &page(links));
+    let view = lab.request(4, "GET", "/patients/101", "", None);
+    assert_eq!(origin(&view), "allow");
+    let delete = lab.request(5, "DELETE", "/patients/101", "", None);
+    assert_eq!(origin(&delete), "unknown");
 }

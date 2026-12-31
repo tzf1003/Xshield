@@ -80,7 +80,11 @@ impl Evidence {
                 .filter(|old| old.source.live(obs.now))
                 .map_or(obs.id, |old| old.interval);
             self.offered.remove(&offer.address);
-            if !offer.open || restrict || !independent(offer, lease, obs.now) {
+            if !offer.open
+                || self.planted.contains(offer.address)
+                || restrict
+                || !independent(offer, lease, obs.now)
+            {
                 continue;
             }
             if self.offered.len() >= OFFERED {
@@ -103,6 +107,20 @@ impl Evidence {
                 },
             );
         }
+    }
+
+    pub(super) fn record_written(&mut self, req: &RequestEvidence<'_>) {
+        let mut planted = std::mem::take(&mut self.planted);
+        planted.record(
+            &req.written,
+            |address| {
+                self.offered
+                    .get(&address)
+                    .is_some_and(|o| o.source.live(req.now))
+            },
+            |target| self.knows(target),
+        );
+        self.planted = planted;
     }
 
     fn offer(&self, fields: &Submitted, now: u64) -> Option<&Offered> {

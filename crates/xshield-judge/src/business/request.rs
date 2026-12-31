@@ -257,6 +257,7 @@ pub struct RequestEvidence<'a> {
     pub(super) word: Option<String>,
     pub(super) report: Option<Report>,
     pub(super) sent: HashSet<Digest16>,
+    pub(super) written: Vec<super::planted::Written>,
     pub(super) query: Option<Digest16>,
     landing: Option<Target>,
     pub(super) background: bool,
@@ -322,6 +323,7 @@ impl<'a> RequestEvidence<'a> {
             },
             report: parsed,
             sent: HashSet::new(),
+            written: Vec::new(),
             landing: None,
             query: req
                 .query
@@ -463,6 +465,9 @@ impl<'a> RequestEvidence<'a> {
         let registered = site
             .matching_method_entry(req.method, path)
             .is_some_and(|entry| !entry.contains("{id}"));
+        // The administrator registered this very address. Its digits, as in
+        // `/h5/home`, name no object.
+        let exact = registered && req.method == "GET" && site.is_exact_entry(path);
         self.background |= matches!(
             route.to_ascii_lowercase().as_str(),
             "poll" | "polling" | "heartbeat" | "keepalive"
@@ -499,6 +504,9 @@ impl<'a> RequestEvidence<'a> {
                 continue;
             }
             if path_segment(&value.at).is_some() {
+                if exact {
+                    continue;
+                }
                 if preceding.is_some()
                     && !registered
                     && value.value == route
@@ -523,7 +531,10 @@ impl<'a> RequestEvidence<'a> {
             if self.background_marker(name, &value.value) {
                 continue;
             }
-            if id_field(name) || value.at == "body[]" || value.at == "body.params[]" {
+            if (id_field(name) && !pagination(name))
+                || value.at == "body[]"
+                || value.at == "body.params[]"
+            {
                 self.take_ids(value, name, collection, &mut rows);
             } else if !pagination(name) {
                 if !json || value.at.starts_with("query.") {
@@ -540,7 +551,26 @@ impl<'a> RequestEvidence<'a> {
             self.add_target(value, hint);
         }
         self.qualify(document.as_ref(), values, collection, &guard);
-        self.locate(req, &verbs, guard.visible(route).then_some(route));
+        self.settle(
+            req,
+            values,
+            verbs,
+            registered,
+            guard.visible(route).then_some(route),
+            route,
+        );
+    }
+
+    fn settle(
+        &mut self,
+        req: &RequestFacts<'_>,
+        values: &ExtractedRequest,
+        verbs: Verbs,
+        registered: bool,
+        word: Option<&str>,
+        route: &str,
+    ) {
+        self.locate(req, &verbs, word);
         self.input.action = verbs
             .action(
                 req,
@@ -554,6 +584,13 @@ impl<'a> RequestEvidence<'a> {
         self.candidate = verbs.candidate.filter(|_| self.input.action == "declared");
         if !req.method_overrides.is_empty() || values.method_field_unread {
             self.input.incomplete = true;
+        }
+        self.input.sealed = super::sealed_body(&values.values);
+        if self.input.sealed && self.targets.is_empty() {
+            self.input.incomplete = true;
+            if self.input.action == "create" {
+                self.input.action = "unknown".into();
+            }
         }
         self.suppress |= self.input.incomplete;
     }
@@ -723,6 +760,12 @@ impl<'a> RequestEvidence<'a> {
     }
 
     fn path_part(&mut self, value: &str, previous: &mut Option<Digest16>, trail: &[&str]) {
+        if let Some(batch) = batch(value) {
+            for id in batch {
+                self.add_target(id, *previous);
+            }
+            return;
+        }
         if !identifier(value) {
             self.input.incomplete = true;
             return;
@@ -793,6 +836,7 @@ impl<'a> RequestEvidence<'a> {
 
     /// A page that repeats an address from the request offers nothing new.
     fn remember_address(&mut self, value: &str) {
+        super::planted::written(self.key, value, &mut self.written);
         let path = value.split_once("://").map_or(value, |(_, rest)| {
             rest.find('/')
                 .and_then(|at| rest.get(at..))
@@ -925,10 +969,23 @@ pub(crate) fn selector(field: &str) -> bool {
     )
 }
 
+/// Several numbers in one path segment, as in `DELETE /patients/101,102`.
+fn batch(value: &str) -> Option<std::str::Split<'_, char>> {
+    let numbered = |id: &str| identifier(id) && id.bytes().any(|b| b.is_ascii_digit());
+    (value.contains(',') && value.split(',').all(numbered)).then(|| value.split(','))
+}
+
 fn pagination(name: &str) -> bool {
+    let name = name.to_ascii_lowercase().replace(['_', '-'], "");
     matches!(
-        name.to_ascii_lowercase().as_str(),
+        name.as_str(),
         "page"
+            | "pageno"
+            | "pagenum"
+            | "pagenumber"
+            | "pageindex"
+            | "currentpage"
+            | "perpage"
             | "limit"
             | "offset"
             | "size"
@@ -1066,6 +1123,14 @@ impl Verbs {
             "GET" | "HEAD" => "list",
             "POST" if targets => "unknown",
             _ if entry && !targets => "entry",
+            "POST"
+                if matches!(
+                    route.to_ascii_lowercase().as_str(),
+                    "list" | "search" | "query"
+                ) =>
+            {
+                "list"
+            }
             "POST" if super::html::is_form(req) => {
                 *incomplete = true;
                 "unknown"
