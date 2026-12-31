@@ -1096,10 +1096,11 @@ impl Evidence {
         if report.page >= request || report.page <= self.evicted_before {
             return "late";
         }
-        // A login SPA may have loaded its shell while anonymous. Only an
-        // edge-validated document can arrive here. Import no visitor facts:
-        // every referenced row must have an independent live session source.
-        if !self.documents.contains_key(&report.page) && report.page < self.generation {
+        // A login SPA may have loaded its shell while anonymous, and a page
+        // passed on without a judgement taught nothing. Only an edge-validated
+        // document can arrive here. Import no facts from it: every referenced
+        // row must have an independent live session source.
+        if !self.documents.contains_key(&report.page) {
             self.document(report.page, now.saturating_add(ttl));
         }
         let Some(page) = self.documents.get_mut(&report.page) else {
