@@ -544,8 +544,12 @@ fn transformable(headers: &http::HeaderMap) -> bool {
                     | "if-range"
                     | "trailer"
             )
-    }) && headers.get_all("cache-control").iter().all(|v| {
-        v.to_str()
+    })
+}
+
+fn no_transform(headers: &http::HeaderMap) -> bool {
+    headers.get_all("cache-control").iter().any(|v| {
+        !v.to_str()
             .is_ok_and(|s| !s.to_ascii_lowercase().contains("no-transform"))
     })
 }
@@ -581,8 +585,15 @@ fn rewrite_policy(
         http::Version::HTTP_11 | http::Version::HTTP_2
     ) || !transformable(&request.headers)
         || !transformable(headers)
+        || no_transform(&request.headers)
+        // The site's operator turned page observation on. The origin's
+        // directive addresses caches it does not run, such as a CDN.
+        || !business && (no_transform(headers) || headers.contains_key("transfer-encoding"))
+        || headers
+            .get_all("transfer-encoding")
+            .iter()
+            .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"chunked"))
         || [
-            "transfer-encoding",
             "content-encoding",
             "content-disposition",
             "content-security-policy-report-only",
@@ -640,7 +651,18 @@ impl Rewrite {
     ) -> Option<Self> {
         site.business_ai()?;
         let headers = &response.headers;
-        let length = headers.get("content-length")?.to_str().ok()?.trim();
+        // A page of unknown length is held up to the same limit, and passed on
+        // unchanged beyond it.
+        let framed = match headers.get("content-length") {
+            None => true,
+            Some(length) => {
+                let length = length.to_str().ok()?.trim();
+                headers.get_all("content-length").iter().count() == 1
+                    && !headers.contains_key("transfer-encoding")
+                    && length.bytes().all(|b| b.is_ascii_digit())
+                    && (1..=RESPONSE_PARSE_MAX).contains(&length.parse().ok()?)
+            }
+        };
         if request.method != http::Method::GET
             || response.status != http::StatusCode::OK
             || request
@@ -656,9 +678,7 @@ impl Rewrite {
                 .headers
                 .get("content-length")
                 .is_some_and(|value| value != "0")
-            || headers.get_all("content-length").iter().count() != 1
-            || !length.bytes().all(|b| b.is_ascii_digit())
-            || !(1..=RESPONSE_PARSE_MAX).contains(&length.parse().ok()?)
+            || !framed
             || headers.get_all("content-type").iter().count() != 1
             || !utf8_media(headers.get("content-type")?.to_str().ok()?, "text/html")
         {
@@ -1099,8 +1119,24 @@ mod tests {
         let mut request = RequestHeader::build("GET", b"/", None).unwrap();
         let mut response = ResponseHeader::build(200, None).unwrap();
         response.insert_header("Content-Type", "text/html").unwrap();
-        assert!(Rewrite::business(site.spec(), &request, &response).is_none());
+        for coding in [None, Some("chunked")] {
+            let mut open = response.clone();
+            open.insert_header("Cache-Control", "private, no-transform")
+                .unwrap();
+            if let Some(coding) = coding {
+                open.insert_header("Transfer-Encoding", coding).unwrap();
+            }
+            assert!(Rewrite::business(site.spec(), &request, &open).is_some());
+            open.insert_header("Transfer-Encoding", "gzip, chunked")
+                .unwrap();
+            assert!(Rewrite::business(site.spec(), &request, &open).is_none());
+        }
+        let mut stored = request.clone();
+        stored
+            .insert_header("Cache-Control", "no-transform")
+            .unwrap();
         response.insert_header("Content-Length", "128").unwrap();
+        assert!(Rewrite::business(site.spec(), &stored, &response).is_none());
         for (key, value) in [
             ("Content-Security-Policy", "script-src 'none'"),
             (
@@ -1113,7 +1149,6 @@ mod tests {
             ("Content-Digest", "test"),
             ("Integrity-Policy", "blocked-destinations=(script)"),
             ("Transfer-Encoding", "chunked"),
-            ("Cache-Control", "private, no-transform"),
             ("Content-Encoding", "gzip"),
             ("Content-Type", "text/html;charset=gbk"),
             ("Content-Length", "1048577"),

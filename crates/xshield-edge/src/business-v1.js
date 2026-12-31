@@ -317,7 +317,7 @@
     // Ignore arbitrary text, long opaque tokens, contact details and unsafe numbers.
     if (/^(?:[0-9]{1,19}|[a-z][a-z0-9_-]{0,14}[-_]?[0-9]{1,16}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/i.test(value)) return value;
   };
-  let seq = 0, dirty = true, snapshot = new Map(), interaction;
+  let seq = 0, dirty = true, snapshot = new Map(), interaction, opened;
   let scanCost = 0, interval = 0;
   const sent = new Map();
 
@@ -824,7 +824,7 @@
   const mark = () => { dirty = true; };
   const routeChanged = () => {
     sent.clear();
-    interaction = undefined;
+    interaction = opened = undefined;
     mark();
   };
   const observer = new MutationObserver(mark);
@@ -844,7 +844,8 @@
   for (const name of ['click','keydown','submit']) {
     addEventListener(name, event => {
       if (!event.isTrusted || (name === 'keydown' && !['Enter',' '].includes(event.key))) return;
-      const el = event.composedPath().find(node => node instanceof Element && node.matches(controls));
+      const el = event.submitter || event.composedPath().find(node => node instanceof Element && node.matches(controls));
+      const prior = interaction || opened;
       interaction = undefined;
       // Whatever the user just did may be what a forced-open control is for.
       acted = true;
@@ -853,7 +854,14 @@
       // only the associated control while the original row is still present.
       try {
         const item = itemFor(el, el.closest('[role=menu]') ? scan() : new Map());
-        if (item) interaction = {item, at:performance.now()};
+        const at = performance.now();
+        if (item) interaction = {item, at};
+        // The button of a confirmation names no object. It answers for the
+        // control that opened the dialog.
+        else if (prior && at - prior.at < 60000 && el.closest('dialog,[role=dialog],[role=alertdialog],[aria-modal=true],.modal')) {
+          interaction = {item:prior.item, at};
+        }
+        opened = interaction;
       } catch {}
       mark();
     }, true);
@@ -924,8 +932,10 @@
     if (localContext) entries.unshift(...selections());
     const preferred = current && current.object + ':' + current.action;
     if (preferred) {
-      const observed = snapshot.get(preferred);
-      entries.unshift([preferred, observed?.source === current.source ? observed : current]);
+      // The state at the click counts. A menu closes and a button locks itself
+      // before the request leaves.
+      const tamper = snapshot.get(preferred)?.tamper || current.tamper;
+      entries.unshift([preferred, {...current, ...(tamper && {tamper})}]);
     }
     for (const [key, item] of entries) {
       if (key === preferred && stamp.items.length) continue;

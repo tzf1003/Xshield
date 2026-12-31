@@ -245,6 +245,28 @@ async function standalone(browser) {
   await page.getByRole('menuitem').press('Enter');
   await saving;
   compare(traffic.at(-1), [[list.id,'1001','edit','enabled'],[list.id,'1002','approve','enabled']]);
+  // The button in a confirmation names no object. The control that opened
+  // the dialog was usable when it was clicked, and is hidden by now.
+  await page.evaluate(() => {
+    document.querySelector('main').insertAdjacentHTML('beforeend',
+      '<article data-id="1003" id="more"><button>删除</button></article>' +
+      '<div role="dialog" hidden><form><button>OK</button></form></div>');
+    document.querySelector('#more button').onclick = () => {
+      document.querySelector('#more').hidden = true;
+      document.querySelector('[role=dialog]').hidden = false;
+    };
+    document.querySelector('[role=dialog] form').onsubmit = event => {
+      event.preventDefault();
+      document.querySelector('[role=dialog]').remove();
+      document.querySelector('#more').remove();
+      fetch('/confirmed', {method:'POST', body:'free text'});
+    };
+  });
+  await page.locator('#more button').click();
+  const confirmed = page.waitForResponse(r => r.url().endsWith('/confirmed'));
+  await page.getByRole('button', {name:'OK'}).click();
+  await confirmed;
+  assert.deepEqual(traffic.at(-1).report.items[0], {source:list.id, object:'1003', action:'delete', state:'enabled'});
   const cache = await fetchPage('/prefetched?page=2&prefetch=1');
   assert.equal(cache.report.prefetch, true);
   assert.ok(!cache.report.items.some(i => i.object === '1018'));
