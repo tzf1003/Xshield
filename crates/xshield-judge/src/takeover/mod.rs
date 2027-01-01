@@ -467,6 +467,10 @@ impl Engine {
     }
 
     /// Opens the response of an opened request.
+    ///
+    /// `request` holds only the number of its recipe, so a request is opened, forwarded and
+    /// answered with one `Engine`: when the configuration changes, the engine in hand is kept for
+    /// the request in hand.
     #[must_use]
     pub fn open_response(
         &self,

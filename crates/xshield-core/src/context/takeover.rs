@@ -341,6 +341,23 @@ pub enum Step {
 }
 
 impl Step {
+    /// The named values the step uses: its key, IV or salt.
+    #[must_use]
+    pub fn values(&self) -> Vec<&Value> {
+        match self {
+            Self::Cipher { key, iv, .. } => {
+                let mut values = vec![key];
+                if let Some(Iv::Value(value)) = iv {
+                    values.push(value);
+                }
+                values
+            }
+            Self::CryptoJs(value) | Self::Hmac(_, value) => vec![value],
+            Self::Pbkdf2 { salt, .. } => vec![salt],
+            _ => Vec::new(),
+        }
+    }
+
     /// Whether the step only changes how bytes are written, so that it can be done backwards.
     #[must_use]
     pub fn is_encoding(&self) -> bool {
@@ -391,6 +408,14 @@ impl Pipeline {
     #[must_use]
     pub fn swap_at(&self) -> Option<usize> {
         self.steps.iter().position(Step::is_swap)
+    }
+
+    /// Every named value the pipeline uses, templates and nested pipelines included.
+    #[must_use]
+    pub fn values(&self) -> Vec<&Value> {
+        let mut item = Item::new(String::new());
+        item.pipeline(self);
+        item.values
     }
 
     /// The position a pipeline starts at, when it starts at one.
@@ -454,6 +479,87 @@ pub struct Half {
     pub beside: Vec<Pipeline>,
     /// The signature.
     pub sign: Option<Sign>,
+}
+
+/// One item of a half and all it is made of, templates and nested pipelines included.
+#[derive(Debug)]
+pub struct Item<'a> {
+    /// The item as errors name it, such as `let.key` or `fields[1]`.
+    pub at: String,
+    /// Its steps.
+    pub steps: Vec<&'a Step>,
+    /// The named values its templates and steps use.
+    pub values: Vec<&'a Value>,
+}
+
+impl<'a> Item<'a> {
+    fn new(at: String) -> Self {
+        Self {
+            at,
+            steps: Vec::new(),
+            values: Vec::new(),
+        }
+    }
+
+    fn steps(&mut self, steps: &'a [Step]) {
+        for step in steps {
+            self.values.extend(step.values());
+            self.steps.push(step);
+        }
+    }
+
+    fn pipeline(&mut self, pipeline: &'a Pipeline) {
+        if let Source::Template(pieces) = &pipeline.source {
+            for piece in pieces {
+                match piece {
+                    Piece::Value(value) => self.values.push(value),
+                    Piece::Pipeline(inner) => self.pipeline(inner),
+                    Piece::Text(_) | Piece::At(_) => {}
+                }
+            }
+        }
+        self.steps(&pipeline.steps);
+    }
+}
+
+impl Half {
+    /// Everything the half runs, item by item: `let`s, the content, `beside` and the signature.
+    /// Whatever asks what a half uses asks this, so that no part of it is left out.
+    #[must_use]
+    pub fn items(&self) -> Vec<Item<'_>> {
+        let mut items = Vec::new();
+        let mut of = |at: String, pipeline| {
+            let mut item = Item::new(at);
+            item.pipeline(pipeline);
+            items.push(item);
+        };
+        for item in &self.lets {
+            of(format!("let.{}", item.name), &item.pipeline);
+        }
+        match &self.content {
+            Content::Data(pipeline) => of("data".to_owned(), pipeline),
+            Content::Fields(fields) => {
+                for (index, (_, steps)) in fields.iter().enumerate() {
+                    let mut item = Item::new(format!("fields[{index}]"));
+                    item.steps(steps);
+                    items.push(item);
+                }
+            }
+        }
+        let mut of = |at: String, pipeline| {
+            let mut item = Item::new(at);
+            item.pipeline(pipeline);
+            items.push(item);
+        };
+        for (index, pipeline) in self.beside.iter().enumerate() {
+            of(format!("beside[{index}]"), pipeline);
+        }
+        if let Some(sign) = &self.sign {
+            of("sign.at".to_owned(), &sign.at);
+            of("sign.is".to_owned(), &sign.is);
+        }
+        items
+    }
 }
 
 /// Which requests a recipe is for.
@@ -983,7 +1089,7 @@ fn check_pipeline(
     }
     let mut swaps = 0;
     for (index, step) in pipeline.steps.iter().enumerate() {
-        for value in step_values(step) {
+        for value in step.values() {
             check_side(value, side).ok_or_else(misplaced)?;
         }
         // The engine must know where the other pieces are to have them judged.
@@ -1046,37 +1152,6 @@ fn check_side(value: &Value, side: Side) -> Option<()> {
         .then_some(())
 }
 
-fn step_values(step: &Step) -> Vec<&Value> {
-    match step {
-        Step::Cipher { key, iv, .. } => {
-            let mut values = vec![key];
-            if let Some(Iv::Value(value)) = iv {
-                values.push(value);
-            }
-            values
-        }
-        Step::CryptoJs(value) | Step::Hmac(_, value) => vec![value],
-        Step::Pbkdf2 { salt, .. } => vec![salt],
-        _ => Vec::new(),
-    }
-}
-
-/// Every value a pipeline refers to, templates and nested pipelines included.
-fn pipeline_values<'a>(pipeline: &'a Pipeline, out: &mut Vec<&'a Value>) {
-    if let Source::Template(pieces) = &pipeline.source {
-        for piece in pieces {
-            match piece {
-                Piece::Value(value) => out.push(value),
-                Piece::Pipeline(inner) => pipeline_values(inner, out),
-                Piece::Text(_) | Piece::At(_) => {}
-            }
-        }
-    }
-    for step in &pipeline.steps {
-        out.extend(step_values(step));
-    }
-}
-
 /// Every name a half uses is defined; the error says which item uses the one that is not.
 fn check_names(half: &Half, at: &str, request: Option<&Half>) -> Result<(), TakeoverError> {
     let defined = |half: &Half, name: &str| half.lets.iter().any(|item| item.name == name);
@@ -1086,38 +1161,11 @@ fn check_names(half: &Half, at: &str, request: Option<&Half>) -> Result<(), Take
         Value::RequestAt(_) => request.is_some(),
         Value::Secret(_) => true,
     };
-    let check = |values: Vec<&Value>, item: String| {
-        if values.into_iter().all(known) {
-            Ok(())
-        } else {
-            Err(error(&format!("{at}.{item}"), TakeoverReason::Undefined))
+    for item in half.items() {
+        if !item.values.iter().all(|value| known(value)) {
+            let at = format!("{at}.{}", item.at);
+            return Err(error(&at, TakeoverReason::Undefined));
         }
-    };
-    let of = |pipeline| {
-        let mut values = Vec::new();
-        pipeline_values(pipeline, &mut values);
-        values
-    };
-    for item in &half.lets {
-        check(of(&item.pipeline), format!("let.{}", item.name))?;
-    }
-    match &half.content {
-        Content::Data(pipeline) => check(of(pipeline), "data".to_owned())?,
-        Content::Fields(fields) => {
-            for (index, (_, steps)) in fields.iter().enumerate() {
-                check(
-                    steps.iter().flat_map(step_values).collect(),
-                    format!("fields[{index}]"),
-                )?;
-            }
-        }
-    }
-    for (index, pipeline) in half.beside.iter().enumerate() {
-        check(of(pipeline), format!("beside[{index}]"))?;
-    }
-    if let Some(sign) = &half.sign {
-        check(of(&sign.at), "sign.at".to_owned())?;
-        check(of(&sign.is), "sign.is".to_owned())?;
     }
     Ok(())
 }
@@ -1135,9 +1183,7 @@ fn order_lets(half: &mut Half, at: &str) -> Result<(), TakeoverError> {
         let ready = pending
             .values()
             .find(|item| {
-                let mut values = Vec::new();
-                pipeline_values(&item.pipeline, &mut values);
-                values.iter().all(|value| match value {
+                item.pipeline.values().iter().all(|value| match value {
                     Value::Let(name) => !pending.contains_key(name),
                     _ => true,
                 })
@@ -1174,7 +1220,7 @@ fn secrets_only(pipeline: &Pipeline, fixed: &BTreeSet<String>) -> bool {
         && pipeline
             .steps
             .iter()
-            .all(|step| step_values(step).into_iter().all(&known))
+            .all(|step| step.values().into_iter().all(&known))
 }
 
 /// A slow derivation is done once at load, so it cannot depend on the message.

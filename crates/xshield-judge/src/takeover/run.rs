@@ -228,20 +228,12 @@ impl<'r> Run<'r> {
         let step = &pipeline.steps[index];
         let wrap = |bytes: Vec<u8>| Ok(Zeroizing::new(bytes));
         match step {
-            Step::Base64 => wrap(base64_decode(value)?),
-            Step::Hex => wrap(
-                std::str::from_utf8(value)
-                    .ok()
-                    .and_then(decode_hex)
-                    .ok_or(Reason::Encoding)?,
-            ),
-            Step::Url => {
-                let text = std::str::from_utf8(value).map_err(|_| Reason::Encoding)?;
-                if text.contains('+') {
-                    return Err(Reason::Encoding);
-                }
-                wrap(percent_strict(text, false).ok_or(Reason::Encoding)?)
-            }
+            Step::Base64
+            | Step::Hex
+            | Step::Url
+            | Step::Drop(_)
+            | Step::Part { .. }
+            | Step::Field(_) => wrap(unencode(step, value)?),
             Step::To(encoding) => {
                 use xshield_core::context::takeover::Encoding;
                 wrap(match encoding {
@@ -253,22 +245,6 @@ impl<'r> Run<'r> {
             Step::Slice(start, end) => {
                 wrap(value.get(*start..*end).ok_or(Reason::Encoding)?.to_vec())
             }
-            Step::Drop(prefix) => wrap(
-                value
-                    .strip_prefix(prefix.as_bytes())
-                    .ok_or(Reason::Encoding)?
-                    .to_vec(),
-            ),
-            Step::Part {
-                index,
-                count,
-                separator,
-            } => wrap(
-                split_parts(value, separator, *count)?
-                    .swap_remove(*index)
-                    .into_bytes(),
-            ),
-            Step::Field(name) => wrap(field(value, name)?),
             Step::Cipher { .. } => self.cipher(step, value),
             Step::CryptoJs(passphrase) => {
                 let passphrase = self.value(passphrase)?;
@@ -563,32 +539,38 @@ fn decode(
         .read(location)
         .or_else(|_| read_located(message, location))?;
     for step in &steps[..upto] {
-        value = match step {
-            Step::Base64 => base64_decode(&value)?,
-            Step::Hex => std::str::from_utf8(&value)
-                .ok()
-                .and_then(decode_hex)
-                .ok_or(Reason::Encoding)?,
-            Step::Url => std::str::from_utf8(&value)
-                .ok()
-                .and_then(|text| percent_strict(text, false))
-                .ok_or(Reason::Encoding)?,
-            Step::Drop(prefix) => value
-                .strip_prefix(prefix.as_bytes())
-                .ok_or(Reason::Encoding)?
-                .to_vec(),
-            Step::Part {
-                index,
-                count,
-                separator,
-            } => split_parts(&value, separator, *count)?
-                .swap_remove(*index)
-                .into_bytes(),
-            Step::Field(name) => field(&value, name)?,
-            _ => return Err(Reason::Encoding),
-        };
+        value = unencode(step, &value)?;
     }
     Ok(value)
+}
+
+/// Runs one of the steps that only change how bytes are written.
+fn unencode(step: &Step, value: &[u8]) -> Result<Vec<u8>, Reason> {
+    let text = || std::str::from_utf8(value).map_err(|_| Reason::Encoding);
+    match step {
+        Step::Base64 => base64_decode(value),
+        Step::Hex => decode_hex(text()?).ok_or(Reason::Encoding),
+        Step::Url => {
+            let text = text()?;
+            if text.contains('+') {
+                return Err(Reason::Encoding);
+            }
+            percent_strict(text, false).ok_or(Reason::Encoding)
+        }
+        Step::Drop(prefix) => value
+            .strip_prefix(prefix.as_bytes())
+            .map(<[u8]>::to_vec)
+            .ok_or(Reason::Encoding),
+        Step::Part {
+            index,
+            count,
+            separator,
+        } => Ok(split_parts(value, separator, *count)?
+            .swap_remove(*index)
+            .into_bytes()),
+        Step::Field(name) => field(value, name),
+        _ => Err(Reason::Encoding),
+    }
 }
 
 /// Writes `value` into `message` at `location`, doing the encoding `steps` backwards.

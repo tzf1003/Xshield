@@ -4,8 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use xshield_core::context::takeover::{
-    Cipher, CipherMode, Content, Half, Iv, Location, Piece, Pipeline, PrivateKey, Source, Step,
-    Takeover, Value,
+    Cipher, CipherMode, Half, Iv, Location, PrivateKey, Step, Takeover, Value,
 };
 use xshield_core::hex::decode_hex;
 use zeroize::Zeroizing;
@@ -52,60 +51,6 @@ impl fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-/// Every step of a pipeline, templates and nested pipelines included.
-fn walk<'a>(pipeline: &'a Pipeline, steps: &mut Vec<&'a Step>, values: &mut Vec<&'a Value>) {
-    if let Source::Template(pieces) = &pipeline.source {
-        for piece in pieces {
-            match piece {
-                Piece::Value(value) => values.push(value),
-                Piece::Pipeline(inner) => walk(inner, steps, values),
-                Piece::Text(_) | Piece::At(_) => {}
-            }
-        }
-    }
-    steps.extend(&pipeline.steps);
-}
-
-fn half_steps(half: &Half) -> (Vec<&Step>, Vec<&Value>) {
-    let mut steps = Vec::new();
-    let mut values = Vec::new();
-    for item in &half.lets {
-        walk(&item.pipeline, &mut steps, &mut values);
-    }
-    match &half.content {
-        Content::Data(pipeline) => walk(pipeline, &mut steps, &mut values),
-        Content::Fields(fields) => {
-            for (_, field) in fields {
-                steps.extend(field);
-            }
-        }
-    }
-    if let Some(sign) = &half.sign {
-        walk(&sign.at, &mut steps, &mut values);
-        walk(&sign.is, &mut steps, &mut values);
-    }
-    for pipeline in &half.beside {
-        walk(pipeline, &mut steps, &mut values);
-    }
-    (steps, values)
-}
-
-/// The values a step uses as a key or IV.
-fn step_values(step: &Step) -> Vec<&Value> {
-    match step {
-        Step::Cipher { key, iv, .. } => {
-            let mut values = vec![key];
-            if let Some(Iv::Value(value)) = iv {
-                values.push(value);
-            }
-            values
-        }
-        Step::CryptoJs(value) | Step::Hmac(_, value) => vec![value],
-        Step::Pbkdf2 { salt, .. } => vec![salt],
-        _ => Vec::new(),
-    }
-}
-
 impl Engine {
     /// Compiles the recipes with the secrets they name.
     ///
@@ -149,18 +94,15 @@ impl Engine {
             name: name.to_owned(),
             reason,
         };
-        let (steps, mut values) = half_steps(half);
-        for step in &steps {
-            values.extend(step_values(step));
-        }
-        for value in values {
+        let items = half.items();
+        for value in items.iter().flat_map(|item| &item.values) {
             if let Value::Secret(name) = value
                 && !self.secrets.contains_key(name)
             {
                 return Err(failed(name, LoadReason::MissingSecret));
             }
         }
-        for step in steps {
+        for step in items.iter().flat_map(|item| &item.steps) {
             let (name, sm2) = match step {
                 Step::Rsa {
                     key: PrivateKey::Secret(name),
@@ -221,13 +163,12 @@ impl Engine {
         half: &Half,
         fixed: &BTreeMap<String, Bytes>,
     ) -> Result<(), LoadError> {
-        let (steps, _) = half_steps(half);
         let known = |value: &Value| match value {
             Value::Secret(name) => Some((name.clone(), self.secrets.get(name)?.len())),
             Value::Let(name) => Some((name.clone(), fixed.get(name)?.len())),
             Value::Request(_) | Value::RequestAt(_) => None,
         };
-        for step in steps {
+        for step in half.items().iter().flat_map(|item| &item.steps) {
             let Step::Cipher {
                 cipher,
                 mode,

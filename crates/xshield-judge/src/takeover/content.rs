@@ -169,49 +169,13 @@ pub(super) fn reads(recipe: &Recipe) -> Reads {
         reads.half(half);
     }
     if let Some(half) = &recipe.response {
-        let mut values = Vec::new();
-        for item in &half.lets {
-            request_positions(&item.pipeline, &mut values);
+        for value in half.items().iter().flat_map(|item| &item.values) {
+            if let Value::RequestAt(location) = value {
+                reads.judged.insert(location.clone());
+            }
         }
-        if let Content::Data(pipeline) = &half.content {
-            request_positions(pipeline, &mut values);
-        }
-        if let Some(sign) = &half.sign {
-            request_positions(&sign.is, &mut values);
-        }
-        reads.judged.extend(values);
     }
     reads
-}
-
-/// The `request.` positions a response pipeline reads.
-fn request_positions(pipeline: &Pipeline, out: &mut Vec<Location>) {
-    let note = |value: &Value, out: &mut Vec<Location>| {
-        if let Value::RequestAt(location) = value {
-            out.push(location.clone());
-        }
-    };
-    if let Source::Template(pieces) = &pipeline.source {
-        for piece in pieces {
-            match piece {
-                Piece::Value(value) => note(value, out),
-                Piece::Pipeline(inner) => request_positions(inner, out),
-                Piece::Text(_) | Piece::At(_) => {}
-            }
-        }
-    }
-    for step in &pipeline.steps {
-        match step {
-            Step::Cipher { key, iv, .. } => {
-                note(key, out);
-                if let Some(xshield_core::context::takeover::Iv::Value(value)) = iv {
-                    note(value, out);
-                }
-            }
-            Step::CryptoJs(value) | Step::Hmac(_, value) => note(value, out),
-            _ => {}
-        }
-    }
 }
 
 /// The name a position gives its field: `a.b` for `json:a.b`.

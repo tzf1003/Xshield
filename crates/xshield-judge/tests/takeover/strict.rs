@@ -129,6 +129,8 @@ fn a_repeated_field_or_a_second_document_inside_the_ciphertext_does_not_open() {
             (r#"{"page":1} x"#, Reason::NotJson),
             ("\u{feff}{\"page\":1}", Reason::NotJson),
             ("not json", Reason::NotJson),
+            // A lone surrogate is no text, and every reader does its own thing with it.
+            (r#"{"a":"\ud800"}"#, Reason::NotJson),
         ] {
             site.fails(&site.seal(plain), reason);
         }
@@ -289,63 +291,87 @@ fn a_decrypted_field_written_anywhere_else_does_not_open() {
 /// keys are wrapped for the origin whatever made the request fail.
 #[test]
 fn a_request_that_does_not_open_still_reaches_the_origin_with_its_keys() {
-    for (name, reason) in [
-        ("b1", Reason::Encoding),
-        ("b2", Reason::NotJson),
-        ("b3", Reason::UnknownField),
-        ("b4", Reason::UnknownField),
-        ("b4", Reason::Duplicate),
-        ("d1", Reason::NotJson),
-        ("f2", Reason::UnknownField),
-        ("f4", Reason::Encoding),
+    // What is done to a good request, why it then fails, and what the origin makes of what is
+    // forwarded once the damage is taken off again.
+    for (name, damage, reason, origin_says) in [
+        ("b1", "body", Reason::Encoding, None),
+        ("b2", "content", Reason::NotJson, Some(Reason::NotJson)),
+        ("b3", r#","userId":2}"#, Reason::UnknownField, None),
+        ("b4", r#","userId":2}"#, Reason::UnknownField, None),
+        // With a second `ts` the signature cannot be told, so it is not made again.
+        (
+            "b4",
+            r#","ts":"1"}"#,
+            Reason::Duplicate,
+            Some(Reason::Signature),
+        ),
+        // Broken before any key is read: only wrapping the keys back anyway reaches them.
+        ("d1", " x", Reason::NotJson, None),
+        ("f2", "&userId=2", Reason::UnknownField, None),
+        ("f4", "!", Reason::Encoding, None),
     ] {
         let site = Site::new(name);
-        let mut sent = site.seal(if name == "b2" { "not json" } else { PLAIN });
+        let good = site.seal(if name == "b2" { "not json" } else { PLAIN });
+        let mut sent = good.clone();
         let text = String::from_utf8(sent.body.clone()).expect("text");
-        match (name, reason) {
-            ("b1", _) => sent.body = b"!".to_vec(),
-            ("b3" | "b4", Reason::UnknownField) => {
-                sent.body = format!(r#"{},"userId":2}}"#, &text[..text.len() - 1]).into();
+        match damage {
+            "body" => sent.body = b"!".to_vec(),
+            "content" => {}
+            member if member.ends_with('}') => {
+                sent.body = format!("{}{member}", &text[..text.len() - 1]).into();
             }
-            ("b4", _) => {
-                sent.body = format!(r#"{},"ts":"1"}}"#, &text[..text.len() - 1]).into();
-            }
-            ("d1", _) => sent.body = format!("{text} x").into(),
-            ("f2", _) => sent.query.push_str("&userId=2"),
-            ("f4", _) => sent.body = format!("{text}!").into(),
-            _ => {}
+            parameter if parameter.starts_with('&') => sent.query.push_str(parameter),
+            tail => sent.body = format!("{text}{tail}").into(),
         }
         site.fails(&sent, reason);
-        let forwarded = sent.with(|request| {
-            let recipe = site.engine.recipe_for(request).expect("recipe");
-            let opened = site.engine.open_request(recipe, &site.keys());
+        let mut forwarded = sent.with(|request| {
+            let chosen = site.engine.recipe_for(request).expect("recipe");
+            let opened = site.engine.open_request(chosen, &site.keys());
             sent.forwarded(opened.forward())
         });
-        // Read by the origin's own key, the request fails the same way or not at all: never for
-        // the key.
-        let mut takeover = site.vector.data["takeover"].clone();
-        let request = &mut takeover["recipes"][0]["request"];
-        *request = serde_json::from_str(
-            &request
-                .to_string()
-                .replace(" swap", " secret:xs_origin_key"),
-        )
-        .expect("json");
-        let mut all = secrets(&site.vector.data);
-        let private = site.vector.data["keys"]["swap"][0]["originPrivate"]
-            .as_str()
-            .expect("text");
-        all.insert(
-            "xs_origin_key".to_owned(),
-            Zeroizing::new(private.to_owned()),
-        );
-        let origin = engine(&takeover, all);
-        match outcome(&origin, &Keys::default(), &forwarded) {
-            Outcome::Failed(found) => assert_eq!(found, reason, "{name}"),
-            Outcome::Opened(_) => {}
-            Outcome::Nothing => panic!("{name}: nothing"),
+
+        let text = String::from_utf8(forwarded.body.clone()).expect("text");
+        match damage {
+            "body" => forwarded.body.clone_from(&good.body),
+            "content" => {}
+            member if member.ends_with('}') => {
+                forwarded.body = text
+                    .replace(&format!("{}}}", &member[..member.len() - 1]), "}")
+                    .into();
+            }
+            parameter if parameter.starts_with('&') => {
+                forwarded.query = forwarded.query.replace(parameter, "");
+            }
+            tail => forwarded.body = text.strip_suffix(tail).expect("the tail").into(),
+        }
+        let found = outcome(&origin_of(&site), &Keys::default(), &forwarded);
+        match (found, origin_says) {
+            (Outcome::Opened(_), None) => {}
+            (Outcome::Failed(found), Some(expected)) => assert_eq!(found, expected, "{name}"),
+            (other, expected) => panic!("{name} {damage}: {other:?}, expected {expected:?}"),
         }
     }
+}
+
+/// The recipes of a swapping protocol as its origin would run them: with its own private key.
+fn origin_of(site: &Site) -> Engine {
+    let mut takeover = site.vector.data["takeover"].clone();
+    let request = &mut takeover["recipes"][0]["request"];
+    *request = serde_json::from_str(
+        &request
+            .to_string()
+            .replace(" swap", " secret:xs_origin_key"),
+    )
+    .expect("json");
+    let mut all = secrets(&site.vector.data);
+    let private = site.vector.data["keys"]["swap"][0]["originPrivate"]
+        .as_str()
+        .expect("text");
+    all.insert(
+        "xs_origin_key".to_owned(),
+        Zeroizing::new(private.to_owned()),
+    );
+    engine(&takeover, all)
 }
 
 #[test]
@@ -442,6 +468,11 @@ fn zero_padding_takes_off_less_than_a_block() {
     assert_eq!(site.body(&sent), r#"{"a":1}"#);
     sent.body = f1_body(&site.vector, &des_zero(&key, br#"{"a":1}"#, 1));
     site.fails(&sent, Reason::NotJson);
+    // Eight bytes and a block of zeros: one of the eight zeros is not padding.
+    sent.body = f1_body(&site.vector, &des_zero(&key, br#"{"a":12}"#, 1));
+    site.fails(&sent, Reason::NotJson);
+    sent.body = f1_body(&site.vector, &des_zero(&key, br#"{"a":12}"#, 0));
+    assert_eq!(site.body(&sent), r#"{"a":12}"#);
 }
 
 #[test]
@@ -532,6 +563,40 @@ fn a_key_that_was_not_wrapped_for_the_gateway_never_opens() {
                 other => panic!("{name} round {round}: {other:?}"),
             }
         }
+    }
+    // Nothing of what stands in for such a key reaches the origin.
+    for name in ["d1", "b1", "b3"] {
+        let site = Site::new(name);
+        let private = PKey::from_rsa(stranger.clone())
+            .expect("key")
+            .private_key_to_der()
+            .expect("der");
+        let mut other = swap_keys(&site.vector.data);
+        if name != "b3" {
+            let origin = super::base64(&site.vector.data["keys"]["swap"][0]["origin"]);
+            other = vec![SwapKey::rsa(&private, &origin).expect("key")];
+        }
+        let mut sent = site.seal(r#"{"a":1}"#);
+        if name == "b3" {
+            // An SM2 ciphertext that was damaged on the way.
+            let body: Value = serde_json::from_slice(&sent.body).expect("json");
+            let key = body["key"].as_str().expect("text");
+            let last = if key.ends_with('0') { "1" } else { "0" };
+            sent.set_member("key", &format!("{}{last}", &key[..key.len() - 1]));
+        }
+        let keys = Keys {
+            swap: &other,
+            page: &[],
+        };
+        sent.with(|request| {
+            let chosen = site.engine.recipe_for(request).expect("recipe");
+            let opened = site.engine.open_request(chosen, &keys);
+            assert!(
+                matches!(opened.outcome, Outcome::Failed(Reason::NotGatewayKey)),
+                "{name}: {opened:?}"
+            );
+            assert!(opened.forward().is_unchanged(), "{name}");
+        });
     }
     // Two gateway keys that both open it say nothing about which origin key to wrap for.
     let site = Site::new("d1");
@@ -649,6 +714,16 @@ fn a_recipe_is_chosen_leniently_and_then_read_exactly() {
             "{content_type} {query} {}",
             String::from_utf8_lossy(body)
         );
+    }
+    // Two content types: an origin may take either, so the names of both readings count.
+    for types in [
+        ["application/json", "application/x-www-form-urlencoded"],
+        ["application/x-www-form-urlencoded", "application/json"],
+    ] {
+        let mut sent = with(types[0], "", br#"{"x":"&k=1&y="}"#);
+        sent.headers
+            .push(("content-type".to_owned(), types[1].into()));
+        assert!(chosen(&sent), "{types:?}");
     }
     let mut zipped = with("application/json", "", b"\x1f\x8b\x08\x00");
     zipped
@@ -1082,4 +1157,126 @@ fn damaged_messages_never_panic() {
             });
         }
     }
+}
+
+/// A part the recipe neither decrypts nor lists does not open.
+#[test]
+fn a_part_the_recipe_does_not_name_does_not_open() {
+    let site = Site::new("f4");
+    let recipes = |beside: &[&str]| {
+        json!({"recipes": [{
+            "name": "parts",
+            "when": {"path": ["/f4/*"]},
+            "request": {
+                "let": {"iv": "body | part 1/3 '.' | hex"},
+                "data": "body | part 2/3 '.' | base64 | aes-cbc secret:k iv=iv",
+                "beside": beside
+            }
+        }]})
+    };
+    let secrets = BTreeMap::from([(
+        "k".to_owned(),
+        Zeroizing::new("0123456789abcdef".to_owned()),
+    )]);
+    let sent = site.seal(PLAIN);
+    let unnamed = engine(&recipes(&[]), secrets.clone());
+    assert!(matches!(
+        outcome(&unnamed, &Keys::default(), &sent),
+        Outcome::Failed(Reason::UnknownField)
+    ));
+    let listed = engine(&recipes(&["body | part 0/3 '.'"]), secrets);
+    let found = outcome(&listed, &Keys::default(), &sent);
+    assert_eq!(judged_body(&found), PLAIN);
+    assert_eq!(judged_query(&found)[0].0, "part0");
+}
+
+/// A request position that the response half reads is judged, however the response is written.
+#[test]
+fn what_the_response_reads_of_the_request_is_judged() {
+    let site = Site::new("a2");
+    let key = site.vector.data["keys"]["secrets"]["a2"]
+        .as_str()
+        .expect("key")
+        .as_bytes()
+        .to_vec();
+    let iv = "fedcba9876543210";
+    let step = "base64 | aes-cbc secret:a2 iv=request.json:ts";
+    let answer = json!({"r": b64(&encrypt(
+        openssl::symm::Cipher::aes_128_cbc(),
+        &key,
+        Some(iv.as_bytes()),
+        br#"{"ok":1}"#,
+    ))})
+    .to_string();
+    for (response, expected) in [
+        (json!({"data": format!("json:r | {step}")}), r#"{"ok":1}"#),
+        // Field by field, the text takes the place of its ciphertext.
+        (json!({"fields": {"json:r": step}}), r#"{"r":"{\"ok\":1}"}"#),
+    ] {
+        let recipes = json!({"recipes": [{
+            "name": "reads",
+            "when": {"path": ["/a2/*"]},
+            "request": {"data": "json:encryptData | base64 | aes-ecb secret:a2"},
+            "response": response
+        }]});
+        let engine = engine(&recipes, secrets(&site.vector.data));
+        let mut sent = site.seal(PLAIN);
+        let text = String::from_utf8(sent.body).expect("text");
+        sent.body = format!(r#"{},"ts":"{iv}"}}"#, &text[..text.len() - 1]).into();
+        sent.with(|request| {
+            let chosen = engine.recipe_for(request).expect("recipe");
+            let opened = engine.open_request(chosen, &Keys::default());
+            assert_eq!(
+                judged_query(&opened.outcome),
+                [pair("ts", iv)],
+                "{response}"
+            );
+            let answered = Response {
+                headers: &[],
+                body: answer.as_bytes(),
+            };
+            match engine.open_response(&opened, &answered, &Keys::default()) {
+                Answer::Opened(content) => {
+                    assert_eq!(String::from_utf8_lossy(&content), expected);
+                }
+                other => panic!("{response}: {other:?}"),
+            }
+        });
+    }
+}
+
+/// PKCS#1 v1.5 has at least eight bytes of padding; fewer is not what any page writes.
+#[test]
+fn padding_shorter_than_eight_bytes_does_not_open() {
+    let site = Site::new("d1");
+    let gateway = swap_private(&site.vector);
+    let width = gateway.size() as usize;
+    for (padding, opens) in [(8, true), (7, false)] {
+        let content = vec![b'p'; width - 3 - padding];
+        let mut block = vec![0, 2];
+        block.resize(2 + padding, 0xaa);
+        block.push(0);
+        block.extend(&content);
+        let mut sealed = vec![0; width];
+        gateway
+            .public_encrypt(&block, &mut sealed, openssl::rsa::Padding::NONE)
+            .expect("encrypt");
+        let mut sent = site.seal("x");
+        sent.set_member("password", &b64(&sealed));
+        match site.outcome(&sent) {
+            Outcome::Opened(_) if opens => {}
+            Outcome::Failed(Reason::NotGatewayKey) if !opens => {}
+            other => panic!("{padding} bytes of padding: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn content_nests_only_so_deep() {
+    let site = Site::new("a1");
+    let nested =
+        |arrays: usize| format!(r#"{{"a":{}1{}}}"#, "[".repeat(arrays), "]".repeat(arrays));
+    // The object, the lists and the number in them: 32 levels below the top open, 33 do not.
+    assert_eq!(site.body(&site.seal(&nested(31))), nested(31));
+    site.fails(&site.seal(&nested(32)), Reason::NotJson);
 }
