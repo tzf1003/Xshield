@@ -1,5 +1,5 @@
 use super::*;
-use crate::context::business::TargetEvidence;
+use crate::context::business::{TargetDetail, TargetEvidence};
 use crate::context::log::JevRecord;
 use crate::context::trace::{TraceBusinessAi, TraceValue};
 
@@ -73,6 +73,17 @@ fn writes_to_unseen_objects_reach_the_threshold() {
     let risk = scored(&mut ledger, row("DELETE", "delete", "absent", "o5"), LATER).unwrap();
     assert_eq!(risk.kinds, [RiskKind::UnseenObject]);
     assert_eq!((risk.score, risk.would_ban), (100, true));
+}
+
+#[test]
+fn a_value_shown_as_another_kind_does_not_count() {
+    let mut ledger = ledger();
+    let mut record = row("DELETE", "delete", "absent", "o1");
+    record.trace.business_ai.as_mut().unwrap().targets[0].detail = TargetDetail {
+        shown: Shown::OtherKind,
+        ..TargetDetail::default()
+    };
+    assert_eq!(scored(&mut ledger, record, LATER), None);
 }
 
 #[test]
