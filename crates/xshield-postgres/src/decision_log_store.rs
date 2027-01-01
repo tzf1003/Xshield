@@ -308,6 +308,9 @@ pub struct RequestFilter {
     pub site_version: Option<i64>,
     /// Whether the request matched an entry (`Some(true)`) or not.
     pub entry: Option<bool>,
+    /// Rows that added to an attacker score (`Some(false)`), or only those where a ban
+    /// would have followed (`Some(true)`).
+    pub would_ban: Option<bool>,
     /// Whether rows whose `decision_path` is `bypass` or `unknown_site` are
     /// included. When false, they are hidden.
     pub include_unjudged: bool,
@@ -497,6 +500,15 @@ fn push_jev_filter(query: &mut QueryBuilder<Postgres>, filter: &RequestFilter) {
         }
         Some(false) => {
             query.push(" AND trace->>'entry' IS NULL");
+        }
+        None => {}
+    }
+    match filter.would_ban {
+        Some(true) => {
+            query.push(" AND trace->'risk'->>'would_ban' = 'true'");
+        }
+        Some(false) => {
+            query.push(" AND trace->'risk' IS NOT NULL");
         }
         None => {}
     }
@@ -1093,6 +1105,21 @@ mod tests {
         let plain = filter_sql(&window());
         assert!(!plain.contains("AND jev IS NOT NULL"));
         assert!(!plain.contains("AND session <> ''"));
+    }
+
+    #[test]
+    fn risk_conditions_read_the_trace() {
+        let scored = filter_sql(&RequestFilter {
+            would_ban: Some(false),
+            ..window()
+        });
+        assert!(scored.contains("AND trace->'risk' IS NOT NULL"));
+        let would_ban = filter_sql(&RequestFilter {
+            would_ban: Some(true),
+            ..window()
+        });
+        assert!(would_ban.contains("AND trace->'risk'->>'would_ban' = 'true'"));
+        assert!(!filter_sql(&window()).contains("'risk'"));
     }
 
     /// Rows written to a probe day for the plan checks: enough that the planner's

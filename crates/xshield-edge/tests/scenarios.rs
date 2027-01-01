@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use pingora::prelude::Opt;
 use serde_json::{Value, json};
+use xshield_core::context::risk::RiskKind;
 use xshield_core::context::trace::{TRACE_BYTES_MAX, TRACE_NAME_BYTES_MAX, TRACE_PATH_BYTES_MAX};
 use xshield_core::context::{Attempt, DecisionPath, DecisionRecord, Outcome, SiteSpec, Skip};
 use xshield_edge::proxy::EdgeProxy;
@@ -708,13 +709,24 @@ fn a6_a7_a_redeemed_share_opens_and_an_unredeemed_one_does_not() {
 #[test]
 fn b2_injection_in_an_allowed_place_is_refused() {
     get("enforce.test", "/api/patients?who=b2", Some("s-b2"));
-    let attack = get(
+    // A page script's request, as a browser marks it.
+    let attack = call_with(
         "enforce.test",
+        "GET",
         "/api/patients/patient-B-b2?q=1%27%20UNION%20SELECT%20password%20FROM%20users",
         Some("s-b2"),
+        &[
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Sec-Fetch-Dest", "empty"),
+        ],
+        b"",
     );
     assert_eq!(attack.status, 403);
     assert_eq!(origin_saw("/api/patients/patient-B-b2?q="), 0);
+    // The refusal is scored on the row; nothing is banned (docs/01 section 1.9).
+    let risk = record(&attack).trace.risk.expect("a scored refusal");
+    assert!(risk.kinds.contains(&RiskKind::Attack), "{risk:?}");
+    assert!(risk.points >= 35, "{risk:?}");
 }
 
 #[test]

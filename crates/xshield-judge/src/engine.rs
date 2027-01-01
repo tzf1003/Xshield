@@ -14,7 +14,6 @@ pub(crate) mod flow;
 pub(crate) mod styles;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::time::{Duration, Instant};
@@ -23,6 +22,7 @@ use futures_util::{StreamExt, stream};
 use sha2::{Digest, Sha256};
 use xshield_core::context::ActionMode;
 use xshield_core::context::learning::body_route_key;
+use xshield_core::context::risk::address_group;
 use xshield_core::context::trace::{TRACE_PATH_BYTES_MAX, TraceAction, TraceFunction};
 use xshield_core::context::{
     Attempt, Conclusion, ContextKind, Continued, DecisionPath, DecisionRecord,
@@ -3654,25 +3654,6 @@ impl<'a> EchoFilter<'a> {
 fn value_tokens(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | '+')))
         .filter(|token| !token.is_empty())
-}
-
-/// The group a client address belongs to, for the limits on what one source can do (docs/02
-/// section 2.5): an IPv4 address by itself, an IPv6 address by its first 64 bits (a /64 is one
-/// user or one site, and an attacker holds the whole of it), an IPv4-mapped IPv6 address as the
-/// IPv4 address it carries. Text that is not an address, an empty one included, is a group of its
-/// own as it stands.
-fn address_group(client: &str) -> Cow<'_, str> {
-    match client
-        .parse::<IpAddr>()
-        .map(|address| address.to_canonical())
-    {
-        Ok(IpAddr::V4(address)) => Cow::Owned(address.to_string()),
-        Ok(IpAddr::V6(address)) => {
-            let [first, second, third, fourth, ..] = address.segments();
-            Cow::Owned(format!("{first:x}:{second:x}:{third:x}:{fourth:x}::/64"))
-        }
-        Err(_) => Cow::Borrowed(client),
-    }
 }
 
 /// The route resolution of an observed response: the one the edge computed, or the

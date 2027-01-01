@@ -90,6 +90,7 @@ export const FILTER_KEYS = [
   "ms",
   "version",
   "entry",
+  "risk",
   "site",
 ] as const;
 
@@ -115,6 +116,7 @@ const API_NAME: Record<FilterKey, string> = {
   ms: "min_ms",
   version: "site_version",
   entry: "entry",
+  risk: "risk",
   site: "site",
 };
 
@@ -227,6 +229,11 @@ function parseKeyed(
       return value === "true" || value === "false"
         ? { name: "entry", value }
         : { error: "entry 只能是 true 或 false" };
+    }
+    case "risk": {
+      return value === "scored" || value === "would_ban"
+        ? { name: "risk", value }
+        : { error: "risk 只能是 scored 或 would_ban" };
     }
     case "site": {
       return /^[a-z0-9_-]{1,64}$/.test(value) ? { name: "site", value } : { error: "站点名不合法" };

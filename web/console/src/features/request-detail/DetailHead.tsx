@@ -16,7 +16,7 @@ import { OutcomeTag } from "../../ui/Badges.tsx";
 import { AuditDecisionTag, AuditJevCell } from "./BusinessAudit.tsx";
 import { CopyButton } from "../../ui/RequestRef.tsx";
 import { SafeText } from "../../ui/SafeText.tsx";
-import { REDACTED } from "./detail-model.ts";
+import { REDACTED, riskNote } from "./detail-model.ts";
 import { businessExplanation } from "./business-ai.ts";
 
 /**
@@ -213,6 +213,7 @@ export function DetailHead({ detail, requestId }: { detail: RequestDetail; reque
             {fmtLocalDateTime(summary.at_millis)}（UTC {utcClock}）
           </span>
           <span>状态 {summary.status ?? "—"}</span>
+          {trace.risk !== undefined ? <span>{riskNote(trace.risk)}</span> : null}
           <span className="tnum">
             {fmtMs(total)}
             {judge !== null || origin !== null
