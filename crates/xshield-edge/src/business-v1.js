@@ -1421,9 +1421,7 @@
         continue;
       }
       const key = item.object + ':' + item.action;
-      // A hidden button answers for nothing; inline editing commonly hides
-      // the row's own named button and leaves only the box to ask instead.
-      const other = found.get(key), box = fills(el) || !pressable(el) || item.state === 'hidden';
+      const other = found.get(key), box = fills(el) || !pressable(el);
       // The edge accepts one entry per (object, action). Only an explicitly
       // selected control can break a tie between distinct response IDs.
       if (other === null || (other && other.source !== item.source)) {

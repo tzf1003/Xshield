@@ -628,6 +628,16 @@ async function main() {
       await tab.context.close();
       checks++;
     }
+    // A hidden button only gives way to a box someone actually used; an
+    // untouched field beside it is not evidence on its own. open()'s own
+    // warm-up ping is the first report, before anything touches the row.
+    {
+      const tab = await open(browser);
+      const item = tab.reports[0].items.find(i => i.object === '532' && i.action === 'edit');
+      assert.equal(item?.state, 'hidden', 'a box nobody touched does not stand in for a hidden button');
+      await tab.context.close();
+      checks++;
+    }
     // A click on nothing, right after leaving a filled-in box, is the person
     // clicking elsewhere on the page, not giving up the box's own evidence.
     {
