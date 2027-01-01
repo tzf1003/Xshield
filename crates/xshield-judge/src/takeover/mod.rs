@@ -1,0 +1,502 @@
+//! Opening the traffic of a site whose application encrypts it itself, by the site's recipes
+//! (`xshield_core::context::takeover`), and handing it back to the origin in the form it knows.
+//!
+//! The gateway must read exactly what the origin reads. Whatever two readers could take two ways
+//! does not open: a repeated name, a lax encoding, a second document after the first, a field next
+//! to the ciphertext that the recipe neither reads nor lists.
+//!
+//! This module does not touch the proxy: it takes a request or response as bytes and says what is
+//! to be judged and what is to be forwarded.
+
+mod content;
+mod crypto;
+mod load;
+mod message;
+mod run;
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use xshield_core::context::takeover::{Half, Recipe, Takeover};
+use zeroize::Zeroizing;
+
+pub use crypto::{KeyError, PageKey, SwapKey};
+pub use load::{LoadError, LoadReason};
+
+use crypto::Bytes;
+use message::{Message, Reading};
+use run::{Run, Saved};
+
+/// Why a message did not open. The codes go to the log; the caller never shows them to a client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// Something the recipe reads is not there.
+    Missing,
+    /// A name is written twice.
+    Duplicate,
+    /// An encoding, a text or a number of parts is not what the recipe says.
+    Encoding,
+    /// A key is missing, has the wrong size or does not open.
+    Key,
+    /// The key was not wrapped for the gateway.
+    NotGatewayKey,
+    /// The ciphertext does not decrypt.
+    Cipher,
+    /// The signature does not match.
+    Signature,
+    /// The content is not one unambiguous JSON document.
+    NotJson,
+    /// The content is not text where text is needed.
+    NotText,
+    /// A field next to the ciphertext that the recipe neither reads nor lists.
+    UnknownField,
+    /// One name holds two values, or the content does not fit the message around it.
+    Conflict,
+    /// Too much to decrypt.
+    TooLarge,
+}
+
+impl Reason {
+    /// The stable code of the reason.
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Duplicate => "duplicate",
+            Self::Encoding => "encoding",
+            Self::Key => "key",
+            Self::NotGatewayKey => "not_gateway_key",
+            Self::Cipher => "cipher",
+            Self::Signature => "signature",
+            Self::NotJson => "not_json",
+            Self::NotText => "not_text",
+            Self::UnknownField => "unknown_field",
+            Self::Conflict => "conflict",
+            Self::TooLarge => "too_large",
+        }
+    }
+}
+
+/// A request as the gateway received it.
+#[derive(Clone, Copy)]
+pub struct Request<'a> {
+    /// The path, without the query.
+    pub path: &'a str,
+    /// The query string, without `?`.
+    pub query: &'a str,
+    /// The headers, one entry per occurrence.
+    pub headers: &'a [(&'a str, &'a [u8])],
+    /// The whole body.
+    pub body: &'a [u8],
+}
+
+/// A response as the origin sent it.
+#[derive(Clone, Copy)]
+pub struct Response<'a> {
+    /// The headers, one entry per occurrence.
+    pub headers: &'a [(&'a str, &'a [u8])],
+    /// The whole body.
+    pub body: &'a [u8],
+}
+
+/// The keys that change while the gateway runs, given with each call.
+#[derive(Clone, Copy, Default)]
+pub struct Keys<'a> {
+    /// The pairs swapped into the site's pages.
+    pub swap: &'a [SwapKey],
+    /// The keys that page scripts made, which open responses.
+    pub page: &'a [PageKey],
+}
+
+/// What to judge instead of what the message carried.
+#[derive(Default)]
+pub struct Judged {
+    /// The body to judge; `None` keeps the message's body.
+    pub body: Option<Zeroizing<Vec<u8>>>,
+    /// The media type of `body` when it differs from the message's.
+    pub content_type: Option<&'static str>,
+    /// The query string to judge, without `?`; `None` keeps the message's.
+    pub query: Option<String>,
+}
+
+impl fmt::Debug for Judged {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Judged")
+            .field("body_bytes", &self.body.as_ref().map(|body| body.len()))
+            .field("content_type", &self.content_type)
+            .field("query_bytes", &self.query.as_ref().map(String::len))
+            .finish()
+    }
+}
+
+/// What came of opening a request.
+#[derive(Debug)]
+pub enum Outcome {
+    /// Nothing was encrypted: the request is judged as it is.
+    Nothing,
+    /// The request opened.
+    Opened(Judged),
+    /// The request does not open.
+    Failed(Reason),
+}
+
+/// What came of opening a response.
+#[derive(Debug)]
+pub enum Answer {
+    /// The response is not encrypted.
+    NotEncrypted,
+    /// The content of the response.
+    Opened(Zeroizing<Vec<u8>>),
+    /// The response does not open.
+    Failed(Reason),
+}
+
+/// What to change before forwarding. Everything not named here is forwarded as it came.
+#[derive(Default)]
+pub struct Forward {
+    /// Headers to replace, by the name as received.
+    pub headers: Vec<(String, Vec<u8>)>,
+    /// The new query string, without `?`.
+    pub query: Option<String>,
+    /// The new body.
+    pub body: Option<Vec<u8>>,
+}
+
+impl Forward {
+    /// Whether the request goes on exactly as it came.
+    #[must_use]
+    pub fn is_unchanged(&self) -> bool {
+        self.headers.is_empty() && self.query.is_none() && self.body.is_none()
+    }
+}
+
+impl fmt::Debug for Forward {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Forward")
+            .field("headers", &self.headers.len())
+            .field("query", &self.query.is_some())
+            .field("body_bytes", &self.body.as_ref().map(Vec::len))
+            .finish()
+    }
+}
+
+/// An opened request, kept until its response has been opened.
+pub struct Opened {
+    recipe: usize,
+    /// What to judge.
+    pub outcome: Outcome,
+    forward: Forward,
+    saved: Saved,
+}
+
+impl Opened {
+    /// What to forward. The same each time it is asked, so a retry sends the same bytes.
+    #[must_use]
+    pub fn forward(&self) -> &Forward {
+        &self.forward
+    }
+}
+
+impl fmt::Debug for Opened {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Opened")
+            .field("recipe", &self.recipe)
+            .field("outcome", &self.outcome)
+            .field("forward", &self.forward)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The recipes of one site with the keys they name, ready to run.
+pub struct Engine {
+    takeover: Takeover,
+    secrets: BTreeMap<String, Zeroizing<String>>,
+    rsa: BTreeMap<String, openssl::pkey::PKey<openssl::pkey::Private>>,
+    sm2: BTreeMap<String, openssl::pkey::PKey<openssl::pkey::Private>>,
+    /// The `let` values of each half that depend on secrets alone, computed once.
+    fixed: Vec<[BTreeMap<String, Bytes>; 2]>,
+}
+
+impl fmt::Debug for Engine {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Engine")
+            .field("recipes", &self.takeover.recipes().len())
+            .finish_non_exhaustive()
+    }
+}
+
+const REQUEST: usize = 0;
+const RESPONSE: usize = 1;
+
+impl Engine {
+    fn recipe(&self, index: usize) -> Option<&Recipe> {
+        self.takeover.recipes().get(index)
+    }
+
+    /// The name of a recipe chosen by [`Engine::recipe_for`].
+    #[must_use]
+    pub fn recipe_name(&self, index: usize) -> Option<&str> {
+        self.recipe(index).map(|recipe| recipe.name.as_str())
+    }
+
+    fn secret(&self, name: &str) -> Result<Bytes, Reason> {
+        self.secrets
+            .get(name)
+            .map(|text| Zeroizing::new(text.as_bytes().to_vec()))
+            .ok_or(Reason::Key)
+    }
+
+    fn rsa_secret(
+        &self,
+        name: &str,
+    ) -> Result<&openssl::pkey::PKey<openssl::pkey::Private>, Reason> {
+        self.rsa.get(name).ok_or(Reason::Key)
+    }
+
+    fn sm2_secret(
+        &self,
+        name: &str,
+    ) -> Result<&openssl::pkey::PKey<openssl::pkey::Private>, Reason> {
+        self.sm2.get(name).ok_or(Reason::Key)
+    }
+
+    /// The first recipe whose path matches and whose positions the request seems to have.
+    ///
+    /// Choosing is lenient on purpose: a request that is broken or has one name twice must still
+    /// reach its recipe, which refuses it, rather than pass for a plain request.
+    #[must_use]
+    pub fn recipe_for(&self, request: &Request<'_>) -> Option<usize> {
+        let message = message(request.query, request.headers, request.body);
+        let reading = Reading::new(&message);
+        self.takeover.recipes().iter().position(|recipe| {
+            recipe
+                .when
+                .paths
+                .iter()
+                .any(|path| content::path_matches(path, request.path))
+                && recipe
+                    .when
+                    .has
+                    .iter()
+                    .all(|location| content::seems_to_have(&reading, location))
+        })
+    }
+
+    /// Opens a request by the recipe [`Engine::recipe_for`] chose.
+    #[must_use]
+    pub fn open_request(&self, recipe: usize, request: &Request<'_>, keys: &Keys<'_>) -> Opened {
+        let original = message(request.query, request.headers, request.body);
+        let chosen = self.recipe(recipe);
+        let Some((chosen, half)) = chosen.and_then(|r| Some((r, r.request.as_ref()?))) else {
+            // A recipe with no request half leaves requests as they are.
+            let outcome = if chosen.is_some() {
+                Outcome::Nothing
+            } else {
+                Outcome::Failed(Reason::Missing)
+            };
+            return Opened {
+                recipe,
+                outcome,
+                forward: Forward::default(),
+                saved: Saved {
+                    message: original,
+                    lets: BTreeMap::new(),
+                },
+            };
+        };
+        let (outcome, forward, lets) = self.run_request(recipe, chosen, half, &original, keys);
+        Opened {
+            recipe,
+            outcome,
+            forward,
+            saved: Saved {
+                message: original,
+                lets,
+            },
+        }
+    }
+
+    fn run_request(
+        &self,
+        index: usize,
+        recipe: &Recipe,
+        half: &Half,
+        original: &Message,
+        keys: &Keys<'_>,
+    ) -> (Outcome, Forward, run::Lets) {
+        let mut run = Run::new(self, keys, original, None, &self.fixed[index][REQUEST]);
+        run.compute(half);
+        let read = content::reads(recipe);
+        let bare = content::bare(&run.reading, half, &read);
+        let mut failed = bare.err();
+        let bare = bare.unwrap_or(false);
+        // A value of the message that a `let` reads may be absent from a bare request.
+        let broken = half.lets.iter().find_map(|item| {
+            run.lets
+                .get(&item.name)
+                .and_then(|value| value.as_ref().err().copied())
+                .filter(|&reason| !(bare && reason == Reason::Missing))
+        });
+        failed = failed.or(broken);
+        // The signature is checked either way: only one that was right is made again.
+        let signed = run.signature(half);
+        if !bare {
+            failed = failed.or(match signed {
+                Ok(true) => None,
+                Ok(false) => Some(Reason::Signature),
+                Err(reason) => Some(reason),
+            });
+        }
+        let mut judged = None;
+        if !bare && failed.is_none() {
+            match content::request(&mut run, half, &read) {
+                Ok(found) => judged = Some(found),
+                Err(reason) => failed = Some(reason),
+            }
+        }
+        // A failed asymmetric step outweighs whatever the filler bytes caused after it.
+        failed = run.poison.or(failed);
+        let forward = self.forward(half, original, &mut run, matches!(signed, Ok(true)), keys);
+        let outcome = match (failed, judged) {
+            (Some(reason), _) => Outcome::Failed(reason),
+            (None, Some(judged)) => Outcome::Opened(judged),
+            (None, None) => Outcome::Nothing,
+        };
+        (outcome, forward, run.lets)
+    }
+
+    /// The original message with the unwrapped keys wrapped for the origin.
+    fn forward(
+        &self,
+        half: &Half,
+        original: &Message,
+        run: &mut Run<'_>,
+        was_signed: bool,
+        keys: &Keys<'_>,
+    ) -> Forward {
+        if run.rewraps.is_empty() {
+            return Forward::default();
+        }
+        let mut changed = original.clone();
+        if run::rewrap(&mut changed, keys, &run.rewraps).is_err() {
+            return Forward::default();
+        }
+        if was_signed && let Some(sign) = &half.sign {
+            // `let`s that did not come from a swapped key are read again from the new message.
+            let mut again = Run::new(self, keys, &changed, None, &BTreeMap::new());
+            for item in &half.lets {
+                let value = if item.pipeline.swap_at().is_some() {
+                    run.lets.get(&item.name).cloned()
+                } else {
+                    Some(again.eval(&item.pipeline, true, false))
+                };
+                if let Some(value) = value {
+                    again.lets.insert(item.name.clone(), value);
+                }
+            }
+            let new = again.eval(&sign.is, true, false);
+            let old = again.eval(&sign.at, true, false);
+            drop(again);
+            if let (Ok(new), Ok(old)) = (new, old)
+                && new != old
+                && let Some(location) = sign.at.location()
+            {
+                // Writing cannot fail on a value the message was just read from.
+                let mut signed = changed.clone();
+                if run::put(&mut signed, location, &sign.at.steps, new.to_vec()).is_ok() {
+                    changed = signed;
+                }
+            }
+        }
+        Forward {
+            headers: changed
+                .headers
+                .iter()
+                .zip(&original.headers)
+                .filter(|(new, old)| new.1 != old.1)
+                .map(|(new, _)| new.clone())
+                .collect(),
+            query: (changed.query != original.query).then_some(changed.query),
+            body: (changed.body != original.body).then_some(changed.body),
+        }
+    }
+
+    /// Opens the response of an opened request.
+    #[must_use]
+    pub fn open_response(
+        &self,
+        request: &Opened,
+        response: &Response<'_>,
+        keys: &Keys<'_>,
+    ) -> Answer {
+        let Some(half) = self
+            .recipe(request.recipe)
+            .and_then(|r| r.response.as_ref())
+        else {
+            return Answer::NotEncrypted;
+        };
+        let message = message("", response.headers, response.body);
+        let mut run = Run::new(
+            self,
+            keys,
+            &message,
+            Some(&request.saved),
+            &self.fixed[request.recipe][RESPONSE],
+        );
+        // A condition on a compressed body could not be told, and would read as not met.
+        let encoded = !message.body.is_empty() && content::content_encoded(&run.reading);
+        if let Some(condition) = &half.when
+            && (!encoded || content::reads_headers_only(condition))
+        {
+            match content::holds(&run.reading, condition) {
+                Ok(true) => {}
+                Ok(false) => return Answer::NotEncrypted,
+                Err(reason) => return Answer::Failed(reason),
+            }
+        }
+        if encoded {
+            return Answer::Failed(Reason::Encoding);
+        }
+        match content::plain_answer(&run.reading, half) {
+            Ok(true) => return Answer::NotEncrypted,
+            Ok(false) => {}
+            Err(reason) => return Answer::Failed(reason),
+        }
+        run.compute(half);
+        let result = (|| {
+            if let Some(reason) = half.lets.iter().find_map(|item| {
+                run.lets
+                    .get(&item.name)
+                    .and_then(|value| value.as_ref().err().copied())
+            }) {
+                return Err(reason);
+            }
+            if !run.signature(half)? {
+                return Err(Reason::Signature);
+            }
+            content::response(&mut run, half)
+        })();
+        if let Some(reason) = run.poison {
+            return Answer::Failed(reason);
+        }
+        match result {
+            Ok(content) => Answer::Opened(content),
+            Err(reason) => Answer::Failed(reason),
+        }
+    }
+}
+
+fn message(query: &str, headers: &[(&str, &[u8])], body: &[u8]) -> Message {
+    Message {
+        headers: headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.to_vec()))
+            .collect(),
+        query: query.to_owned(),
+        body: body.to_vec(),
+    }
+}

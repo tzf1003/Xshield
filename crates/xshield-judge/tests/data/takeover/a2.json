@@ -1,0 +1,105 @@
+{
+ "protocol": "a2",
+ "about": "AES-128-ECB in a JSON field; the answer says whether it is encrypted",
+ "takeover": {
+  "recipes": [
+   {
+    "name": "a2",
+    "when": {
+     "path": [
+      "/a2/*"
+     ],
+     "has": [
+      "json:encryptData"
+     ]
+    },
+    "request": {
+     "data": "json:encryptData | base64 | aes-ecb secret:a2"
+    },
+    "response": {
+     "when": {
+      "equals": {
+       "json:dataType": "10"
+      }
+     },
+     "data": "json:data | base64 | aes-ecb secret:a2"
+    }
+   }
+  ]
+ },
+ "keys": {
+  "secrets": {
+   "a2": "test-key-a2-0016"
+  }
+ },
+ "exchanges": [
+  {
+   "name": "list",
+   "request": {
+    "method": "POST",
+    "path": "/a2/list",
+    "query": "",
+    "headers": [
+     [
+      "x-token",
+      "tok-a2"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"encryptData\":\"LsfQbtIHJJQMn13JIAKBpEg7YOkVLSbjDhYFaC0hoqs=\"}"
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"code\":0,\"dataType\":10,\"data\":\"2H48HI3QXHyyAEuvRz3wCbpYdIvPAn9VMPMNphnJkTgDdWqMyKq9/742R6/LzG4Xct35N2MryMNNQ9nYWY5uww+DyDt7l4XuTIpZgMNku92im7eWn3hfZh1tzd6tCgwZ\"}"
+   },
+   "recipe": "a2",
+   "opens": {
+    "body": "{\"page\":1,\"kw\":\"王\"}"
+   },
+   "answerOpens": "{\"code\":0,\"dataType\":10,\"data\":{\"code\":200,\"rows\":[{\"userId\":7,\"name\":\"王护士\"},{\"userId\":8,\"name\":\"李护士\"}],\"page\":1}}"
+  },
+  {
+   "name": "reset",
+   "request": {
+    "method": "POST",
+    "path": "/a2/reset",
+    "query": "",
+    "headers": [
+     [
+      "x-token",
+      "tok-a2"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"encryptData\":\"sBZYSlnTHQREHkTx0nsgmkvKtZ+X2NENQpmxX2N5FjPMaK9JWPgjNkmAahlga7jp+yKD98PSCNFNx9Hnmod6ohwUcdPmcTxXYzVtChDMYZUHSKG2WY9nbjT8Cdr4tJxLy/q5lhjRRqLhEbJUavvWibOS897QiGYBXWbeTl61JfgvMed8BMcTwal4IWPc9klM\"}"
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"code\":0,\"dataType\":10,\"data\":\"QnGkM16Xt7rhoXqcY9MBfVplkgW/NuiDjlX4UerKefA=\"}"
+   },
+   "recipe": "a2",
+   "opens": {
+    "body": "{\"userId\":7,\"password\":\"New#\\\"\\\\a2\",\"remark\":\"备注 é 😀 <b>&amp;</b> 1+1=2, 50%\\n第二行\",\"tags\":[\"a\",\"b\"],\"keep\":null,\"n\":12.5}"
+   },
+   "answerOpens": "{\"code\":0,\"dataType\":10,\"data\":{\"code\":200,\"reset\":7}}"
+  }
+ ]
+}

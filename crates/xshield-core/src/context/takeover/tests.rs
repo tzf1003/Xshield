@@ -1,0 +1,443 @@
+use super::*;
+
+fn section(recipe: &str) -> String {
+    format!(r#"{{"recipes":[{recipe}]}}"#)
+}
+
+/// A recipe with this request half.
+fn request(half: &str) -> String {
+    section(&format!(
+        r#"{{"name":"r","when":{{"path":["/api/*"]}},"request":{half}}}"#
+    ))
+}
+
+/// A recipe with this response half, after a request half that defines `key`.
+fn response(half: &str) -> String {
+    section(&format!(
+        r#"{{"name":"r","when":{{"path":["/api/*"]}},
+            "request":{{"let":{{"key":"header:k | base64 | rsa-pkcs1 swap"}},"data":"body | base64 | aes-ecb key"}},
+            "response":{half}}}"#
+    ))
+}
+
+#[track_caller]
+fn rejected(text: &str, at: &str, reason: TakeoverReason) {
+    let error = Takeover::from_json(text).expect_err("must be rejected");
+    assert_eq!((error.at.as_str(), error.reason), (at, reason), "{error}");
+}
+
+#[track_caller]
+fn accepted(text: &str) -> Takeover {
+    Takeover::from_json(text).expect("a valid section")
+}
+
+#[test]
+fn the_example_of_the_design_is_read_and_written_back() {
+    let text = section(
+        r#"{"name":"ruoyi-vue-plus",
+        "when":{"path":["/prod-api/*"],"has":["header:encrypt-key"]},
+        "request":{"let":{"key":"header:encrypt-key | base64 | rsa-pkcs1 swap | base64"},"data":"body | base64 | aes-ecb key"},
+        "response":{"when":{"has":["header:encrypt-key"]},
+            "let":{"key":"header:encrypt-key | base64 | rsa-pkcs1 page | base64"},"data":"body | base64 | aes-ecb key"}}"#,
+    );
+    let takeover = accepted(&text);
+    let written = serde_json::to_string(&takeover).expect("json");
+    assert_eq!(accepted(&written), takeover);
+    assert_eq!(takeover.recipes()[0].name, "ruoyi-vue-plus");
+    let request = takeover.recipes()[0]
+        .request
+        .as_ref()
+        .expect("a request half");
+    assert_eq!(request.lets[0].pipeline.swap_at(), Some(1));
+    assert!(!request.lets[0].fixed);
+}
+
+#[test]
+fn lets_are_put_after_what_they_use_and_marked_when_secrets_alone_make_them() {
+    let takeover = accepted(&request(
+        r#"{"let":{"a":"= {b} | md5","b":"= {secret:s}","c":"= {header:t}{a}"},
+            "data":"body | base64 | aes-ecb c"}"#,
+    ));
+    let lets = &takeover.recipes()[0].request.as_ref().expect("half").lets;
+    let found: Vec<(&str, bool)> = lets
+        .iter()
+        .map(|item| (item.name.as_str(), item.fixed))
+        .collect();
+    assert_eq!(found, [("b", true), ("a", true), ("c", false)]);
+}
+
+#[test]
+fn templates_hold_positions_values_and_pipelines() {
+    let takeover = accepted(&request(
+        r#"{"data":"json:d | base64 | aes-ecb secret:k",
+            "sign":{"at":"json:sign","is":"= {json:ts}|{json:p | base64 | field iv}{secret:salt} | sha256"}}"#,
+    ));
+    let sign = takeover.recipes()[0]
+        .request
+        .as_ref()
+        .and_then(|h| h.sign.clone());
+    let Some(Source::Template(pieces)) = sign.map(|sign| sign.is.source) else {
+        panic!("a template");
+    };
+    assert_eq!(pieces.len(), 4, "{pieces:?}");
+    assert_eq!(pieces[1], Piece::Text("|".into()));
+    assert!(matches!(pieces[2], Piece::Pipeline(_)));
+}
+
+#[test]
+fn the_shape_of_the_section_is_strict() {
+    for (text, at, reason) in [
+        ("[]", "section", TakeoverReason::Shape),
+        (r#"{"recipes":null}"#, "recipes", TakeoverReason::Shape),
+        (r#"{"recipes":[]}"#, "recipes", TakeoverReason::Limit),
+        (r#"{"recipes":[],"x":1}"#, "section", TakeoverReason::Shape),
+        (r#"{"recipes":[[]]}"#, "recipes[0]", TakeoverReason::Shape),
+        (
+            r#"{"recipes":[{"name":"a","name":"b"}]}"#,
+            "recipes[0]",
+            TakeoverReason::Shape,
+        ),
+    ] {
+        rejected(text, at, reason);
+    }
+    let half = r#"{"data":"body | base64 | aes-ecb secret:k"}"#;
+    let one = |extra: &str| {
+        section(&format!(
+            r#"{{"name":"r","when":{{"path":["/a"]}},"request":{half}{extra}}}"#
+        ))
+    };
+    rejected(&one(r#","x":1"#), "recipes[0]", TakeoverReason::Shape);
+    rejected(
+        &one(r#","response":null"#),
+        "recipes[0].response",
+        TakeoverReason::Shape,
+    );
+    let twice = format!(r#"{{"name":"r","when":{{"path":["/a"]}},"request":{half}}}"#);
+    rejected(
+        &section(&format!("{twice},{twice}")),
+        "recipes[1].name",
+        TakeoverReason::Name,
+    );
+}
+
+#[test]
+fn required_parts_and_names() {
+    for (half, at, reason) in [
+        (r"{}", "recipes[0].request.data", TakeoverReason::Parts),
+        (
+            r#"{"data":"body | base64","fields":{"json:a":"base64"}}"#,
+            "recipes[0].request.data",
+            TakeoverReason::Parts,
+        ),
+        (
+            r#"{"fields":{}}"#,
+            "recipes[0].request.fields",
+            TakeoverReason::Parts,
+        ),
+        (
+            r#"{"data":"body | base64 | aes-ecb nothing"}"#,
+            "recipes[0].request",
+            TakeoverReason::Undefined,
+        ),
+        (
+            r#"{"let":{"a":"= {b}","b":"= {a}"},"data":"body | base64 | aes-ecb a"}"#,
+            "recipes[0].request.let",
+            TakeoverReason::Cycle,
+        ),
+        (
+            r#"{"let":{"body":"= {secret:s}"},"data":"body | base64 | aes-ecb body"}"#,
+            "recipes[0].request.let[0]",
+            TakeoverReason::Name,
+        ),
+        (
+            r#"{"let":{"a.b":"= {secret:s}"},"data":"body | base64"}"#,
+            "recipes[0].request.let[0]",
+            TakeoverReason::Name,
+        ),
+    ] {
+        rejected(&request(half), at, reason);
+    }
+    rejected(
+        &section(r#"{"name":"r","when":{"path":["/a"]}}"#),
+        "recipes[0].request",
+        TakeoverReason::Parts,
+    );
+    rejected(
+        &section(r#"{"name":"r","when":{"path":[]},"request":{"data":"body | base64"}}"#),
+        "recipes[0].when.path",
+        TakeoverReason::Parts,
+    );
+    rejected(
+        &section(r#"{"name":"r","when":{"path":["x"]},"request":{"data":"body | base64"}}"#),
+        "recipes[0].when.path[0]",
+        TakeoverReason::Syntax,
+    );
+    rejected(
+        &section(
+            r#"{"name":"r","when":{"path":["/a"],"has":["query:*"]},"request":{"data":"body | base64"}}"#,
+        ),
+        "recipes[0].when.has[0]",
+        TakeoverReason::Misplaced,
+    );
+}
+
+#[test]
+fn a_key_is_never_written_in_the_recipe() {
+    for (half, at) in [
+        (
+            r#"{"data":"body | base64 | aes-ecb 'k123456789012345'"}"#,
+            "recipes[0].request.data",
+        ),
+        (
+            r#"{"data":"body | base64 | aes-ecb hex'00112233445566778899aabbccddeeff'"}"#,
+            "recipes[0].request.data",
+        ),
+        (
+            r#"{"data":"body | base64 | cryptojs 'pass'"}"#,
+            "recipes[0].request.data",
+        ),
+        (
+            r#"{"data":"body | base64 | rsa-pkcs1 'key'"}"#,
+            "recipes[0].request.data",
+        ),
+        (
+            r#"{"let":{"k":"= 1234567890123456"},"data":"body | base64 | aes-ecb k"}"#,
+            "recipes[0].request.let.k",
+        ),
+        (
+            r#"{"data":"body | base64","sign":{"at":"json:s","is":"= {json:d} | hmac-sha256 'x'"}}"#,
+            "recipes[0].request.sign.is",
+        ),
+        (
+            r#"{"let":{"k":"= {secret:p} | pbkdf2 'salt' 1000 32 sha256"},"data":"body | base64 | aes-ecb k"}"#,
+            "recipes[0].request.let.k",
+        ),
+    ] {
+        rejected(&request(half), at, TakeoverReason::LiteralKey);
+    }
+}
+
+#[test]
+fn syntax_errors_name_the_item() {
+    for pipeline in [
+        "cookie:a | base64",
+        "body | base32",
+        "body | base64 |",
+        "body | part 3/3 '.'",
+        "body | drop ''",
+        "body | base64 | aes-ecb secret:k iv=secret:k",
+        "body | base64 | aes-cbc secret:k",
+        "body | base64 | aes-cbc secret:k iv=hex'00'",
+        "body | base64 | des-cbc secret:k iv='0123456789abcdef'",
+        "body | base64 | aes-gcm secret:k iv=prefix pad=zero",
+        "body | base64 | rsa-pkcs1",
+        "body | slice 9 2",
+        "= {json:a",
+        "= a}b{json:a}",
+        "= {{json:a}}",
+        "header:a b",
+        "json:a..b",
+        "json:items[] | base64",
+    ] {
+        let text = request(&format!(
+            r#"{{"data":"body | base64","sign":{{"at":"json:s","is":{}}}}}"#,
+            serde_json::to_string(pipeline).expect("json")
+        ));
+        rejected(&text, "recipes[0].request.sign.is", TakeoverReason::Syntax);
+    }
+}
+
+#[test]
+fn a_swapped_key_is_only_behind_encodings_in_a_request() {
+    for (half, at) in [
+        (
+            r#"{"let":{"k":"header:k | base64 | aes-ecb secret:s | rsa-pkcs1 swap"},"data":"body | base64 | aes-ecb k"}"#,
+            "recipes[0].request.let.k",
+        ),
+        (
+            r#"{"let":{"k":"header:k | rsa-pkcs1 swap | base64 | rsa-pkcs1 swap"},"data":"body | base64 | aes-ecb k"}"#,
+            "recipes[0].request.let.k",
+        ),
+        (
+            r#"{"let":{"k":"= {header:k} | base64 | rsa-pkcs1 swap"},"data":"body | base64 | aes-ecb k"}"#,
+            "recipes[0].request.let.k",
+        ),
+        (
+            r#"{"let":{"k":"= {header:k | base64 | rsa-pkcs1 swap}"},"data":"body | base64 | aes-ecb k"}"#,
+            "recipes[0].request.let.k",
+        ),
+        (
+            r#"{"data":"body | base64 | rsa-pkcs1 page"}"#,
+            "recipes[0].request.data",
+        ),
+        (
+            r#"{"data":"body | base64 | aes-ecb request.key"}"#,
+            "recipes[0].request.data",
+        ),
+        (
+            r#"{"data":"= {json:a} | base64 | aes-ecb secret:s"}"#,
+            "recipes[0].request.data",
+        ),
+        (r#"{"data":"header:d | base64"}"#, "recipes[0].request.data"),
+        (r#"{"data":"body | to base64"}"#, "recipes[0].request.data"),
+        (
+            r#"{"data":"body | base64 | sha256"}"#,
+            "recipes[0].request.data",
+        ),
+        (r#"{"data":"body | upper"}"#, "recipes[0].request.data"),
+        (
+            r#"{"data":"body | base64","when":{"has":["body"]}}"#,
+            "recipes[0].request.when",
+        ),
+        (
+            r#"{"fields":{"header:a":"base64"}}"#,
+            "recipes[0].request.fields[0]",
+        ),
+        (
+            r#"{"fields":{"json:a":"base64 | field v"}}"#,
+            "recipes[0].request.fields[0]",
+        ),
+        (
+            r#"{"data":"body | base64","beside":["body"]}"#,
+            "recipes[0].request.beside[0]",
+        ),
+        (
+            r#"{"data":"body | base64","beside":["query:*"]}"#,
+            "recipes[0].request.beside[0]",
+        ),
+        (
+            r#"{"data":"body | base64","beside":["json:a | base64"]}"#,
+            "recipes[0].request.beside[0]",
+        ),
+        (
+            r#"{"data":"body | base64","sign":{"at":"json:s","is":"body | base64 | rsa-pkcs1 secret:k"}}"#,
+            "recipes[0].request.sign.is",
+        ),
+        (
+            r#"{"data":"body | base64","sign":{"at":"json:s | to hex","is":"= {json:a}"}}"#,
+            "recipes[0].request.sign.at",
+        ),
+        (
+            r#"{"let":{"k":"= {header:x} | pbkdf2 secret:s 10 16 sha256"},"data":"body | base64 | aes-ecb k"}"#,
+            "recipes[0].request.let.k",
+        ),
+    ] {
+        rejected(&request(half), at, TakeoverReason::Misplaced);
+    }
+}
+
+#[test]
+fn a_response_half_has_its_own_limits_on_what_it_may_do() {
+    for (half, at) in [
+        (
+            r#"{"data":"body | base64 | rsa-pkcs1 swap"}"#,
+            "recipes[0].response.data",
+        ),
+        (r#"{"data":"query:d | base64"}"#, "recipes[0].response.data"),
+        (
+            r#"{"data":"body | base64","beside":["json:a"]}"#,
+            "recipes[0].response.beside",
+        ),
+        (
+            r#"{"data":"body | base64","when":{"has":["query:a"]}}"#,
+            "recipes[0].response.when.has[0]",
+        ),
+        (
+            r#"{"data":"body | base64","when":{"equals":{"body":"1"}}}"#,
+            "recipes[0].response.when.equals[0]",
+        ),
+        (
+            r#"{"data":"body | base64 | sm2 page"}"#,
+            "recipes[0].response.data",
+        ),
+    ] {
+        rejected(&response(half), at, TakeoverReason::Misplaced);
+    }
+    rejected(
+        &response(r#"{"data":"body | base64 | aes-ecb request.nothing"}"#),
+        "recipes[0].response",
+        TakeoverReason::Undefined,
+    );
+    rejected(
+        &section(
+            r#"{"name":"r","when":{"path":["/a"]},"response":{"data":"body | base64 | aes-ecb request.key"}}"#,
+        ),
+        "recipes[0].response",
+        TakeoverReason::Undefined,
+    );
+    accepted(&response(
+        r#"{"let":{"iv":"= {request.header:x} | md5"},"data":"body | base64 | aes-cbc request.key iv=iv"}"#,
+    ));
+}
+
+#[test]
+fn limits_are_enforced() {
+    let half = r#""request":{"data":"body | base64 | aes-ecb secret:k"}"#;
+    let recipe = |n: usize| format!(r#"{{"name":"r{n}","when":{{"path":["/a"]}},{half}}}"#);
+    let many = |n: usize| (0..n).map(recipe).collect::<Vec<_>>().join(",");
+    accepted(&section(&many(64)));
+    rejected(&section(&many(65)), "recipes", TakeoverReason::Limit);
+
+    let steps = vec!["base64"; 17].join(" | ");
+    rejected(
+        &request(&format!(r#"{{"data":"body | {steps}"}}"#)),
+        "recipes[0].request.data",
+        TakeoverReason::Limit,
+    );
+    let lets = (0..17)
+        .map(|n| format!(r#""k{n}":"= {{secret:s}}""#))
+        .collect::<Vec<_>>()
+        .join(",");
+    rejected(
+        &request(&format!(r#"{{"let":{{{lets}}},"data":"body | base64"}}"#)),
+        "recipes[0].request.let",
+        TakeoverReason::Limit,
+    );
+    let fields = (0..33)
+        .map(|n| format!(r#""json:f{n}":"base64""#))
+        .collect::<Vec<_>>()
+        .join(",");
+    rejected(
+        &request(&format!(r#"{{"fields":{{{fields}}}}}"#)),
+        "recipes[0].request.fields",
+        TakeoverReason::Limit,
+    );
+    let beside = (0..65)
+        .map(|n| format!(r#""json:f{n}""#))
+        .collect::<Vec<_>>()
+        .join(",");
+    rejected(
+        &request(&format!(
+            r#"{{"data":"body | base64","beside":[{beside}]}}"#
+        )),
+        "recipes[0].request.beside",
+        TakeoverReason::Limit,
+    );
+    let long = "a".repeat(1_100);
+    rejected(
+        &request(&format!(r#"{{"data":"json:{long} | base64"}}"#)),
+        "recipes[0].request.data",
+        TakeoverReason::Limit,
+    );
+    let name = "n".repeat(65);
+    rejected(
+        &section(&format!(
+            r#"{{"name":"{name}","when":{{"path":["/a"]}},{half}}}"#
+        )),
+        "recipes[0].name",
+        TakeoverReason::Name,
+    );
+    let derived = |rounds: u32, length: u32| {
+        request(&format!(
+            r#"{{"let":{{"k":"= {{secret:s}} | pbkdf2 secret:s {rounds} {length} sha256"}},"data":"body | base64 | aes-ecb k"}}"#
+        ))
+    };
+    accepted(&derived(1_000_000, 64));
+    for (rounds, length) in [(0, 16), (1_000_001, 16), (1000, 65), (1000, 0)] {
+        rejected(
+            &derived(rounds, length),
+            "recipes[0].request.let.k",
+            TakeoverReason::Limit,
+        );
+    }
+}

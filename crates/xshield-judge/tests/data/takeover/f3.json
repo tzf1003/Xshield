@@ -1,0 +1,114 @@
+{
+ "protocol": "f3",
+ "about": "Laravel: base64 of a JSON object with iv, value and mac; the key comes from a passphrase",
+ "takeover": {
+  "recipes": [
+   {
+    "name": "f3",
+    "when": {
+     "path": [
+      "/f3/*"
+     ]
+    },
+    "request": {
+     "let": {
+      "key": "= {secret:f3pass} | pbkdf2 secret:f3salt 1000 32 sha256",
+      "iv": "json:payload | base64 | field iv | base64"
+     },
+     "data": "json:payload | base64 | field value | base64 | aes-cbc key iv=iv",
+     "sign": {
+      "at": "json:payload | base64 | field mac",
+      "is": "= {json:payload | base64 | field iv}{json:payload | base64 | field value} | hmac-sha256 key"
+     }
+    },
+    "response": {
+     "let": {
+      "key": "= {secret:f3pass} | pbkdf2 secret:f3salt 1000 32 sha256",
+      "iv": "json:payload | base64 | field iv | base64"
+     },
+     "data": "json:payload | base64 | field value | base64 | aes-cbc key iv=iv",
+     "sign": {
+      "at": "json:payload | base64 | field mac",
+      "is": "= {json:payload | base64 | field iv}{json:payload | base64 | field value} | hmac-sha256 key"
+     }
+    }
+   }
+  ]
+ },
+ "keys": {
+  "secrets": {
+   "f3pass": "test-phrase-f3",
+   "f3salt": "f3-salt-91"
+  }
+ },
+ "exchanges": [
+  {
+   "name": "list",
+   "request": {
+    "method": "POST",
+    "path": "/f3/list",
+    "query": "",
+    "headers": [
+     [
+      "x-token",
+      "tok-f3"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"payload\":\"eyJpdiI6InZ4ZU9aajk2K0JtTzJnS0dETGh0blE9PSIsInZhbHVlIjoiNm8rdWlHNmxwV3draERNL3Z1Z1BVVWEyYUJhVU5GeE5QRXhoU3c0b1UwQT0iLCJtYWMiOiI3YTRhMDM4MDZlMWM5ODY1MzliYjRmN2FhNmMxOWM0N2FmODE0NTBlYTFlYjc1ZDI3NzZjNjdhYTdmZWQ3ZTllIn0=\"}"
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"payload\":\"eyJpdiI6InRUVWFjZzFvNWl3ZUJLSHQxcmZGa0E9PSIsInZhbHVlIjoiRTFwcGxJb1hsUUNHanNNcnA4MWVZM1JvcTl0L0hEcFd1VXRaemE0bm1pMFZqOXdzem1Rc3ErbG1XNExlMGh5NzVvQ0MyNzhHM2Z2L3NQdzVQSjdJTlRSaVZYZkdsRm4zTjRFRzJMdWs5c0pnNU9jSTVGby9UekFMY0tSK1B5L1EiLCJtYWMiOiJhMzVlOGYxMmMxZDA3OGFiZWZjNmI1MzMzYTAwN2FlY2EzNGI1NzBjNzg3MTg1ZTk1Mjc0NzRmM2RmODZkNmVkIn0=\"}"
+   },
+   "recipe": "f3",
+   "opens": {
+    "body": "{\"page\":1,\"kw\":\"王\"}"
+   },
+   "answerOpens": "{\"code\":200,\"rows\":[{\"userId\":7,\"name\":\"王护士\"},{\"userId\":8,\"name\":\"李护士\"}],\"page\":1}"
+  },
+  {
+   "name": "reset",
+   "request": {
+    "method": "POST",
+    "path": "/f3/reset",
+    "query": "",
+    "headers": [
+     [
+      "x-token",
+      "tok-f3"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"payload\":\"eyJpdiI6ImEwSlFjQlhDWklQajJ3ZmRWWnFlMHc9PSIsInZhbHVlIjoiUmFrTkdINzZBMlp3TXExa0JOSEdibXRESnYxb29jM25Hc0VUYys1OXZZTlA3L0FUNFFZYjJIcEZPdXMxeVdEU1BuaVhZdGswOEFNODM4OGRDN0RvaTFuMDluZUZmcWFyUFVTTXdLQ29HR2Y0SWgzQWNBL000bTRuTEVqR0hCcnp5S1dweGhWczJSVmVtaUM5dEdEOXdScDl1WFYxcUkvK3g1L0lmeFhGQWlqMjlUTGdVUXAzdS81WEZjTENmVnlLIiwibWFjIjoiMzk3Njc0ZThmNDMwMzQzMzg1ODY2MmU2YTUwYzJlMGM0NjFhZDc1MTg5NjE3MTVhNTY3ZDFlMzY4OTgzNDg3NyJ9\"}"
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"payload\":\"eyJpdiI6IkR0dDQrbVRUcXYxM0hEazNqWS8xb1E9PSIsInZhbHVlIjoicGVaQ3RHUVdIL3VVS1E3aWh6ckhuY3N4NnhxMWdHOXgzRTV0UXY4SG5lND0iLCJtYWMiOiI5NWY1YzE0NWE2NTU3NjExMjRmZmNkZThiOTg5NTEzMmYwYTJmOGZiZWNhMTllNThiNDg5Y2FhZjdlMGQwYTcwIn0=\"}"
+   },
+   "recipe": "f3",
+   "opens": {
+    "body": "{\"userId\":7,\"password\":\"New#\\\"\\\\f3\",\"remark\":\"备注 é 😀 <b>&amp;</b> 1+1=2, 50%\\n第二行\",\"tags\":[\"a\",\"b\"],\"keep\":null,\"n\":12.5}"
+   },
+   "answerOpens": "{\"code\":200,\"reset\":7}"
+  }
+ ]
+}

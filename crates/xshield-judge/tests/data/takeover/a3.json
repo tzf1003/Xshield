@@ -1,0 +1,97 @@
+{
+ "protocol": "a3",
+ "about": "SM4-ECB as hex text inside base64",
+ "takeover": {
+  "recipes": [
+   {
+    "name": "a3",
+    "when": {
+     "path": [
+      "/a3/*"
+     ]
+    },
+    "request": {
+     "data": "json:encryptData | base64 | hex | sm4-ecb secret:a3"
+    },
+    "response": {
+     "data": "json:data | base64 | hex | sm4-ecb secret:a3"
+    }
+   }
+  ]
+ },
+ "keys": {
+  "secrets": {
+   "a3": "sm4_demo_key_016"
+  }
+ },
+ "exchanges": [
+  {
+   "name": "list",
+   "request": {
+    "method": "POST",
+    "path": "/a3/list",
+    "query": "",
+    "headers": [
+     [
+      "x-token",
+      "tok-a3"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"encryptData\":\"YzI2N2VmOTlhZGZmN2I4NjQwNWY2NzgxYmRjYmE1YzE1Y2VkZmYwNGExMjkxZWE0YzhkMzEzZWFjZTRkNTY5YQ==\"}"
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"dataType\":10,\"data\":\"Yzc1ZTE2NTY4NDFlMGJmZWE3ZmM2NDFhNGNlM2EyMTc4ZmI5MDg1OTVkOGJkYmY3NmY1Nzk5Y2EzYzA4NWVmMmFkMTY0OGVmZTRmNTE3NjE2MDE3NDU1Yzc2NWM0Yzc3NjhkNmNhN2U3YTQyYjgxMjM1NWFhMmY2NmU3ODcxY2QxNjhjODIwNDA5MzIwYzlmYTlkNzhlMDcwMjE1Mzk5OGM3YWMyY2NmNDBmMmNhNmI3NmQwMzQxZDI2MDc4YTI3\"}"
+   },
+   "recipe": "a3",
+   "opens": {
+    "body": "{\"page\":1,\"kw\":\"王\"}"
+   },
+   "answerOpens": "{\"dataType\":10,\"data\":{\"code\":200,\"rows\":[{\"userId\":7,\"name\":\"王护士\"},{\"userId\":8,\"name\":\"李护士\"}],\"page\":1}}"
+  },
+  {
+   "name": "reset",
+   "request": {
+    "method": "POST",
+    "path": "/a3/reset",
+    "query": "",
+    "headers": [
+     [
+      "x-token",
+      "tok-a3"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"encryptData\":\"NzgwZmRmYTc2NGE5NzAzMzdmNTRlODRkNjBjZWVhYjQxY2ZlYTUxY2RiZDUwZWU2ZWZhOWY4YjQyZmQ0YTI4ZmU4MzQ0M2RkZjZjMDY3MDJjY2VhZDVjYzE3OGMzY2RlMWY1ZGM5YjU3MmM5NjcwMWYyOGUzZDIxNjQwM2NjY2Q3MzczZjQ2M2M2MDNhNDJjZTA1OTY3YzkwNzhlNDYzY2ExZDE4ZDM3OTdhZTlhNmVlN2YyOTg2MjU1Nzk2ZjllNjM4OWZjMzRkYjQwNDBiMzZhNGQxODEyYjY5NmM4MWUwZjc4MjE2ZDUwYWYzMTk2YzQ1ZTQzMWQxMTcwY2YxM2M2ZjM4OTYyN2Q2ZDBmOTJmZGYxM2M3YTkzNDAyMWI5\"}"
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"dataType\":10,\"data\":\"OWYyNTcxZmNmZmQ5MWQzMTYwN2JkNGVmODU1ZDFlYzc5NTRhM2YzNjZlNjNjZWZiNGIyNDk4ODAzNzllM2JkNw==\"}"
+   },
+   "recipe": "a3",
+   "opens": {
+    "body": "{\"userId\":7,\"password\":\"New#\\\"\\\\a3\",\"remark\":\"备注 é 😀 <b>&amp;</b> 1+1=2, 50%\\n第二行\",\"tags\":[\"a\",\"b\"],\"keep\":null,\"n\":12.5}"
+   },
+   "answerOpens": "{\"dataType\":10,\"data\":{\"code\":200,\"reset\":7}}"
+  }
+ ]
+}
