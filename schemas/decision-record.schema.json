@@ -122,7 +122,7 @@
           "description": "加密流量接管（docs/03 3.2）：请求对上了哪条配方。没有配方或已暂停时不写。",
           "properties": {
             "recipe": {"type": "string", "description": "配方名。"},
-            "request": {"type": "string", "description": "opened（已解开）、none（请求里没有要解的内容），或没解开的原因代码（如 key、cipher、signature、unknown_field、too_large）。"}
+            "request": {"type": "string", "description": "opened（已解开）、none（请求里没有要解的内容），或没解开的原因代码（如 key、cipher、signature、unknown_field、too_large、ambiguous）。"}
           }
         },
         "upstream_error": {"type": ["string", "null"], "description": "源站无法应答时的失败类别。"},

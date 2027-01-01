@@ -287,6 +287,14 @@ fn field_present(reading: &Reading<'_>, location: &Location) -> Result<bool, Rea
     }
 }
 
+/// The positions that hold the ciphertext of a half.
+pub(super) fn sealed_at(half: &Half) -> Vec<&Location> {
+    match &half.content {
+        Content::Data(pipeline) => pipeline.location().into_iter().collect(),
+        Content::Fields(fields) => fields.iter().map(|(location, _)| location).collect(),
+    }
+}
+
 /// Whether there is nothing encrypted to open.
 ///
 /// A message whose positions in the body cannot be read is not bare: it does not open.

@@ -1115,6 +1115,20 @@ fn a_path_written_another_way_is_opened_by_the_recipe_that_has_something_to_open
             ("asked", "opened")
         );
     }
+    // Where both have something to open, such a path does not tell which one is meant.
+    let done = gate.send(
+        "spelled.test",
+        "POST",
+        &format!("//query/detail?d={unseen}"),
+        &[
+            ("cookie", cookie.as_str()),
+            ("content-type", "application/json"),
+        ],
+        wrap(r#"{"note":1}"#).as_bytes(),
+    );
+    assert_eq!(done.reply.status(), 403, "{:?}", done.record);
+    let taken = done.record.trace.takeover.as_ref().expect("a recipe");
+    assert_eq!(taken.request, "ambiguous");
 }
 
 /// A body larger than the gateway reads may hold what a recipe looks for anywhere in it.
@@ -1206,4 +1220,56 @@ fn a_header_the_recipe_opens_is_not_judged() {
     assert!(asked.contains("header.x-plain"), "{asked}");
     assert!(!asked.contains("header.x-sealed"), "{asked}");
     assert!(!asked.contains(sealed.as_str()), "{asked}");
+}
+
+/// A recipe over a broad path is for what it can find: an upload in parts holds no JSON, and a
+/// body that only says it is in parts is not one.
+#[test]
+fn a_broad_recipe_lets_an_upload_through_and_still_reads_a_form() {
+    let gate = gateway(Model::at(OWN_MODEL), application(), |port| {
+        let recipe = |name: &str, path: &str, at: &str| {
+            json!({"name": name, "when": {"path": [path], "has": [at]},
+                   "request": {"data": format!("{at} | base64 | aes-ecb secret:k")}})
+        };
+        let config = json!({
+            "name": "files", "hosts": ["files.test"], "mode": "enforce",
+            "session": {"cookie": "SID"}, "entries": ["/login", "/files/*", "/form/*"],
+            "takeover": {"recipes": [
+                recipe("files", "/files/*", "json:data"),
+                recipe("form", "/form/*", "form:data"),
+            ]},
+        });
+        vec![site(config, port, &[("k", KEY)])]
+    });
+    let cookie = login(&gate, "files.test");
+    let send = |target: &str, body: &[u8]| {
+        gate.send(
+            "files.test",
+            "POST",
+            target,
+            &[
+                ("cookie", cookie.as_str()),
+                ("content-type", "multipart/form-data; boundary=b"),
+            ],
+            body,
+        )
+    };
+    let upload = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\n\r\n{}\r\n--b--\r\n",
+        "x".repeat(3 * 1024 * 1024)
+    );
+    let done = send("/files/put", upload.as_bytes());
+    assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+    assert!(done.record.trace.takeover.is_none());
+    let forwarded = done.forwarded.expect("forwarded").body == upload.as_bytes();
+    assert!(forwarded, "the upload changed");
+
+    let unseen = seal(r#"{"patientId":"patient-99"}"#)
+        .replace('+', "%2B")
+        .replace('/', "%2F")
+        .replace('=', "%3D");
+    let done = send("/form/put", format!("data={unseen}").as_bytes());
+    assert_eq!(done.reply.status(), 403, "{:?}", done.record);
+    let taken = done.record.trace.takeover.as_ref().expect("a recipe");
+    assert_eq!(taken.recipe, "form");
 }

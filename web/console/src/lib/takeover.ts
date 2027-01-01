@@ -160,6 +160,7 @@ const OPEN_FAILURES: Record<string, string> = {
   unknown_field: "密文旁边有配方没有列出的字段",
   conflict: "同一个名字有两个值，或解出的内容和外层报文对不上",
   too_large: "内容太大（超过 1 MiB，或要解的密文太多）",
+  ambiguous: "地址的写法不规范，对得上的配方不止一条",
 };
 
 /** Whether a recipe matched the request and could not open it. */
