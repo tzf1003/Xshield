@@ -198,7 +198,7 @@ pub(super) fn literal_path(path: &str) -> bool {
         && is_plain_path(path)
         && path
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"/-._~,".contains(&b))
 }
 
 pub(super) fn parse_key(key: &str) -> Option<(&str, &str)> {

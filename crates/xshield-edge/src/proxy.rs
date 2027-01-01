@@ -148,6 +148,7 @@ pub struct RequestContext {
     unread: Option<Skip>,
     content_type: Option<String>,
     issued: Option<String>,
+    location: Option<String>,
     status: u16,
     authorization_cancelled: bool,
     /// Covers both the inspected packet and its copy in the ordered learner.
@@ -1153,6 +1154,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
                 credential: ctx.credential.clone(),
                 client: ctx.client.clone(),
                 issued_credential: ctx.issued.clone(),
+                location: ctx.location.take(),
                 method: request.method.as_str().to_owned(),
                 path: request.uri.path().to_owned(),
                 status: ctx.status,
@@ -1196,6 +1198,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             unread: None,
             content_type: None,
             issued: None,
+            location: None,
             status: 0,
             authorization_cancelled: false,
             response_slot: None,
@@ -1515,6 +1518,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             || sized == Some(0);
         ctx.unread = unread;
         ctx.content_type = content_type;
+        ctx.location = header_text(&response.headers, "location").map(str::to_owned);
         if bodiless {
             self.observe(session, ctx);
         }

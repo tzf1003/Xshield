@@ -262,6 +262,8 @@ pub struct Observation<'a> {
     pub client: &'a str,
     /// A credential the origin issued in this response (new `Set-Cookie`).
     pub issued_credential: Option<&'a str>,
+    /// Response `Location`, for the page a redirect leads to.
+    pub location: Option<&'a str>,
     /// HTTP method.
     pub method: &'a str,
     /// Path without query.
@@ -2989,6 +2991,7 @@ impl<J: JevPort> Judge<J> {
             summary.skip = Some(Skip::Status);
         }
         if !(success || issuing_redirect) {
+            self.learn_redirect(site, bound, observation, origin_evidence.as_ref());
             self.cancel_business(site, bound, observation.request_id, observation.now_ms);
             self.cancel_authorization(
                 site,
@@ -4498,6 +4501,7 @@ mod tests {
             would_block: false,
             credential: Some(credential),
             client: "10.0.0.1",
+            location: None,
             issued_credential: None,
             method: "GET",
             path: "/api/patients",
@@ -4804,6 +4808,7 @@ mod tests {
             would_block: false,
             credential: Some(credential),
             client: "10.0.0.1",
+            location: None,
             issued_credential: None,
             method: "GET",
             path,
@@ -5085,6 +5090,7 @@ mod tests {
                 would_block: false,
                 credential: None,
                 client: "10.0.0.1",
+                location: None,
                 issued_credential: Some("fresh"),
                 method: "POST",
                 path: "/login",
@@ -5159,6 +5165,7 @@ mod tests {
                 would_block: false,
                 credential: Some("alice"),
                 client: "10.0.0.1",
+                location: None,
                 issued_credential: Some("renewed"),
                 method: "POST",
                 path: "/api/session/renew",
@@ -5646,6 +5653,7 @@ mod tests {
             would_block: false,
             credential: Some("bob"),
             client: "10.0.0.1",
+            location: None,
             issued_credential: None,
             method: "GET",
             path: "/share/CODE",
@@ -5953,6 +5961,7 @@ mod tests {
                 would_block: true,
                 credential: None,
                 client: "10.0.0.1",
+                location: None,
                 issued_credential: Some("fresh"),
                 method: "POST",
                 path: "/login",
@@ -7515,6 +7524,7 @@ mod tests {
                 would_block: false,
                 credential: None,
                 client: "10.0.0.1",
+                location: None,
                 issued_credential: Some("fresh"),
                 method: "POST",
                 path: "/login",
@@ -7539,6 +7549,7 @@ mod tests {
                 would_block: false,
                 credential: Some("other"),
                 client: "10.0.0.1",
+                location: None,
                 issued_credential: None,
                 method: "GET",
                 path: "/missing",
@@ -7570,6 +7581,7 @@ mod tests {
                 would_block: false,
                 credential: None,
                 client: "10.0.0.1",
+                location: None,
                 issued_credential: Some("fresh"),
                 method: "POST",
                 path: "/login",
@@ -7603,6 +7615,7 @@ mod tests {
             would_block: false,
             credential: None,
             client,
+            location: None,
             issued_credential: None,
             method: "POST",
             path: "/login",
@@ -8645,6 +8658,7 @@ mod tests {
                 would_block: false,
                 credential: Some("alice"),
                 client: "10.0.0.1",
+                location: None,
                 issued_credential: None,
                 method: "GET",
                 path: "/api/Accounts",
@@ -12222,6 +12236,7 @@ mod tests {
                 would_block: false,
                 credential: None,
                 client: "2001:db8:1:2::9",
+                location: None,
                 issued_credential: Some("fresh"),
                 method: "POST",
                 path: "/login",

@@ -2226,6 +2226,7 @@ mod tests {
                 let response = crate::engine::Observation {
                     request_id: &request_text(request).unwrap(),
                     credential: None,
+                    location: None,
                     issued_credential: None,
                     client: "",
                     method: "POST",

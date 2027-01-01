@@ -7,7 +7,7 @@ mod text;
 use std::collections::HashSet;
 
 use serde_json::{Value, json};
-use xshield_core::context::business::{BusinessInput, PageFrom, TargetEvidence};
+use xshield_core::context::business::{BusinessInput, PageFrom, Shown, TargetEvidence};
 use xshield_core::context::trace::TraceValue;
 use xshield_core::path_template::function_template;
 
@@ -62,7 +62,7 @@ impl Frame {
         let value = json!({
             "v": 2,
             "access": access(input, business, references, facts)?,
-            "attack": attack(input, references),
+            "attack": attack(input, business.sealed, references),
         });
         let text = scrubbed(&value.to_string(), input.credential).into_owned();
         Some(Self(text.into_bytes()))
@@ -158,7 +158,9 @@ fn target(item: &TargetEvidence, references: &[Reference<'_>]) -> Value {
                 && r.shown.value != REDACTED
         })
         .map(|r| r.shown);
-    let shown_in: Vec<Value> = reference.map_or_else(Vec::new, |value| {
+    // The value alone may have been returned below another parent.
+    let known = reference.filter(|_| detail.shown != Shown::Never);
+    let shown_in: Vec<Value> = known.map_or_else(Vec::new, |value| {
         value
             .seen_as
             .iter()
@@ -251,9 +253,9 @@ fn is_template(reference: &Reference<'_>) -> bool {
             .any(|start| text.starts_with(start))
 }
 
-fn attack(input: &StateInput<'_>, references: &[Reference<'_>]) -> Value {
+fn attack(input: &StateInput<'_>, sealed: bool, references: &[Reference<'_>]) -> Value {
     let mut seen = HashSet::new();
-    let mut complete = !input.truncated;
+    let mut complete = !input.truncated && !sealed;
     let mut left = ATTACK_BYTES_MAX;
     let mut values = Vec::new();
     for reference in references {

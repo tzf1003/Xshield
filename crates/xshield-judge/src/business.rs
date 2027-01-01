@@ -5,6 +5,10 @@ mod html;
 mod kinds;
 pub(crate) mod local;
 mod origin;
+mod place;
+mod planted;
+mod sealed;
+pub(crate) use sealed::sealed_body;
 mod request;
 mod session;
 #[cfg(test)]
@@ -244,7 +248,16 @@ fn route_kind(key: &ContextKey, path: &str) -> Option<Digest16> {
                 && s.bytes()
                     .all(|b| b.is_ascii_alphabetic() || matches!(b, b'-' | b'_'))
         })
-        .find_map(|s| kind(key, s))
+        .find_map(|s| kind(key, s).filter(|_| !sets_state(s)))
+}
+
+/// `changeStatus` updates the collection before it, not a status.
+fn sets_state(segment: &str) -> bool {
+    let name = segment.to_ascii_lowercase().replace(['-', '_'], "");
+    ["change", "update", "modify", "edit", "set"]
+        .iter()
+        .filter_map(|verb| name.strip_prefix(verb))
+        .any(|noun| matches!(noun, "status" | "state"))
 }
 
 fn id_field(name: &str) -> bool {
