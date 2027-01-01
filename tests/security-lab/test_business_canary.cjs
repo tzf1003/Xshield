@@ -117,7 +117,38 @@ const app = `addEventListener('DOMContentLoaded', () => {
     '<tr data-id="543"><td id=spare543></td></tr></tbody></table>' +
     '<button id=hide542>hide</button><button id=remove542>remove</button><button id=mk>mk</button>' +
     '<button id=redraw542>redraw</button><button id=refresh542>refresh</button>' +
-    '<button id=mkcells>mkcells</button>');
+    '<button id=mkcells>mkcells</button><button id=mk2>mk2</button>');
+  // Grey buttons the page puts out of sight in its own ways, and controls that
+  // act on the press. Built only for the cases that want them.
+  el('mk2').onclick = () => {
+    const row = (id, cells) => '<tr data-id="' + id + '"><td>' + cells + '</td></tr>';
+    const bed = document.createElement('div');
+    bed.innerHTML = '<button id=put>put</button><button id=fade>fade</button><button id=fold>fold</button>' +
+      '<button id=slim>slim</button><table><tbody>' +
+      row(550, '<input id=box550 value=1></td><td><button id=e550 disabled>编辑</button>') +
+      row(551, '<button id=e551 disabled>编辑</button><button id=r551>修改备注</button>') +
+      row(552, '<button id=open552 style="display:none">审批</button>') +
+      row(553, '<button id=p553>编辑</button>') + row(554, '<button id=p554>编辑</button>') +
+      row(555, '<button id=c555>编辑</button>') + row(556, '<button id=off556 disabled>编辑</button>') +
+      row(557, '<span id=cell557 contenteditable=true>1</span>') + row(558, '<button id=m558>编辑</button>') +
+      row(559, '<button id=open559>审批</button>') + '</tbody></table>' +
+      '<div id=dlg552 role=dialog style="display:none"><button id=ok552>确定</button></div>' +
+      '<div id=dlg559 role=dialog style="display:none"><button id=down559>确定</button></div>' +
+      '<div><input id=free2 value=1></div><details><summary id=sum>more</summary>' +
+      '<button disabled>保存</button><button id=look>查看</button></details>' +
+      '<div id=cover style="display:none;position:fixed;inset:0"></div><div style="height:3000px"></div>';
+    m.append(bed);
+    for (const [id, name] of [['put', 'away'], ['fade', 'faded'], ['fold', 'folded'], ['slim', 'narrow']]) {
+      el(id).onclick = () => { el('e550').className = name; };
+    }
+    for (const id of ['box550', 'free2']) el(id).addEventListener('input', () => sendSoon());
+    el('r551').onclick = el('ok552').onclick = el('c555').onclick = () => sendSoon();
+    el('open552').onclick = () => { el('dlg552').style.display = 'block'; sendSoon(); };
+    el('open559').onclick = () => { el('dlg559').style.display = 'block'; };
+    for (const id of ['p553', 'p554', 'down559']) el(id).addEventListener('pointerdown', () => sendSoon());
+    el('cell557').addEventListener('blur', () => setTimeout(() => sendSoon(), 60));
+    el('m558').addEventListener('pointerdown', () => { el('cover').style.display = 'block'; });
+  };
   const redraw = (grey) => {
     const cells = '<td><input id=box542 value=1></td><td><button id=edit542' + (grey ? ' disabled' : '') +
       '>编辑</button></td>';
@@ -279,7 +310,9 @@ const app = `addEventListener('DOMContentLoaded', () => {
 });`;
 const html = `<!doctype html><html><head><meta charset=utf-8>
 <script src="/_xshield/visitor-v1.js" data-page="${page_}" data-business="1" data-xhr="self"></script>
-<style>.off{display:none}.menu .pop{display:none}.menu:hover .pop{display:block}</style>
+<style>.off{display:none}.menu .pop{display:none}.menu:hover .pop{display:block}
+.away{display:none}.faded{opacity:0}.folded{visibility:hidden}@media (max-width:5000px){.narrow{display:none}}
+@page :first{margin:1cm}</style>
 <script src="/app.js"></script></head><body><main></main></body></html>`;
 
 const frame = `<!doctype html><html><head><meta charset=utf-8>
@@ -880,6 +913,125 @@ async function main() {
       await tab.page.click('#mkcells');
       await tab.run("document.getElementById('late').style.display = ''");
     });
+    // Whether a button is out of sight is for the page to say.
+    const bed = act => async tab => {
+      await tab.page.click('#mk2');
+      await act(tab);
+    };
+    const inspector = css => async tab => {
+      await tab.cdp.send('DOM.enable');
+      await tab.cdp.send('CSS.enable');
+      const {frameTree} = await tab.cdp.send('Page.getFrameTree');
+      const {styleSheetId} = await tab.cdp.send('CSS.createStyleSheet', {frameId:frameTree.frame.id});
+      await tab.cdp.send('CSS.setStyleSheetText', {styleSheetId, text:css});
+    };
+    const adopted = css => console_('{ const sheet = new CSSStyleSheet(); sheet.replaceSync(' +
+      JSON.stringify(css) + '); document.adoptedStyleSheets = [sheet]; }');
+    for (const [how, rule] of [['display', 'display:none'], ['visibility', 'visibility:hidden'],
+      ['opacity', 'opacity:0'], ['size', 'width:0;height:0;padding:0;border:0;overflow:hidden']]) {
+      for (const [at, put] of [inspector, adopted].entries()) {
+        await report('a grey button out of sight without the page saying so still says no: ' + how + ' ' + at,
+          bed(put('#e550{' + rule + '}')), '#box550', item('550'), ['disabled', 'none']);
+      }
+    }
+    for (const id of ['put', 'fade', 'fold', 'slim']) {
+      await report('the page\'s own rule hides its grey button: ' + id, bed(tab => tab.page.click('#' + id)),
+        '#box550', item('550'), ['enabled', 'none']);
+    }
+    await report('a grey save in a closed panel does not answer for a box outside it', bed(nothing), '#free2',
+      button, ['enabled', 'none']);
+    await expect('opening a panel and using it leaves no mark', [], bed(async tab => {
+      await tab.page.click('#sum');
+      await tab.page.click('#look');
+    }));
+    // What reaches the server on a press or a click, and what it says.
+    const sends = async (name, act, then, pick, expected) => {
+      const tab = await open(browser);
+      await bed(act)(tab);
+      await tab.page.waitForTimeout(50);
+      const from = tab.reports.length;
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await then(tab);
+      await sent;
+      assert.deepEqual(pick(tab.reports.slice(from).at(-1)), expected, name);
+      assert.deepEqual(tab.errors, [], name);
+      await tab.context.close();
+      checks++;
+    };
+    const clicked = sent => sent.items.filter(i => i.clicked).map(i => i.object + ':' + i.state);
+    const marked = id => sent => {
+      const found = item(id)(sent);
+      return found && [found.state, found.tamper || 'none'];
+    };
+    const click = selector => tab => tab.page.click(selector);
+    const down = selector => async tab => {
+      await tab.page.locator(selector).hover();
+      await tab.page.mouse.down();
+    };
+    const later = tab => tab.page.evaluate(() => sendSoon());
+    for (const [at, act] of [
+      panel('#e551', 'DOM.setAttributeValue', {name:'style', value:'display:none'}),
+      console_("document.getElementById('e551').remove()"),
+    ].entries()) {
+      await sends('a usable button carries no mark for the grey one beside it ' + at, act,
+        click('#r551'), marked('551'), ['enabled', 'none']);
+    }
+    await sends('a button the page hides stays hidden',
+      adopted('#open552{display:inline !important}'), click('#open552'), clicked, ['552:hidden']);
+    await sends('and so does its dialog', async tab => {
+      await adopted('#open552{display:inline !important}')(tab);
+      await tab.page.click('#open552');
+      await tab.page.waitForTimeout(50);
+    }, click('#ok552'), clicked, ['552:hidden']);
+    await sends('a press is a click', nothing, down('#p553'), clicked, ['553:enabled']);
+    await sends('the second row pressed is the second row', async tab => {
+      await tab.page.click('#p553');
+      await tab.page.waitForTimeout(50);
+    }, down('#p554'), clicked, ['554:enabled']);
+    await sends('a long press still counts when let go', async tab => {
+      await down('#c555')(tab);
+      await tab.page.waitForTimeout(2300);
+    }, tab => tab.page.mouse.up(), clicked, ['555:enabled']);
+    await sends('a press on a disabled button is none', async tab => {
+      await down('#off556')(tab);
+      await tab.page.mouse.up();
+    }, later, clicked, []);
+    await sends('a finger that scrolls presses nothing', async tab => {
+      await tab.page.locator('#c555').scrollIntoViewIfNeeded();
+      const box = await tab.page.locator('#c555').boundingBox();
+      const before = await tab.page.evaluate(() => scrollY);
+      await tab.cdp.send('Emulation.setTouchEmulationEnabled', {enabled:true});
+      const at = lift => [{x:box.x + box.width / 2, y:box.y + box.height / 2 - lift}];
+      await tab.cdp.send('Input.dispatchTouchEvent', {type:'touchStart', touchPoints:at(0)});
+      for (let i = 1; i < 10; i++) {
+        await tab.cdp.send('Input.dispatchTouchEvent', {type:'touchMove', touchPoints:at(i * 20)});
+      }
+      await tab.cdp.send('Input.dispatchTouchEvent', {type:'touchEnd', touchPoints:[]});
+      await tab.page.waitForTimeout(200);
+      assert.ok(await tab.page.evaluate(() => scrollY) > before, 'the page scrolled');
+    }, later, clicked, []);
+    await sends('a made-up press does not count and does not undo a real one', down('#c555'),
+      console_("document.getElementById('p554').dispatchEvent(new PointerEvent('pointerdown', {bubbles:true}))"),
+      clicked, ['555:enabled']);
+    await sends('a confirmation that acts on the press answers for its opener', async tab => {
+      await tab.page.click('#open559');
+    }, down('#down559'), clicked, ['559:enabled']);
+    await sends('the cell a press leaves speaks for what it saves', async tab => {
+      await tab.page.click('#cell557');
+      await tab.page.keyboard.type('2');
+    }, down('#c555'), clicked, ['557:enabled']);
+    await sends('what covers a control on its press does not lose it', nothing, async tab => {
+      await tab.page.click('#m558');
+      await later(tab);
+    }, clicked, ['558:enabled']);
+    await sends('a click on nothing does not bring back an older box', async tab => {
+      await tab.page.click('#box550');
+      await tab.page.keyboard.type('2');
+      await tab.page.mouse.click(600, 5);
+      await tab.page.waitForTimeout(200);
+      await tab.page.mouse.click(600, 5);
+      await tab.page.waitForTimeout(200);
+    }, later, clicked, []);
     // A signature is no reason to leave a request unreported; a credential in
     // the address, or a header of a pre-signed upload, still is.
     {

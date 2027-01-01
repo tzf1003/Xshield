@@ -399,11 +399,9 @@
   for (const name of ['appendMedium', 'deleteMedium']) method(window.MediaList, name, () => restyle());
   setter(window.MediaList, 'mediaText', () => restyle());
   setter(window.CSSStyleRule, 'selectorText', rule => restyle(rule.parentStyleSheet));
-  // What the page itself says about what is in sight: an element's own style,
-  // and the rules of its sheets, read again once a sheet has come, gone or
-  // changed. A rule typed into the browser's Styles panel or put in by an
-  // extension is in none of these sheets, and an adopted sheet does not say
-  // who adopted it. Nothing is certain while a sheet cannot be read.
+  // Whether a control is in sight is for the page to say: by an element's own
+  // style and the rules of its sheets, read again once a sheet has come, gone
+  // or changed. Nothing is certain while a sheet cannot be read.
   const sight = {display: 'none', visibility: 'hidden', opacity: '0', 'content-visibility': 'hidden'};
   const declared = /(?:^|;)\s*(display|visibility|opacity|content-visibility)\s*:([^;]*)/gi;
   // Each of these an element's own style sets, and whether that hides it. Read
@@ -1471,12 +1469,14 @@
   }, true);
   // A finger that scrolls presses nothing.
   addEventListener('pointercancel', event => { if (event.isTrusted) release(); }, true);
-  // The box that the press leaves speaks for what it saves on being left. That
-  // may take a check first; a button that is held repeats only later than this.
+  // A box typed into and then left by the press speaks for what it saves on
+  // being left. That may take a check first; a button that is held repeats only
+  // later than this. A button that merely loses the focus does not.
   addEventListener('focusout', event => {
     const held = press, typed = held?.before.interaction;
     if (!event.isTrusted || !held) return;
-    if (interaction === held.interaction && typed?.el === event.target && performance.now() < typed.until) interaction = typed;
+    if (interaction === held.interaction && typed?.typed && typed.el === event.target &&
+        performance.now() < typed.until) interaction = typed;
     if (interaction !== held.interaction) later(() => again(held), 300);
   }, true);
   function act(name, event) {
@@ -1603,7 +1603,7 @@
       else if (objectIn(el) === undefined && controlAction(el) === 'edit') {
         act = {button:{action:'edit', state, ...(tamper ? {tamper} : clean() && {untouched:true})}};
       }
-      if (act) act = done(act, el, 5000);
+      if (act) act = {...done(act, el, 5000), typed:true};
     } catch { act = undefined; }
     interaction = act;
     // Measure before the next report: a button may have gone from beside it.
