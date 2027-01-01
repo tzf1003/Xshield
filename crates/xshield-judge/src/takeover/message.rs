@@ -2,7 +2,7 @@
 //! touching any other byte. Anything two readers could take two ways does not open.
 
 use std::cell::OnceCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 
@@ -12,6 +12,7 @@ use serde_json::value::RawValue;
 use xshield_core::context::takeover::{Location, Segment};
 
 use super::Reason;
+use crate::values::{ExtractedRequest, extract_request, media_kind};
 
 /// Deeper than this, a document does not open.
 const DEPTH_MAX: usize = 64;
@@ -259,6 +260,70 @@ pub(super) fn percent_encode(data: &[u8]) -> String {
     out
 }
 
+/// A name as loosely as an origin might compare it: letters and digits without case. A name with
+/// neither stays as it is.
+pub(super) fn fold(name: &str) -> String {
+    let folded: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if folded.is_empty() {
+        name.to_owned()
+    } else {
+        folded
+    }
+}
+
+/// The names the judge reads in the query and body of a request.
+#[derive(Default)]
+pub(super) struct Written {
+    /// How often each whole name is written, folded.
+    pub counts: HashMap<String, usize>,
+    /// The folded names and their leading parts (`meta` of `meta.app`).
+    pub leading: HashSet<String>,
+    /// The body was not read into all its fields.
+    pub unread: bool,
+}
+
+impl Written {
+    /// Adds one reading of the request. A name counts as often as the reading that finds it most.
+    fn add(&mut self, extracted: &ExtractedRequest) {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for value in &extracted.values {
+            let Some(mut name) = value
+                .at
+                .strip_prefix("query.")
+                .or_else(|| value.at.strip_prefix("body"))
+            else {
+                continue;
+            };
+            // `body.a`, and `body[].a` for a document that is a list.
+            while let Some(rest) = name.strip_prefix("[]").or_else(|| name.strip_prefix('.')) {
+                name = rest;
+            }
+            // `#name` repeats a name that carries syntax, as a value of its own.
+            if name.ends_with("#name") {
+                continue;
+            }
+            let name = name.strip_suffix("#filename").unwrap_or(name);
+            if name.is_empty() {
+                continue;
+            }
+            for (end, _) in name.match_indices(['.', '[']) {
+                self.leading.insert(fold(&name[..end]));
+            }
+            let whole = fold(name);
+            self.leading.insert(whole.clone());
+            *counts.entry(whole).or_insert(0) += 1;
+        }
+        for (name, count) in counts {
+            let most = self.counts.entry(name).or_insert(0);
+            *most = count.max(*most);
+        }
+    }
+}
+
 /// A message being read, with its JSON and form parsed once.
 pub(super) struct Reading<'a> {
     pub message: &'a Message,
@@ -266,6 +331,7 @@ pub(super) struct Reading<'a> {
     body_text: OnceCell<Option<String>>,
     form: OnceCell<Result<Vec<Pair>, Reason>>,
     query: OnceCell<Result<Vec<Pair>, Reason>>,
+    written: OnceCell<Written>,
 }
 
 impl<'a> Reading<'a> {
@@ -276,6 +342,7 @@ impl<'a> Reading<'a> {
             body_text: OnceCell::new(),
             form: OnceCell::new(),
             query: OnceCell::new(),
+            written: OnceCell::new(),
         }
     }
 
@@ -352,6 +419,35 @@ impl<'a> Reading<'a> {
         }
     }
 
+    /// The names written in the message, read as the judge reads them.
+    pub fn written(&self) -> &Written {
+        self.written.get_or_init(|| {
+            let query = Some(self.message.query.as_str()).filter(|query| !query.is_empty());
+            let types: Vec<String> = self
+                .headers("content-type")
+                .map(|value| String::from_utf8_lossy(value).into_owned())
+                .collect();
+            let read = |content_type: Option<&String>| {
+                let content_type = content_type.map(String::as_str);
+                extract_request("", query, content_type, &self.message.body)
+            };
+            let first = read(types.first());
+            let mut out = Written {
+                unread: first.truncated
+                    && !types
+                        .first()
+                        .is_some_and(|value| media_kind(value).starts_with("multipart/")),
+                ..Written::default()
+            };
+            out.add(&first);
+            // Origins differ on which of two content types they take.
+            if types.len() > 1 && types.last() != types.first() {
+                out.add(&read(types.last()));
+            }
+            out
+        })
+    }
+
     /// The value at a position.
     pub fn read(&self, location: &Location) -> Result<Vec<u8>, Reason> {
         match location {
@@ -408,6 +504,36 @@ impl<'a> Reading<'a> {
     }
 }
 
+/// Where the value at `path` is written, when the names along the way are written once. Unlike
+/// [`parse_json`] it does not mind what is wrong elsewhere: a repeated name, or more after the
+/// document.
+pub(super) fn locate(body: &[u8], path: &[Segment]) -> Option<Range<usize>> {
+    let start = if body.starts_with(b"\xef\xbb\xbf") {
+        3
+    } else {
+        0
+    };
+    let text = std::str::from_utf8(body.get(start..)?).ok()?;
+    let mut raw = serde_json::Deserializer::from_str(text)
+        .into_iter::<&RawValue>()
+        .next()?
+        .ok()?
+        .get();
+    for segment in path {
+        let Segment::Key(name) = segment else {
+            return None;
+        };
+        let Members(members) = serde_json::from_str(raw).ok()?;
+        let mut found = members.into_iter().filter(|(member, _)| member == name);
+        let (_, value) = found.next()?;
+        if found.next().is_some() {
+            return None;
+        }
+        raw = value.get();
+    }
+    Some(range_in(body, raw))
+}
+
 /// Replaces the value at a position and nothing else.
 pub(super) fn write(
     message: &mut Message,
@@ -437,11 +563,7 @@ pub(super) fn write(
         Location::Json(path) => {
             let text = std::str::from_utf8(value).map_err(|_| Reason::NotText)?;
             let literal = serde_json::to_string(text).map_err(|_| Reason::NotText)?;
-            let at = {
-                let view = Reading::new(message);
-                let node = view.json()?.at(path).ok_or(Reason::Missing)?;
-                range_in(&message.body, node.raw)
-            };
+            let at = locate(&message.body, path).ok_or(Reason::Missing)?;
             message.body.splice(at, literal.into_bytes());
         }
         Location::Form(name) => {

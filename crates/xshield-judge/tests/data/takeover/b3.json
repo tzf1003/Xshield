@@ -71,7 +71,13 @@
    },
    "recipe": "b3",
    "opens": {
-    "body": "{\"page\":1,\"kw\":\"王\"}"
+    "body": "{\"page\":1,\"kw\":\"王\"}",
+    "query": [
+     [
+      "ts",
+      "1798772229069"
+     ]
+    ]
    },
    "answerOpens": "{\"code\":200,\"rows\":[{\"userId\":7,\"name\":\"王护士\"},{\"userId\":8,\"name\":\"李护士\"}],\"page\":1}"
   },
@@ -105,7 +111,13 @@
    },
    "recipe": "b3",
    "opens": {
-    "body": "{\"userId\":7,\"password\":\"New#\\\"\\\\b3\",\"remark\":\"备注 é 😀 <b>&amp;</b> 1+1=2, 50%\\n第二行\",\"tags\":[\"a\",\"b\"],\"keep\":null,\"n\":12.5}"
+    "body": "{\"userId\":7,\"password\":\"New#\\\"\\\\b3\",\"remark\":\"备注 é 😀 <b>&amp;</b> 1+1=2, 50%\\n第二行\",\"tags\":[\"a\",\"b\"],\"keep\":null,\"n\":12.5}",
+    "query": [
+     [
+      "ts",
+      "1798772229136"
+     ]
+    ]
    },
    "answerOpens": "{\"code\":200,\"reset\":7}"
   }

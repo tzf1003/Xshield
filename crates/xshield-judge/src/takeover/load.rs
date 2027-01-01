@@ -198,13 +198,11 @@ impl Engine {
         let mut run = Run::new(self, &keys, &message, None, &none);
         let mut out = BTreeMap::new();
         for item in half.lets.iter().filter(|item| item.fixed) {
-            let value = run
-                .eval(&item.pipeline, false, false)
-                .map_err(|_| LoadError {
-                    recipe,
-                    name: item.name.clone(),
-                    reason: LoadReason::InvalidKey,
-                })?;
+            let value = run.eval(&item.pipeline, false).map_err(|_| LoadError {
+                recipe,
+                name: item.name.clone(),
+                reason: LoadReason::InvalidKey,
+            })?;
             run.lets.insert(item.name.clone(), Ok(value.clone()));
             out.insert(item.name.clone(), value);
         }

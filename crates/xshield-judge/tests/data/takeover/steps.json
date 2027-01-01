@@ -1,0 +1,1974 @@
+[
+ {
+  "name": "aes-ecb 128",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "AxBw0xwUPmkwPRxJ"
+  },
+  "recipe": {
+   "name": "aes-ecb 128",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k"
+   }
+  },
+  "body": "{\"d\":\"/k7GHXY01TuzNZrFmSJL3/3lTwL6a31W1+fTqMSQqXl6FmCD/9SrAVyGy3oPo4EXi4yWeJiyY+wy70pTVztixg==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-cbc 128",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "d8GdGedlv4NiBj5q",
+   "iv": "WzSsvoGBxvQyLQ5F"
+  },
+  "recipe": {
+   "name": "aes-cbc 128",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-cbc secret:k iv=secret:iv"
+   }
+  },
+  "body": "{\"d\":\"JyPM3QNMUXmOgre//zzAo38o9NX8cO4DKShQor3ogU7rC10CxqJYrxmOiTCFVDwA6uTiqSsmqSoCea3hV3qQKg==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-cfb 128",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "Affp4ltxIguQGOuf",
+   "iv": "YymMvOkxgxdqkS0i"
+  },
+  "recipe": {
+   "name": "aes-cfb 128",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-cfb secret:k iv=secret:iv"
+   }
+  },
+  "body": "{\"d\":\"eLHr0RDHefCpkv7QAr0Q75YGer+vjubdRQi0F8/gi3j0FwrQOWO6KaKylNAzAsX68+QWTwltopvDjVk4R3c=\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-ctr 128",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "sp5E2wJtDXWC427s",
+   "iv": "XhSEIkitfjeLhuh0"
+  },
+  "recipe": {
+   "name": "aes-ctr 128",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ctr secret:k iv=secret:iv"
+   }
+  },
+  "body": "{\"d\":\"4B5ptldmu06z/0UNl0RvZwztEeK0y/Z7J6W47SwDCSWxzi7mXe7gApf/jMwewQAdzHM4kjebnRN3baWXbF0=\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-ecb 192",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "XurZ6niCub9JrL7pjDOgsnIx"
+  },
+  "recipe": {
+   "name": "aes-ecb 192",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k"
+   }
+  },
+  "body": "{\"d\":\"dFe8QEKf24KtAClXjI5Luei298hMlnPMe6+V7ccrLMKge8Hw9aPPjLRVeZXlOerqu2Zxh7QZ+L9WNaT+NN/JXw==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-cbc 192",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "M8MXUIfbE09TKBm5WEWNSg6u",
+   "iv": "T8I9QNUVEzhZIg8E"
+  },
+  "recipe": {
+   "name": "aes-cbc 192",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-cbc secret:k iv=secret:iv"
+   }
+  },
+  "body": "{\"d\":\"dsP1EuKs8LbljUpwix7Ii+N3xVd7CqmFstgoPPw4QCIafq0/V4xK+kc9hrngAefPASRrYnWQuQGTcWXwJARHqw==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-cfb 192",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "VWAdGdjnYmkC14RDw4bV3j0x",
+   "iv": "zUQzixx3xFmF7Hjc"
+  },
+  "recipe": {
+   "name": "aes-cfb 192",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-cfb secret:k iv=secret:iv"
+   }
+  },
+  "body": "{\"d\":\"DY69plKX99LkUla27Bva/tTqo/CcpRixyLVCzxUDPxXSM4hXCFxSq1f69ROBceiAA6kxNYtk4KQ8cWDnZl4=\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-ctr 192",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "NsBx9tVMQBOzq52oCtPLDmg4",
+   "iv": "6BJW14qqIHBXktrD"
+  },
+  "recipe": {
+   "name": "aes-ctr 192",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ctr secret:k iv=secret:iv"
+   }
+  },
+  "body": "{\"d\":\"hJiuiXtZqxgk+jcX+4jbbGkmilu8McplWjQ+Zdw80nE4V2SCbPBGG994AnWoICEtibhoberK3pPiHKfd0zA=\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-ecb 256",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "Jkxwvz1XKNPXudwgo8QUStMgz0IWUWN9"
+  },
+  "recipe": {
+   "name": "aes-ecb 256",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k"
+   }
+  },
+  "body": "{\"d\":\"OT+V9tv+rL0FkKc06Fj/rmHpIcGnPRVu9KdC3NMpU5cSWOqlGpGZiFAORiC1J+do5+SuTbiBukNw19Cg0wppkg==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-cbc 256",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "dXIthx3Ni0xMy0SQQkAKR3fCxbMXlRvx",
+   "iv": "iBSjII3x7x1BAWxX"
+  },
+  "recipe": {
+   "name": "aes-cbc 256",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-cbc secret:k iv=secret:iv"
+   }
+  },
+  "body": "{\"d\":\"3mDl3obbJuklzQ6t+pIJU7KSbANl3GvW6M4lRqr2WX29s7W9oCqUOX81uTq6pzuJuZzKFN8qVKxyqZ8W2gANMg==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-cfb 256",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "klzCz25EY6E1y725h54Dzevi0fBgkCDx",
+   "iv": "R9mrW1PHBwQrpqAS"
+  },
+  "recipe": {
+   "name": "aes-cfb 256",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-cfb secret:k iv=secret:iv"
+   }
+  },
+  "body": "{\"d\":\"MbhXjvZFKQYvKfsZOBLh2FCBYDEau8YzlkY0lbqgY6j+GfJvVLrGMT8XLiZsiswLR/BA9vfwUx7P94OuVs0=\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-ctr 256",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "9Cjwi8RqXUzsNFufzxerIGK75NaRixfR",
+   "iv": "L0cix90pQx63lUft"
+  },
+  "recipe": {
+   "name": "aes-ctr 256",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ctr secret:k iv=secret:iv"
+   }
+  },
+  "body": "{\"d\":\"zQq+vi4imcCCRk5rgA1NNrlAZ2h70Cx1VCl419DDghDR/9TNYC6mtcsKHhSuEK/h6hfyxaen4lDwzH2SuI8=\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "iv as text",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "C5uvOAbL4L4vTeIr"
+  },
+  "recipe": {
+   "name": "iv as text",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-cbc secret:k iv='0123 5678:abcd,f'"
+   }
+  },
+  "body": "{\"d\":\"+93LqQhchIvljYGw7bxhdjS8A33NmhAF9u/MLwPaoo/pcYyFK6xTqBNKeMcA70nAEB5FTZuvrQUWJoPX3CGtgA==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "iv as hex",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "C5uvOAbL4L4vTeIr"
+  },
+  "recipe": {
+   "name": "iv as hex",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-cbc secret:k iv=hex'88853590444d458182af9d4d8ff0ed6c'"
+   }
+  },
+  "body": "{\"d\":\"DmbW4OUMkKi/8BcGot1mYlxKvOSXVvSic6PS7g30PxaSQ2A/WO/14XUhT7+npzv19JnDYnGb9fZSTLOBXkmSKw==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-cbc iv in front",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "C5uvOAbL4L4vTeIr"
+  },
+  "recipe": {
+   "name": "aes-cbc iv in front",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-cbc secret:k iv=prefix"
+   }
+  },
+  "body": "{\"d\":\"iIU1kERNRYGCr51Nj/DtbA5m1uDlDJCov/AXBqLdZmJcSrzkl1b0onOj0u4N9D8WkkNgP1jv9eF1IU+/p6c79fSZw2Jxm/X2UkyzgV5Jkis=\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-cfb iv in front",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "C5uvOAbL4L4vTeIr"
+  },
+  "recipe": {
+   "name": "aes-cfb iv in front",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-cfb secret:k iv=prefix"
+   }
+  },
+  "body": "{\"d\":\"iIU1kERNRYGCr51Nj/DtbHOAXravNf3rTJ7kOUUMealkRDeI1WfjXpwIEZ4DYHR1dTKEVx++RJwnz+4OIJwPQGrhcCOcWRV4mivpj2GL\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-ctr iv in front",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "C5uvOAbL4L4vTeIr"
+  },
+  "recipe": {
+   "name": "aes-ctr iv in front",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ctr secret:k iv=prefix"
+   }
+  },
+  "body": "{\"d\":\"iIU1kERNRYGCr51Nj/DtbHOAXravNf3rTJ7kOUUMeakgRVz2zGbUrQFueXuVx75hAcGetFaz7QiBIPrYIBkUIeRyQuDtwKdW4iTyifyc\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "a binary key",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "ad39f4315a008ac000ff95d2ec5e73bd873178badebcc8443e4958ac0aaab02a"
+  },
+  "recipe": {
+   "name": "a binary key",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "let": {
+     "key": "= {secret:k} | hex"
+    },
+    "data": "json:d | base64 | aes-ecb key"
+   }
+  },
+  "body": "{\"d\":\"ZCRER2phXw6CiopihVN2ZpTQdgzZTV6x9PUHwXi108yvqFgOYuxzjvSNcrZ83ZFC9cuWpoudNfcODxGnllLfiw==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "des-ecb",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "cjqNPZhY"
+  },
+  "recipe": {
+   "name": "des-ecb",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | des-ecb secret:k"
+   }
+  },
+  "body": "{\"d\":\"Jtm7j/HoNHc2gRdOLnvELgaxodY/3Wc52MZNDVvP4aG0btubaEnyVIGyyZoEGHZuvuEwIDAeUxXCYUySXNLwXA==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "des-cbc",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "GPXfVoiq",
+   "iv": "wsRgFz9A"
+  },
+  "recipe": {
+   "name": "des-cbc",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | des-cbc secret:k iv=secret:iv"
+   }
+  },
+  "body": "{\"d\":\"/tydmza5g0/oUxqOuLOXFim+S5RGamjosdLlXNRVtdpMOItjziS9EcIVfhz3owdWC13Dk/fwyqQQ8QbnAVPUcQ==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "des3-ecb",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "qjrfim5e5P3DwPqXFb0bKCcA"
+  },
+  "recipe": {
+   "name": "des3-ecb",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | des3-ecb secret:k"
+   }
+  },
+  "body": "{\"d\":\"3UQwa5pWQcRL8l1yfnOdm8f4/yejidfOz5Oe8CvmNbsBfa25ssZMlbcg+Yi3gDQZTGhtuL0rgpFu/dbCZ8PpyA==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "des3-cbc",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "WYsolqEA5bCuFgCeCFXMtjP0",
+   "iv": "P66XdYwY"
+  },
+  "recipe": {
+   "name": "des3-cbc",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | des3-cbc secret:k iv=secret:iv"
+   }
+  },
+  "body": "{\"d\":\"gOW26tN810pmoIDYQaR5081ZDzw5N/Y8phdQiy5otmjPWWrThP9M1RvK2Z52eTojORXhILc7+bGTipGj+fjPAQ==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-ecb zeros",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "5T0y2PO9KNdvvdHz"
+  },
+  "recipe": {
+   "name": "aes-ecb zeros",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k pad=zero"
+   }
+  },
+  "body": "{\"d\":\"Oy1tl+ODSVpwSooitBMe1ITnKZ2gWUNRj5htfMgsOhIF3pGoaevjILgUyy0h2r39KkiqV+I9UEK/gRG2meYQGw==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-cbc zeros",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "n1h1DKCv8uxKNxvf",
+   "iv": "J5huAu7x3JBeE2U1"
+  },
+  "recipe": {
+   "name": "aes-cbc zeros",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-cbc secret:k iv=secret:iv pad=zero"
+   }
+  },
+  "body": "{\"d\":\"0VcnZkQSIAH8Hkxvx6VxhWdfgKmJDtZu+NPGJ2e4mAYSP584yWOoyLZ3U95KQw4XTIjG6Dtl9MfFQDdEfuq8gw==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "des3-ecb zeros",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "4fObwtlNVju7s7f8EvKa0T8Q"
+  },
+  "recipe": {
+   "name": "des3-ecb zeros",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | des3-ecb secret:k pad=zero"
+   }
+  },
+  "body": "{\"d\":\"H4bpeDdt9vAGaVUV4d3rv7LCK90ycvSlCatkm1oNlirChPrQLcVzsYZH+qdJCXxqUh4MWoWRLqmJC1AN/0rmnw==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "des3-cbc zeros",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "hfsO8CQKrFlySnnRXx4cx9TC",
+   "iv": "DGqjNkY2"
+  },
+  "recipe": {
+   "name": "des3-cbc zeros",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | des3-cbc secret:k iv=secret:iv pad=zero"
+   }
+  },
+  "body": "{\"d\":\"10B+S29IThT7nHV/KMNEy5WOowzf0XzNKDqOr5KEIMyEcpMkkWM8XiPdhNW/2mfS4R3a8x6j1uUTxgrTW6SJBw==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-gcm 128 iv in front",
+  "by": "node",
+  "secrets": {
+   "k": "N88wOl4xJzlPKcFR"
+  },
+  "recipe": {
+   "name": "aes-gcm 128 iv in front",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-gcm secret:k iv=prefix"
+   }
+  },
+  "body": "{\"d\":\"nL2zbiUrlmRrqjjMHRIMejs6VjApsyXM+HqqKjQCJ0JAxTxdy/lnuO66Z1YjMnFO5BqHeuhofXwZ3ic0nf8V5wjegyoyHROwXB6KK4jdK1cqxGcHFXV6Gtb6\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-gcm 128 iv beside",
+  "by": "node",
+  "secrets": {
+   "k": "N88wOl4xJzlPKcFR"
+  },
+  "recipe": {
+   "name": "aes-gcm 128 iv beside",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "let": {
+     "iv": "json:iv | hex"
+    },
+    "data": "json:d | base64 | aes-gcm secret:k iv=iv"
+   }
+  },
+  "body": "{\"iv\":\"9cbdb36e252b96646baa38cc\",\"d\":\"HRIMejs6VjApsyXM+HqqKjQCJ0JAxTxdy/lnuO66Z1YjMnFO5BqHeuhofXwZ3ic0nf8V5wjegyoyHROwXB6KK4jdK1cqxGcHFXV6Gtb6\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-gcm 192 iv in front",
+  "by": "node",
+  "secrets": {
+   "k": "VqVk44CM3KpXhoZGacWxRRcx"
+  },
+  "recipe": {
+   "name": "aes-gcm 192 iv in front",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-gcm secret:k iv=prefix"
+   }
+  },
+  "body": "{\"d\":\"hXSG9ioazBM8vOckGnk4xII0I63ZgiNJaPiwJ+MzCVKW3yzkzQHlbfu2NPeC/C/PJDLdurApNrvW3lXuzYicduVRRPH4pEIjlNcHSLStdjxotlHXb94yoQ5Y\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-gcm 192 iv beside",
+  "by": "node",
+  "secrets": {
+   "k": "VqVk44CM3KpXhoZGacWxRRcx"
+  },
+  "recipe": {
+   "name": "aes-gcm 192 iv beside",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "let": {
+     "iv": "json:iv | hex"
+    },
+    "data": "json:d | base64 | aes-gcm secret:k iv=iv"
+   }
+  },
+  "body": "{\"iv\":\"857486f62a1acc133cbce724\",\"d\":\"Gnk4xII0I63ZgiNJaPiwJ+MzCVKW3yzkzQHlbfu2NPeC/C/PJDLdurApNrvW3lXuzYicduVRRPH4pEIjlNcHSLStdjxotlHXb94yoQ5Y\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-gcm 256 iv in front",
+  "by": "node",
+  "secrets": {
+   "k": "tjAqErbMQ2xTRSichjqYrzQdExUucdNS"
+  },
+  "recipe": {
+   "name": "aes-gcm 256 iv in front",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-gcm secret:k iv=prefix"
+   }
+  },
+  "body": "{\"d\":\"D6OGTK9UrljV6k4g1W7kyt6tGqkFkgGN+SMWnca5Um+mosNiY4Hp2ceXXtzQTGs/QRTevVK8FrccN2p0SeVI2c0521JCj1CYq9UcMyb9Zy1Bb5trMKB3oWF1\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "aes-gcm 256 iv beside",
+  "by": "node",
+  "secrets": {
+   "k": "tjAqErbMQ2xTRSichjqYrzQdExUucdNS"
+  },
+  "recipe": {
+   "name": "aes-gcm 256 iv beside",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "let": {
+     "iv": "json:iv | hex"
+    },
+    "data": "json:d | base64 | aes-gcm secret:k iv=iv"
+   }
+  },
+  "body": "{\"iv\":\"0fa3864caf54ae58d5ea4e20\",\"d\":\"1W7kyt6tGqkFkgGN+SMWnca5Um+mosNiY4Hp2ceXXtzQTGs/QRTevVK8FrccN2p0SeVI2c0521JCj1CYq9UcMyb9Zy1Bb5trMKB3oWF1\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "sm4-ecb",
+  "by": "sm-crypto",
+  "secrets": {
+   "k": "96742f119e0778cb8d7c2c5d1c0b669b"
+  },
+  "recipe": {
+   "name": "sm4-ecb",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "let": {
+     "key": "= {secret:k} | hex"
+    },
+    "data": "json:d | hex | sm4-ecb key"
+   }
+  },
+  "body": "{\"d\":\"42a6560fe99ffa39733b9a916904b571840d6af6b1fadd9b107396542aab51d86f875fe715880d342f7d859ea5e9b0a2e9c62d93b575078be631bb750c1a4bd8\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "sm4-cbc",
+  "by": "sm-crypto",
+  "secrets": {
+   "k": "96742f119e0778cb8d7c2c5d1c0b669b",
+   "iv": "ad9f7f5435c65bb69e66273baa6d16a5"
+  },
+  "recipe": {
+   "name": "sm4-cbc",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "let": {
+     "key": "= {secret:k} | hex",
+     "iv": "= {secret:iv} | hex"
+    },
+    "data": "json:d | hex | sm4-cbc key iv=iv"
+   }
+  },
+  "body": "{\"d\":\"05363d403f334162eb09e5390e638cf4cf04ac6ab42297ce2c50129d57f95634612c2da6acf8ebbb6ddc7268551629c2004a9646306b7ab34c85ed1235fb1e4c\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "sm4-cbc iv in front",
+  "by": "sm-crypto",
+  "secrets": {
+   "k": "96742f119e0778cb8d7c2c5d1c0b669b"
+  },
+  "recipe": {
+   "name": "sm4-cbc iv in front",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "let": {
+     "key": "= {secret:k} | hex"
+    },
+    "data": "json:d | hex | sm4-cbc key iv=prefix"
+   }
+  },
+  "body": "{\"d\":\"ad9f7f5435c65bb69e66273baa6d16a505363d403f334162eb09e5390e638cf4cf04ac6ab42297ce2c50129d57f95634612c2da6acf8ebbb6ddc7268551629c2004a9646306b7ab34c85ed1235fb1e4c\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "hex in capitals",
+  "by": "sm-crypto",
+  "secrets": {
+   "k": "96742f119e0778cb8d7c2c5d1c0b669b"
+  },
+  "recipe": {
+   "name": "hex in capitals",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "let": {
+     "key": "= {secret:k} | hex"
+    },
+    "data": "json:d | hex | sm4-ecb key"
+   }
+  },
+  "body": "{\"d\":\"42A6560FE99FFA39733B9A916904B571840D6AF6B1FADD9B107396542AAB51D86F875FE715880D342F7D859EA5E9B0A2E9C62D93B575078BE631BB750C1A4BD8\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "cryptojs",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "pass phrase 王"
+  },
+  "recipe": {
+   "name": "cryptojs",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | cryptojs secret:k"
+   }
+  },
+  "body": "{\"d\":\"U2FsdGVkX19EmYl5/pmYamaOvKdMSkKtuKqyvrP+DWP7jIA/KyFKUgB56SHACMTQl5wBYyqTIVEapGuyEvPmqbkaj2kbI4RkC/RxBqvxbNY=\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "rsa-pkcs1 1024 pkcs8 der",
+  "by": "node",
+  "secrets": {
+   "k": "MIICdgIBADANBgkqhkiG9w0BAQEFAASCAmAwggJcAgEAAoGBAKU4VqDqU9De2HnDpPt08QQ1ubKfyH3btvhgJOC15oeDPP6lazw1m03S3K5+bmzH17ayQhzL9P3pHDQWH5wbNlgmj9g0g4fxsFxTa4k3OW9zpIDuIcFu2Nw4Zmkll90Jmix6684AkFjo+iORYEA2Mz55qvuOIRW2K6paJtoTvJuNAgMBAAECgYBhjk+Qemx9M2gtFbmQBK/fZX29nB09O4PhSpvb12xEbdiRH8me5qRKIozNt7eqIaIcrUreSAvj9UYC92E4wtSl60z5UI+0W3tYQlvn/4l8EL+aA0pkwUUTwd6ksxhae7t9LAt2LNSAHbXnEfVQdsFBC0kyZ/qlNI8UOfvE07XN4QJBANGDgpnHuDpRzVm+UbmcJuQ+rbOBYG8ALOSkpKTcxUgDvx7jw+jLNpBKz5oRNkaRPOjsrls7yIsMAqCgg7PAx9UCQQDJ4O0QEOaGeebuKiDWFj5uJoQwDxACEFB+jMfAtzFD1yJPStkQPmc7c2tixmZEpNUPMnH/6pRSy4A1vMcRGljZAkBz0dRvuHWCX9g6RTied9EUGgYiFmI92oX2u4F81cKFZfTQWa7iUPxP1dtf2yX66q0WQki8jJb3LuOA8lr8EpUlAkAaZIWZrBv3SMigKnHQi2fuDqsJfW6iVm+vm8ghsdGHBQE/TJHEReRJKXXInBeSsdoI+pdc1dY+XMyOOffsjH1BAkEAhAMjbXGNg79cdylbDeO8CqqS/npWQUj+SFwwedeKNxH4NAInjBIMevxzeI4Zp4hg3b5HmtFLQia2cVzKC7fp7A=="
+  },
+  "recipe": {
+   "name": "rsa-pkcs1 1024 pkcs8 der",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | rsa-pkcs1 secret:k"
+   }
+  },
+  "body": "{\"d\":\"Gc5lucXozwbCQcWWWUEHSzxtHKGEXpy1HNh38J22Z0qQnGXtv6gql1yK98rwiYTlJ4P1eUOf6EbVFgq2ZYjgX8ZFzLJajudwC/ael5SCxz8e/88PdOiSKt6YeS2dB6at5mi4dlXOCUBis9ogwnvGG4TroJ2i4pctta7I0OAXqzU=\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "rsa-pkcs1 2048 pkcs8 der",
+  "by": "node",
+  "secrets": {
+   "k": "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQD1hV6GKLxXXBdS3dw35HPG9lWkV/FfLkMSamd+ONtvX4irOKGTrd4yOUVVuNkLMFk38fWAcZ0KKt7otif3UF7rysXGOB1V9EvCrnPnvTgV7rJZfjbHsm6b+WZ9ocaaz3CBe2+rteqfkxJ/pV2raAwRb/oDXeWShID0o4tAO2os75dh/bUAoDHJ72X6cEVVbeOG/CjWRXGfiSHUuSInKg3fN+jVPNsphy4V+ozKNgQianT5O4O8+xJgEmNjLEiiqId0amkav6NFA7dN8K8vy8n3Omz1kuUSj1QzXplkdoYOxnV716GtEE7jvg01TTvAFIPk/LDkLrH7U6+K4EDGU2uxAgMBAAECggEAEAKB3uqyGVo6dR9deFGP0SYIAJ7xcNzx57YDiKIJgRIwNcYMFzarugetA0F5+bZN4w2GjjkaXercvTz/jytw/RwsWFgZZZz4AbpheXeHvDpj690EknIKr2YMbl3JtxeWxQK5De/fXEd5WdR9Lququcpc+bI6QZsdU5aEgow9SK+4Mg+SZhpIM6+RnrfQJAeUEakLrYVMLlTEfxiczZZ7GPrwVfEqO6rLX894gbTc1+pT+JamaH9bB5P8ipNkFfBM2iIrP1oj5kATz0Uos+Y2oQuKUeCrNcHd/dSqa1IHN2bUW8zZf67QZK7BxMsNF0JRQYEuAW0X5ejlDiG6EJwNdwKBgQD/mbEdX8VQnamPOULEO/0ypiJvIRYe9pK1inh53Lz7okEaj0dGrAbTyBj6vu+l8gyIkajO4+ygMwvTKyDtaMKHILBevv+kvVBcxuCpZpxuVN3XCEvHDGbMtcBkQC8Wr0pDucTyhjC25t+/FhtOqA4zlOgrrNcoXFU1e5kn5zzixwKBgQD156SYAdvZiX9Maz/X6Oef4ZepM0Eh3EYEEK2hABkaxtxt1bqfu3hxZBW6WU7IDX4RnCldh2QycSK2C2t+IWeObGfrTAB+8OS9rY2F8nbDCwirDEdhsKusno5Jv+ILk7f+M/ApWqvzq88nAGKa6rZ18Xcuh1Z/8kXqG8+L/KTFxwKBgQD4ZJrb6ftuCZoDRulcnNPGCe/CwYum0Ybnh8bm3p6FiDvunLjutDT6USX9X9qzERQfEDbVwGhvksv2Dp60OS96dEkR+lmj9hqH3vnrhn2VN0JTO4uwx5uLa0Gp6zoXuIfaY0lDSydCSAG+yLQG74jFlfs+nnyFi51/GTtQrQbddwKBgQCpEXnN9UE14N5AKWD8zqop983xTEcUw8Dz3I+0KUAZc+5sKc2lMxzNQVXbCLosu3IZI3ghUQwnzjdiWJmwX8E2X/xW/6s7m955NxEdriXPVg/AorGVTgXKqj0EIcSF1ytiwEz38dpVr6O+mfoxrvyCPOGHgQ+M6oL9Qd/BzJNxUwKBgHRLp/BkDUlMikekpxq+ae9QembPBMk/AXTF0KaAxlBF83HxpQNK8qHhVzKIVTenzIJRqgHP6sPyac3T8MYheA6cwYqDnck6q6na76nwkfWId8nCue7P0W5z5FSkM1q4UkY4TWDoAXMOzWPPnUVvSrYGq1KGZd2OLMY9K9JvsRqQ"
+  },
+  "recipe": {
+   "name": "rsa-pkcs1 2048 pkcs8 der",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | rsa-pkcs1 secret:k"
+   }
+  },
+  "body": "{\"d\":\"G5iRo0/dNrlTNKTY6rb+lP/RFFa99I8U2ZWgoy4NR2uSbyoQXr91gWPrf/s4F/s/+vYExOGDEe15bQf0/YQbGn3q/bSADE5oIfcSWaXTr6+sjWBg7a4quPS4sZCO8WLLXCu2OsuvTr4sCugFg4gCydqXI6bmLP9OWC0HrhRQzBR2cnm4G9WrURtQFH4CVy0nrNZ8kOKqxKpEjaB6Eug7JkD3JMntTYr+JB8aVF0Ucwu6uQiHmuF25EeWeWgwnK6lzEwVnF2/Be8PbZsjTv0IK3IywbpClrQKo6NjOm8G+devmSVQqtdKX8TRQ6yxJvGoAbRw107ESJNsAPc/q8EHmA==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "rsa-oaep 2048 pkcs8 der",
+  "by": "node",
+  "secrets": {
+   "k": "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQD1hV6GKLxXXBdS3dw35HPG9lWkV/FfLkMSamd+ONtvX4irOKGTrd4yOUVVuNkLMFk38fWAcZ0KKt7otif3UF7rysXGOB1V9EvCrnPnvTgV7rJZfjbHsm6b+WZ9ocaaz3CBe2+rteqfkxJ/pV2raAwRb/oDXeWShID0o4tAO2os75dh/bUAoDHJ72X6cEVVbeOG/CjWRXGfiSHUuSInKg3fN+jVPNsphy4V+ozKNgQianT5O4O8+xJgEmNjLEiiqId0amkav6NFA7dN8K8vy8n3Omz1kuUSj1QzXplkdoYOxnV716GtEE7jvg01TTvAFIPk/LDkLrH7U6+K4EDGU2uxAgMBAAECggEAEAKB3uqyGVo6dR9deFGP0SYIAJ7xcNzx57YDiKIJgRIwNcYMFzarugetA0F5+bZN4w2GjjkaXercvTz/jytw/RwsWFgZZZz4AbpheXeHvDpj690EknIKr2YMbl3JtxeWxQK5De/fXEd5WdR9Lququcpc+bI6QZsdU5aEgow9SK+4Mg+SZhpIM6+RnrfQJAeUEakLrYVMLlTEfxiczZZ7GPrwVfEqO6rLX894gbTc1+pT+JamaH9bB5P8ipNkFfBM2iIrP1oj5kATz0Uos+Y2oQuKUeCrNcHd/dSqa1IHN2bUW8zZf67QZK7BxMsNF0JRQYEuAW0X5ejlDiG6EJwNdwKBgQD/mbEdX8VQnamPOULEO/0ypiJvIRYe9pK1inh53Lz7okEaj0dGrAbTyBj6vu+l8gyIkajO4+ygMwvTKyDtaMKHILBevv+kvVBcxuCpZpxuVN3XCEvHDGbMtcBkQC8Wr0pDucTyhjC25t+/FhtOqA4zlOgrrNcoXFU1e5kn5zzixwKBgQD156SYAdvZiX9Maz/X6Oef4ZepM0Eh3EYEEK2hABkaxtxt1bqfu3hxZBW6WU7IDX4RnCldh2QycSK2C2t+IWeObGfrTAB+8OS9rY2F8nbDCwirDEdhsKusno5Jv+ILk7f+M/ApWqvzq88nAGKa6rZ18Xcuh1Z/8kXqG8+L/KTFxwKBgQD4ZJrb6ftuCZoDRulcnNPGCe/CwYum0Ybnh8bm3p6FiDvunLjutDT6USX9X9qzERQfEDbVwGhvksv2Dp60OS96dEkR+lmj9hqH3vnrhn2VN0JTO4uwx5uLa0Gp6zoXuIfaY0lDSydCSAG+yLQG74jFlfs+nnyFi51/GTtQrQbddwKBgQCpEXnN9UE14N5AKWD8zqop983xTEcUw8Dz3I+0KUAZc+5sKc2lMxzNQVXbCLosu3IZI3ghUQwnzjdiWJmwX8E2X/xW/6s7m955NxEdriXPVg/AorGVTgXKqj0EIcSF1ytiwEz38dpVr6O+mfoxrvyCPOGHgQ+M6oL9Qd/BzJNxUwKBgHRLp/BkDUlMikekpxq+ae9QembPBMk/AXTF0KaAxlBF83HxpQNK8qHhVzKIVTenzIJRqgHP6sPyac3T8MYheA6cwYqDnck6q6na76nwkfWId8nCue7P0W5z5FSkM1q4UkY4TWDoAXMOzWPPnUVvSrYGq1KGZd2OLMY9K9JvsRqQ"
+  },
+  "recipe": {
+   "name": "rsa-oaep 2048 pkcs8 der",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | rsa-oaep secret:k"
+   }
+  },
+  "body": "{\"d\":\"7oeMQsUiRpQAKcf42FIKgqVA4q+P0wPHzY4TSRPdKmbtB0ktzVNAExxpc2ajLEo53uzSDBNUT+ZoFzsGNOQFBmBnaj5r9ScYlQexeccZLes+uOKsrBaJqGAVlbJFcTkArolmRpVWNyyA1Fu10toM90roqFErYMM0KNnE3qdrd/AAlNsMHVRHcxcAebofyDV73aQtofjK3LQ8dfKs0POEgc6pWBGKPqpEoRiJaYSiSJ04Y8wLQ972TGFv4EeVpfFMTehg3CfyEMzlyR0bTIsXb3AQU1rEER8xRfJS1wXNaTLQAEHbk4H7doiXXaX3rA3oIedKZpl6hP3vT5HEUnXKlw==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "rsa-oaep-sha256 2048 pkcs8 der",
+  "by": "node",
+  "secrets": {
+   "k": "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQD1hV6GKLxXXBdS3dw35HPG9lWkV/FfLkMSamd+ONtvX4irOKGTrd4yOUVVuNkLMFk38fWAcZ0KKt7otif3UF7rysXGOB1V9EvCrnPnvTgV7rJZfjbHsm6b+WZ9ocaaz3CBe2+rteqfkxJ/pV2raAwRb/oDXeWShID0o4tAO2os75dh/bUAoDHJ72X6cEVVbeOG/CjWRXGfiSHUuSInKg3fN+jVPNsphy4V+ozKNgQianT5O4O8+xJgEmNjLEiiqId0amkav6NFA7dN8K8vy8n3Omz1kuUSj1QzXplkdoYOxnV716GtEE7jvg01TTvAFIPk/LDkLrH7U6+K4EDGU2uxAgMBAAECggEAEAKB3uqyGVo6dR9deFGP0SYIAJ7xcNzx57YDiKIJgRIwNcYMFzarugetA0F5+bZN4w2GjjkaXercvTz/jytw/RwsWFgZZZz4AbpheXeHvDpj690EknIKr2YMbl3JtxeWxQK5De/fXEd5WdR9Lququcpc+bI6QZsdU5aEgow9SK+4Mg+SZhpIM6+RnrfQJAeUEakLrYVMLlTEfxiczZZ7GPrwVfEqO6rLX894gbTc1+pT+JamaH9bB5P8ipNkFfBM2iIrP1oj5kATz0Uos+Y2oQuKUeCrNcHd/dSqa1IHN2bUW8zZf67QZK7BxMsNF0JRQYEuAW0X5ejlDiG6EJwNdwKBgQD/mbEdX8VQnamPOULEO/0ypiJvIRYe9pK1inh53Lz7okEaj0dGrAbTyBj6vu+l8gyIkajO4+ygMwvTKyDtaMKHILBevv+kvVBcxuCpZpxuVN3XCEvHDGbMtcBkQC8Wr0pDucTyhjC25t+/FhtOqA4zlOgrrNcoXFU1e5kn5zzixwKBgQD156SYAdvZiX9Maz/X6Oef4ZepM0Eh3EYEEK2hABkaxtxt1bqfu3hxZBW6WU7IDX4RnCldh2QycSK2C2t+IWeObGfrTAB+8OS9rY2F8nbDCwirDEdhsKusno5Jv+ILk7f+M/ApWqvzq88nAGKa6rZ18Xcuh1Z/8kXqG8+L/KTFxwKBgQD4ZJrb6ftuCZoDRulcnNPGCe/CwYum0Ybnh8bm3p6FiDvunLjutDT6USX9X9qzERQfEDbVwGhvksv2Dp60OS96dEkR+lmj9hqH3vnrhn2VN0JTO4uwx5uLa0Gp6zoXuIfaY0lDSydCSAG+yLQG74jFlfs+nnyFi51/GTtQrQbddwKBgQCpEXnN9UE14N5AKWD8zqop983xTEcUw8Dz3I+0KUAZc+5sKc2lMxzNQVXbCLosu3IZI3ghUQwnzjdiWJmwX8E2X/xW/6s7m955NxEdriXPVg/AorGVTgXKqj0EIcSF1ytiwEz38dpVr6O+mfoxrvyCPOGHgQ+M6oL9Qd/BzJNxUwKBgHRLp/BkDUlMikekpxq+ae9QembPBMk/AXTF0KaAxlBF83HxpQNK8qHhVzKIVTenzIJRqgHP6sPyac3T8MYheA6cwYqDnck6q6na76nwkfWId8nCue7P0W5z5FSkM1q4UkY4TWDoAXMOzWPPnUVvSrYGq1KGZd2OLMY9K9JvsRqQ"
+  },
+  "recipe": {
+   "name": "rsa-oaep-sha256 2048 pkcs8 der",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | rsa-oaep-sha256 secret:k"
+   }
+  },
+  "body": "{\"d\":\"RP4WfOy4FKGiGo3QH9sage8l3yuaqo4qk5I1Msp8mRtpEGBGpdlEyUJ5I74sm5lhK9N+/ePve8gnNpM0o2/VRASoderzdTcJFW/NsBwiHS5syuaQrRXI4dYQ9sE2E4oCU9b2H0J3vEKpnDOARzqPbM6af2OoUNzfLMVlF06/Bmzw7EzzdTaL4ffP487GSjGqAJcbTZCl0SMU9FR9y/fAuN0X7ca/JHJdZ1ec3gNWRk+mtCPhFGgLLP/2HCJ5C6j4/ppsdnz2WQNrPRBDPdbEohLjoJoigfdjtPzrdFdFj5bQpZ3bpVhfQAIHY72QOq0EdljMTAZCG4yxHlDd0NT00g==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "rsa-pkcs1 2048 pkcs1 der",
+  "by": "node",
+  "secrets": {
+   "k": "MIIEpAIBAAKCAQEA9YVehii8V1wXUt3cN+RzxvZVpFfxXy5DEmpnfjjbb1+Iqzihk63eMjlFVbjZCzBZN/H1gHGdCire6LYn91Be68rFxjgdVfRLwq5z5704Fe6yWX42x7Jum/lmfaHGms9wgXtvq7Xqn5MSf6Vdq2gMEW/6A13lkoSA9KOLQDtqLO+XYf21AKAxye9l+nBFVW3jhvwo1kVxn4kh1LkiJyoN3zfo1TzbKYcuFfqMyjYEImp0+TuDvPsSYBJjYyxIoqiHdGppGr+jRQO3TfCvL8vJ9zps9ZLlEo9UM16ZZHaGDsZ1e9ehrRBO474NNU07wBSD5Pyw5C6x+1OviuBAxlNrsQIDAQABAoIBABACgd7qshlaOnUfXXhRj9EmCACe8XDc8ee2A4iiCYESMDXGDBc2q7oHrQNBefm2TeMNho45Gl3q3L08/48rcP0cLFhYGWWc+AG6YXl3h7w6Y+vdBJJyCq9mDG5dybcXlsUCuQ3v31xHeVnUfS6rqrnKXPmyOkGbHVOWhIKMPUivuDIPkmYaSDOvkZ630CQHlBGpC62FTC5UxH8YnM2Wexj68FXxKjuqy1/PeIG03NfqU/iWpmh/WweT/IqTZBXwTNoiKz9aI+ZAE89FKLPmNqELilHgqzXB3f3UqmtSBzdm1FvM2X+u0GSuwcTLDRdCUUGBLgFtF+Xo5Q4huhCcDXcCgYEA/5mxHV/FUJ2pjzlCxDv9MqYibyEWHvaStYp4edy8+6JBGo9HRqwG08gY+r7vpfIMiJGozuPsoDML0ysg7WjChyCwXr7/pL1QXMbgqWacblTd1whLxwxmzLXAZEAvFq9KQ7nE8oYwtubfvxYbTqgOM5ToK6zXKFxVNXuZJ+c84scCgYEA9eekmAHb2Yl/TGs/1+jnn+GXqTNBIdxGBBCtoQAZGsbcbdW6n7t4cWQVullOyA1+EZwpXYdkMnEitgtrfiFnjmxn60wAfvDkva2NhfJ2wwsIqwxHYbCrrJ6OSb/iC5O3/jPwKVqr86vPJwBimuq2dfF3LodWf/JF6hvPi/ykxccCgYEA+GSa2+n7bgmaA0bpXJzTxgnvwsGLptGG54fG5t6ehYg77py47rQ0+lEl/V/asxEUHxA21cBob5LL9g6etDkvenRJEfpZo/Yah97564Z9lTdCUzuLsMebi2tBqes6F7iH2mNJQ0snQkgBvsi0Bu+IxZX7Pp58hYudfxk7UK0G3XcCgYEAqRF5zfVBNeDeQClg/M6qKffN8UxHFMPA89yPtClAGXPubCnNpTMczUFV2wi6LLtyGSN4IVEMJ843YliZsF/BNl/8Vv+rO5veeTcRHa4lz1YPwKKxlU4Fyqo9BCHEhdcrYsBM9/HaVa+jvpn6Ma78gjzhh4EPjOqC/UHfwcyTcVMCgYB0S6fwZA1JTIpHpKcavmnvUHpmzwTJPwF0xdCmgMZQRfNx8aUDSvKh4VcyiFU3p8yCUaoBz+rD8mnN0/DGIXgOnMGKg53JOqup2u+p8JH1iHfJwrnuz9Fuc+RUpDNauFJGOE1g6AFzDs1jz51Fb0q2BqtShmXdjizGPSvSb7EakA=="
+  },
+  "recipe": {
+   "name": "rsa-pkcs1 2048 pkcs1 der",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | rsa-pkcs1 secret:k"
+   }
+  },
+  "body": "{\"d\":\"piObBg0iZPbiVtxT8Pd/Xc8vScRFh1ivkCFUKcV7Ptm/YlmpVyZIHF3PJrNdwaGYYgWCxMi4mNhiX7lTGFO+mu1UrCzrirYnJJW/898YbsWJM94qD5VVvac/nzfNsS5o4aJ2mGTuvNMwP4C4LcniDPuqL0XtjxfXVjasRkfW8FDESx9bpkQ2neXgHPJI4gMd9/orFO7IF/UE1wy2uEoex2LfAZtblHeBdLIwq2hHiCIsDT9ZxKgBphxLw9rkFcqpvzjPN9a8Pk3rh6ItSDWZWpxAve8pe+QJQ7CDLCZGjQpjzPkwY6YoN4I3gy7ycaUgUH9oeHwLbCt00rQuRwGGjg==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "rsa-pkcs1 by JSEncrypt",
+  "by": "jsencrypt",
+  "secrets": {
+   "k": "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQD1hV6GKLxXXBdS3dw35HPG9lWkV/FfLkMSamd+ONtvX4irOKGTrd4yOUVVuNkLMFk38fWAcZ0KKt7otif3UF7rysXGOB1V9EvCrnPnvTgV7rJZfjbHsm6b+WZ9ocaaz3CBe2+rteqfkxJ/pV2raAwRb/oDXeWShID0o4tAO2os75dh/bUAoDHJ72X6cEVVbeOG/CjWRXGfiSHUuSInKg3fN+jVPNsphy4V+ozKNgQianT5O4O8+xJgEmNjLEiiqId0amkav6NFA7dN8K8vy8n3Omz1kuUSj1QzXplkdoYOxnV716GtEE7jvg01TTvAFIPk/LDkLrH7U6+K4EDGU2uxAgMBAAECggEAEAKB3uqyGVo6dR9deFGP0SYIAJ7xcNzx57YDiKIJgRIwNcYMFzarugetA0F5+bZN4w2GjjkaXercvTz/jytw/RwsWFgZZZz4AbpheXeHvDpj690EknIKr2YMbl3JtxeWxQK5De/fXEd5WdR9Lququcpc+bI6QZsdU5aEgow9SK+4Mg+SZhpIM6+RnrfQJAeUEakLrYVMLlTEfxiczZZ7GPrwVfEqO6rLX894gbTc1+pT+JamaH9bB5P8ipNkFfBM2iIrP1oj5kATz0Uos+Y2oQuKUeCrNcHd/dSqa1IHN2bUW8zZf67QZK7BxMsNF0JRQYEuAW0X5ejlDiG6EJwNdwKBgQD/mbEdX8VQnamPOULEO/0ypiJvIRYe9pK1inh53Lz7okEaj0dGrAbTyBj6vu+l8gyIkajO4+ygMwvTKyDtaMKHILBevv+kvVBcxuCpZpxuVN3XCEvHDGbMtcBkQC8Wr0pDucTyhjC25t+/FhtOqA4zlOgrrNcoXFU1e5kn5zzixwKBgQD156SYAdvZiX9Maz/X6Oef4ZepM0Eh3EYEEK2hABkaxtxt1bqfu3hxZBW6WU7IDX4RnCldh2QycSK2C2t+IWeObGfrTAB+8OS9rY2F8nbDCwirDEdhsKusno5Jv+ILk7f+M/ApWqvzq88nAGKa6rZ18Xcuh1Z/8kXqG8+L/KTFxwKBgQD4ZJrb6ftuCZoDRulcnNPGCe/CwYum0Ybnh8bm3p6FiDvunLjutDT6USX9X9qzERQfEDbVwGhvksv2Dp60OS96dEkR+lmj9hqH3vnrhn2VN0JTO4uwx5uLa0Gp6zoXuIfaY0lDSydCSAG+yLQG74jFlfs+nnyFi51/GTtQrQbddwKBgQCpEXnN9UE14N5AKWD8zqop983xTEcUw8Dz3I+0KUAZc+5sKc2lMxzNQVXbCLosu3IZI3ghUQwnzjdiWJmwX8E2X/xW/6s7m955NxEdriXPVg/AorGVTgXKqj0EIcSF1ytiwEz38dpVr6O+mfoxrvyCPOGHgQ+M6oL9Qd/BzJNxUwKBgHRLp/BkDUlMikekpxq+ae9QembPBMk/AXTF0KaAxlBF83HxpQNK8qHhVzKIVTenzIJRqgHP6sPyac3T8MYheA6cwYqDnck6q6na76nwkfWId8nCue7P0W5z5FSkM1q4UkY4TWDoAXMOzWPPnUVvSrYGq1KGZd2OLMY9K9JvsRqQ"
+  },
+  "recipe": {
+   "name": "rsa-pkcs1 by JSEncrypt",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | rsa-pkcs1 secret:k"
+   }
+  },
+  "body": "{\"d\":\"unPjhlp+pGnWe3uOVAEEKsr5X8vgBiMgzQIvW2GA6RoP+NHxdJozGf8Y7dLwSpjxVwj1/Kk9O5AXfqwCFeRwbvoPotPQVBikc4QGLwxpGL2eUQwBCVXOSPTBwctyrB6b1WvAHgjvF+LG1r3KyshcTEIBjMXuyIja0+2FcVfkiVJFreQnFYvcG0Y5OpWvfa95XmfEKt2x054imLo9GifDbNhFDF2hh6Watuwg4wsqsh7YjNi6uqvO+GZQ4kiiGDzjj6HoVdRPTtPuDT+AprpexfyaBljGQLgmFJniE8Rq6Rri67VH0BoK/CM3Q9aYyfAGy5hs5daHsruXrqyPZPt+JA==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"nurse\"}"
+  }
+ },
+ {
+  "name": "rsa-pkcs1 3072 pkcs8 der",
+  "by": "node",
+  "secrets": {
+   "k": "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"
+  },
+  "recipe": {
+   "name": "rsa-pkcs1 3072 pkcs8 der",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | rsa-pkcs1 secret:k"
+   }
+  },
+  "body": "{\"d\":\"CAVZ7jxHKiIaCV4b39TCmLkdGU2c3PoOqVGUHg17ZOWeqU78+pHS/6HRTZ2h9YiIy0GFvICBQn2DTUk8XiWnYrVrerYIKaijWibbYLotOIIEZZWWBR2Rtq2O95F67u13KanZZQwiIVkeoLVWRGHE+ndx9bNDfV8rM5QxX+KRl5F3M7/j69PsAV6Fxa8oAUIwZAJehi9gpMSk4F7y+oaFEFAqQRHXQZIY0KAPhu44RHNIEglez8lZd0JKiMSSaypVIEF0s9zj+FXztCEfBP6ZmzuBU0FpPVhuiAZstKHgAy8PJKKS8Y61Ipq9UD3EhwUkMiloTRS9dHWGQryUHYt6QBidMbP7phyd8AJTzJ4mXkojd1ZBgTBfccWhawfRPjeK7XbsUqDSES7Z/JoPGr1zXrogkDU8WT6MMRjZBzkfLolsPGOUr6dCmLRd1D5ICT59sVhz/+W0qjTXEykN4OIYApLfNhGNz3B2yz3CNUqHtMaH3etbBLXCue381HsNnJlI\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "rsa-pkcs1 4096 pkcs8 der",
+  "by": "node",
+  "secrets": {
+   "k": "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"
+  },
+  "recipe": {
+   "name": "rsa-pkcs1 4096 pkcs8 der",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | rsa-pkcs1 secret:k"
+   }
+  },
+  "body": "{\"d\":\"wTEC0KhE63EcGNGcRoL5VBOw7iIwzlxcjroQUZSLOvjVKKHIpDlEnC2SRx2Y4M6PJHpXe8eAMOO5t17h83Z1vz6XMkb56Ad7Q2KqvDUxQvgW5Bb3Drv1VBz26gFf6S1xjM4kgXvllVizERremnCdvqQ0awGhgegoyvfMGo+No5RlFC4dRJyLZUfl5J1857775XyUltJx4IVZOmrc0F1vBI6QFeZM9nWOjRuxn5/T5AGK6Vsqyo6/fPbIf7or3qqanDSkOUQPAY3UpN4+n2TVQXh6fFdMQvvJ4T/wNyuUS5MN9qDF7xpd2bov525VPXTfCwphr60q+2utdXnvzFytpVjTWyHjCiJSxbKJztFyuB0oU9bndsLsIbqn4dW53myE8MH1g417hZ1MJ7pSUqQbS2/1xmWTWNrc2jj9wigOyY1eUxG6NVtO51RDMe0ZxMT0ZJ5vaNbnTxrW54z9BC2ryQprbBpWzLVvp8fDaY7rJyYTMjSYLhK2+Xaro8k28/LsnH2xMJgXcgolh8kHCv8ftQbYr4NN3WXsUQa1wmwee+zuXBSg/f/jhbw8JGYy6h+1NI7zu0jUPCWqdq2fD4glTbVhw99WhZEdqEqC2psuVE7LnYsDa5eE8sBG8U/Afb/O5hea04hvsxUMqy/dbWqPokPLgQD7GPcVGDyDOlKvOKc=\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "sm2",
+  "by": "sm-crypto",
+  "secrets": {
+   "k": "092be11223b1460f4d3f277a736029c2ffebca69bf927202b93ad081bf770887"
+  },
+  "recipe": {
+   "name": "sm2",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | hex | sm2 secret:k"
+   }
+  },
+  "body": "{\"d\":\"a8d3ac4afd6fba965b38f9f6a85abf23e2c2cd33a94a866fe4bb94f87555fbcc0da36a723a64004f345decbe94bbe41a36427ea17bbdc27aca2bc94525d61a1ac65613a3091d528d4d6183502cffcc2ec0ff06864a5cee5e827f1dd40eec9f2d4aed994cc3e712b557bc9de6c72428a7682a3e77a07e825eb2beea0fc7d31e85689507a7dce260b2470f1efd15e31a8053cd48968a4f46e8c804e71bf673\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "sm2 with 04",
+  "by": "sm-crypto",
+  "secrets": {
+   "k": "092be11223b1460f4d3f277a736029c2ffebca69bf927202b93ad081bf770887"
+  },
+  "recipe": {
+   "name": "sm2 with 04",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | drop '04' | hex | sm2 secret:k"
+   }
+  },
+  "body": "{\"d\":\"04e29fd56fc0108dd4074ee093afe188464c5b897cc477612d13361486a17171bf32cfb87c7e7ff374148b2878224d615f06abba2a500e6619d596eff172f47e354e86dbd966309b6c60b2f189f8f167918c745ecf0e4c44fd2534c9a219ff0be26358a6de5d0318cc9c2226946ba3d51cd7a6a4b845b8cf9b59fe79bd22e60608d73b1d86d74479f56bd891e2fceaebb07056b21c568fd834610b97e5a6a7\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "sm2 c1c2c3",
+  "by": "sm-crypto",
+  "secrets": {
+   "k": "092be11223b1460f4d3f277a736029c2ffebca69bf927202b93ad081bf770887"
+  },
+  "recipe": {
+   "name": "sm2 c1c2c3",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | hex | sm2 secret:k c1c2c3"
+   }
+  },
+  "body": "{\"d\":\"a3b200b90d57391c354444b5e085dd02b154818906ec4a94b1d5af4c988fcebafa64114063b4bc039fbc2af7dc5dedad1b4e2c4545201fdaf6634759a36e28bda8261e665f3003e48d5b82912fb0dba4b993136d08f5837a656e77238836f0d7d42daf42f1c5d1d447f3f1de15009766ad9776fcba04dc6ceb33ea1aab518a821a2eb368765098edf21ea3c496809748026689574d8c8fdf01802b4aab14\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "sm2 with 04 c1c2c3",
+  "by": "sm-crypto",
+  "secrets": {
+   "k": "092be11223b1460f4d3f277a736029c2ffebca69bf927202b93ad081bf770887"
+  },
+  "recipe": {
+   "name": "sm2 with 04 c1c2c3",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | drop '04' | hex | sm2 secret:k c1c2c3"
+   }
+  },
+  "body": "{\"d\":\"040d8d47360f88e38c462d93846c6199b0775a7d32e8707d2e0dc1fd7e05e77a6500668f7d94a3212d836e974cf1f967707ce19d027c717378ed86aecf13c2047f0ae50f91baf03ef67945aae4b53de58edd06786a637b0aefae67bac3236300e41cda3e3aa7ab70333c9957dbfd386fc2aeef2753e1a624db0bf51a20beb822c6bd718ccd9568d1b607caa88e49a406efc31f06df8e0f74c8c7d72057976b\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "md5",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6",
+   "s": "salt"
+  },
+  "recipe": {
+   "name": "md5",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k",
+    "sign": {
+     "at": "json:s",
+     "is": "= {json:ts}&{json:d}{secret:s} | md5"
+    }
+   }
+  },
+  "body": "{\"ts\":5,\"d\":\"6etATzpgy/hOhXBMX58rNIsNfM69dvgA/1rmZNJLnYVsHldPlJJSN2pX9uFzgwnvwy+aMxxtw8WYe8ryIJ3wOg==\",\"s\":\"9f001dc549fa34033ec444bab046a293\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "ts",
+     "5"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "hmac-md5",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6",
+   "s": "salt"
+  },
+  "recipe": {
+   "name": "hmac-md5",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k",
+    "sign": {
+     "at": "json:s",
+     "is": "= {json:ts}.{json:d} | hmac-md5 secret:s"
+    }
+   }
+  },
+  "body": "{\"ts\":5,\"d\":\"6etATzpgy/hOhXBMX58rNIsNfM69dvgA/1rmZNJLnYVsHldPlJJSN2pX9uFzgwnvwy+aMxxtw8WYe8ryIJ3wOg==\",\"s\":\"0ed1fa97de59a83c368c32c63a6121bf\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "ts",
+     "5"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "sha1",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6",
+   "s": "salt"
+  },
+  "recipe": {
+   "name": "sha1",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k",
+    "sign": {
+     "at": "json:s",
+     "is": "= {json:ts}&{json:d}{secret:s} | sha1"
+    }
+   }
+  },
+  "body": "{\"ts\":5,\"d\":\"6etATzpgy/hOhXBMX58rNIsNfM69dvgA/1rmZNJLnYVsHldPlJJSN2pX9uFzgwnvwy+aMxxtw8WYe8ryIJ3wOg==\",\"s\":\"79e993c24c4c2a0b8b27fdc9318c9c85ecaf1fc8\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "ts",
+     "5"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "hmac-sha1",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6",
+   "s": "salt"
+  },
+  "recipe": {
+   "name": "hmac-sha1",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k",
+    "sign": {
+     "at": "json:s",
+     "is": "= {json:ts}.{json:d} | hmac-sha1 secret:s"
+    }
+   }
+  },
+  "body": "{\"ts\":5,\"d\":\"6etATzpgy/hOhXBMX58rNIsNfM69dvgA/1rmZNJLnYVsHldPlJJSN2pX9uFzgwnvwy+aMxxtw8WYe8ryIJ3wOg==\",\"s\":\"266a0473bfe3cc88541e3234c0f1abcc38eaac5f\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "ts",
+     "5"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "sha256",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6",
+   "s": "salt"
+  },
+  "recipe": {
+   "name": "sha256",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k",
+    "sign": {
+     "at": "json:s",
+     "is": "= {json:ts}&{json:d}{secret:s} | sha256"
+    }
+   }
+  },
+  "body": "{\"ts\":5,\"d\":\"6etATzpgy/hOhXBMX58rNIsNfM69dvgA/1rmZNJLnYVsHldPlJJSN2pX9uFzgwnvwy+aMxxtw8WYe8ryIJ3wOg==\",\"s\":\"f39d173700cf6ade8c21063bcbc72bc28c3a9ee66975ed504f3eb404e829363e\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "ts",
+     "5"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "hmac-sha256",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6",
+   "s": "salt"
+  },
+  "recipe": {
+   "name": "hmac-sha256",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k",
+    "sign": {
+     "at": "json:s",
+     "is": "= {json:ts}.{json:d} | hmac-sha256 secret:s"
+    }
+   }
+  },
+  "body": "{\"ts\":5,\"d\":\"6etATzpgy/hOhXBMX58rNIsNfM69dvgA/1rmZNJLnYVsHldPlJJSN2pX9uFzgwnvwy+aMxxtw8WYe8ryIJ3wOg==\",\"s\":\"abb0b61dbea6f1645caaca6c6fbb5b0ad9009e11f2ca2539c5a0acb64eda16da\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "ts",
+     "5"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "sha512",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6",
+   "s": "salt"
+  },
+  "recipe": {
+   "name": "sha512",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k",
+    "sign": {
+     "at": "json:s",
+     "is": "= {json:ts}&{json:d}{secret:s} | sha512"
+    }
+   }
+  },
+  "body": "{\"ts\":5,\"d\":\"6etATzpgy/hOhXBMX58rNIsNfM69dvgA/1rmZNJLnYVsHldPlJJSN2pX9uFzgwnvwy+aMxxtw8WYe8ryIJ3wOg==\",\"s\":\"e1cbebcdbb454054749da53759b1b62eb89578f76b06d107ed0ee381f61ac96d9d85aec57edf0b82e84ba99c33f8be1a87f5550e3a1f7f37e197bc5a088bc505\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "ts",
+     "5"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "hmac-sha512",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6",
+   "s": "salt"
+  },
+  "recipe": {
+   "name": "hmac-sha512",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k",
+    "sign": {
+     "at": "json:s",
+     "is": "= {json:ts}.{json:d} | hmac-sha512 secret:s"
+    }
+   }
+  },
+  "body": "{\"ts\":5,\"d\":\"6etATzpgy/hOhXBMX58rNIsNfM69dvgA/1rmZNJLnYVsHldPlJJSN2pX9uFzgwnvwy+aMxxtw8WYe8ryIJ3wOg==\",\"s\":\"e4c4aeef3a742b80d0bb6fbe2f6f8c7f9c7e072c0eab5fca52866ee0b7c2cf6d1662b0167df08b286b5d29f779137457a44407fc64ccc505a6c7eada90b99393\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "ts",
+     "5"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "sm3",
+  "by": "sm-crypto",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6"
+  },
+  "recipe": {
+   "name": "sm3",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k",
+    "sign": {
+     "at": "json:s",
+     "is": "= {json:ts}{json:d} | sm3"
+    }
+   }
+  },
+  "body": "{\"ts\":5,\"d\":\"6etATzpgy/hOhXBMX58rNIsNfM69dvgA/1rmZNJLnYVsHldPlJJSN2pX9uFzgwnvwy+aMxxtw8WYe8ryIJ3wOg==\",\"s\":\"a580c54c550d4563ddb6957a6436d2b491a373c9745b150193e249b960fb8d6b\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "ts",
+     "5"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "hmac-sm3",
+  "by": "sm-crypto",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6",
+   "s": "salt"
+  },
+  "recipe": {
+   "name": "hmac-sm3",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k",
+    "sign": {
+     "at": "json:s",
+     "is": "= {json:ts}{json:d} | hmac-sm3 secret:s"
+    }
+   }
+  },
+  "body": "{\"ts\":5,\"d\":\"6etATzpgy/hOhXBMX58rNIsNfM69dvgA/1rmZNJLnYVsHldPlJJSN2pX9uFzgwnvwy+aMxxtw8WYe8ryIJ3wOg==\",\"s\":\"36143c7673a7fab4ef20fad480a4f580bf2784ed56950f03236936be3d1603e1\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "ts",
+     "5"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "sha256 upper",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6"
+  },
+  "recipe": {
+   "name": "sha256 upper",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k",
+    "sign": {
+     "at": "json:s",
+     "is": "= {json:ts}{json:d} | sha256 | upper"
+    }
+   }
+  },
+  "body": "{\"ts\":5,\"d\":\"6etATzpgy/hOhXBMX58rNIsNfM69dvgA/1rmZNJLnYVsHldPlJJSN2pX9uFzgwnvwy+aMxxtw8WYe8ryIJ3wOg==\",\"s\":\"BBD9D659389E0493D4848373D33F78958B9437138A3B9AE6B54D4AC5A8B716AE\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "ts",
+     "5"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "md5 of md5",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6"
+  },
+  "recipe": {
+   "name": "md5 of md5",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k",
+    "sign": {
+     "at": "json:s",
+     "is": "= {json:ts}{json:d} | md5 | md5"
+    }
+   }
+  },
+  "body": "{\"ts\":5,\"d\":\"6etATzpgy/hOhXBMX58rNIsNfM69dvgA/1rmZNJLnYVsHldPlJJSN2pX9uFzgwnvwy+aMxxtw8WYe8ryIJ3wOg==\",\"s\":\"e4012714970b1c2e8a4d275e02bbd392\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "ts",
+     "5"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "hmac to base64",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6",
+   "s": "salt"
+  },
+  "recipe": {
+   "name": "hmac to base64",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k",
+    "sign": {
+     "at": "json:s",
+     "is": "= {json:ts}{json:d} | hmac-sha256 secret:s | hex | to base64"
+    }
+   }
+  },
+  "body": "{\"ts\":5,\"d\":\"6etATzpgy/hOhXBMX58rNIsNfM69dvgA/1rmZNJLnYVsHldPlJJSN2pX9uFzgwnvwy+aMxxtw8WYe8ryIJ3wOg==\",\"s\":\"CBpJtFMDCwGqxDXzzOhTriGgy+dWph7HU+DDF7F5zSE=\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "ts",
+     "5"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "sixteen of md5",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6"
+  },
+  "recipe": {
+   "name": "sixteen of md5",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k",
+    "sign": {
+     "at": "json:s",
+     "is": "= {json:ts}{json:d} | md5 | slice 8 24"
+    }
+   }
+  },
+  "body": "{\"ts\":5,\"d\":\"6etATzpgy/hOhXBMX58rNIsNfM69dvgA/1rmZNJLnYVsHldPlJJSN2pX9uFzgwnvwy+aMxxtw8WYe8ryIJ3wOg==\",\"s\":\"609e29fd48ff329b\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "ts",
+     "5"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "hex of the content",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6"
+  },
+  "recipe": {
+   "name": "hex of the content",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k",
+    "sign": {
+     "at": "json:s",
+     "is": "= {json:d | base64} | to hex | sha1"
+    }
+   }
+  },
+  "body": "{\"d\":\"6etATzpgy/hOhXBMX58rNIsNfM69dvgA/1rmZNJLnYVsHldPlJJSN2pX9uFzgwnvwy+aMxxtw8WYe8ryIJ3wOg==\",\"s\":\"e5215c17c44bd0927e4a89de301bc3bd463a4849\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "pbkdf2 md5",
+  "by": "node",
+  "secrets": {
+   "p": "phrase",
+   "s": "salt 1"
+  },
+  "recipe": {
+   "name": "pbkdf2 md5",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "let": {
+     "key": "= {secret:p} | pbkdf2 secret:s 1234 32 md5"
+    },
+    "data": "json:d | base64 | aes-cbc key iv=prefix"
+   }
+  },
+  "body": "{\"d\":\"AOkZCM3GyYh4p6bEjEMsQdi3sV6z7GgE4nHIw2JN/ZNuHlzqGQvQD0CXjGY4ctLEVdOGVpFMHC/5dQMXKy1yJZVDMqpC4w+lcmRnuLkxJcA=\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "pbkdf2 sha1",
+  "by": "node",
+  "secrets": {
+   "p": "phrase",
+   "s": "salt 1"
+  },
+  "recipe": {
+   "name": "pbkdf2 sha1",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "let": {
+     "key": "= {secret:p} | pbkdf2 secret:s 1234 32 sha1"
+    },
+    "data": "json:d | base64 | aes-cbc key iv=prefix"
+   }
+  },
+  "body": "{\"d\":\"tpdlp1VverYYfS4rkPj1xk7vhjf18s3eQ5a3X18Gb46JGELarLp0FyUd72Qq9RjP1VgpuA9roSPJ+cTInXgddeyMJrRuvnS4n/yvrOqZ7t4=\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "pbkdf2 sha256",
+  "by": "node",
+  "secrets": {
+   "p": "phrase",
+   "s": "salt 1"
+  },
+  "recipe": {
+   "name": "pbkdf2 sha256",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "let": {
+     "key": "= {secret:p} | pbkdf2 secret:s 1234 32 sha256"
+    },
+    "data": "json:d | base64 | aes-cbc key iv=prefix"
+   }
+  },
+  "body": "{\"d\":\"9E2YF7HVIumjs9jM0Zd1KEVf+A9qZJotJrA4nwDypgFZo5OhZjZzBbBl1QC8tGaCk6V4XuoovknJ6K1UGkkoljCnfErycG86oxLiLj/rbaU=\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "pbkdf2 sha512",
+  "by": "node",
+  "secrets": {
+   "p": "phrase",
+   "s": "salt 1"
+  },
+  "recipe": {
+   "name": "pbkdf2 sha512",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "let": {
+     "key": "= {secret:p} | pbkdf2 secret:s 1234 32 sha512"
+    },
+    "data": "json:d | base64 | aes-cbc key iv=prefix"
+   }
+  },
+  "body": "{\"d\":\"fFdPiytpUmikLqILk6HCgPeNwIk/adWlIvh6HSwrZBW9ihkRV24EyL++GdE8YuHNx1bmUKSVr8ApEW14H6Pl6vrd6vt0Lf+Il2wpvFoT2HI=\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "field",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6"
+  },
+  "recipe": {
+   "name": "field",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "let": {
+     "iv": "json:p | base64 | field iv | hex"
+    },
+    "data": "json:p | base64 | field v | base64 | aes-cbc secret:k iv=iv"
+   }
+  },
+  "body": "{\"p\":\"eyJpdiI6IjIxZWNiMzhhNjI3OWJiODJlNTMwZWEyOWVjMWE3Mzk3IiwidiI6Imh4NkQ1bmJyc2VxMEVZU1RTNndZbWtRdzdIeW8zNnRnTE9XNmt6VC9od3lmQnRNaTAvRmxiR1ZYZlRkbEM2MmJxTGZVZTFNZS94cmNSbTY3NGt1WlhnPT0ifQ==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "field with a listed one",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6"
+  },
+  "recipe": {
+   "name": "field with a listed one",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "let": {
+     "iv": "json:p | base64 | field iv | hex"
+    },
+    "data": "json:p | base64 | field v | base64 | aes-cbc secret:k iv=iv",
+    "beside": [
+     "json:p | base64 | field tag",
+     "json:p | base64 | field n",
+     "json:kid"
+    ]
+   }
+  },
+  "body": "{\"kid\":3,\"p\":\"eyJpdiI6IjIxZWNiMzhhNjI3OWJiODJlNTMwZWEyOWVjMWE3Mzk3IiwidiI6Imh4NkQ1bmJyc2VxMEVZU1RTNndZbWtRdzdIeW8zNnRnTE9XNmt6VC9od3lmQnRNaTAvRmxiR1ZYZlRkbEM2MmJxTGZVZTFNZS94cmNSbTY3NGt1WlhnPT0iLCJ0YWciOiJ4XCJ5IOeOiyIsIm4iOjEuNX0=\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "kid",
+     "3"
+    ],
+    [
+     "tag",
+     "x\"y 王"
+    ],
+    [
+     "n",
+     "1.5"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "part",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6"
+  },
+  "recipe": {
+   "name": "part",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "let": {
+     "iv": "json:p | part 1/3 '::' | hex"
+    },
+    "data": "json:p | part 2/3 '::' | base64 | aes-cbc secret:k iv=iv",
+    "beside": [
+     "json:p | part 0/3 '::'"
+    ]
+   }
+  },
+  "body": "{\"p\":\"v1::21ecb38a6279bb82e530ea29ec1a7397::hx6D5nbrseq0EYSTS6wYmkQw7Hyo36tgLOW6kzT/hwyfBtMi0/FlbGVXfTdlC62bqLfUe1Me/xrcRm674kuZXg==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "part0",
+     "v1"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "url twice",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6"
+  },
+  "recipe": {
+   "name": "url twice",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | url | url | base64 | aes-ecb secret:k"
+   }
+  },
+  "body": "{\"d\":\"6etATzpgy%252FhOhXBMX58rNIsNfM69dvgA%252F1rmZNJLnYVsHldPlJJSN2pX9uFzgwnvwy%252BaMxxtw8WYe8ryIJ3wOg%253D%253D\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}"
+  }
+ },
+ {
+  "name": "keys from the message",
+  "by": "crypto-js",
+  "secrets": {
+   "s": "salt"
+  },
+  "recipe": {
+   "name": "keys from the message",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "let": {
+     "key": "= {json:ts}{secret:s}{json:n} | md5 | upper | slice 0 16",
+     "iv": "= {key} | sha1 | slice 4 20"
+    },
+    "data": "json:d | base64 | aes-cbc key iv=iv"
+   }
+  },
+  "body": "{\"ts\":5,\"n\":\"9\",\"d\":\"2sWdJZLptFzEmTgMECr529iqcz91MdSFCjLY4NmHNYSkTXO27fiGWaIO0tsU2qfWIobM2hJDnZog1rSuulalgw==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "ts",
+     "5"
+    ],
+    [
+     "n",
+     "9"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "neighbours of every shape",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6"
+  },
+  "recipe": {
+   "name": "neighbours of every shape",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k",
+    "beside": [
+     "json:meta.app",
+     "json:meta.user.id",
+     "json:items[].id",
+     "json:none",
+     "json:empty",
+     "json:list",
+     "json:big",
+     "json:yes",
+     "json:id"
+    ]
+   }
+  },
+  "body": "{\"meta\":{\"app\":\"web\",\"user\":{\"id\":7}},\"items\":[{\"id\":1},{\"id\":2}],\"none\":null,\"empty\":{},\"list\":[],\"big\":\"王&=+% \",\"yes\":true,\"id\":8,\"d\":\"6etATzpgy/hOhXBMX58rNIsNfM69dvgA/1rmZNJLnYVsHldPlJJSN2pX9uFzgwnvwy+aMxxtw8WYe8ryIJ3wOg==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "meta.app",
+     "web"
+    ],
+    [
+     "meta.user.id",
+     "7"
+    ],
+    [
+     "items[].id",
+     "1"
+    ],
+    [
+     "items[].id",
+     "2"
+    ],
+    [
+     "none",
+     "null"
+    ],
+    [
+     "empty",
+     "{}"
+    ],
+    [
+     "list",
+     "[]"
+    ],
+    [
+     "big",
+     "王&=+% "
+    ],
+    [
+     "yes",
+     "true"
+    ],
+    [
+     "id",
+     "8"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "a list as the content",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "xsrQFr7VxhNEGCs6"
+  },
+  "recipe": {
+   "name": "a list as the content",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k",
+    "beside": [
+     "json:kid"
+    ]
+   }
+  },
+  "body": "{\"kid\":\"1\",\"d\":\"Jl5jAELAx3+OmOsV3XPdtg==\"}",
+  "opens": {
+   "body": "[101,102]",
+   "query": [
+    [
+     "kid",
+     "1"
+    ]
+   ]
+  }
+ }
+]

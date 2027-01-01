@@ -13,7 +13,7 @@ use xshield_judge::takeover::{
 use zeroize::Zeroizing;
 
 use super::clients::{b64, des_zero, encrypt, f1_body, f3_body, rsa_seal, seal, url};
-use super::{Sent, Vector, engine, page_keys, secrets, swap_keys, vectors};
+use super::{Sent, Vector, engine, page_keys, params, secrets, swap_keys, vectors};
 
 /// One protocol, loaded.
 struct Site {
@@ -248,6 +248,114 @@ fn a_field_next_to_the_ciphertext_does_not_open() {
     assert!(fields.body(&sent).contains(r#""userId":"2""#));
 }
 
+/// An origin may read a decrypted field from another place than the recipe does.
+#[test]
+fn a_decrypted_field_written_anywhere_else_does_not_open() {
+    let member = Site::new("a2");
+    for query in [
+        "encryptData=x",
+        "encrypt_data=x",
+        "ENCRYPT.DATA=x",
+        "encryptData%20=x",
+    ] {
+        let mut sent = member.seal(PLAIN);
+        query.clone_into(&mut sent.query);
+        member.fails(&sent, Reason::Duplicate);
+    }
+    // Only another name, even one that starts the same, is another field.
+    let mut sent = member.seal(PLAIN);
+    "encryptData.x=1&encryptData2=1".clone_into(&mut sent.query);
+    assert_eq!(member.body(&sent), PLAIN);
+
+    let form = Site::new("f1");
+    let mut sent = form.seal(PLAIN);
+    "Data=x".clone_into(&mut sent.query);
+    form.fails(&sent, Reason::Duplicate);
+
+    // A body of another type that the origin reads as a form all the same.
+    let mut sent = member.seal(PLAIN);
+    sent.set_header("content-type", "application/x-www-form-urlencoded");
+    let text = String::from_utf8(sent.body).expect("text");
+    sent.body = format!(r#"{{"x":"&encryptData=abc&y=",{}"#, &text[1..]).into();
+    member.fails(&sent, Reason::Duplicate);
+
+    let fields = Site::new("d2");
+    let mut sent = fields.seal("x");
+    "Pass_Word=x".clone_into(&mut sent.query);
+    fields.fails(&sent, Reason::Duplicate);
+}
+
+/// An application that gains a field must not stop working while the gateway only observes: the
+/// keys are wrapped for the origin whatever made the request fail.
+#[test]
+fn a_request_that_does_not_open_still_reaches_the_origin_with_its_keys() {
+    for (name, reason) in [
+        ("b1", Reason::Encoding),
+        ("b2", Reason::NotJson),
+        ("b3", Reason::UnknownField),
+        ("b4", Reason::UnknownField),
+        ("b4", Reason::Duplicate),
+        ("d1", Reason::NotJson),
+        ("f2", Reason::UnknownField),
+        ("f4", Reason::Encoding),
+    ] {
+        let site = Site::new(name);
+        let mut sent = site.seal(if name == "b2" { "not json" } else { PLAIN });
+        let text = String::from_utf8(sent.body.clone()).expect("text");
+        match (name, reason) {
+            ("b1", _) => sent.body = b"!".to_vec(),
+            ("b3" | "b4", Reason::UnknownField) => {
+                sent.body = format!(r#"{},"userId":2}}"#, &text[..text.len() - 1]).into();
+            }
+            ("b4", _) => {
+                sent.body = format!(r#"{},"ts":"1"}}"#, &text[..text.len() - 1]).into();
+            }
+            ("d1", _) => sent.body = format!("{text} x").into(),
+            ("f2", _) => sent.query.push_str("&userId=2"),
+            ("f4", _) => sent.body = format!("{text}!").into(),
+            _ => {}
+        }
+        site.fails(&sent, reason);
+        let forwarded = sent.with(|request| {
+            let recipe = site.engine.recipe_for(request).expect("recipe");
+            let opened = site.engine.open_request(recipe, request, &site.keys());
+            sent.forwarded(opened.forward())
+        });
+        // Read by the origin's own key, the request fails the same way or not at all: never for
+        // the key.
+        let mut takeover = site.vector.data["takeover"].clone();
+        let request = &mut takeover["recipes"][0]["request"];
+        *request = serde_json::from_str(
+            &request
+                .to_string()
+                .replace(" swap", " secret:xs_origin_key"),
+        )
+        .expect("json");
+        let mut all = secrets(&site.vector.data);
+        let private = site.vector.data["keys"]["swap"][0]["originPrivate"]
+            .as_str()
+            .expect("text");
+        all.insert(
+            "xs_origin_key".to_owned(),
+            Zeroizing::new(private.to_owned()),
+        );
+        let origin = engine(&takeover, all);
+        match outcome(&origin, &Keys::default(), &forwarded) {
+            Outcome::Failed(found) => assert_eq!(found, reason, "{name}"),
+            Outcome::Opened(_) => {}
+            Outcome::Nothing => panic!("{name}: nothing"),
+        }
+    }
+}
+
+#[test]
+fn a_bare_request_with_a_wrapped_key_has_nothing_to_open() {
+    let site = Site::new("b1");
+    let mut sent = site.seal(PLAIN);
+    sent.body = Vec::new();
+    assert!(matches!(site.outcome(&sent), Outcome::Nothing));
+}
+
 #[test]
 fn nothing_may_follow_or_precede_the_outer_document() {
     for name in ["a2", "a3", "a4", "a5", "a6", "b3", "b4", "d1", "d2", "f3"] {
@@ -319,21 +427,6 @@ fn only_the_exact_encoding_opens() {
         sent.query.push_str(bad);
         twice.fails(&sent, Reason::Encoding);
     }
-}
-
-#[test]
-fn what_the_recipe_reads_for_itself_is_of_the_simple_characters() {
-    let stamp = Site::new("c1");
-    for bad in ["1{}", "1\"", "1,2", "1;", "1\u{0}", "é"] {
-        let mut sent = stamp.seal(PLAIN);
-        sent.set_header("x-ts", bad);
-        stamp.fails(&sent, Reason::Encoding);
-    }
-    let form = Site::new("f1");
-    let mut sent = form.seal(PLAIN);
-    let text = String::from_utf8(sent.body).expect("text");
-    sent.body = text.replace("ts=1798772229000", "ts=%22%7B").into();
-    form.fails(&sent, Reason::Encoding);
 }
 
 #[test]
@@ -528,10 +621,16 @@ fn a_recipe_is_chosen_leniently_and_then_read_exactly() {
         sent
     };
     for (content_type, query, body) in [
-        ("application/json", "", &br#"{"k":""}"#[..]),
-        ("application/json", "", br#"{"K":1}"#),
+        ("application/json", "", &br#"{"K":1}"#[..]),
         ("application/json", "", br#"{"k":1,"k":2}"#),
-        ("application/json", "", br#"{"x":1,"\u006b":null}"#),
+        ("application/json", "", br#"{"x":1,"\u006b":2}"#),
+        ("application/json", "", br#"[{"k":{"deep":1}}]"#),
+        // A body that is a form to the origin, whatever it looks like.
+        (
+            "application/x-www-form-urlencoded",
+            "",
+            br#"{"x":"&k=1&y="}"#,
+        ),
         ("", "K=1", b""),
         ("application/x-www-form-urlencoded", "", b"%6B=1"),
         (
@@ -545,6 +644,8 @@ fn a_recipe_is_chosen_leniently_and_then_read_exactly() {
         ("text/plain", "", b"\xef\xbb\xbf [1] [2]"),
         ("application/json", "", b"\xff\xfe{\x00}\x00"),
         ("", "", b"\xff\xfe{\x00}\x00"),
+        // A text that the judge reads as one value, not into its fields.
+        ("text/plain", "", b"x=1"),
     ] {
         assert!(
             chosen(&with(content_type, query, body)),
@@ -560,8 +661,10 @@ fn a_recipe_is_chosen_leniently_and_then_read_exactly() {
     site.fails(&zipped, Reason::Encoding);
     for (content_type, query, body) in [
         ("application/json", "", &br#"{"other":{"k":1}}"#[..]),
+        // The judge reads no value here.
+        ("application/json", "", br#"{"k":""}"#),
+        ("application/json", "", br#"{"k":null}"#),
         ("application/json", "x=k", b""),
-        ("text/plain", "", b"k=1"),
     ] {
         assert!(!chosen(&with(content_type, query, body)), "{query}");
     }
@@ -621,61 +724,98 @@ fn a_position_spelled_another_way_does_not_open() {
     fields.fails(&sent, Reason::NotJson);
 }
 
+/// The query judged, as decoded pairs.
+#[track_caller]
+fn judged_query(outcome: &Outcome) -> Vec<(String, String)> {
+    match outcome {
+        Outcome::Opened(judged) => params(judged.query.as_deref().expect("a query")),
+        other => panic!("did not open: {other:?}"),
+    }
+}
+
+fn pair(name: &str, value: &str) -> (String, String) {
+    (name.to_owned(), value.to_owned())
+}
+
 #[test]
-fn listed_neighbours_are_judged_with_the_content() {
+fn listed_neighbours_are_judged_as_parameters() {
     let recipes = json!({"recipes": [{
         "name": "beside",
         "when": {"path": ["/a2/*"]},
         "request": {
             "data": "json:encryptData | base64 | aes-ecb secret:a2",
-            "beside": ["json:kid", "json:meta.app", "json:items[].id"]
+            "beside": ["json:kid", "json:meta", "json:items[].id"]
         }
     }]});
     let site = Site::new("a2");
     let engine = engine(&recipes, secrets(&site.vector.data));
-    let body = |plain: &str, extra: &str| {
+    let body = |plain: &str, extra: &str, query: &str| {
         let mut sent = site.seal(plain);
         let text = String::from_utf8(sent.body).expect("text");
         sent.body = format!("{},{extra}}}", &text[..text.len() - 1]).into();
+        query.clone_into(&mut sent.query);
         outcome(&engine, &Keys::default(), &sent)
     };
     let found = body(
-        r#"{"page":1}"#,
-        r#""kid":12345678901234567890,"meta":{"app":"x"},"items":[{"id":1.50}]"#,
+        r#"{"kid":"inside"}"#,
+        r#""kid":12345678901234567890,"meta":{"app":"x","no":[]},"items":[{"id":1.50},{"id":"王&=+% "}]"#,
+        "a=1",
     );
+    // The content is not added to; the same name inside and outside is judged twice.
+    assert_eq!(judged_body(&found), r#"{"kid":"inside"}"#);
     assert_eq!(
-        judged_body(&found),
-        r#"{"kid":12345678901234567890,"meta":{"app":"x"},"items":[{"id":1.50}],"page":1}"#
+        judged_query(&found),
+        [
+            pair("a", "1"),
+            pair("kid", "12345678901234567890"),
+            // A listed object stands for all that is in it.
+            pair("meta", r#"{"app":"x","no":[]}"#),
+            pair("items[].id", "1.50"),
+            pair("items[].id", "王&=+% "),
+        ]
     );
-    // The same name with the same value is one field; with another it is two readings.
-    assert_eq!(
-        judged_body(&body(r#"{"kid":"a"}"#, r#""kid":"a""#)),
-        r#"{"kid":"a"}"#
-    );
-    for (plain, extra) in [
-        (r#"{"kid":"b"}"#, r#""kid":"a""#),
-        (r#"{"kid":1.0}"#, r#""kid":1"#),
-        // Content that is not an object goes under the ciphertext's name.
-        (r"[1]", r#""kid":1"#),
-    ] {
-        match (plain, body(plain, extra)) {
-            (r"[1]", found) => {
-                assert_eq!(judged_body(&found), r#"{"kid":1,"encryptData":[1]}"#);
-            }
-            (_, Outcome::Failed(Reason::Conflict)) => {}
-            (_, other) => panic!("{plain} {extra}: {other:?}"),
-        }
-    }
-    for extra in [
-        r#""meta":{"app":"x","other":1}"#,
-        r#""meta":{}"#,
-        r#""items":[{"x":1}]"#,
-    ] {
+    // A list can be the content.
+    let found = body("[1]", r#""kid":null"#, "");
+    assert_eq!(judged_body(&found), "[1]");
+    assert_eq!(judged_query(&found), [pair("kid", "null")]);
+    for extra in [r#""other":1"#, r#""items":[{"x":1}]"#, r#""items":{}"#] {
         assert!(
-            matches!(body("{}", extra), Outcome::Failed(Reason::UnknownField)),
+            matches!(body("{}", extra, ""), Outcome::Failed(Reason::UnknownField)),
             "{extra}"
         );
     }
+}
+
+/// What the recipe reads as it is reaches the judge, whatever is put there.
+#[test]
+fn what_the_recipe_reads_as_it_is_is_judged() {
+    let site = Site::new("f2");
+    let mut sent = site.seal(PLAIN);
+    sent.query = sent.query.replace("_t=1798772230018", "_t=1%20or%201%3D1");
+    assert!(
+        judged_query(&site.outcome(&sent)).contains(&pair("_t", "1 or 1=1")),
+        "{:?}",
+        site.outcome(&sent)
+    );
+
+    let signed = Site::new("b4");
+    let recipes = json!({"recipes": [{
+        "name": "unsigned",
+        "when": {"path": ["/b4/*"]},
+        "request": {
+            "let": {"key": "json:k | base64 | rsa-oaep-sha256 swap", "iv": "json:iv | base64"},
+            "data": "json:d | base64 | aes-gcm key iv=iv",
+            "beside": ["json:ts", "json:sign"]
+        }
+    }]});
+    let engine = engine(&recipes, secrets(&signed.vector.data));
+    let mut sent = signed.seal(PLAIN);
+    sent.set_member("ts", "王护士' or 1=1");
+    sent.set_member("sign", "9001");
+    let found = outcome(&engine, &signed.keys(), &sent);
+    let query = judged_query(&found);
+    assert!(query.contains(&pair("ts", "王护士' or 1=1")), "{query:?}");
+    assert!(query.contains(&pair("sign", "9001")), "{query:?}");
 }
 
 #[test]
@@ -753,7 +893,11 @@ fn a_response_is_encrypted_when_its_condition_says_so() {
         ("a3", vec![], r#"{"data":{"rows":[]}}"#, "plain"),
         ("a3", vec![], r#"{"data":[]}"#, "plain"),
         ("a3", vec![], r#"{"data":12}"#, "failed"),
-        ("a3", vec![], "oops", "failed"),
+        ("a3", vec![], r#"{"data":"x""#, "failed"),
+        // What is not a document holds no ciphertext at a position in one.
+        ("a3", vec![], "true", "plain"),
+        ("a3", vec![], "oops", "plain"),
+        ("a3", vec![], "\u{feff} success", "plain"),
     ] {
         let site = Site::new(name);
         let sent = site.seal(PLAIN);

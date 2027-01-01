@@ -986,6 +986,12 @@ fn check_pipeline(
         for value in step_values(step) {
             check_side(value, side).ok_or_else(misplaced)?;
         }
+        // The engine must know where the other pieces are to have them judged.
+        if matches!(pipeline.source, Source::Template(_))
+            && matches!(step, Step::Part { .. } | Step::Field(_))
+        {
+            return Err(misplaced());
+        }
         match step {
             Step::To(_) | Step::Upper | Step::Slice(..) => {
                 if !matches!(purpose, Use::Let | Use::Sign) {
@@ -1071,43 +1077,47 @@ fn pipeline_values<'a>(pipeline: &'a Pipeline, out: &mut Vec<&'a Value>) {
     }
 }
 
-fn half_values(half: &Half) -> Vec<&Value> {
-    let mut out = Vec::new();
+/// Every name a half uses is defined; the error says which item uses the one that is not.
+fn check_names(half: &Half, at: &str, request: Option<&Half>) -> Result<(), TakeoverError> {
+    let defined = |half: &Half, name: &str| half.lets.iter().any(|item| item.name == name);
+    let known = |value: &Value| match value {
+        Value::Let(name) => defined(half, name),
+        Value::Request(name) => request.is_some_and(|request| defined(request, name)),
+        Value::RequestAt(_) => request.is_some(),
+        Value::Secret(_) => true,
+    };
+    let check = |values: Vec<&Value>, item: String| {
+        if values.into_iter().all(known) {
+            Ok(())
+        } else {
+            Err(error(&format!("{at}.{item}"), TakeoverReason::Undefined))
+        }
+    };
+    let of = |pipeline| {
+        let mut values = Vec::new();
+        pipeline_values(pipeline, &mut values);
+        values
+    };
     for item in &half.lets {
-        pipeline_values(&item.pipeline, &mut out);
+        check(of(&item.pipeline), format!("let.{}", item.name))?;
     }
     match &half.content {
-        Content::Data(pipeline) => pipeline_values(pipeline, &mut out),
+        Content::Data(pipeline) => check(of(pipeline), "data".to_owned())?,
         Content::Fields(fields) => {
-            for (_, steps) in fields {
-                for step in steps {
-                    out.extend(step_values(step));
-                }
+            for (index, (_, steps)) in fields.iter().enumerate() {
+                check(
+                    steps.iter().flat_map(step_values).collect(),
+                    format!("fields[{index}]"),
+                )?;
             }
         }
     }
-    for pipeline in &half.beside {
-        pipeline_values(pipeline, &mut out);
+    for (index, pipeline) in half.beside.iter().enumerate() {
+        check(of(pipeline), format!("beside[{index}]"))?;
     }
     if let Some(sign) = &half.sign {
-        pipeline_values(&sign.at, &mut out);
-        pipeline_values(&sign.is, &mut out);
-    }
-    out
-}
-
-fn check_names(half: &Half, at: &str, request: Option<&Half>) -> Result<(), TakeoverError> {
-    let defined = |half: &Half, name: &str| half.lets.iter().any(|item| item.name == name);
-    for value in half_values(half) {
-        let known = match value {
-            Value::Let(name) => defined(half, name),
-            Value::Request(name) => request.is_some_and(|request| defined(request, name)),
-            Value::RequestAt(_) => request.is_some(),
-            Value::Secret(_) => true,
-        };
-        if !known {
-            return Err(error(at, TakeoverReason::Undefined));
-        }
+        check(of(&sign.at), "sign.at".to_owned())?;
+        check(of(&sign.is), "sign.is".to_owned())?;
     }
     Ok(())
 }

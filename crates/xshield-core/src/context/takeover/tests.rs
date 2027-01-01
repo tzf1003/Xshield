@@ -136,7 +136,7 @@ fn required_parts_and_names() {
         ),
         (
             r#"{"data":"body | base64 | aes-ecb nothing"}"#,
-            "recipes[0].request",
+            "recipes[0].request.data",
             TakeoverReason::Undefined,
         ),
         (
@@ -355,14 +355,14 @@ fn a_response_half_has_its_own_limits_on_what_it_may_do() {
     }
     rejected(
         &response(r#"{"data":"body | base64 | aes-ecb request.nothing"}"#),
-        "recipes[0].response",
+        "recipes[0].response.data",
         TakeoverReason::Undefined,
     );
     rejected(
         &section(
             r#"{"name":"r","when":{"path":["/a"]},"response":{"data":"body | base64 | aes-ecb request.key"}}"#,
         ),
-        "recipes[0].response",
+        "recipes[0].response.data",
         TakeoverReason::Undefined,
     );
     accepted(&response(
@@ -438,6 +438,40 @@ fn limits_are_enforced() {
             &derived(rounds, length),
             "recipes[0].request.let.k",
             TakeoverReason::Limit,
+        );
+    }
+}
+
+#[test]
+fn an_undefined_name_is_reported_at_the_item_that_uses_it() {
+    for (half, at) in [
+        (
+            r#"{"let":{"a":"= {b} | md5"},"data":"body | base64 | aes-ecb a"}"#,
+            "recipes[0].request.let.a",
+        ),
+        (
+            r#"{"fields":{"json:a":"base64 | aes-ecb secret:k","json:b":"base64 | aes-ecb gone"}}"#,
+            "recipes[0].request.fields[1]",
+        ),
+        (
+            r#"{"data":"body | base64 | aes-ecb secret:k","sign":{"at":"json:s","is":"= {gone} | md5"}}"#,
+            "recipes[0].request.sign.is",
+        ),
+    ] {
+        rejected(&request(half), at, TakeoverReason::Undefined);
+    }
+}
+
+/// Where the other pieces are would not be known, so they could not be judged.
+#[test]
+fn a_piece_is_taken_from_a_position_not_from_a_built_text() {
+    for step in ["part 0/2 '.'", "field a"] {
+        let half =
+            format!(r#"{{"data":"= {{json:a}}{{json:b}} | {step} | base64 | aes-ecb secret:k"}}"#);
+        rejected(
+            &request(&half),
+            "recipes[0].request.data",
+            TakeoverReason::Misplaced,
         );
     }
 }

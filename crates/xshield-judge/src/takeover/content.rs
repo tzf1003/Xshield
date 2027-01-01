@@ -1,6 +1,6 @@
-//! What a recipe reads, which fields are left over, and the content that is judged.
+//! What a recipe reads, what of a message is judged, and what the judge reads it as.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::de::IgnoredAny;
 use xshield_core::context::config::{PathPattern, is_plain_path};
@@ -11,12 +11,11 @@ use zeroize::Zeroizing;
 
 use super::crypto::Bytes;
 use super::message::{
-    Kind, Members, Message, Node, Reading, looks_like_json, parse_json, percent_encode,
-    percent_strict, range_in, write,
+    Kind, Message, Node, Reading, fold, looks_like_json, parse_json, percent_encode,
+    percent_strict, range_in,
 };
 use super::run::{Run, split_parts};
 use super::{Judged, Reason};
-use crate::values::percent_decode;
 
 /// One piece of a larger text that a step takes out.
 #[derive(Clone, PartialEq, Eq)]
@@ -25,32 +24,62 @@ enum Inner {
     Field(String),
 }
 
-/// A value that pieces are taken out of, and the pieces that are read or listed.
+/// A value that pieces are taken out of, and what becomes of the pieces.
 struct Boxed {
     location: Location,
     /// The steps in front of the step that takes a piece.
     steps: Vec<Step>,
     /// The separator and number of parts, or `None` for the members of a JSON object.
     parts: Option<(String, usize)>,
-    used: Vec<(Inner, bool)>,
+    decrypted: Vec<Inner>,
+    judged: Vec<Inner>,
 }
 
-/// The positions of one half.
+/// How a pipeline uses what it reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// The ciphertext or signature itself: `data`, `fields`, `sign.at`.
+    Taken,
+    /// Read by a `let` or a signature: decrypted when a step decodes or decrypts it.
+    Read,
+    /// Listed in `beside`.
+    Listed,
+}
+
+/// Whether a step shows that what it is given is not what an origin would use as it is.
+fn decrypts(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::Base64
+            | Step::Hex
+            | Step::Cipher { .. }
+            | Step::CryptoJs(_)
+            | Step::Rsa { .. }
+            | Step::Sm2 { .. }
+    )
+}
+
+/// What becomes of the positions of one half. Every field next to a ciphertext is one or the
+/// other: decrypted, or judged as it is.
 #[derive(Default)]
 pub(super) struct Reads {
-    /// Positions the recipe itself reads.
-    read: BTreeSet<Location>,
-    /// Positions listed in `beside` as whole fields.
-    listed: BTreeSet<Location>,
+    decrypted: BTreeSet<Location>,
+    judged: BTreeSet<Location>,
     boxes: Vec<Boxed>,
 }
 
 impl Reads {
-    fn add(&mut self, location: &Location, steps: &[Step], listed: bool) {
-        if !listed {
-            self.read.insert(location.clone());
-        } else if !steps.iter().any(Step::is_inside) {
-            self.listed.insert(location.clone());
+    fn add(&mut self, location: &Location, steps: &[Step], usage: Use) {
+        let opens = |after: &[Step]| match usage {
+            Use::Taken => true,
+            Use::Read => after.iter().any(decrypts),
+            Use::Listed => false,
+        };
+        let split = steps.iter().any(Step::is_inside);
+        if opens(steps) {
+            self.decrypted.insert(location.clone());
+        } else if !split {
+            self.judged.insert(location.clone());
         }
         for (index, step) in steps.iter().enumerate() {
             let (parts, inner) = match step {
@@ -63,29 +92,36 @@ impl Reads {
                 _ => continue,
             };
             let prefix = &steps[..index];
-            let found = self.boxes.iter_mut().find(|boxed| {
+            let found = self.boxes.iter().position(|boxed| {
                 boxed.location == *location && boxed.steps == prefix && boxed.parts == parts
             });
-            match found {
-                Some(boxed) => boxed.used.push((inner, listed)),
-                None => self.boxes.push(Boxed {
+            let found = found.unwrap_or_else(|| {
+                self.boxes.push(Boxed {
                     location: location.clone(),
                     steps: prefix.to_vec(),
                     parts,
-                    used: vec![(inner, listed)],
-                }),
+                    decrypted: Vec::new(),
+                    judged: Vec::new(),
+                });
+                self.boxes.len() - 1
+            });
+            let boxed = &mut self.boxes[found];
+            if opens(&steps[index + 1..]) {
+                boxed.decrypted.push(inner);
+            } else {
+                boxed.judged.push(inner);
             }
         }
     }
 
-    fn pipeline(&mut self, pipeline: &Pipeline, listed: bool) {
+    fn pipeline(&mut self, pipeline: &Pipeline, usage: Use) {
         match &pipeline.source {
-            Source::At(location) => self.add(location, &pipeline.steps, listed),
+            Source::At(location) => self.add(location, &pipeline.steps, usage),
             Source::Template(pieces) => {
                 for piece in pieces {
                     match piece {
-                        Piece::At(location) => self.add(location, &[], false),
-                        Piece::Pipeline(inner) => self.pipeline(inner, false),
+                        Piece::At(location) => self.add(location, &[], Use::Read),
+                        Piece::Pipeline(inner) => self.pipeline(inner, Use::Read),
                         Piece::Text(_) | Piece::Value(_) => {}
                     }
                 }
@@ -95,28 +131,46 @@ impl Reads {
 
     fn half(&mut self, half: &Half) {
         for item in &half.lets {
-            self.pipeline(&item.pipeline, false);
+            self.pipeline(&item.pipeline, Use::Read);
         }
         match &half.content {
-            Content::Data(pipeline) => self.pipeline(pipeline, false),
+            Content::Data(pipeline) => self.pipeline(pipeline, Use::Taken),
             Content::Fields(fields) => {
                 for (location, steps) in fields {
-                    self.add(location, steps, false);
+                    self.add(location, steps, Use::Taken);
                 }
             }
         }
         if let Some(sign) = &half.sign {
-            self.pipeline(&sign.at, false);
-            self.pipeline(&sign.is, false);
+            self.pipeline(&sign.at, Use::Taken);
+            self.pipeline(&sign.is, Use::Read);
         }
         for pipeline in &half.beside {
-            self.pipeline(pipeline, true);
+            self.pipeline(pipeline, Use::Listed);
         }
     }
 
-    /// Whether a field is the recipe's own or holds pieces it reads.
+    /// Whether a position is decrypted or holds pieces, so that it is not judged as it is.
+    fn opened(&self, location: &Location) -> bool {
+        self.decrypted.contains(location)
+            || self.boxes.iter().any(|boxed| boxed.location == *location)
+    }
+
+    /// Whether anything is read below a position.
+    fn reads_below(&self, path: &[Segment]) -> bool {
+        self.decrypted
+            .iter()
+            .chain(&self.judged)
+            .chain(self.boxes.iter().map(|boxed| &boxed.location))
+            .any(|location| {
+                matches!(location, Location::Json(other)
+                    if other.len() > path.len() && other.starts_with(path))
+            })
+    }
+
+    /// Whether a field is one the recipe reads at all.
     fn covers(&self, location: &Location) -> bool {
-        self.read.contains(location) || self.boxes.iter().any(|boxed| boxed.location == *location)
+        self.opened(location) || self.judged.contains(location)
     }
 }
 
@@ -137,7 +191,7 @@ pub(super) fn reads(recipe: &Recipe) -> Reads {
         if let Some(sign) = &half.sign {
             request_positions(&sign.is, &mut values);
         }
-        reads.read.extend(values);
+        reads.judged.extend(values);
     }
     reads
 }
@@ -172,6 +226,78 @@ fn request_positions(pipeline: &Pipeline, out: &mut Vec<Location>) {
     }
 }
 
+/// The name a position gives its field: `a.b` for `json:a.b`.
+fn name_of(path: &[Segment]) -> String {
+    let mut out = String::new();
+    for segment in path {
+        match segment {
+            Segment::Key(name) => {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(name);
+            }
+            Segment::Each => out.push_str("[]"),
+        }
+    }
+    out
+}
+
+/// A field the recipe decrypts is written once in the whole request, where the recipe says it is.
+/// An origin may read the same name from another place, without case or punctuation, and use
+/// that one.
+pub(super) fn unique(reading: &Reading<'_>, half: &Half, reads: &Reads) -> Result<(), Reason> {
+    // For each name: how often the recipe's own positions write it.
+    let mut expected: BTreeMap<String, usize> = BTreeMap::new();
+    let mut expect = |name: &str, there: bool| {
+        *expected.entry(fold(name)).or_insert(0) += usize::from(there);
+    };
+    for location in &reads.decrypted {
+        match location {
+            Location::Json(path) => {
+                let there = looks_like_json(&reading.message.body)
+                    && reading.json()?.at(path).is_some_and(|node| {
+                        matches!(node.kind, Kind::Scalar) && !matches!(node.raw, "null" | "\"\"")
+                    });
+                expect(&name_of(path), there);
+            }
+            Location::Form(name) => expect(name, written_once(reading.form()?, name)),
+            Location::Query(name) => expect(name, written_once(reading.query()?, name)),
+            Location::Body | Location::EveryQuery | Location::Header(_) => {}
+        }
+    }
+    if matches!(&half.content, Content::Data(pipeline)
+        if pipeline.location() == Some(&Location::EveryQuery))
+    {
+        for pair in reading.query()? {
+            if !reads.judged.contains(&Location::Query(pair.name.clone())) {
+                let there = pair.value.as_ref().is_none_or(|value| !value.is_empty());
+                expect(&pair.name, there);
+            }
+        }
+    }
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let written = &reading.written().counts;
+    for (name, expected) in expected {
+        if written.get(&name).is_some_and(|&found| found > expected) {
+            return Err(if expected == 0 {
+                Reason::Missing
+            } else {
+                Reason::Duplicate
+            });
+        }
+    }
+    Ok(())
+}
+
+fn written_once(pairs: &[super::message::Pair], name: &str) -> bool {
+    pairs
+        .iter()
+        .any(|pair| pair.name == name && pair.value.as_ref().is_none_or(|value| !value.is_empty()))
+}
+
 /// Whether a field listed in `fields` is there with something in it.
 fn field_present(reading: &Reading<'_>, location: &Location) -> Result<bool, Reason> {
     let named = |pairs: &[super::message::Pair], name: &str| {
@@ -201,8 +327,7 @@ fn field_present(reading: &Reading<'_>, location: &Location) -> Result<bool, Rea
 
 /// Whether there is nothing encrypted to open.
 ///
-/// A message whose positions in the body cannot be read, or which spells a position another way,
-/// is not bare: it does not open.
+/// A message whose positions in the body cannot be read is not bare: it does not open.
 pub(super) fn bare(reading: &Reading<'_>, half: &Half, reads: &Reads) -> Result<bool, Reason> {
     if content_encoded(reading) && !reading.message.body.is_empty() {
         return Err(Reason::Encoding);
@@ -213,13 +338,11 @@ pub(super) fn bare(reading: &Reading<'_>, half: &Half, reads: &Reads) -> Result<
                 return Ok(false);
             }
             match pipeline.location() {
-                Some(Location::EveryQuery) => Ok(reading.query()?.iter().all(|pair| {
-                    let location = Location::Query(pair.name.clone());
-                    reads.read.contains(&location) || reads.listed.contains(&location)
-                })),
-                Some(location) => {
-                    Ok(!reading.present(location) && !seems_to_have(reading, location))
-                }
+                Some(Location::EveryQuery) => Ok(reading
+                    .query()?
+                    .iter()
+                    .all(|pair| reads.covers(&Location::Query(pair.name.clone())))),
+                Some(location) => Ok(!reading.present(location)),
                 None => Ok(true),
             }
         }
@@ -231,11 +354,7 @@ pub(super) fn bare(reading: &Reading<'_>, half: &Half, reads: &Reads) -> Result<
             }
             let mut any = false;
             for (location, _) in fields {
-                if field_present(reading, location)? {
-                    any = true;
-                } else if misspelled(reading, location)? {
-                    return Err(Reason::Missing);
-                }
+                any |= field_present(reading, location)?;
             }
             Ok(!any)
         }
@@ -257,11 +376,15 @@ pub(super) fn plain_answer(reading: &Reading<'_>, half: &Half) -> Result<bool, R
                     && looks_like_json(body)
                     && serde_json::from_slice::<IgnoredAny>(body).is_ok()
             }
-            Some(Location::Json(path)) => reading.json().is_ok_and(|root| {
-                root.at(path).is_none_or(|node| {
-                    matches!(node.raw, "null" | "\"\"") || !matches!(node.kind, Kind::Scalar)
-                })
-            }),
+            Some(Location::Json(path)) => {
+                !looks_like_json(body)
+                    || reading.json().is_ok_and(|root| {
+                        root.at(path).is_none_or(|node| {
+                            matches!(node.raw, "null" | "\"\"")
+                                || !matches!(node.kind, Kind::Scalar)
+                        })
+                    })
+            }
             _ => false,
         },
         Content::Fields(fields) => {
@@ -282,67 +405,6 @@ pub(super) fn reads_headers_only(condition: &Condition) -> bool {
         .iter()
         .chain(condition.equals.iter().map(|(location, _)| location))
         .all(|location| matches!(location, Location::Header(_)))
-}
-
-/// Whether a field that is not where the recipe says is there under another spelling or in
-/// another form of body, where an origin may still read it.
-fn misspelled(reading: &Reading<'_>, location: &Location) -> Result<bool, Reason> {
-    let body = &reading.message.body;
-    let in_other_body = |name: &str| {
-        let content_type = reading.content_type();
-        content_type.contains("multipart/") && multipart_names(body, name)
-    };
-    Ok(match location {
-        Location::Json(path) => {
-            if looks_like_json(body) {
-                let root = reading.json()?;
-                root.at(path).is_none() && folded_at(root, path)
-            } else {
-                match path.as_slice() {
-                    [Segment::Key(name)] => {
-                        in_other_body(name)
-                            || reading
-                                .form()?
-                                .iter()
-                                .any(|pair| same_name(&pair.name, name))
-                    }
-                    _ => false,
-                }
-            }
-        }
-        Location::Form(name) => {
-            let pairs = reading.form()?;
-            !pairs.iter().any(|pair| pair.name == *name)
-                && (pairs.iter().any(|pair| same_name(&pair.name, name))
-                    || in_other_body(name)
-                    || (looks_like_json(body)
-                        && folded_at(reading.json()?, &[Segment::Key(name.clone())])))
-        }
-        Location::Query(name) => {
-            let pairs = reading.query()?;
-            !pairs.iter().any(|pair| pair.name == *name)
-                && pairs.iter().any(|pair| same_name(&pair.name, name))
-        }
-        _ => false,
-    })
-}
-
-fn same_name(left: &str, right: &str) -> bool {
-    left.to_lowercase() == right.to_lowercase()
-}
-
-/// Whether a path is there when names are compared without case.
-fn folded_at(node: &Node<'_>, path: &[Segment]) -> bool {
-    let Some((first, rest)) = path.split_first() else {
-        return true;
-    };
-    match (first, &node.kind) {
-        (Segment::Key(name), Kind::Object(members)) => members
-            .iter()
-            .any(|(member, node)| same_name(member, name) && folded_at(node, rest)),
-        (Segment::Each, Kind::Array(items)) => items.iter().any(|node| folded_at(node, rest)),
-        _ => false,
-    }
 }
 
 /// Whether a body says it is compressed or otherwise transformed.
@@ -375,7 +437,20 @@ fn unreadable(reading: &Reading<'_>) -> bool {
             .is_err()
 }
 
-/// The pieces the recipe does not read itself: each is listed and judged, or the message does not
+/// A value as a parameter: a string's text, anything else as it is written.
+fn plain_text(node: &Node<'_>) -> Result<String, Reason> {
+    if node.is_string() {
+        node.text().ok_or(Reason::NotJson)
+    } else {
+        Ok(node.raw.to_owned())
+    }
+}
+
+fn text_of(bytes: &[u8]) -> Result<&str, Reason> {
+    std::str::from_utf8(bytes).map_err(|_| Reason::NotText)
+}
+
+/// The pieces of split values that are not decrypted: each is judged, or the message does not
 /// open.
 fn pieces(run: &mut Run<'_>, reads: &Reads) -> Result<Vec<(String, String)>, Reason> {
     let mut out = Vec::new();
@@ -384,30 +459,23 @@ fn pieces(run: &mut Run<'_>, reads: &Reads) -> Result<Vec<(String, String)>, Rea
             source: Source::At(boxed.location.clone()),
             steps: boxed.steps.clone(),
         };
-        let whole = match run.eval(&pipeline, false, false) {
+        let whole = match run.eval(&pipeline, false) {
             Ok(whole) => whole,
             // A listed value that is not there holds nothing.
-            Err(Reason::Missing) if boxed.used.iter().all(|(_, listed)| *listed) => continue,
+            Err(Reason::Missing) if boxed.decrypted.is_empty() => continue,
             Err(reason) => return Err(reason),
-        };
-        // Whether the recipe reads this piece (`false`) or only lists it (`true`).
-        let usage = |inner: &Inner| {
-            let mut found = boxed.used.iter().filter(|(used, _)| used == inner);
-            found
-                .clone()
-                .any(|(_, listed)| !listed)
-                .then_some(false)
-                .or_else(|| found.next().map(|(_, listed)| *listed))
         };
         if let Some((separator, count)) = &boxed.parts {
             for (index, part) in split_parts(&whole, separator, *count)?
                 .into_iter()
                 .enumerate()
             {
-                match usage(&Inner::Part(index)) {
-                    Some(false) => {}
-                    Some(true) => out.push((format!("part {index}"), json_string(&part)?)),
-                    None => return Err(Reason::UnknownField),
+                let inner = Inner::Part(index);
+                if !boxed.decrypted.contains(&inner) {
+                    if !boxed.judged.contains(&inner) {
+                        return Err(Reason::UnknownField);
+                    }
+                    out.push((format!("part{index}"), part));
                 }
             }
         } else {
@@ -415,11 +483,21 @@ fn pieces(run: &mut Run<'_>, reads: &Reads) -> Result<Vec<(String, String)>, Rea
             let Kind::Object(members) = &node.kind else {
                 return Err(Reason::NotJson);
             };
+            let named = |list: &[Inner]| -> HashSet<String> {
+                list.iter()
+                    .filter_map(|inner| match inner {
+                        Inner::Field(name) => Some(name.clone()),
+                        Inner::Part(_) => None,
+                    })
+                    .collect()
+            };
+            let (decrypted, judged) = (named(&boxed.decrypted), named(&boxed.judged));
             for (name, member) in members {
-                match usage(&Inner::Field(name.clone())) {
-                    Some(false) => {}
-                    Some(true) => out.push((name.clone(), member.raw.to_owned())),
-                    None => return Err(Reason::UnknownField),
+                if !decrypted.contains(name) {
+                    if !judged.contains(name) {
+                        return Err(Reason::UnknownField);
+                    }
+                    out.push((name.clone(), plain_text(member)?));
                 }
             }
         }
@@ -427,22 +505,80 @@ fn pieces(run: &mut Run<'_>, reads: &Reads) -> Result<Vec<(String, String)>, Rea
     Ok(out)
 }
 
-fn json_string(text: &str) -> Result<String, Reason> {
-    serde_json::to_string(text).map_err(|_| Reason::NotText)
+/// The fields of a document that stay as they are, each by its position.
+fn neighbours(
+    node: &Node<'_>,
+    path: &mut Vec<Segment>,
+    reads: &Reads,
+    listed: bool,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), Reason> {
+    let location = Location::Json(path.clone());
+    if reads.opened(&location) {
+        return Ok(());
+    }
+    // A listed object or list stands for all that is in it.
+    let listed = listed || reads.judged.contains(&location);
+    if listed && !reads.reads_below(path) {
+        out.push((name_of(path), plain_text(node)?));
+        return Ok(());
+    }
+    match &node.kind {
+        Kind::Object(members) if !members.is_empty() => {
+            for (name, node) in members {
+                path.push(Segment::Key(name.clone()));
+                neighbours(node, path, reads, listed, out)?;
+                path.pop();
+            }
+        }
+        Kind::Array(items) if !items.is_empty() => {
+            path.push(Segment::Each);
+            for node in items {
+                neighbours(node, path, reads, listed, out)?;
+            }
+            path.pop();
+        }
+        _ if listed => out.push((name_of(path), plain_text(node)?)),
+        _ => return Err(Reason::UnknownField),
+    }
+    Ok(())
 }
 
-fn text_of(bytes: &[u8]) -> Result<&str, Reason> {
-    std::str::from_utf8(bytes).map_err(|_| Reason::NotText)
+fn form_neighbours(reading: &Reading<'_>, reads: &Reads) -> Result<Vec<(String, String)>, Reason> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for pair in reading.form()? {
+        if !seen.insert(pair.name.as_str()) {
+            return Err(Reason::Duplicate);
+        }
+        let location = Location::Form(pair.name.clone());
+        if reads.opened(&location) {
+            continue;
+        }
+        if !reads.judged.contains(&location) {
+            return Err(Reason::UnknownField);
+        }
+        let value = pair.value.as_deref().ok_or(Reason::Encoding)?;
+        out.push((pair.name.clone(), text_of(value)?.to_owned()));
+    }
+    Ok(out)
+}
+
+/// `name=value` pairs as a query string.
+fn parameters(pairs: &[(String, String)]) -> impl Iterator<Item = String> {
+    pairs.iter().map(|(name, value)| {
+        format!(
+            "{}={}",
+            percent_encode(name.as_bytes()),
+            percent_encode(value.as_bytes())
+        )
+    })
 }
 
 /// What a request half opens, as the judge is to read it.
 pub(super) fn request(run: &mut Run<'_>, half: &Half, reads: &Reads) -> Result<Judged, Reason> {
     match &half.content {
         Content::Fields(fields) => {
-            // A piece that is only listed would be lost in the replaced field.
-            if !pieces(run, reads)?.is_empty() {
-                return Err(Reason::UnknownField);
-            }
             let changed = fields_opened(run, fields)?;
             let original = run.reading.message;
             Ok(Judged {
@@ -459,27 +595,36 @@ pub(super) fn request(run: &mut Run<'_>, half: &Half, reads: &Reads) -> Result<J
                 query_content(run, half, reads, pipeline, location)
             }
             Some(location) => {
-                let extra = pieces(run, reads)?;
-                let plain = run.data(half)?;
-                let mut neighbours = match location {
+                // The fields next to the ciphertext are judged as parameters: the content may
+                // be a list, which they cannot be put into.
+                let mut extra = Vec::new();
+                match location {
                     Location::Json(_) => {
-                        let node = run.reading.json()?;
-                        json_neighbours(node, reads)?
+                        let root = run.reading.json()?;
+                        if !matches!(root.kind, Kind::Object(_)) {
+                            return Err(Reason::UnknownField);
+                        }
+                        neighbours(root, &mut Vec::new(), reads, false, &mut extra)?;
                     }
-                    Location::Form(_) => form_neighbours(&run.reading, reads)?,
-                    _ => Vec::new(),
-                };
-                neighbours.extend(extra);
-                let body = if neighbours.is_empty() {
-                    parse_json(&plain)?;
-                    plain
-                } else {
-                    merge(neighbours, &plain, location)?
-                };
+                    Location::Form(_) => extra = form_neighbours(&run.reading, reads)?,
+                    _ => {}
+                }
+                extra.extend(pieces(run, reads)?);
+                let plain = run.data(half)?;
+                parse_json(&plain)?;
+                let query = (!extra.is_empty()).then(|| {
+                    let original = &run.reading.message.query;
+                    let mut all: Vec<String> = Vec::new();
+                    if !original.is_empty() {
+                        all.push(original.clone());
+                    }
+                    all.extend(parameters(&extra));
+                    all.join("&")
+                });
                 Ok(Judged {
-                    body: Some(body),
+                    body: Some(plain),
                     content_type: Some("application/json"),
-                    query: None,
+                    query,
                 })
             }
             None => Err(Reason::Missing),
@@ -489,7 +634,10 @@ pub(super) fn request(run: &mut Run<'_>, half: &Half, reads: &Reads) -> Result<J
 
 /// The message with each ciphertext of `fields` replaced by its plain text.
 fn fields_opened(run: &mut Run<'_>, fields: &[(Location, Vec<Step>)]) -> Result<Message, Reason> {
-    let mut changed = run.reading.message.clone();
+    // Where each plain text goes, found in the message as it came: writing them one at a time
+    // would read it again for each.
+    let mut body = Vec::new();
+    let mut query = Vec::new();
     for (location, steps) in fields {
         if !field_present(&run.reading, location)? {
             continue;
@@ -498,151 +646,52 @@ fn fields_opened(run: &mut Run<'_>, fields: &[(Location, Vec<Step>)]) -> Result<
             source: Source::At(location.clone()),
             steps: steps.clone(),
         };
-        let plain = run.eval(&pipeline, false, true)?;
-        text_of(&plain)?;
-        write(&mut changed, location, &plain)?;
+        let plain = run.eval(&pipeline, true)?;
+        let text = text_of(&plain)?;
+        match location {
+            Location::Json(path) => {
+                let node = run.reading.json()?.at(path).ok_or(Reason::Missing)?;
+                let literal = serde_json::to_string(text).map_err(|_| Reason::NotText)?;
+                body.push((
+                    range_in(&run.reading.message.body, node.raw),
+                    literal.into_bytes(),
+                ));
+            }
+            Location::Form(name) => {
+                let pair = super::message::only(run.reading.form()?, name)?;
+                body.push((pair.at.clone(), percent_encode(&plain).into_bytes()));
+            }
+            Location::Query(name) => {
+                let pair = super::message::only(run.reading.query()?, name)?;
+                query.push((pair.at.clone(), percent_encode(&plain).into_bytes()));
+            }
+            _ => return Err(Reason::Missing),
+        }
     }
-    Ok(changed)
+    let original = run.reading.message;
+    Ok(Message {
+        headers: original.headers.clone(),
+        query: String::from_utf8(spliced(original.query.as_bytes(), query)?)
+            .map_err(|_| Reason::Encoding)?,
+        body: spliced(&original.body, body)?,
+    })
 }
 
-/// Every leaf of a JSON body is the recipe's own or listed; the listed ones are returned.
-fn json_neighbours(root: &Node<'_>, reads: &Reads) -> Result<Vec<(String, String)>, Reason> {
-    let Kind::Object(members) = &root.kind else {
-        return Err(Reason::UnknownField);
-    };
-    let mut out = Vec::new();
-    let mut path = Vec::new();
-    for (name, node) in members {
-        path.push(Segment::Key(name.clone()));
-        if let Some(raw) = listed_part(node, &mut path, reads)? {
-            out.push((name.clone(), raw));
-        }
-        path.pop();
+/// `text` with each range replaced.
+fn spliced(
+    text: &[u8],
+    mut changes: Vec<(std::ops::Range<usize>, Vec<u8>)>,
+) -> Result<Vec<u8>, Reason> {
+    changes.sort_by_key(|(at, _)| at.start);
+    let mut out = Vec::with_capacity(text.len());
+    let mut done = 0;
+    for (at, value) in changes {
+        out.extend_from_slice(text.get(done..at.start).ok_or(Reason::Conflict)?);
+        out.extend_from_slice(&value);
+        done = at.end;
     }
+    out.extend_from_slice(text.get(done..).ok_or(Reason::Conflict)?);
     Ok(out)
-}
-
-/// The listed part of a value, rebuilt from the text as written.
-fn listed_part(
-    node: &Node<'_>,
-    path: &mut Vec<Segment>,
-    reads: &Reads,
-) -> Result<Option<String>, Reason> {
-    match &node.kind {
-        Kind::Object(members) if !members.is_empty() => {
-            let location = Location::Json(path.clone());
-            if reads.covers(&location) {
-                return Ok(None);
-            }
-            let mut out = Vec::new();
-            for (name, node) in members {
-                path.push(Segment::Key(name.clone()));
-                if let Some(raw) = listed_part(node, path, reads)? {
-                    out.push(format!("{}:{raw}", json_string(name)?));
-                }
-                path.pop();
-            }
-            Ok((!out.is_empty()).then(|| format!("{{{}}}", out.join(","))))
-        }
-        Kind::Array(items) if !items.is_empty() => {
-            if reads.covers(&Location::Json(path.clone())) {
-                return Ok(None);
-            }
-            let mut out = Vec::new();
-            path.push(Segment::Each);
-            for node in items {
-                if let Some(raw) = listed_part(node, path, reads)? {
-                    out.push(raw);
-                }
-            }
-            path.pop();
-            Ok((!out.is_empty()).then(|| format!("[{}]", out.join(","))))
-        }
-        _ => {
-            let location = Location::Json(path.clone());
-            if reads.covers(&location) {
-                Ok(None)
-            } else if reads.listed.contains(&location) {
-                Ok(Some(node.raw.to_owned()))
-            } else {
-                Err(Reason::UnknownField)
-            }
-        }
-    }
-}
-
-fn form_neighbours(reading: &Reading<'_>, reads: &Reads) -> Result<Vec<(String, String)>, Reason> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for pair in reading.form()? {
-        if !seen.insert(pair.name.as_str()) {
-            return Err(Reason::Duplicate);
-        }
-        let location = Location::Form(pair.name.clone());
-        if reads.covers(&location) {
-            continue;
-        }
-        if !reads.listed.contains(&location) {
-            return Err(Reason::UnknownField);
-        }
-        let value = pair.value.as_deref().ok_or(Reason::Encoding)?;
-        out.push((pair.name.clone(), json_string(text_of(value)?)?));
-    }
-    Ok(out)
-}
-
-/// Adds a member, unless the name is there with another value.
-fn add(members: &mut Vec<(String, String)>, name: String, raw: String) -> Result<(), Reason> {
-    match members.iter().find(|(member, _)| *member == name) {
-        None => {
-            members.push((name, raw));
-            Ok(())
-        }
-        Some((_, old)) if same_value(old, &raw) => Ok(()),
-        Some(_) => Err(Reason::Conflict),
-    }
-}
-
-/// Numbers are compared as written: reading them as numbers could call two of them equal.
-fn same_value(left: &str, right: &str) -> bool {
-    let string = |raw: &str| serde_json::from_str::<String>(raw).ok();
-    left == right || string(left).zip(string(right)).is_some_and(|(a, b)| a == b)
-}
-
-/// One object of the plain neighbours and the opened content.
-fn merge(
-    neighbours: Vec<(String, String)>,
-    plain: &[u8],
-    location: &Location,
-) -> Result<Bytes, Reason> {
-    let node = parse_json(plain)?;
-    let mut members = Vec::new();
-    for (name, raw) in neighbours {
-        add(&mut members, name, raw)?;
-    }
-    if let Kind::Object(opened) = &node.kind {
-        for (name, value) in opened {
-            add(&mut members, name.clone(), value.raw.to_owned())?;
-        }
-    } else {
-        // Content that is not an object goes under the name its ciphertext had.
-        let name = match location {
-            Location::Json(path) => match path.last() {
-                Some(Segment::Key(name)) => name.clone(),
-                _ => return Err(Reason::Conflict),
-            },
-            Location::Form(name) => name.clone(),
-            _ => return Err(Reason::Conflict),
-        };
-        add(&mut members, name, node.raw.to_owned())?;
-    }
-    let mut out = Vec::with_capacity(members.len());
-    for (name, raw) in members {
-        out.push(format!("{}:{raw}", json_string(&name)?));
-    }
-    Ok(Zeroizing::new(
-        format!("{{{}}}", out.join(",")).into_bytes(),
-    ))
 }
 
 /// Content that travels in the query string: the opened members become parameters.
@@ -653,83 +702,59 @@ fn query_content(
     pipeline: &Pipeline,
     location: &Location,
 ) -> Result<Judged, Reason> {
-    let extra = pieces(run, reads)?;
-    let mut names = BTreeSet::new();
-    let mut listed: Vec<(String, String)> = Vec::new();
-    let mut opened: Vec<(String, String)> = Vec::new();
+    let every = *location == Location::EveryQuery;
+    let mut names = HashSet::new();
+    // The parameters as judged, each as written.
+    let mut judged: Vec<String> = Vec::new();
     // Every parameter, in the order written.
-    let pairs: Vec<(String, Option<Vec<u8>>)> = run
+    let message = run.reading.message;
+    let written = message.query.split('&').filter(|piece| !piece.is_empty());
+    let pairs: Vec<(String, Option<Vec<u8>>, &str)> = run
         .reading
         .query()?
         .iter()
-        .map(|pair| (pair.name.clone(), pair.value.clone()))
+        .zip(written)
+        .map(|(pair, raw)| (pair.name.clone(), pair.value.clone(), raw))
         .collect();
-    for (name, value) in &pairs {
-        if !names.insert(name.as_str()) {
+    for (name, value, raw) in pairs {
+        if !names.insert(name.clone()) {
             return Err(Reason::Duplicate);
         }
         let position = Location::Query(name.clone());
-        if reads.covers(&position) {
+        if reads.opened(&position) {
             continue;
         }
-        if reads.listed.contains(&position) {
-            let value = value.as_deref().ok_or(Reason::Encoding)?;
-            listed.push((name.clone(), text_of(value)?.to_owned()));
-        } else if *location == Location::EveryQuery {
+        if reads.judged.contains(&position) {
+            judged.push(raw.to_owned());
+        } else if every {
             let each = Pipeline {
                 source: Source::At(position),
                 steps: pipeline.steps.clone(),
             };
-            let plain = run.eval(&each, false, true)?;
-            opened.push((name.clone(), text_of(&plain)?.to_owned()));
+            let value = Zeroizing::new(value.ok_or(Reason::Encoding)?);
+            let plain = run.apply(&each, value, true)?;
+            judged.extend(parameters(&[(name, text_of(&plain)?.to_owned())]));
         } else {
             return Err(Reason::UnknownField);
         }
     }
-    if *location != Location::EveryQuery {
+    judged.extend(parameters(&pieces(run, reads)?));
+    if !every {
         let plain = run.data(half)?;
         let node = parse_json(&plain)?;
         let Kind::Object(members) = &node.kind else {
             return Err(Reason::NotJson);
         };
+        let mut opened = Vec::with_capacity(members.len());
         for (name, member) in members {
-            let value = if member.is_string() {
-                member.text().ok_or(Reason::NotJson)?
-            } else {
-                member.raw.to_owned()
-            };
-            opened.push((name.clone(), value));
+            opened.push((name.clone(), plain_text(member)?));
         }
-    }
-    // The listed pieces are JSON text; the parameters are plain text.
-    for (name, raw) in extra {
-        let value = serde_json::from_str(&raw).unwrap_or(raw);
-        listed.push((name, value));
-    }
-    let mut params: Vec<(String, String)> = Vec::new();
-    for (name, value) in listed.into_iter().chain(opened) {
-        match params.iter().find(|(other, _)| *other == name) {
-            None => params.push((name, value)),
-            Some((_, old)) if *old == value => {}
-            Some(_) => return Err(Reason::Conflict),
-        }
+        judged.extend(parameters(&opened));
     }
     Ok(Judged {
         body: None,
         content_type: None,
-        query: Some(
-            params
-                .iter()
-                .map(|(name, value)| {
-                    format!(
-                        "{}={}",
-                        percent_encode(name.as_bytes()),
-                        percent_encode(value.as_bytes())
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("&"),
-        ),
+        query: Some(judged.join("&")),
     })
 }
 
@@ -746,8 +771,8 @@ pub(super) fn response(run: &mut Run<'_>, half: &Half) -> Result<Bytes, Reason> 
             let mut reads = Reads::default();
             reads.half(half);
             if let Some(condition) = &half.when {
-                reads.read.extend(condition.has.iter().cloned());
-                reads.read.extend(
+                reads.judged.extend(condition.has.iter().cloned());
+                reads.judged.extend(
                     condition
                         .equals
                         .iter()
@@ -756,9 +781,7 @@ pub(super) fn response(run: &mut Run<'_>, half: &Half) -> Result<Bytes, Reason> 
             }
             // Alone in the body, the content is the body; otherwise it takes the place of its
             // ciphertext.
-            if json_neighbours(run.reading.json()?, &reads).is_ok_and(|left| left.is_empty())
-                && !has_other_leaves(run.reading.json()?, &reads, &mut Vec::new())
-            {
+            if !has_other_leaves(run.reading.json()?, &reads, &mut Vec::new()) {
                 return Ok(plain);
             }
             let message = run.reading.message;
@@ -849,8 +872,8 @@ pub(super) fn path_matches(pattern: &PathPattern, path: &str) -> bool {
     }
 }
 
-/// Whether a request seems to have a position. Lenient: a broken or repeated field counts, and so
-/// does any position in a body that cannot be read.
+/// Whether a request seems to have a position. Lenient: any name the judge reads counts, and so
+/// does every position in a body that cannot be read.
 pub(super) fn seems_to_have(reading: &Reading<'_>, location: &Location) -> bool {
     let message = reading.message;
     match location {
@@ -858,53 +881,18 @@ pub(super) fn seems_to_have(reading: &Reading<'_>, location: &Location) -> bool 
         Location::Header(name) => reading.headers(name).next().is_some(),
         Location::EveryQuery => !message.query.is_empty(),
         Location::Json(_) | Location::Form(_) | Location::Query(_) => {
-            unreadable(reading)
-                || location
+            let named = || {
+                location
                     .first_name()
-                    .is_some_and(|name| has_field(reading, name))
+                    .is_some_and(|name| reading.written().leading.contains(&fold(name)))
+            };
+            if matches!(location, Location::Query(_)) {
+                named()
+            } else {
+                (content_encoded(reading) && !message.body.is_empty())
+                    || named()
+                    || reading.written().unread
+            }
         }
     }
-}
-
-/// Whether a field of this name, in any case, is in the JSON, form, multipart or query of a
-/// request.
-fn has_field(reading: &Reading<'_>, name: &str) -> bool {
-    let body = &reading.message.body;
-    let named = |text: &str| {
-        text.split('&').any(|piece| {
-            let key = piece.split_once('=').map_or(piece, |(key, _)| key);
-            same_name(&percent_decode(key, true), name)
-        })
-    };
-    if named(&reading.message.query) {
-        return true;
-    }
-    if looks_like_json(body) {
-        let text = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
-        return serde_json::from_slice::<Members<'_>>(text)
-            .is_ok_and(|Members(found)| found.iter().any(|(key, _)| same_name(key, name)));
-    }
-    let content_type = reading.content_type();
-    if content_type.contains("application/x-www-form-urlencoded") {
-        return named(&String::from_utf8_lossy(body));
-    }
-    content_type.contains("multipart/") && multipart_names(body, name)
-}
-
-/// Whether a part of a multipart body says it has this name.
-fn multipart_names(body: &[u8], name: &str) -> bool {
-    let body = String::from_utf8_lossy(body).to_lowercase();
-    let name = name.to_lowercase();
-    body.match_indices("name=").any(|(index, _)| {
-        let rest = &body[index + 5..];
-        rest.strip_prefix('"')
-            .and_then(|rest| rest.strip_prefix(&name))
-            .is_some_and(|after| after.starts_with('"'))
-            || rest.strip_prefix(&name).is_some_and(|after| {
-                matches!(
-                    after.bytes().next(),
-                    None | Some(b';' | b'\r' | b'\n' | b' ')
-                )
-            })
-    })
 }

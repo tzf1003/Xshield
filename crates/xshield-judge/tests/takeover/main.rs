@@ -3,6 +3,7 @@
 //! Node), used from outside the crate as the gateway will use it. All keys were made for testing.
 
 mod clients;
+mod steps;
 mod strict;
 
 use std::collections::BTreeMap;
@@ -28,6 +29,8 @@ pub(crate) fn vectors() -> Vec<Vector> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .expect("test data")
         .map(|entry| entry.expect("entry").path())
+        // `steps.json` is a list of single steps, not a protocol.
+        .filter(|path| !path.ends_with("steps.json"))
         .collect();
     files.sort();
     files
@@ -188,39 +191,35 @@ fn headers(value: &Value) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-fn params(query: &str) -> Vec<(String, String)> {
+pub(crate) fn params(query: &str) -> Vec<(String, String)> {
     query
         .split('&')
         .map(|piece| {
-            let (name, value) = piece.split_once('=').expect("a pair");
+            let (name, value) = piece.split_once('=').unwrap_or((piece, ""));
             let decode = |text| xshield_judge::values::percent_decode(text, true);
             (decode(name), decode(value))
         })
         .collect()
 }
 
-/// Whether the outcome is what the vector says is to be judged.
-fn check_opened(outcome: &Outcome, expected: &Value, at: &str) {
+/// Whether the outcome is what the vector says is to be judged. A part it does not name is
+/// judged as received.
+pub(crate) fn check_opened(outcome: &Outcome, expected: &Value, at: &str) {
     match outcome {
         Outcome::Nothing => assert_eq!(expected, "nothing", "{at}"),
         Outcome::Failed(reason) => panic!("{at}: {}", reason.code()),
         Outcome::Opened(judged) => {
-            if let Some(body) = expected["body"].as_str() {
-                let judged = judged.body.as_ref().expect("a body");
-                assert_eq!(String::from_utf8_lossy(judged), body, "{at}");
-            } else {
-                let expected: Vec<(String, String)> = expected["query"]
-                    .as_array()
-                    .unwrap_or_else(|| panic!("{at}: nothing was expected"))
-                    .iter()
+            let body = judged
+                .body
+                .as_ref()
+                .map(|body| String::from_utf8_lossy(body).into_owned());
+            assert_eq!(body.as_deref(), expected["body"].as_str(), "{at}");
+            let query = expected["query"].as_array().map(|list| {
+                list.iter()
                     .map(|pair| (text(&pair[0]).to_owned(), text(&pair[1]).to_owned()))
-                    .collect();
-                assert_eq!(
-                    params(judged.query.as_deref().expect("a query")),
-                    expected,
-                    "{at}"
-                );
-            }
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(judged.query.as_deref().map(params), query, "{at}");
         }
     }
 }

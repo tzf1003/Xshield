@@ -342,6 +342,7 @@ impl Engine {
                 .filter(|&reason| !(bare && reason == Reason::Missing))
         });
         failed = failed.or(broken);
+        failed = failed.or(content::unique(&run.reading, half, &read).err());
         // The signature is checked either way: only one that was right is made again.
         let signed = run.signature(half);
         if !bare {
@@ -360,7 +361,12 @@ impl Engine {
         }
         // A failed asymmetric step outweighs whatever the filler bytes caused after it.
         failed = run.poison.or(failed);
-        let forward = self.forward(half, original, &mut run, matches!(signed, Ok(true)), keys);
+        if failed.is_some() {
+            run.unwrap_rest(half);
+        }
+        let fixed = &self.fixed[index][REQUEST];
+        let signed = matches!(signed, Ok(true));
+        let forward = self.forward(half, original, &mut run, signed, fixed, keys);
         let outcome = match (failed, judged) {
             (Some(reason), _) => Outcome::Failed(reason),
             (None, Some(judged)) => Outcome::Opened(judged),
@@ -376,30 +382,32 @@ impl Engine {
         original: &Message,
         run: &mut Run<'_>,
         was_signed: bool,
+        fixed: &BTreeMap<String, Bytes>,
         keys: &Keys<'_>,
     ) -> Forward {
         if run.rewraps.is_empty() {
             return Forward::default();
         }
         let mut changed = original.clone();
-        if run::rewrap(&mut changed, keys, &run.rewraps).is_err() {
-            return Forward::default();
-        }
+        run::rewrap(&mut changed, keys, &run.rewraps);
         if was_signed && let Some(sign) = &half.sign {
             // `let`s that did not come from a swapped key are read again from the new message.
-            let mut again = Run::new(self, keys, &changed, None, &BTreeMap::new());
+            let mut again = Run::new(self, keys, &changed, None, fixed);
             for item in &half.lets {
+                if again.lets.contains_key(&item.name) {
+                    continue;
+                }
                 let value = if item.pipeline.swap_at().is_some() {
                     run.lets.get(&item.name).cloned()
                 } else {
-                    Some(again.eval(&item.pipeline, true, false))
+                    Some(again.eval(&item.pipeline, false))
                 };
                 if let Some(value) = value {
                     again.lets.insert(item.name.clone(), value);
                 }
             }
-            let new = again.eval(&sign.is, true, false);
-            let old = again.eval(&sign.at, true, false);
+            let new = again.eval(&sign.is, false);
+            let old = again.eval(&sign.at, false);
             drop(again);
             if let (Ok(new), Ok(old)) = (new, old)
                 && new != old

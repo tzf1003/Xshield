@@ -12,10 +12,10 @@ use zeroize::Zeroizing;
 
 use super::crypto::{
     self, Bytes, RSA_BLOCKS_MAX, RSA_LET_BLOCKS_MAX, Swapped, base64_decode, base64_encode,
-    block_size, decrypt, digest_hex, dummy, hex_encode, hmac_hex, rsa_blocks, rsa_decrypt,
-    sm2_decrypt,
+    block_size, decrypt, digest_hex, dummy, hex_encode, hmac_hex, key_sizes, rsa_blocks,
+    rsa_decrypt, sm2_decrypt,
 };
-use super::message::{Message, Reading, parse_json, percent_encode, percent_strict, write};
+use super::message::{Message, Reading, locate, parse_json, percent_encode, percent_strict, write};
 use super::{Engine, Keys, Reason};
 
 /// The values a half has computed, by name; a failure is kept so that it is reported where used.
@@ -55,18 +55,17 @@ pub(super) struct Run<'r> {
     /// the time taken does not say which step was wrong.
     pub poison: Option<Reason>,
     pub rewraps: Vec<Rewrap>,
-    /// Whether the plain values read must be of the simple character set (request side).
-    pub strict_text: bool,
+    /// The positions of the swapped keys that were tried, opened or not.
+    tried: Vec<Location>,
+    /// Set once an asymmetric step has run. From there no step stops a pipeline: how long a
+    /// failure takes must not say where it was.
+    secret_dependent: bool,
+    /// Reads JSON positions in a message that is broken elsewhere, to wrap its keys back.
+    lenient: bool,
     rsa_blocks: usize,
     /// The blocks spent while computing `let`s, which need only a key or two.
     let_blocks: usize,
     computing: bool,
-}
-
-/// A plain value the recipe reads itself (timestamps, nonces, signatures) cannot carry anything.
-fn simple(data: &[u8]) -> bool {
-    data.iter()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"_+/=.:% -".contains(byte))
 }
 
 impl<'r> Run<'r> {
@@ -88,7 +87,9 @@ impl<'r> Run<'r> {
                 .collect(),
             poison: None,
             rewraps: Vec::new(),
-            strict_text: request.is_none(),
+            tried: Vec::new(),
+            secret_dependent: false,
+            lenient: false,
             rsa_blocks: 0,
             let_blocks: 0,
             computing: false,
@@ -100,7 +101,7 @@ impl<'r> Run<'r> {
         for item in &half.lets {
             if !self.lets.contains_key(&item.name) {
                 self.computing = true;
-                let value = self.eval(&item.pipeline, true, true);
+                let value = self.eval(&item.pipeline, true);
                 self.computing = false;
                 self.lets.insert(item.name.clone(), value);
             }
@@ -124,16 +125,10 @@ impl<'r> Run<'r> {
         }
     }
 
-    /// Runs a pipeline forwards. `plain` marks a value the recipe reads for itself rather than one
-    /// that is judged; `record` notes a swapped key to wrap back.
-    pub fn eval(
-        &mut self,
-        pipeline: &Pipeline,
-        plain: bool,
-        record: bool,
-    ) -> Result<Bytes, Reason> {
-        let mut value = match &pipeline.source {
-            Source::At(location) => self.read(location, plain)?,
+    /// Runs a pipeline forwards. `record` notes a swapped key to wrap back.
+    pub fn eval(&mut self, pipeline: &Pipeline, record: bool) -> Result<Bytes, Reason> {
+        let value = match &pipeline.source {
+            Source::At(location) => self.read(location)?,
             Source::Template(pieces) => {
                 let mut out = Zeroizing::new(Vec::new());
                 for piece in pieces {
@@ -144,11 +139,11 @@ impl<'r> Run<'r> {
                             out.extend_from_slice(&value);
                         }
                         Piece::At(location) => {
-                            let value = self.read(location, true)?;
+                            let value = self.read(location)?;
                             out.extend_from_slice(&value);
                         }
                         Piece::Pipeline(inner) => {
-                            let value = self.eval(inner, true, false)?;
+                            let value = self.eval(inner, false)?;
                             out.extend_from_slice(&value);
                         }
                     }
@@ -156,27 +151,69 @@ impl<'r> Run<'r> {
                 out
             }
         };
-        for (index, step) in pipeline.steps.iter().enumerate() {
-            let result = self.step(pipeline, index, &value, record);
-            value = match result {
+        self.apply(pipeline, value, record)
+    }
+
+    /// Runs the steps of a pipeline on what its source held.
+    pub fn apply(
+        &mut self,
+        pipeline: &Pipeline,
+        mut value: Bytes,
+        record: bool,
+    ) -> Result<Bytes, Reason> {
+        for index in 0..pipeline.steps.len() {
+            value = match self.step(pipeline, index, &value, record) {
                 Ok(next) => next,
-                Err(_) if self.poison.is_some() => dummy(),
+                Err(reason) if self.secret_dependent => {
+                    self.poison.get_or_insert(reason);
+                    dummy()
+                }
                 Err(reason) => return Err(reason),
             };
-            if plain && self.strict_text && step.is_inside() && !simple(&value) {
-                return Err(Reason::Encoding);
-            }
         }
         Ok(value)
     }
 
-    fn read(&self, location: &Location, plain: bool) -> Result<Bytes, Reason> {
-        let value = Zeroizing::new(self.reading.read(location)?);
-        let field = !matches!(location, Location::Body | Location::EveryQuery);
-        if plain && self.strict_text && field && !simple(&value) {
-            return Err(Reason::Encoding);
+    fn read(&self, location: &Location) -> Result<Bytes, Reason> {
+        let found = self.reading.read(location);
+        if self.lenient && found.is_err() {
+            return read_located(self.reading.message, location).map(Zeroizing::new);
         }
-        Ok(value)
+        found.map(Zeroizing::new)
+    }
+
+    /// Tries every swapped key of a half that has not been wrapped back, so that a request that
+    /// does not open can still be read by the origin.
+    pub fn unwrap_rest(&mut self, half: &Half) {
+        self.lenient = true;
+        let lets = half.lets.iter().map(|item| (item.pipeline.clone(), true));
+        let content: Vec<Pipeline> = match &half.content {
+            Content::Data(pipeline) => vec![pipeline.clone()],
+            Content::Fields(fields) => fields
+                .iter()
+                .map(|(location, steps)| Pipeline {
+                    source: Source::At(location.clone()),
+                    steps: steps.clone(),
+                })
+                .collect(),
+        };
+        let all: Vec<(Pipeline, bool)> = lets
+            .chain(content.into_iter().map(|pipeline| (pipeline, false)))
+            .collect();
+        for (mut pipeline, is_let) in all {
+            let (Some(swap), Some(location)) = (pipeline.swap_at(), pipeline.location()) else {
+                continue;
+            };
+            // A key is tried once: how long a failure takes must not depend on where it was.
+            if self.tried.contains(location) {
+                continue;
+            }
+            pipeline.steps.truncate(swap + 1);
+            self.computing = is_let;
+            // A key that does not open is left as it came.
+            let _ = self.eval(&pipeline, true);
+            self.computing = false;
+        }
     }
 
     fn step(
@@ -265,9 +302,9 @@ impl<'r> Run<'r> {
         else {
             return Err(Reason::Cipher);
         };
-        let key = self.value(key)?;
+        let mut key = self.value(key)?;
         let mut data = value;
-        let iv = match iv {
+        let mut iv = match iv {
             None => None,
             Some(Iv::Literal(literal)) => Some(Zeroizing::new(literal.clone())),
             Some(Iv::Value(value)) => Some(self.value(value)?),
@@ -282,6 +319,21 @@ impl<'r> Run<'r> {
                 Some(Zeroizing::new(head.to_vec()))
             }
         };
+        if self.secret_dependent {
+            // A key or IV of the wrong size would end at once; the content is decrypted anyway.
+            if !key_sizes(*cipher).contains(&key.len()) {
+                self.poison.get_or_insert(Reason::Key);
+                key = Zeroizing::new(vec![b'A'; key_sizes(*cipher)[0]]);
+            }
+            let block = block_size(*cipher);
+            if let Some(iv) = &mut iv
+                && *mode != CipherMode::Gcm
+                && iv.len() != block
+            {
+                self.poison.get_or_insert(Reason::Key);
+                *iv = Zeroizing::new(vec![b'A'; block]);
+            }
+        }
         decrypt(
             &crypto::BlockCipher {
                 cipher: *cipher,
@@ -303,7 +355,14 @@ impl<'r> Run<'r> {
         record: bool,
     ) -> Result<Bytes, Reason> {
         let step = &pipeline.steps[index];
+        if record
+            && step.is_swap()
+            && let Some(location) = pipeline.location()
+        {
+            self.tried.push(location.clone());
+        }
         let (plain, used) = self.open_asymmetric(step, value)?;
+        self.secret_dependent = true;
         let Some(plain) = plain else {
             self.poison.get_or_insert(if step.is_swap() {
                 Reason::NotGatewayKey
@@ -422,15 +481,15 @@ impl<'r> Run<'r> {
         let Some(sign) = &half.sign else {
             return Ok(true);
         };
-        let at = self.eval(&sign.at, true, false)?;
-        let is = self.eval(&sign.is, true, false)?;
+        let at = self.eval(&sign.at, false)?;
+        let is = self.eval(&sign.is, false)?;
         Ok(xshield_core::constant_time::eq(&at, &is))
     }
 
     /// Opens the ciphertext of a `data` half.
     pub fn data(&mut self, half: &Half) -> Result<Bytes, Reason> {
         match &half.content {
-            Content::Data(pipeline) => self.eval(pipeline, false, true),
+            Content::Data(pipeline) => self.eval(pipeline, true),
             Content::Fields(_) => Err(Reason::Missing),
         }
     }
@@ -461,6 +520,19 @@ fn field(data: &[u8], name: &str) -> Result<Vec<u8>, Reason> {
     member.text().map(String::into_bytes).ok_or(Reason::NotJson)
 }
 
+/// The text of a JSON position whose names are written once, in a document that may be broken
+/// elsewhere: what is needed to wrap a key back in it.
+fn read_located(message: &Message, location: &Location) -> Result<Vec<u8>, Reason> {
+    let Location::Json(path) = location else {
+        return Reading::new(message).read(location);
+    };
+    locate(&message.body, path)
+        .and_then(|at| message.body.get(at))
+        .and_then(|raw| serde_json::from_slice::<String>(raw).ok())
+        .map(String::into_bytes)
+        .ok_or(Reason::Missing)
+}
+
 /// Reads the source of `pipeline` and runs its encoding steps, up to `upto`, without keys.
 fn decode(
     message: &Message,
@@ -468,7 +540,9 @@ fn decode(
     steps: &[Step],
     upto: usize,
 ) -> Result<Vec<u8>, Reason> {
-    let mut value = Reading::new(message).read(location)?;
+    let mut value = Reading::new(message)
+        .read(location)
+        .or_else(|_| read_located(message, location))?;
     for step in &steps[..upto] {
         value = match step {
             Step::Base64 => base64_decode(&value)?,
@@ -540,12 +614,9 @@ pub(super) fn put(
 }
 
 /// Wraps the unwrapped keys for the origin, in the places they came from.
-pub(super) fn rewrap(
-    message: &mut Message,
-    keys: &Keys<'_>,
-    rewraps: &[Rewrap],
-) -> Result<(), Reason> {
-    for item in rewraps {
+pub(super) fn rewrap(message: &mut Message, keys: &Keys<'_>, rewraps: &[Rewrap]) {
+    // One that cannot be written does not keep the others from the origin.
+    let one = |message: &mut Message, item: &Rewrap| -> Result<(), Reason> {
         let pair = keys.swap.get(item.key).ok_or(Reason::Key)?;
         let sealed = match (&pair.0, item.wrap) {
             (Swapped::Rsa { origin, .. }, Wrap::Rsa(padding)) => {
@@ -556,7 +627,12 @@ pub(super) fn rewrap(
             }
             _ => return Err(Reason::Key),
         };
-        put(message, &item.location, &item.steps, sealed)?;
+        put(message, &item.location, &item.steps, sealed)
+    };
+    for item in rewraps {
+        let mut changed = message.clone();
+        if one(&mut changed, item).is_ok() {
+            *message = changed;
+        }
     }
-    Ok(())
 }
