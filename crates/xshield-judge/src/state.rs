@@ -259,6 +259,7 @@ fn business_context(input: &StateInput<'_>, business: &BusinessInput) -> Result<
         }
         safe.targets.push(target.clone());
     }
+    safe.session_tamper.clone_from(&business.session_tamper);
     if let Some(selected) = business.selected_state {
         // Bind the destination only after the form reader has matched the
         // issuing document. Redacting a field cannot shrink the write set.

@@ -11,6 +11,7 @@ mod sealed;
 pub(crate) use sealed::sealed_body;
 mod request;
 mod session;
+mod tamper;
 #[cfg(test)]
 mod tests;
 
