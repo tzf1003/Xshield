@@ -17,6 +17,7 @@ import type {
   ResponseExposure,
   Trace,
   TraceResponse,
+  TraceRisk,
   TraceSession,
   TraceSource,
   TraceTiming,
@@ -253,6 +254,23 @@ export function sentRows(
   return alignValues(trace.values ?? []).map((item) =>
     rowFromTrace(item.jevIndex, item.traceIndex, item.value, item.split),
   );
+}
+
+const RISK_KIND_LABEL: Record<TraceRisk["kinds"][number], string> = {
+  unseen_object: "访问没展示过的对象",
+  prohibited: "操作源站禁止的对象",
+  public_only: "越过公共来源限制",
+  attack: "内容判为攻击",
+};
+
+/** What a refused request added to the attacker score (docs/01 section 1.9). Nothing was banned. */
+export function riskNote(risk: TraceRisk): string {
+  const kinds = risk.kinds.map((kind) => RISK_KIND_LABEL[kind]).join("、");
+  if (risk.excluded === true) {
+    return `风险分未记（${kinds}）：请求头表明可能来自链接或其他站点`;
+  }
+  const ban = risk.would_ban === true ? "，本应封禁（未执行）" : "";
+  return `风险分 +${risk.points}，累计 ${risk.score}（${kinds}）${ban}`;
 }
 
 /**

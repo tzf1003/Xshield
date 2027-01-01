@@ -386,8 +386,21 @@ export interface Trace {
   response?: TraceResponse;
   upstream_error?: UpstreamError | null;
   function?: TraceFunction;
+  /** What this refused request added to the attacker scores (docs/01 section 1.9). Record only. */
+  risk?: TraceRisk;
   /** The trace was cut to its 16 KiB limit. */
   trimmed?: boolean;
+}
+
+export interface TraceRisk {
+  kinds: Array<"unseen_object" | "prohibited" | "public_only" | "attack">;
+  /** 0 when everything in the request had been counted before. */
+  points: number;
+  /** The higher of the session score and the address score. */
+  score: number;
+  /** A ban would have followed; absent when not. */
+  would_ban?: boolean;
+  excluded?: boolean;
 }
 
 export interface TraceBusinessAi {

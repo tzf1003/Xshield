@@ -130,3 +130,9 @@ test("the interface and object conditions serialise and parse back to the same p
   }
   assert.equal(serializeFilter({ api_unknown: "any" }), "api:unknown");
 });
+
+test("risk conditions ask for scored requests or those a ban would have followed", () => {
+  assert.deepEqual(parseFilter("risk:would_ban").params, { risk: "would_ban" });
+  assert.deepEqual(parseFilter("risk:scored").params, { risk: "scored" });
+  assert.equal(parseFilter("risk:high").errors.length, 1);
+});

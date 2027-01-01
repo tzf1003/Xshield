@@ -199,6 +199,17 @@ fn min_ms_param(params: &Params) -> ApiResult<Option<i32>> {
     }
 }
 
+/// `risk=scored` lists the requests that added to an attacker score, `risk=would_ban` those
+/// where a ban would have followed.
+fn risk_param(params: &Params) -> ApiResult<Option<bool>> {
+    match params.text("risk") {
+        None => Ok(None),
+        Some("scored") => Ok(Some(false)),
+        Some("would_ban") => Ok(Some(true)),
+        Some(_) => Err(ApiError::invalid_filter("risk")),
+    }
+}
+
 /// The filter the list, the counts and the export share (docs/07 section
 /// 7.9.3). `scope=all`, or naming `bypass` or `unknown_site` in
 /// `decision_path`, lets those rows in.
@@ -245,6 +256,7 @@ fn filter_from(params: &Params, now: i64) -> ApiResult<RequestFilter> {
         has_jev: None,
         site_version: params.int("site_version")?,
         entry: params.flag("entry")?,
+        would_ban: risk_param(params)?,
     })
 }
 
