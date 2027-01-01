@@ -2,6 +2,7 @@
 //! site lock. Request IDs are gateway-assigned UUIDs (docs/07 §7.3.1).
 mod forms;
 mod local;
+mod offers;
 mod pairs;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -12,7 +13,9 @@ use xshield_core::context::business::{
 };
 
 use super::kinds::Scope;
-use super::origin::{Body, Identity, Row};
+use super::origin::{Body, Identity, PLACES, Row};
+use super::place::Place;
+use super::planted::Planted;
 use super::request::{Item, Report, Submitted};
 use super::tamper::Tampering;
 use super::{Action, Actions, Control, OriginEvidence, Permission, RequestEvidence, Target};
@@ -59,6 +62,8 @@ struct Right {
     interval: u128,
     permission: Option<Permission>,
     ui: Option<Ui>,
+    // The parents of the observed row, unless they are unknown or several.
+    place: Option<Place>,
 }
 
 impl Right {
@@ -73,8 +78,17 @@ impl Right {
 #[derive(Debug)]
 struct WriteFields {
     source: Source,
+    place: Option<Place>,
     // First request in the current uninterrupted grant for each field.
     allowed: Vec<(Digest16, u128)>,
+}
+
+/// One parent below which the origin returned this identifier.
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    place: Place,
+    source: Source,
+    since: u128,
 }
 
 #[derive(Debug)]
@@ -93,6 +107,10 @@ struct Object {
     staged: Actions,
     staged_fields: Option<Vec<Digest16>>,
     write_fields: Option<WriteFields>,
+    places: Vec<Seen>,
+    latest_place: Option<Place>,
+    // Prohibitions replaced by an observation below another parent.
+    barred: Vec<(Action, Right)>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -204,7 +222,13 @@ impl Object {
         self.kind == Some(hint) || self.scope.is_some_and(|scope| scope.matches(hint))
     }
 
-    fn update_fields(&mut self, source: Source, fields: &[Digest16], restrict: bool) {
+    fn update_fields(
+        &mut self,
+        source: Source,
+        place: Option<Place>,
+        fields: &[Digest16],
+        restrict: bool,
+    ) {
         if let Some(prior) = &mut self.write_fields {
             if prior.source.request >= source.request {
                 return;
@@ -228,7 +252,11 @@ impl Object {
                 (field, first)
             })
             .collect();
-        self.write_fields = Some(WriteFields { source, allowed });
+        self.write_fields = Some(WriteFields {
+            source,
+            place,
+            allowed,
+        });
     }
 
     fn scoped_proof(
@@ -239,7 +267,8 @@ impl Object {
         now: u64,
         form: Option<forms::Bound>,
     ) -> Proof {
-        let mut proof = self.proof(action, now);
+        let place = fields.place(target);
+        let mut proof = self.placed(action, place, now);
         if let Some(bound) = form {
             bound.apply(&mut proof);
         }
@@ -248,6 +277,14 @@ impl Object {
             && !right.prohibited()
             && let Some(scope) = &self.write_fields
         {
+            if let (Some(asked), Some(known)) = (place, scope.place)
+                && asked.conflicts(known)
+            {
+                // The writable fields of the requested row were replaced by
+                // another parent's. Do not let its permission outlive them.
+                right.permission = None;
+                return proof;
+            }
             // Look up fields by the same collection and subtype used during extraction.
             if let Some(since) = fields.permitted_since(target, &scope.allowed) {
                 proof.fields = FieldsGrant::Inside;
@@ -260,6 +297,7 @@ impl Object {
                     interval: scope.source.request,
                     permission: Some(Permission::Deny),
                     ui: None,
+                    place: scope.place,
                 };
             }
         }
@@ -273,8 +311,12 @@ impl Object {
             interval: self.observed_since,
             permission: None,
             ui: None,
+            place: self.latest_place,
         };
-        let right = existing.unwrap_or(fallback);
+        self.prove(existing.unwrap_or(fallback), now)
+    }
+
+    fn prove(&self, right: Right, now: u64) -> Proof {
         Proof {
             kind: self.kind,
             scope: self.scope,
@@ -286,8 +328,118 @@ impl Object {
         }
     }
 
+    /// Whether the origin returned this identifier only below other parents.
+    fn elsewhere(&self, place: Place) -> bool {
+        self.places.iter().any(|seen| seen.place.conflicts(place)) && self.seen(place).is_none()
+    }
+
+    fn seen(&self, place: Place) -> Option<&Seen> {
+        self.places
+            .iter()
+            .filter(|seen| seen.place.differs(place) == Some(false))
+            .max_by_key(|seen| seen.source.request)
+    }
+
+    /// Evidence for the row below the requested parents. Once the identifier
+    /// is known below several, an unattributed permission belongs to none.
+    fn placed(&self, action: Option<Action>, place: Option<Place>, now: u64) -> Proof {
+        let proof = self.proof(action, now);
+        let Some(place) = place else { return proof };
+        if !self.places.iter().any(|seen| seen.place.conflicts(place)) {
+            return proof;
+        }
+        let Some(seen) = self.seen(place) else {
+            return proof;
+        };
+        if let Some((_, right)) = self.barred.iter().find(|(barred, right)| {
+            Some(*barred) == action && right.place.is_some_and(|p| !p.conflicts(place))
+        }) {
+            return self.prove(*right, now);
+        }
+        match proof.right {
+            Some(right) if right.place.is_some_and(|p| !p.conflicts(place)) => proof,
+            Some(right) if right.place.is_none() && right.prohibited() => proof,
+            _ => self.prove(
+                self.unplaced_bar(action).unwrap_or(Right {
+                    source: seen.source,
+                    interval: seen.since,
+                    permission: None,
+                    ui: None,
+                    place: Some(seen.place),
+                }),
+                now,
+            ),
+        }
+    }
+
+    /// Record the parents of an independently returned row. Returns whether
+    /// an older parent had to be dropped.
+    fn locate(&mut self, row: &Row, source: Source) -> bool {
+        let mut dropped = row.places.len() >= PLACES;
+        for &place in &row.places {
+            if let Some(seen) = self.places.iter_mut().find(|seen| seen.place == place) {
+                if source.request < seen.source.request {
+                    continue;
+                }
+                if !seen.source.live(source.acquired) || seen.source.prefetch != source.prefetch {
+                    seen.since = source.request;
+                }
+                seen.source = source;
+                continue;
+            }
+            if self.places.len() >= PLACES {
+                let oldest = (0..self.places.len()).min_by_key(|&i| self.places[i].source.request);
+                if let Some(index) = oldest {
+                    self.places.swap_remove(index);
+                    dropped = true;
+                }
+            }
+            self.places.push(Seen {
+                place,
+                source,
+                since: source.request,
+            });
+        }
+        dropped
+    }
+
+    fn unplaced_bar(&self, action: Option<Action>) -> Option<Right> {
+        self.barred
+            .iter()
+            .find(|(barred, right)| Some(*barred) == action && right.place.is_none())
+            .map(|(_, right)| *right)
+    }
+
+    /// Replace a right without losing another parent's prohibition.
+    fn replace(&mut self, action: Action, right: Right) {
+        self.barred.retain(|(barred, old)| {
+            *barred != action
+                || match (old.place, right.place) {
+                    (Some(old), Some(new)) => old.conflicts(new),
+                    _ => true,
+                }
+        });
+        if let Some(old) = self.rights.insert(action, right)
+            && old.prohibited()
+            && let (Some(before), Some(after)) = (old.place, right.place)
+            && before.conflicts(after)
+        {
+            if self.barred.len() >= PLACES
+                && let Some(index) = self.barred.iter().position(|(_, old)| old.place.is_some())
+            {
+                // Its parent is forgotten, so it holds below every parent.
+                let (action, old) = self.barred.remove(index);
+                if self.unplaced_bar(Some(action)).is_none() {
+                    self.barred.push((action, Right { place: None, ..old }));
+                }
+            }
+            self.barred.push((action, old));
+        }
+    }
+
     fn learn(&mut self, row: &Row, source: Source, restrict: bool) {
         let newest = source.request >= self.latest.request;
+        let place = row.place();
         if newest && (!restrict || row.options.is_some() || row.revoked) {
             // A later snapshot replaces all choices. A restricted observation
             // can only invalidate, never introduce new grants.
@@ -302,6 +454,7 @@ impl Object {
                 self.observed_since = source.request;
             }
             self.latest = source;
+            self.latest_place = place;
             self.staged.clear();
             self.staged_fields = source.prefetch.then(|| row.write_fields.clone()).flatten();
         }
@@ -310,7 +463,7 @@ impl Object {
         if (restrict || (newest && !source.prefetch))
             && let Some(fields) = &row.write_fields
         {
-            self.update_fields(source, fields, restrict);
+            self.update_fields(source, place, fields, restrict);
         }
         let revoked = row.revoked;
         if revoked {
@@ -322,6 +475,7 @@ impl Object {
                         interval: source.request,
                         permission: Some(Permission::Revoked),
                         ui: None,
+                        place,
                     };
                 }
             }
@@ -368,22 +522,37 @@ impl Object {
                         && !old.source.prefetch
                 })
                 .map_or(source.request, |old| old.interval);
-            self.rights.insert(
+            self.replace(
                 action,
                 Right {
                     source,
                     interval,
                     permission: Some(permission),
                     ui: None,
+                    place,
                 },
             );
         }
     }
 
-    fn report(&mut self, item: &Item, ui: Ui, detail: bool) -> &'static str {
+    fn report(&mut self, item: &Item, ui: Ui, detail: bool, place: Option<Place>) -> &'static str {
         let Some(mut right) = self.proof(Some(item.action), ui.at).right else {
             return "mismatch";
         };
+        // A page shows one parent's row. Its control says nothing about the
+        // permission another parent's row left under the same identifier.
+        if let (Some(shown), Some(known)) = (place, right.place)
+            && shown.conflicts(known)
+            && let Some(seen) = self.seen(shown)
+        {
+            right = Right {
+                source: seen.source,
+                interval: seen.since,
+                permission: None,
+                ui: None,
+                place,
+            };
+        }
         // A detail may explain where this document rendered a control. It
         // never supplies a grant, changes its source, or advances its expiry.
         let latest = detail || self.latest.request == item.source;
@@ -400,6 +569,7 @@ impl Object {
                     interval: self.latest.request,
                     permission: None,
                     ui: None,
+                    place,
                 };
             }
         }
@@ -433,7 +603,7 @@ impl Object {
             if item.action == Action::Edit
                 && let Some(fields) = self.staged_fields.take()
             {
-                self.update_fields(right.source, &fields, false);
+                self.update_fields(right.source, right.place, &fields, false);
             }
             right.source.prefetch = false;
         }
@@ -443,7 +613,7 @@ impl Object {
         {
             right.ui = Some(ui);
         }
-        self.rights.insert(item.action, right);
+        self.replace(item.action, right);
         "valid"
     }
 }
@@ -461,7 +631,7 @@ struct Document {
     selections: HashMap<Digest16, (Digest16, u32)>,
     // Only a view already bound to an independent row can link the most
     // recent detail response to this document. Indexed by exact collection.
-    details: HashMap<Target, u128>,
+    details: HashMap<Target, (u128, Option<Place>)>,
 }
 
 #[derive(Debug)]
@@ -482,6 +652,16 @@ struct Lease {
 }
 
 impl Lease {
+    fn place(&self, id: Digest16) -> Option<Place> {
+        let mut places = self
+            .checks
+            .iter()
+            .filter(|(target, _)| target.id == id)
+            .filter_map(|(target, _)| self.fields.place(*target));
+        let place = places.next()?;
+        places.next().is_none().then_some(place)
+    }
+
     /// Resolve a repeated identifier using only the original request's
     /// unambiguous binding. Never attach a grant through this path.
     fn bound_row(&self, response: Target) -> Option<(Target, Proof)> {
@@ -510,6 +690,7 @@ impl Lease {
 #[derive(Debug, Default)]
 pub(crate) struct Evidence {
     tampering: Tampering,
+    planted: Planted,
     policy: Vec<u8>,
     generation: u128,
     identity: Identity,
@@ -518,6 +699,7 @@ pub(crate) struct Evidence {
     claim_at: [u128; 3],
     objects: HashMap<Digest16, Vec<Object>>,
     order: VecDeque<Digest16>,
+    offered: HashMap<Digest16, offers::Offered>,
     documents: BTreeMap<u128, Document>,
     pending: HashMap<u128, Lease>,
     bootstrap: bool,
@@ -665,6 +847,18 @@ impl Evidence {
         document: Option<u128>,
         now: u64,
     ) -> Proof {
+        let proof = self.known(target, action, fields, document, now);
+        self.offered_proof(&proof, target, action, fields, now)
+    }
+
+    fn known(
+        &self,
+        target: Target,
+        action: Option<Action>,
+        fields: &Submitted,
+        document: Option<u128>,
+        now: u64,
+    ) -> Proof {
         let Some(rows) = self.objects.get(&target.id) else {
             return Proof::default();
         };
@@ -689,6 +883,11 @@ impl Evidence {
             },
             ..Proof::default()
         };
+        if let (Some(row), Some(place)) = (object, fields.place(target))
+            && row.elsewhere(place)
+        {
+            return Proof::default();
+        }
         if let Some(workflow) = fields.workflow.as_deref() {
             return self
                 .workflow_proof(workflow, target, fields, now)
@@ -783,6 +982,7 @@ impl Evidence {
         self.bootstrap = false;
         let now = req.now;
         self.pending.retain(|_, lease| lease.until > now);
+        self.record_written(&req);
         let document = self.observe_document(&mut req);
         let matched = self.take_radio(&req);
         let editor_link = self.prepare_editor(&mut req);
@@ -797,6 +997,7 @@ impl Evidence {
             req.input.action = "list".into();
             req.suppress = true;
         }
+        self.name_offered(&mut req);
         let mut fields = req.fields;
         if let Some(signature) = fields.form.take()
             && (req.report.is_none() || document.is_some())
@@ -919,15 +1120,23 @@ impl Evidence {
                 let detail = row.latest.request < item.source
                     && !row.latest.mixed
                     && !row.latest.prefetch
-                    && page.details.get(&target) == Some(&item.source);
+                    && page
+                        .details
+                        .get(&target)
+                        .is_some_and(|d| d.0 == item.source);
+                let place = if detail {
+                    page.details.get(&target).and_then(|d| d.1)
+                } else {
+                    row.latest_place
+                };
                 let direct = (row.latest.request == item.source && !row.latest.mixed)
                     || row
                         .rights
                         .get(&item.action)
                         .is_some_and(|r| r.source.request == item.source && !r.source.mixed);
-                (detail || direct).then_some((row, detail))
+                (detail || direct).then_some((row, detail, place))
             });
-            let Some((row, detail)) = matches.next() else {
+            let Some((row, detail, place)) = matches.next() else {
                 status = "mismatch";
                 continue;
             };
@@ -946,6 +1155,7 @@ impl Evidence {
                     verified: false,
                 },
                 detail,
+                place,
             );
             if result != "valid" {
                 status = result;
@@ -1038,6 +1248,7 @@ impl Evidence {
                 identity,
                 claim_at: self.claim_at,
                 policy: obs.policy.clone(),
+                planted: std::mem::take(&mut self.planted),
                 ..Self::default()
             };
         }
@@ -1069,7 +1280,9 @@ impl Evidence {
             prefetch: obs.prefetch || lease.as_ref().is_some_and(|r| r.prefetch),
         };
         let restrict = obs.background || lease.as_ref().is_some_and(|r| r.suppress || r.background);
-        for row in &obs.rows {
+        let planted = std::mem::take(&mut self.planted);
+        for row in obs.rows.iter().filter_map(|row| row.settle(&planted)) {
+            let row = row.as_ref();
             let echo = row.echoed
                 || lease
                     .as_ref()
@@ -1085,29 +1298,43 @@ impl Evidence {
                 && let Some((bound, proof)) = lease.bound_row(target)
             {
                 target = bound;
-                let page = if obs.body == Body::Html {
-                    Some(obs.id)
-                } else {
-                    lease.document
-                };
-                if lease.action == Some(Action::View)
-                    && !restrict
-                    && !source.mixed
-                    && !source.prefetch
-                    && proof.right.is_some_and(|r| {
-                        !r.prohibited() && !r.source.prefetch && r.source.live(obs.now)
-                    })
-                    && let Some(doc) = page.and_then(|id| self.documents.get_mut(&id))
-                    && (doc.details.len() < OBJECTS || doc.details.contains_key(&target))
-                {
-                    let detail = doc.details.entry(target).or_default();
-                    *detail = (*detail).max(obs.id);
+                if !restrict && !source.mixed && !source.prefetch {
+                    self.remember_detail(obs, lease, target, &proof);
                 }
             }
             let scope = target.kind.and_then(|hint| obs.scopes.get(&hint).copied());
             self.store(target, scope, row, source, restrict || echo);
         }
+        self.planted = planted;
         self.bind_forms(obs, lease.as_ref(), source, restrict);
+        self.learn_offers(obs, lease.as_ref(), source, restrict);
+    }
+
+    /// A view of a proven object lets this document explain its controls.
+    fn remember_detail(
+        &mut self,
+        obs: &OriginEvidence,
+        lease: &Lease,
+        target: Target,
+        proof: &Proof,
+    ) {
+        let page = if obs.body == Body::Html {
+            Some(obs.id)
+        } else {
+            lease.document
+        };
+        if lease.action == Some(Action::View)
+            && proof
+                .right
+                .is_some_and(|r| !r.prohibited() && !r.source.prefetch && r.source.live(obs.now))
+            && let Some(doc) = page.and_then(|id| self.documents.get_mut(&id))
+            && (doc.details.len() < OBJECTS || doc.details.contains_key(&target))
+        {
+            let detail = doc.details.entry(target).or_default();
+            if obs.id >= detail.0 {
+                *detail = (obs.id, lease.place(target.id));
+            }
+        }
     }
 
     fn store(
@@ -1143,6 +1370,9 @@ impl Evidence {
         // Storage is keyed by the exact type. Inference at lookup time must
         // never mutate a different collection's provenance or permissions.
         if let Some(object) = rows.iter_mut().find(|r| r.kind == target.kind) {
+            if !restrict && object.locate(row, source) {
+                self.gap = true;
+            }
             object.learn(row, source, restrict);
         } else if !restrict && rows.len() < KINDS {
             let mut object = Object {
@@ -1160,7 +1390,11 @@ impl Evidence {
                 staged_fields: None,
                 rights: BTreeMap::new(),
                 write_fields: None,
+                places: Vec::new(),
+                latest_place: None,
+                barred: Vec::new(),
             };
+            object.locate(row, source);
             object.learn(row, source, false);
             rows.push(object);
         } else if !restrict {

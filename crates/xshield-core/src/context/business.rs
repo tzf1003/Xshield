@@ -209,6 +209,9 @@ pub struct BusinessInput {
     /// Which code sent this request.
     #[serde(default, skip_serializing_if = "SentBy::unremarkable")]
     pub sent_by: SentBy,
+    /// The application encrypted the body itself.
+    #[serde(skip)]
+    pub sealed: bool,
 }
 
 impl Default for BusinessInput {
@@ -225,6 +228,7 @@ impl Default for BusinessInput {
             gap: false,
             session_tamper: SessionTamper::Unobserved,
             sent_by: SentBy::Unobserved,
+            sealed: false,
         }
     }
 }

@@ -14,6 +14,7 @@ use serde_json::Value;
 use xshield_core::context::SiteSpec;
 use xshield_core::context::business::{BusinessInput, PageItem, PageReport, SelectedState, Tamper};
 
+use super::place::Place;
 use super::{
     Action, Control, Evidence, Target, id_field, identifier, kind, operation, route_kind, secret,
 };
@@ -38,9 +39,12 @@ struct RowBinding {
 pub(super) struct Submitted {
     pub(super) workflow: Option<Box<Workflow>>,
     pub form: Option<Digest16>,
+    // The complete address, for one that a page can offer.
+    pub(super) address: Option<Digest16>,
     pub(super) selection: Option<Box<super::local::Selection>>,
     // Where the request selects each target, for the typed input.
     spots: Vec<(Target, String)>,
+    places: Vec<(Target, Place)>,
     names: Vec<Digest16>,
     shared: u32,
     rows: HashMap<Target, u32>,
@@ -78,6 +82,17 @@ impl Workflow {
 }
 
 impl Submitted {
+    pub(super) fn in_path(&self, target: Target) -> bool {
+        self.spots
+            .iter()
+            .any(|(other, at)| *other == target && path_segment(at).is_some())
+    }
+
+    /// Whether a form with these inputs could have sent every field.
+    pub(super) fn within(&self, form: Option<&[Digest16]>) -> bool {
+        form.is_none_or(|known| self.names.iter().all(|name| known.contains(name)))
+    }
+
     pub(super) fn spot(&self, target: Target) -> Option<String> {
         self.spots
             .iter()
@@ -91,6 +106,17 @@ impl Submitted {
         {
             self.spots.push((target, at));
         }
+        if let Some(place) = self.place(read)
+            && self.place(target).is_none()
+        {
+            self.places.push((target, place));
+        }
+    }
+
+    pub(super) fn place(&self, target: Target) -> Option<Place> {
+        self.places
+            .iter()
+            .find_map(|(other, place)| (*other == target).then_some(*place))
     }
 
     pub(super) fn workflow(
@@ -242,8 +268,12 @@ pub struct RequestEvidence<'a> {
     at: String,
     pub(super) input: BusinessInput,
     pub(super) candidate: Option<String>,
+    // The last route word of a readable POST without an operation selector,
+    // empty if that word is private.
+    pub(super) word: Option<String>,
     pub(super) report: Option<Report>,
     pub(super) sent: HashSet<Digest16>,
+    pub(super) written: super::planted::Links,
     pub(super) query: Option<Digest16>,
     landing: Option<Target>,
     pub(super) background: bool,
@@ -296,6 +326,7 @@ impl<'a> RequestEvidence<'a> {
             fields: Submitted::default(),
             at: String::new(),
             candidate: None,
+            word: None,
             input: BusinessInput {
                 hook: if report.is_some() && parsed.is_none() {
                     "invalid"
@@ -308,6 +339,7 @@ impl<'a> RequestEvidence<'a> {
             },
             report: parsed,
             sent: HashSet::new(),
+            written: super::planted::read(key, site.hosts(), req),
             landing: None,
             query: req
                 .query
@@ -449,6 +481,9 @@ impl<'a> RequestEvidence<'a> {
         let registered = site
             .matching_method_entry(req.method, path)
             .is_some_and(|entry| !entry.contains("{id}"));
+        // The administrator registered this very address. Its digits, as in
+        // `/h5/home`, name no object.
+        let exact = registered && req.method == "GET" && site.is_exact_entry(path);
         self.background |= matches!(
             route.to_ascii_lowercase().as_str(),
             "poll" | "polling" | "heartbeat" | "keepalive"
@@ -472,6 +507,7 @@ impl<'a> RequestEvidence<'a> {
             .is_some_and(|root| root.get("jsonrpc").is_some());
         let mut preceding = None;
         let mut possible_path_target = None;
+        let mut trail: Vec<&str> = Vec::new();
         for value in values.values.iter().chain(&Self::empty_form_fields(req)) {
             if is_header_at(&value.at) || value.at.ends_with("#name") {
                 continue;
@@ -484,20 +520,21 @@ impl<'a> RequestEvidence<'a> {
                 continue;
             }
             if path_segment(&value.at).is_some() {
+                if exact {
+                    continue;
+                }
                 if preceding.is_some()
                     && !registered
                     && value.value == route
-                    && operation(route).is_none()
-                    && identifier(route)
-                    && (route.len() <= 2 || kind(self.key, route).is_some())
-                    && !route.contains('.')
-                    && !route.bytes().any(|c| c.is_ascii_digit())
+                    && self.may_name_object(route)
                 {
                     possible_path_target = Some((route, preceding, value.at.clone()));
                 }
-                self.path_part(&value.value, &mut preceding);
+                self.path_part(&value.value, &mut preceding, &trail);
+                trail.push(&value.value);
                 continue;
             }
+            self.remember_address(&value.value);
             let field = value.at.split_once('.').map_or("", |(_, name)| name);
             let name = leaf(field);
             if rpc && field == "id" {
@@ -510,7 +547,10 @@ impl<'a> RequestEvidence<'a> {
             if self.background_marker(name, &value.value) {
                 continue;
             }
-            if id_field(name) || value.at == "body[]" || value.at == "body.params[]" {
+            if (id_field(name) && !pagination(name))
+                || value.at == "body[]"
+                || value.at == "body.params[]"
+            {
                 self.take_ids(value, name, collection, &mut rows);
             } else if !pagination(name) {
                 if !json || value.at.starts_with("query.") {
@@ -527,6 +567,26 @@ impl<'a> RequestEvidence<'a> {
             self.add_target(value, hint);
         }
         self.qualify(document.as_ref(), values, collection, &guard);
+        self.settle(
+            req,
+            values,
+            verbs,
+            registered,
+            guard.visible(route).then_some(route),
+            route,
+        );
+    }
+
+    fn settle(
+        &mut self,
+        req: &RequestFacts<'_>,
+        values: &ExtractedRequest,
+        verbs: Verbs,
+        registered: bool,
+        word: Option<&str>,
+        route: &str,
+    ) {
+        self.locate(req, &verbs, word);
         self.input.action = verbs
             .action(
                 req,
@@ -536,11 +596,45 @@ impl<'a> RequestEvidence<'a> {
                 &mut self.input.incomplete,
             )
             .into();
+
         self.candidate = verbs.candidate.filter(|_| self.input.action == "declared");
         if !req.method_overrides.is_empty() || values.method_field_unread {
             self.input.incomplete = true;
         }
+        self.input.sealed = super::sealed_body(&values.values);
+        if self.input.sealed && self.targets.is_empty() {
+            self.input.incomplete = true;
+            if self.input.action == "create" {
+                self.input.action = "unknown".into();
+            }
+        }
         self.suppress |= self.input.incomplete;
+    }
+
+    /// Keep the address, so that a page of this session can explain it.
+    fn locate(&mut self, req: &RequestFacts<'_>, verbs: &Verbs, word: Option<&str>) {
+        let post = req.method == "POST";
+        if !req.method_overrides.is_empty()
+            || req
+                .route
+                .is_some_and(|route| route.logical_path() != req.path)
+            // The page offered the address, not what a parameter makes of it.
+            || verbs.selected()
+            || post && self.input.incomplete
+        {
+            return;
+        }
+        self.fields.address = super::html::address(self.key, req.method, req.path);
+        self.word = post.then(|| word.unwrap_or_default().to_owned());
+    }
+
+    /// A last path word without digits can still be an object's name.
+    fn may_name_object(&self, route: &str) -> bool {
+        operation(route).is_none()
+            && identifier(route)
+            && (route.len() <= 2 || kind(self.key, route).is_some())
+            && !route.contains('.')
+            && !route.bytes().any(|c| c.is_ascii_digit())
     }
 
     fn read_document(
@@ -683,7 +777,13 @@ impl<'a> RequestEvidence<'a> {
         }
     }
 
-    fn path_part(&mut self, value: &str, previous: &mut Option<Digest16>) {
+    fn path_part(&mut self, value: &str, previous: &mut Option<Digest16>, trail: &[&str]) {
+        if let Some(batch) = batch(value) {
+            for id in batch {
+                self.place_target(id, *previous, trail);
+            }
+            return;
+        }
         if !identifier(value) {
             self.input.incomplete = true;
             return;
@@ -692,12 +792,25 @@ impl<'a> RequestEvidence<'a> {
             .strip_prefix('v')
             .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()));
         if !version && value.bytes().any(|b| b.is_ascii_digit()) {
-            self.add_target(value, *previous);
+            self.place_target(value, *previous, trail);
         } else {
             if previous.is_some() && operation(value).is_none() && !version {
                 self.hint(value, *previous);
             }
             *previous = kind(self.key, value);
+        }
+    }
+
+    fn place_target(&mut self, id: &str, kind: Option<Digest16>, trail: &[&str]) {
+        self.add_target(id, kind);
+        if let Some(place) = Place::read(self.key, trail)
+            && self.fields.places.len() < TARGETS
+        {
+            let target = Target {
+                id: self.key.mac("value", id.as_bytes()),
+                kind,
+            };
+            self.fields.places.push((target, place));
         }
     }
 
@@ -740,6 +853,24 @@ impl<'a> RequestEvidence<'a> {
             self.sent.insert(id);
         } else {
             self.suppress = true;
+        }
+    }
+
+    /// A page that repeats an address from the request offers nothing new.
+    fn remember_address(&mut self, value: &str) {
+        let path = value.split_once("://").map_or(value, |(_, rest)| {
+            rest.find('/')
+                .and_then(|at| rest.get(at..))
+                .unwrap_or_default()
+        });
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        if let Some(address) = super::html::address(self.key, "GET", path) {
+            self.remember(address);
+            for segment in path.split('/') {
+                if segment.bytes().any(|b| b.is_ascii_digit()) {
+                    self.digest(segment);
+                }
+            }
         }
     }
 
@@ -859,10 +990,23 @@ pub(crate) fn selector(field: &str) -> bool {
     )
 }
 
+/// Several numbers in one path segment, as in `DELETE /patients/101,102`.
+fn batch(value: &str) -> Option<std::str::Split<'_, char>> {
+    let numbered = |id: &str| identifier(id) && id.bytes().any(|b| b.is_ascii_digit());
+    (value.contains(',') && value.split(',').all(numbered)).then(|| value.split(','))
+}
+
 fn pagination(name: &str) -> bool {
+    let name = name.to_ascii_lowercase().replace(['_', '-'], "");
     matches!(
-        name.to_ascii_lowercase().as_str(),
+        name.as_str(),
         "page"
+            | "pageno"
+            | "pagenum"
+            | "pagenumber"
+            | "pageindex"
+            | "currentpage"
+            | "perpage"
             | "limit"
             | "offset"
             | "size"
@@ -910,6 +1054,11 @@ impl Verbs {
             verbs.add(route, guard);
         }
         verbs
+    }
+
+    /// One form can submit several choices. Its address explains none.
+    fn selected(&self) -> bool {
+        self.candidate.is_some() || self.explicit.is_some() || self.ambiguous || self.list
     }
 
     fn add(&mut self, value: &str, guard: &Privacy<'_>) {
@@ -995,6 +1144,14 @@ impl Verbs {
             "GET" | "HEAD" => "list",
             "POST" if targets => "unknown",
             _ if entry && !targets => "entry",
+            "POST"
+                if matches!(
+                    route.to_ascii_lowercase().as_str(),
+                    "list" | "search" | "query"
+                ) =>
+            {
+                "list"
+            }
             "POST" if super::html::is_form(req) => {
                 *incomplete = true;
                 "unknown"

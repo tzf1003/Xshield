@@ -5,12 +5,16 @@ pub(super) use dependency::Dependency;
 pub(crate) use dependency::style_digest;
 mod forms;
 pub(super) mod navigation;
+mod offers;
 pub(super) mod pair;
 pub(super) mod radio;
 pub(super) mod workflow;
 pub(super) use forms::{Binding, is_form, submission};
+pub(super) use offers::{Offer, address, redirected, resolve};
 
 use super::origin::Reader;
+use super::place::Place;
+use super::planted;
 use super::{
     Action, Actions, Permission, id_field, identifier, operation, record, route_kind, secret,
 };
@@ -133,6 +137,18 @@ impl<'a> Tag<'a> {
         ids.next().is_none().then_some(first)
     }
 
+    /// The origin marks links that its users wrote.
+    fn contributed(&self) -> bool {
+        self.name == "a"
+            && self.get("rel").is_some_and(|rel| {
+                rel.split_ascii_whitespace().any(|word| {
+                    ["ugc", "nofollow"]
+                        .iter()
+                        .any(|w| word.eq_ignore_ascii_case(w))
+                })
+            })
+    }
+
     fn control(&self, reader: &mut Reader<'_>, owner: Option<forms::Owner<'_>>, caption: &str) {
         let row = owner.map(|row| row.id);
         let url = self
@@ -183,13 +199,30 @@ impl<'a> Tag<'a> {
                 record(&mut actions, action, Permission::Allow);
             }
         }
+        if self.contributed() {
+            // Whoever wrote the link cannot grant anything with it.
+            actions.retain(|_, permission| *permission == Permission::Deny);
+            if actions.is_empty() {
+                return;
+            }
+        }
         // A local action URL may be named for the operation's destination
         // rather than the object. Keep the enclosing row's explicit type.
         let collection = owner.map_or_else(
             || url.and_then(|s| route_kind(reader.key, s.split('?').next().unwrap_or_default())),
             |row| row.kind,
         );
-        reader.add(id, collection, actions);
+        let place = url
+            .filter(|_| target.is_some())
+            .and_then(|url| Place::link(reader.key, url, id));
+        let marks = url
+            .filter(|_| row.is_none())
+            .and_then(|url| planted::marks(reader.key, reader.document, url));
+        if let Some(marks) = marks {
+            reader.add_link(id, marks, collection, place, actions);
+        } else {
+            reader.add(id, collection, place, actions);
+        }
     }
 }
 
@@ -197,7 +230,7 @@ pub(super) fn read(
     reader: &mut Reader<'_>,
     html: &str,
     document: &str,
-) -> (Vec<Binding>, workflow::EditorPage) {
+) -> (Vec<Binding>, workflow::EditorPage, Vec<Offer>) {
     let mut page = Page {
         workflow: Some(workflow::Document::new(reader, document)),
         styles: reader
@@ -205,6 +238,7 @@ pub(super) fn read(
             .then(dependency::Styles::default),
     };
     let mut forms = forms::Forms::default();
+    let mut offers = offers::Offers::default();
     let mut rest = html;
     let mut rows = Vec::<(String, forms::Owner<'_>)>::new();
     let mut tags = 0;
@@ -213,7 +247,7 @@ pub(super) fn read(
         if let Some(comment) = tail.strip_prefix("!--") {
             let Some((_, after)) = comment.split_once("-->") else {
                 reader.incomplete();
-                return (Vec::new(), workflow::EditorPage::default());
+                return Default::default();
             };
             rest = after;
             continue;
@@ -226,7 +260,7 @@ pub(super) fn read(
         tags += 1;
         if tags > 16_384 || raw.len() > 8192 {
             reader.incomplete();
-            return (Vec::new(), workflow::EditorPage::default());
+            return Default::default();
         }
         if let Some(end) = &skip {
             if raw.trim().eq_ignore_ascii_case(end) {
@@ -236,6 +270,7 @@ pub(super) fn read(
         }
         if let Some(name) = raw.strip_prefix('/') {
             page.close(reader, name.trim(), &mut forms, &mut rows);
+            offers.end(reader, name.trim());
             continue;
         }
         if raw.starts_with(['!', '?']) {
@@ -243,10 +278,11 @@ pub(super) fn read(
         }
         let Some(tag) = Tag::parse(raw) else {
             reader.incomplete();
-            return (Vec::new(), workflow::EditorPage::default());
+            return Default::default();
         };
         let caption = after.split('<').next().unwrap_or_default();
         page.tag(reader, &tag, caption, document);
+        offers.tag(reader, &tag, document);
         if matches!(tag.name.as_str(), "script" | "style" | "template") {
             skip = Some(format!("/{}", tag.name));
             continue;
@@ -261,7 +297,7 @@ pub(super) fn read(
         {
             if rows.len() >= 16 {
                 reader.incomplete();
-                return (Vec::new(), workflow::EditorPage::default());
+                return Default::default();
             }
             rows.push((tag.name.clone(), id));
         }
@@ -279,7 +315,11 @@ pub(super) fn read(
             tag.control(reader, row, caption);
         }
     }
-    (forms.finish(), page.finish(reader, skip.is_none()))
+    (
+        forms.finish(),
+        page.finish(reader, skip.is_none()),
+        offers.finish(),
+    )
 }
 
 // The head and native forms use the same bounded tokenizer. An ambiguous body

@@ -419,26 +419,22 @@ impl<J: JevPort> Judge<J> {
             audit.reason_source = "gateway".into();
             return Verdict::Unsafe(DecisionPath::AuthorizationDenied);
         }
-        if matches!(verdict, Verdict::Safe(_)) {
-            // An allow cannot supply proof for an object which has no
-            // matching operation in this session, even with a choice-only model.
-            let unsupported = turn.business.is_some_and(|input| {
-                input.targets.iter().any(|target| {
-                    target.source.is_none()
-                        || matches!(
-                            target.origin.as_str(),
-                            "absent" | "expired" | "revoked" | "deny"
-                        )
-                        || (target.origin == "prefetch"
-                            && !(input.action == "option"
-                                && turn.local.is_some()
-                                && target.page == "enabled"))
-                        || (target.origin == "unknown"
-                            && target.page != "enabled"
-                            && input.action != "view")
-                })
-            });
-            if unsupported || audit.partial {
+        // An exception for an undecided model cannot allow more than the model
+        // itself could.
+        let excepted = !selected
+            && matches!(verdict, Verdict::Unjudged(_))
+            && audit.model == Some(Conclusion::Unknown)
+            && turn
+                .spec
+                .business_ai()
+                .is_some_and(|config| config.on_unknown == OnJevUnavailable::Allow);
+        if excepted || matches!(verdict, Verdict::Safe(_)) {
+            let unsupported = turn
+                .business
+                .is_some_and(|input| unsupported(input, turn.local.is_some()));
+            // Neither the gateway nor the model knows what this request does.
+            let unread = excepted && turn.business.is_some_and(|input| input.incomplete);
+            if unsupported || unread || audit.partial {
                 audit.reason_source = "gateway".into();
                 audit.policy = if unsupported {
                     "missing_evidence"
@@ -448,7 +444,9 @@ impl<J: JevPort> Judge<J> {
                 .into();
                 return Verdict::Unsafe(DecisionPath::AuthorizationDenied);
             }
-            audit.policy = "model".into();
+            if !excepted {
+                audit.policy = "model".into();
+            }
         }
         verdict
     }
@@ -533,6 +531,23 @@ impl<J: JevPort> Judge<J> {
         })
     }
 
+    /// A redirect has no representation to read. It still tells this login
+    /// where the origin sent it.
+    pub(super) fn learn_redirect(
+        &self,
+        site: &SiteSpec,
+        bound: Option<Digest16>,
+        obs: &super::Observation<'_>,
+        evidence: Option<&business::OriginEvidence>,
+    ) {
+        if let Some(evidence) = evidence.filter(|evidence| evidence.is_redirect())
+            && let Some(id) = bound
+            && let Some(session) = self.site(site.name()).lock().store.existing(id, obs.now_ms)
+        {
+            evidence.publish(session);
+        }
+    }
+
     /// Discard the reservation if the exchange failed before observation.
     pub fn cancel_business(
         &self,
@@ -547,6 +562,21 @@ impl<J: JevPort> Judge<J> {
             business::cancel(session, request_id);
         }
     }
+}
+
+/// An allow cannot supply proof for an object which has no matching
+/// operation in this session, even with a choice-only model.
+fn unsupported(input: &BusinessInput, local: bool) -> bool {
+    input.targets.iter().any(|target| {
+        target.source.is_none()
+            || matches!(
+                target.origin.as_str(),
+                "absent" | "expired" | "revoked" | "deny"
+            )
+            || (target.origin == "prefetch"
+                && !(input.action == "option" && local && target.page == "enabled"))
+            || (target.origin == "unknown" && target.page != "enabled" && input.action != "view")
+    })
 }
 
 pub(super) fn policy(
