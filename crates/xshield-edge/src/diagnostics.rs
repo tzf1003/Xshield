@@ -17,7 +17,7 @@ use xshield_judge::context::{SESSIONS_MAX, request_number};
 use xshield_judge::values::{RESPONSE_PARSE_MAX, percent_decode};
 
 use crate::sites::EdgeSite;
-use crate::visitor::{Origin, utf8_media};
+use crate::visitor::Origin;
 
 const HEADER: &str = "x-xshield-action";
 const PAGE_HEADER: &str = "x-xshield-page";
@@ -597,6 +597,21 @@ pub struct Rewrite {
     /// Report on XHR although no connect policy confines it.
     /// The `data-xhr` attribute that asks the script to report on XHR.
     xhr: &'static str,
+    /// This request's own Host, so an absolute `<base href>` naming it is
+    /// still the site's own.
+    host: String,
+}
+
+/// The Host a browser sent, or the request line's own authority when a proxy
+/// stripped it.
+fn request_host(request: &RequestHeader) -> String {
+    request
+        .headers
+        .get("host")
+        .and_then(|value| value.to_str().ok())
+        .or_else(|| request.uri.authority().map(http::uri::Authority::as_str))
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn transformable(headers: &http::HeaderMap) -> bool {
@@ -741,28 +756,96 @@ fn rewrite_policy(
     compatible_policy(headers, business)
 }
 
-/// A base address inside the site. The script's own address is absolute.
-fn own_base(tag: &str) -> bool {
+/// A base address inside the site: a root-relative path, or an absolute
+/// address whose host is this site's own, as `MyEclipse`'s JSP scaffold writes
+/// it. The script's own address is absolute.
+fn own_base(tag: &str, host: &str) -> bool {
     tag.strip_prefix("<base href=")
         .and_then(|rest| {
             let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
             let (href, end) = rest.get(1..)?.split_once(quote)?;
+            if !matches!(end.split_once('>')?.0.trim(), "" | "/") {
+                return Some(false);
+            }
+            let path = href
+                .strip_prefix("http://")
+                .or_else(|| href.strip_prefix("https://"))
+                .and_then(|rest| {
+                    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+                    authority
+                        .eq_ignore_ascii_case(host)
+                        .then(|| format!("/{path}"))
+                });
+            let path = path.as_deref().unwrap_or(href);
             Some(
-                href.starts_with('/')
-                    && !href.starts_with("//")
-                    && !href.contains(['\\', '&', '<', '\n', '\r', '\t'])
-                    && matches!(end.split_once('>')?.0.trim(), "" | "/"),
+                path.starts_with('/')
+                    && !path.starts_with("//")
+                    && !path.contains(['\\', '&', '<', '\n', '\r', '\t']),
             )
         })
         .unwrap_or(false)
 }
 
+/// A page's declared media is pure-ASCII-superset text that can be scanned
+/// and spliced into without decoding it: UTF-8, or the legacy Chinese
+/// encodings GBK and GB2312, both of which keep every ASCII byte literal and
+/// never place one inside a multi-byte character.
+fn html_media(mime: &str) -> bool {
+    let mut parts = mime.split(';');
+    parts
+        .next()
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/html"))
+        && parts.all(|param| {
+            let (key, value) = param.split_once('=').unwrap_or((param, ""));
+            !key.trim().eq_ignore_ascii_case("charset")
+                || [
+                    "utf-8",
+                    "\"utf-8\"",
+                    "gbk",
+                    "\"gbk\"",
+                    "gb2312",
+                    "\"gb2312\"",
+                ]
+                .iter()
+                .any(|v| value.trim().eq_ignore_ascii_case(v))
+        })
+}
+
+/// Skip past any run of comments and XML declarations/processing
+/// instructions: old JSP scaffolding and IE's conditional comments leave
+/// these before and around the real markup. A comment ends at the first
+/// literal `-->`, so one that opens another `<!--` inside its own text (as a
+/// `<!--[if !IE]><!-->` conditional comment does, for every browser that
+/// is not IE) closes early and exposes what follows as real markup.
+fn skip_noise(mut rest: &str) -> Option<&str> {
+    loop {
+        rest = if let Some(after) = rest.strip_prefix("<!--") {
+            after.split_once("-->")?.1
+        } else if let Some(after) = rest.strip_prefix("<?") {
+            after.split_once("?>")?.1
+        } else {
+            return Some(rest);
+        }
+        .trim_start();
+    }
+}
+
 /// A blocking script at a document boundary observes a SPA's initial requests.
 /// Do not search through arbitrary HTML for a tag that may be quoted or inert.
 fn document_start(lower: &str) -> Option<usize> {
-    let mut rest = lower.trim_start_matches('\u{feff}').trim_start();
-    if let Some(after) = rest.strip_prefix("<!doctype html>") {
-        rest = after.trim_start();
+    let mut rest = skip_noise(lower.trim_start_matches('\u{feff}').trim_start())?;
+    if let Some(after) = rest.strip_prefix("<!doctype html") {
+        rest = if let Some(tail) = after.strip_prefix('>') {
+            tail
+        } else if after.starts_with(char::is_whitespace) {
+            // A PUBLIC/SYSTEM identifier follows (XHTML 1.0, HTML 4.01), with
+            // no '<' of its own and balanced quotes, like an ordinary tag.
+            let (attrs, after) = after.split_once('>')?;
+            (!attrs.contains('<') && attrs.matches('"').count() % 2 == 0).then_some(after)?
+        } else {
+            return None;
+        };
+        rest = skip_noise(rest.trim_start())?;
     }
     for tag in ["<html", "<head", "<body"] {
         let Some(attrs) = rest.strip_prefix(tag) else {
@@ -781,11 +864,12 @@ fn document_start(lower: &str) -> Option<usize> {
         if tag != "<html" {
             return Some(lower.len() - after.len());
         }
-        rest = after.trim_start();
+        rest = skip_noise(after.trim_start())?;
     }
     // HTML permits implicit head and body tags.
     [
         "<meta ", "<title>", "<script", "<main", "<div", "<table", "<form", "<section", "<app-",
+        "<link", "<style", "<center", "<input",
     ]
     .iter()
     .any(|tag| rest.starts_with(tag))
@@ -829,17 +913,18 @@ impl Rewrite {
             }
         };
         let media = headers.get("content-type")?.to_str().ok()?;
-        if request.method != http::Method::GET
+        if !matches!(request.method, http::Method::GET | http::Method::POST)
             || response.status != http::StatusCode::OK
             || !navigation(&request.headers)
             || request.headers.contains_key("transfer-encoding")
-            || request
-                .headers
-                .get("content-length")
-                .is_some_and(|value| value != "0")
+            || (request.method == http::Method::GET
+                && request
+                    .headers
+                    .get("content-length")
+                    .is_some_and(|value| value != "0"))
             || !framed
             || headers.get_all("content-type").iter().count() != 1
-            || !utf8_media(media, "text/html")
+            || !html_media(media)
         {
             return None;
         }
@@ -852,6 +937,7 @@ impl Rewrite {
             declared: media.to_ascii_lowercase().contains("charset"),
             business: true,
             local_context: false,
+            host: request_host(request),
         })
     }
 
@@ -911,6 +997,7 @@ impl Rewrite {
             declared: false,
             business: Self::business(site, request, response).is_some(),
             local_context: false,
+            host: request_host(request),
         })
     }
 
@@ -954,12 +1041,26 @@ impl Rewrite {
     }
 
     pub fn render(&self, bytes: &[u8], id: &str) -> Option<Bytes> {
-        let html = std::str::from_utf8(bytes).ok()?;
         let visitor = self.matches_manifest(bytes);
         if !canonical_id(id) || (!visitor && !self.business) {
             return None;
         }
-        let lower = html.to_ascii_lowercase();
+        // Structural scanning only has to find ASCII markup bytes. A byte
+        // outside the ASCII range is page content in every encoding this
+        // handles (a UTF-8 continuation byte, or a GBK/GB2312 lead or trail
+        // byte), never one of ours, so blanking it out keeps every offset
+        // lined up with `bytes` without decoding a body that may not even be
+        // valid UTF-8.
+        let lower: String = bytes
+            .iter()
+            .map(|&b| {
+                if b.is_ascii() {
+                    (b as char).to_ascii_lowercase()
+                } else {
+                    '#'
+                }
+            })
+            .collect();
         // The script goes before any policy the page itself declares, and a
         // policy applies to what follows it.
         if !self.business && lower.contains("content-security-policy")
@@ -969,15 +1070,25 @@ impl Rewrite {
                 (self.business && tag.contains("http-equiv") && tag.contains('&'))
                     || !self.declared
                         && tag.contains("charset")
-                        && !["charset=\"utf-8\"", "charset='utf-8'", "charset=utf-8"]
-                            .iter()
-                            .any(|item| tag.contains(item))
+                        && ![
+                            "charset=\"utf-8\"",
+                            "charset='utf-8'",
+                            "charset=utf-8",
+                            "charset=\"gbk\"",
+                            "charset='gbk'",
+                            "charset=gbk",
+                            "charset=\"gb2312\"",
+                            "charset='gb2312'",
+                            "charset=gb2312",
+                        ]
+                        .iter()
+                        .any(|item| tag.contains(item))
             })
             || lower.contains(SCRIPT)
             || lower.match_indices("<base").any(|(index, _)| {
                 let tag = &lower[index..];
                 if self.business {
-                    return !own_base(tag);
+                    return !own_base(tag, &self.host);
                 }
                 ![
                     "<base href=\"/\">",
@@ -1036,8 +1147,8 @@ impl Rewrite {
                 }
             }
         }
-        let (before, after) = html.split_at(at);
-        Some(Bytes::from([before, &tag, after].concat()))
+        let (before, after) = bytes.split_at(at);
+        Some(Bytes::from([before, tag.as_bytes(), after].concat()))
     }
 }
 
@@ -1362,6 +1473,7 @@ mod tests {
     fn skip_unsafe_business_documents() {
         let site = app();
         let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+        request.append_header("Host", "app.test").unwrap();
         let mut response = ResponseHeader::build(200, None).unwrap();
         response.insert_header("Content-Type", "text/html").unwrap();
         for coding in [None, Some("chunked")] {
@@ -1395,7 +1507,7 @@ mod tests {
             ("Integrity-Policy", "blocked-destinations=(script)"),
             ("Transfer-Encoding", "chunked"),
             ("Content-Encoding", "gzip"),
-            ("Content-Type", "text/html;charset=gbk"),
+            ("Content-Type", "text/html;charset=shift_jis"),
             ("Content-Length", "1048577"),
             ("Content-Range", "bytes 0-127/512"),
         ] {
@@ -1408,9 +1520,10 @@ mod tests {
         }
         let rewrite = Rewrite::business(site.spec(), &request, &response).unwrap();
         for html in [
-            "<head><meta charset='gbk'></head>",
+            "<head><meta charset='shift_jis'></head>",
             "<body><base href='//other.test/'></body>",
             "<body><base href='https://other.test/'></body>",
+            "<body><base href='http://other.test/his/'></body>",
             "<script src='/_xshield/visitor-v1.js'></script>",
             "<html><head title='a>b'>",
         ] {
@@ -1418,6 +1531,8 @@ mod tests {
         }
         for html in [
             "<html><head><base href=\"/admin/\" /></head></html>",
+            "<html><head><base href=\"http://app.test/admin/\"></head></html>",
+            "<html><head><meta charset='gbk'></head></html>",
             "<html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'self'\">",
         ] {
             let page = rewrite.render(html.as_bytes(), &id(1)).unwrap();
@@ -1432,6 +1547,109 @@ mod tests {
         assert!(declared.render(late.as_bytes(), &id(1)).is_some());
         request.append_header("Sec-Fetch-Dest", "iframe").unwrap();
         assert!(Rewrite::business(site.spec(), &request, &response).is_none());
+    }
+
+    /// Old doctypes (XHTML 1.0, HTML 4.01), comments and an XML declaration
+    /// around them, and pages that never open `<html>`/`<head>` at all, as
+    /// ASP.NET, old JSP scaffolding and hand-written admin pages write them.
+    #[test]
+    fn business_pages_of_older_doctypes_still_get_the_script() {
+        let site = app();
+        let mut request = RequestHeader::build("GET", b"/list", None).unwrap();
+        request.append_header("Host", "app.test").unwrap();
+        let mut response = ResponseHeader::build(200, None).unwrap();
+        response.insert_header("Content-Type", "text/html").unwrap();
+        let rewrite = Rewrite::business(site.spec(), &request, &response).unwrap();
+        let head = r#"<head><meta charset="utf-8"><title>t</title></head>"#;
+        let body = "<body><table><tr><td>101</td></tr></table></body></html>";
+        for html in [
+            format!("<!DOCTYPE html>\n<html>{head}{body}"),
+            format!("<html>{head}{body}"),
+            format!(
+                "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">\r\n\r\n<html xmlns=\"http://www.w3.org/1999/xhtml\">{head}{body}"
+            ),
+            format!(
+                "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\">\n<html>{head}{body}"
+            ),
+            format!(
+                "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.0 Transitional//EN\">\n<html>{head}{body}"
+            ),
+            format!("\r\n\r\n\r\n\r\n<!DOCTYPE html>\n<html>{head}{body}"),
+            format!("<!-- a note -->\n<!DOCTYPE html>\n<html>{head}{body}"),
+            format!("<!DOCTYPE html>\n<!-- a note -->\n<html>{head}{body}"),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd\">\n<html>{head}{body}"
+            ),
+            format!(
+                "<!DOCTYPE html>\n<!--[if IE 8]><html class=\"ie8\"><![endif]-->\n<!--[if !IE]><!--><html><!--<![endif]-->\n{head}{body}"
+            ),
+            "<link rel=\"stylesheet\" href=\"/a.css\"><table><tr><td>101</td></tr></table>"
+                .to_owned(),
+            "<style>td{color:red}</style><table><tr><td>101</td></tr></table>".to_owned(),
+            "<center><font size=2>old</font></center><table><tr><td>101</td></tr></table>"
+                .to_owned(),
+            "<input type=\"hidden\" id=\"pid\" value=\"101\"><button>go</button>".to_owned(),
+        ] {
+            assert!(rewrite.render(html.as_bytes(), &id(1)).is_some(), "{html}");
+        }
+        // Malformed or ambiguous starts still refuse, same as before.
+        for html in [
+            "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.0//EN\"\n<html>",
+            "<!-- unterminated",
+        ] {
+            assert!(rewrite.render(html.as_bytes(), &id(1)).is_none(), "{html}");
+        }
+    }
+
+    /// GBK and GB2312 keep every ASCII byte literal and never place one
+    /// inside a multi-byte character, so a page in either encoding can be
+    /// scanned and spliced into without transcoding it. Stand-ins for a
+    /// double-byte name (every byte here is `\xBx`/`\xCx`, a real GBK lead
+    /// byte range) exercise that without needing a GBK encoder.
+    #[test]
+    fn business_pages_in_gbk_or_gb2312_still_get_the_script() {
+        let site = app();
+        let mut request = RequestHeader::build("GET", b"/list", None).unwrap();
+        request.append_header("Host", "app.test").unwrap();
+        let name: &[u8] = &[0xD5, 0xC5, 0xC8, 0xFD]; // 张三 in real GBK bytes
+        let mut gbk = b"<!DOCTYPE html>\n<html><head><meta http-equiv=\"Content-Type\" \
+                        content=\"text/html; charset=gb2312\"><title>t</title></head>\
+                        <body><table><tr><td>101</td><td>"
+            .to_vec();
+        gbk.extend_from_slice(name);
+        gbk.extend_from_slice(b"</td></tr></table></body></html>");
+        // charset said by the header: no body sniff needed.
+        let mut response = ResponseHeader::build(200, None).unwrap();
+        response
+            .insert_header("Content-Type", "text/html; charset=GBK")
+            .unwrap();
+        let rewrite = Rewrite::business(site.spec(), &request, &response).unwrap();
+        let out = rewrite.render(&gbk, &id(1)).unwrap();
+        assert!(out.starts_with(b"<!DOCTYPE html>\n<html><head><script src="));
+        assert!(out.ends_with(b"</table></body></html>"));
+        assert!(out.windows(name.len()).any(|w| w == name));
+        // charset said only by the page's own meta tag.
+        let mut silent = ResponseHeader::build(200, None).unwrap();
+        silent.insert_header("Content-Type", "text/html").unwrap();
+        let sniffed = Rewrite::business(site.spec(), &request, &silent).unwrap();
+        assert!(sniffed.render(&gbk, &id(1)).is_some());
+    }
+
+    /// A `WebForms` postback or a JSP conditional-query page answers its own
+    /// POST with the next full page, not a redirect.
+    #[test]
+    fn a_post_that_answers_with_the_next_page_still_gets_the_script() {
+        let site = app();
+        let mut request = RequestHeader::build("POST", b"/list", None).unwrap();
+        request.append_header("Host", "app.test").unwrap();
+        request.append_header("Content-Length", "3").unwrap();
+        let mut response = ResponseHeader::build(200, None).unwrap();
+        response.insert_header("Content-Type", "text/html").unwrap();
+        assert!(Rewrite::business(site.spec(), &request, &response).is_some());
+        let mut get = RequestHeader::build("GET", b"/list", None).unwrap();
+        get.append_header("Host", "app.test").unwrap();
+        get.append_header("Content-Length", "3").unwrap();
+        assert!(Rewrite::business(site.spec(), &get, &response).is_none());
     }
 
     #[test]

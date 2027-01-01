@@ -231,7 +231,6 @@ impl Capture {
         !self.overflow
             && !self.bytes.is_empty()
             && self.expected.is_none_or(|n| n == self.bytes.len())
-            && std::str::from_utf8(&self.bytes).is_ok()
     }
 
     // Hold dependency sources until observe() can enqueue them before the browser sees the body.
@@ -533,10 +532,12 @@ impl RequestContext {
                 && !self.origin.authority.is_empty()
                 && self.record.as_ref().is_some_and(|r| {
                     // A page passed on in observe mode, or unjudged, is
-                    // observed too; the script only reports.
+                    // observed too; the script only reports. A WebForms or
+                    // JSP postback's own body was already judged and does
+                    // not disqualify the full page it answers with.
                     r.outcome != Outcome::Blocked
-                        && r.trace.body_bytes == 0
-                        && !r.trace.body_over_limit
+                        && (request.method == http::Method::POST
+                            || (r.trace.body_bytes == 0 && !r.trace.body_over_limit))
                 })
             {
                 Rewrite::business(site, request, response)
@@ -1604,6 +1605,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             if end_of_stream && capture.hold && !capture.overflow {
                 if ctx.visit.flow
                     && capture.complete()
+                    && std::str::from_utf8(&capture.bytes).is_ok()
                     && let (Some(site), Some(visitor), Some(record)) =
                         (&ctx.site, ctx.visit.visitor, ctx.record.as_mut())
                 {
@@ -1802,6 +1804,23 @@ mod tests {
         }
         assert_eq!(output, b"firstsecondthird");
         assert!(capture.overflow && capture.bytes.is_empty());
+    }
+
+    /// A GBK or GB2312 page is not valid UTF-8, but it is still a complete
+    /// capture: the page script scans it byte by byte without decoding it.
+    #[test]
+    fn a_complete_capture_need_not_be_valid_utf8() {
+        let mut capture = Capture {
+            bytes: Vec::new(),
+            overflow: false,
+            limit: 1024,
+            hold: true,
+            expected: Some(4),
+            rewrite: None,
+        };
+        let mut body = Some(Bytes::from_static(&[b'<', 0xD5, 0xC5, b'>']));
+        capture.push(&mut body);
+        assert!(capture.complete());
     }
 
     fn framing(content_lengths: &[&str], chunked: bool) -> (Option<usize>, bool) {
