@@ -162,10 +162,12 @@
   const usability = ['display', 'visibility', 'opacity', 'pointer-events', 'content-visibility', 'cursor'];
   const layout = ['width', 'height', 'max-width', 'max-height', 'transform'];
   const styled = new WeakMap();
+  // Last read as out of sight, in any of the ways `read` keeps.
+  const unseen = el => ['hidden', 'concealed', 'unmasked'].includes(usable.get(el));
   const noteStyle = (declaration, name) => {
     const el = styled.get(declaration);
     // Any property can give a hidden control a box, so those are all judged.
-    if (el) wrote(el, 'style', name === undefined || usability.includes(String(name)) || usable.get(el) === 'hidden');
+    if (el) wrote(el, 'style', name === undefined || usability.includes(String(name)) || unseen(el));
     else if (declaration.parentRule) restyle(declaration.parentRule.parentStyleSheet);
   };
   // `owner` is the element whose inline style this is, when it is one.
@@ -188,7 +190,7 @@
       const declaration = style.get.call(this);
       if (!styled.has(declaration)) redefine(declaration, this);
       // Reading the object is how a page script reaches the other properties.
-      wrote(this, 'style', usable.get(this) === 'hidden');
+      wrote(this, 'style', unseen(this));
       return declaration;
     }, set(value) {
       wrote(this, 'style');
@@ -347,8 +349,11 @@
   // new sheet; only the Styles panel changes a sheet without any of these.
   const sheetRules = new WeakMap(), written = new Set();
   let writtenAll = false, relearn = 0;
-  // The page's rules about what is in sight, and what the sheets were then.
+  // The page's rules about what is in sight, and the sheets they were read from.
   let sightRules, sightOf;
+  // Sheets, and the elements that hold them, that something other than the
+  // page put here or changed. What they say is not the page's word.
+  const strange = new WeakSet();
   const rulesOf = sheet => {
     // Switching a sheet off, or to other media, shows what its rules hid.
     let text = sheet.disabled + ' ' + sheet.media?.mediaText;
@@ -364,6 +369,7 @@
     if (writtenAll || (sheet && written.has(sheet))) return;
     if (!fromPage(capture().stack)) {
       outside = true;
+      if (sheet) strange.add(sheet);
       return;
     }
     if (sheet) written.add(sheet);
@@ -381,7 +387,10 @@
     let changed = false;
     for (const sheet of sheets()) {
       const text = rulesOf(sheet), before = sheetRules.get(sheet);
-      if (before !== undefined && before !== text && !writtenAll && !written.has(sheet)) changed = true;
+      if (before !== undefined && before !== text && !writtenAll && !written.has(sheet)) {
+        changed = true;
+        strange.add(sheet);
+      }
       sheetRules.set(sheet, text);
     }
     return changed;
@@ -394,6 +403,7 @@
   setter(window.HTMLStyleElement, 'disabled', el => restyle(el.sheet));
   setter(window.HTMLStyleElement, 'media', el => restyle(el.sheet));
   setter(window.HTMLLinkElement, 'media', el => restyle(el.sheet));
+  setter(window.HTMLLinkElement, 'href', el => wrote(el, 'href'));
   // Switching a link off removes its sheet, so the element's record decides.
   setter(window.HTMLLinkElement, 'disabled', el => wrote(el, 'disabled'));
   for (const name of ['appendMedium', 'deleteMedium']) method(window.MediaList, name, () => restyle());
@@ -417,9 +427,9 @@
   const styleOf = window.CSSStyleRule && Object.getOwnPropertyDescriptor(CSSStyleRule.prototype, 'style')?.get;
   function pageRule(box, property, hides) {
     try {
-      let now = '';
-      for (const sheet of document.styleSheets) now += sheet.cssRules.length + ' ';
-      if (now !== sightOf) {
+      const own = [...document.styleSheets].filter(sheet => !strange.has(sheet) && !strange.has(sheet.ownerNode));
+      const now = own.flatMap(sheet => [sheet, sheet.cssRules.length]);
+      if (now.length !== sightOf?.length || now.some((part, i) => part !== sightOf[i])) {
         sightRules = [];
         const read = (rules, around) => {
           for (const rule of rules) {
@@ -435,7 +445,7 @@
             read(rule.styleSheet?.cssRules || rule.cssRules || [], selector || around);
           }
         };
-        for (const sheet of document.styleSheets) read(sheet.cssRules, ':root');
+        for (const sheet of own) read(sheet.cssRules, ':root');
         sightOf = now;
       }
     } catch { return true; }
@@ -461,8 +471,10 @@
   const broughtOut = (box, now) => [...inlineSight(box)].some(([property, hides]) =>
     hides && now.getPropertyValue(property) !== sight[property] && !box.getAnimations().length &&
     !pageRule(box, property, false));
-  // The controls that were found so.
-  const unmasked = new WeakSet();
+  // The controls that were found so; the grey ones that are out of sight
+  // though the page did not put them away; and those of which it is known what
+  // got them out of the way, which the box beside them then tells.
+  const unmasked = new WeakSet(), concealed = new WeakSet(), taken = new WeakSet();
   const redefined = new WeakSet();
   for (const property of ['style', 'styleMap']) {
     const descriptor = window.CSSStyleRule && Object.getOwnPropertyDescriptor(CSSStyleRule.prototype, property);
@@ -807,6 +819,7 @@
     let cause = foreign(target, name);
     if (cause && data && writes.get(target)?.has('dataset')) cause = foreign(target, 'dataset');
     if (!cause) return;
+    if (sheetNode(target)) strange.add(target);
     // A button outside the form still submits it through its own `form=`.
     const linked = (name === 'action' || name === 'method') ?
       [...document.querySelectorAll('[form]')].slice(0, maxControls).filter(other => other.form === target) : [];
@@ -926,10 +939,16 @@
     // A library switch hides its input and draws the control around it.
     if (el.matches('input[role=switch]') && !el.getBoundingClientRect().width && el.parentElement) el = el.parentElement;
     const rect = el.getBoundingClientRect(), own = getComputedStyle(el), control = el;
+    concealed.delete(control);
+    unmasked.delete(control);
     // A greyed button that is out of sight, though the page did not put it
     // away, still says no.
-    const gone = () => (disabled || control.closest('[disabled],[inert],[aria-disabled=true]') || own.pointerEvents === 'none' || own.cursor === 'not-allowed' || disabledClass(control)) &&
-      document.visibilityState !== 'hidden' && !fills(control) && !putAway(control) ? 'disabled' : 'hidden';
+    const gone = () => {
+      if (!(disabled || control.closest('[disabled],[inert],[aria-disabled=true]') || own.pointerEvents === 'none' || own.cursor === 'not-allowed' || disabledClass(control)) ||
+          document.visibilityState === 'hidden' || fills(control) || taken.has(control) || putAway(control)) return 'hidden';
+      concealed.add(control);
+      return 'disabled';
+    };
     // These three are inherited, so what the control ends up with already
     // counts every box around it. Asking the boxes themselves is wrong: a
     // dialog turns the pointer off for its frame and on again for its content
@@ -945,14 +964,13 @@
       // still counts, since the browser itself stops rendering it.
       if (el.matches('[hidden]') ||
           style.display === 'none' || (!pressed && style.opacity === '0') || style.contentVisibility === 'hidden') return gone();
-      if (broughtOut(el, style)) {
+      if (!tampered.has(control) && broughtOut(el, style)) {
         unmasked.add(control);
         return 'hidden';
       }
       disabled ||= el.matches('[disabled],[inert],[aria-disabled=true]');
       pending ||= el.matches('[aria-busy=true]');
     }
-    unmasked.delete(control);
     return pending ? 'unknown' : disabled ? 'disabled' : 'enabled';
   }
 
@@ -1141,17 +1159,18 @@
       // now, while the page is as its own code left it.
       if (verb) greyed.set(el, {verb, alone: objectIn(el) === undefined});
     } else if (now !== 'disabled' && !cause) greyed.delete(el);
-    usable.set(el, now);
+    usable.set(el, unmasked.has(el) ? 'unmasked' : concealed.has(el) ? 'concealed' : now);
   }
   // The page itself gave a grey button other words.
   function relabel(el) {
-    if (greyed.delete(el) && usable.get(el) === 'disabled') read(el, 'disabled');
+    if (greyed.delete(el) && ['disabled', 'concealed'].includes(usable.get(el))) read(el, 'disabled');
   }
   // `near` is where the button was.
   function veil(button, near, cause) {
     const held = greyed.get(button);
     if (!held) return;
     touched = dirty = true;
+    taken.add(button);
     if (held.alone) unplaced.set(location.pathname + ' ' + held.verb, cause);
     const record = recordOf(near);
     if (record) veiled.set(record, (veiled.get(record) || new Map()).set(held.verb, cause));
@@ -1186,6 +1205,13 @@
   // A choice has no box of its own to measure; lifting one is enough. Pages
   // add choices in too many ways for adding one to mean anything.
   const choice = node => node.nodeName === 'OPTION' || node.nodeName === 'OPTGROUP';
+  // A style element that was given another text speaks for who wrote it last.
+  function restated(el, what) {
+    const cause = foreign(el, what);
+    if (cause) strange.add(el);
+    else strange.delete(el);
+    return cause;
+  }
   // Nothing can be measured in a hidden tab, so findings wait until it shows.
   const pending = new Map();
   let pendingStyles;
@@ -1199,8 +1225,8 @@
       const before = usable.get(el);
       if (before === undefined || before === 'enabled') continue;
       const now = availability(el);
-      if (now === 'enabled') taint(el, cause);
-      else if (now === 'hidden' && before === 'disabled') veil(el, el, cause);
+      if (now === 'enabled' || (unmasked.has(el) && before !== 'unmasked')) taint(el, cause);
+      else if (before === 'disabled' && (now === 'hidden' || concealed.has(el))) veil(el, el, cause);
     }
   }
   function inspect(records) {
@@ -1224,7 +1250,7 @@
     for (const record of records) {
       const target = record.target;
       if (record.type === 'characterData') {
-        if (target.parentNode?.nodeName === 'STYLE') styles ||= foreign(target.parentNode, 'text');
+        if (target.parentNode?.nodeName === 'STYLE') styles ||= restated(target.parentNode, 'text');
         const held = target.parentElement?.closest(controls);
         if (held && greyed.has(held) && !foreign(target, 'text')) relabel(held);
         continue;
@@ -1246,8 +1272,12 @@
         continue;
       }
       // What a person types or pastes into an editor is theirs, not a change.
-      const cause = target.isContentEditable ? undefined : foreign(target, 'children');
+      const cause = target.isContentEditable ? undefined :
+        target.nodeName === 'STYLE' ? restated(target, 'children') : foreign(target, 'children');
       for (const node of record.addedNodes) {
+        if (cause && node.nodeType === 1) {
+          for (const sheet of [node, ...node.querySelectorAll('style,link')]) if (sheetNode(sheet)) strange.add(sheet);
+        }
         if (cause && node.nodeName === 'LINK' && node.rel === 'stylesheet') {
           node.addEventListener('load', () => revealed(cause), {once:true});
         }
@@ -1290,7 +1320,7 @@
     pendingStyles = undefined;
     for (const [el, {cause, added, lifted}] of causes) {
       const before = usable.get(el), now = availability(el);
-      if (cause && before === 'disabled' && (now === 'hidden' || (now === 'disabled' && !el.getBoundingClientRect().width))) veil(el, el, cause);
+      if (cause && before === 'disabled' && (now === 'hidden' || concealed.has(el))) veil(el, el, cause);
       read(el, now, cause);
       if (added) {
         const holder = holderOf(el);
@@ -1314,8 +1344,9 @@
     for (const el of listed(document)) {
       const before = usable.get(el), now = availability(el);
       if (!home.has(el)) home.set(el, holderOf(el));
-      if (check && before !== undefined && before !== 'enabled' && now === 'enabled') risen.push(el);
-      if (check && now === 'hidden' && before === 'disabled') gone.push(el);
+      if (check && before !== undefined && before !== 'enabled' &&
+          (now === 'enabled' || (unmasked.has(el) && before !== 'unmasked'))) risen.push(el);
+      if (check && before === 'disabled' && (now === 'hidden' || concealed.has(el))) gone.push(el);
       else read(el, now);
     }
     if (check && !risen.length && !gone.length) return;
@@ -1325,7 +1356,7 @@
     if (rewritten) for (const el of risen) taint(el, cause);
     for (const el of gone) {
       if (rewritten) veil(el, el, cause);
-      read(el, 'hidden', rewritten && cause);
+      read(el, concealed.has(el) ? 'disabled' : 'hidden', rewritten && cause);
     }
   }
   let loaded = false;

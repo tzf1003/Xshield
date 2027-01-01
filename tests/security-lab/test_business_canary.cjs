@@ -116,7 +116,7 @@ const app = `addEventListener('DOMContentLoaded', () => {
     '<td><button id=edit542 disabled>编辑</button><button id=drop542 disabled>删除</button></td></tr>' +
     '<tr data-id="543"><td id=spare543></td></tr></tbody></table>' +
     '<button id=hide542>hide</button><button id=remove542>remove</button><button id=mk>mk</button>' +
-    '<button id=redraw542>redraw</button><button id=refresh542>refresh</button>' +
+    '<button id=redraw542>redraw</button><button id=refresh542>refresh</button><button id=renew542>renew</button>' +
     '<button id=mkcells>mkcells</button><button id=mk2>mk2</button>');
   // Grey buttons the page puts out of sight in its own ways, and controls that
   // act on the press. Built only for the cases that want them.
@@ -124,7 +124,7 @@ const app = `addEventListener('DOMContentLoaded', () => {
     const row = (id, cells) => '<tr data-id="' + id + '"><td>' + cells + '</td></tr>';
     const bed = document.createElement('div');
     bed.innerHTML = '<button id=put>put</button><button id=fade>fade</button><button id=fold>fold</button>' +
-      '<button id=slim>slim</button><table><tbody>' +
+      '<button id=slim>slim</button><button id=restyle>restyle</button><button id=swap>swap</button><table><tbody>' +
       row(550, '<input id=box550 value=1></td><td><button id=e550 disabled>编辑</button>') +
       row(551, '<button id=e551 disabled>编辑</button><button id=r551>修改备注</button>') +
       row(552, '<button id=open552 style="display:none">审批</button>') +
@@ -138,6 +138,14 @@ const app = `addEventListener('DOMContentLoaded', () => {
       '<button disabled>保存</button><button id=look>查看</button></details>' +
       '<div id=cover style="display:none;position:fixed;inset:0"></div><div style="height:3000px"></div>';
     m.append(bed);
+    // The page's own sheets: one it writes again, one it swaps for another.
+    const written = document.head.appendChild(document.createElement('style'));
+    written.id = 'written';
+    written.textContent = '.none{}';
+    const linked = document.head.appendChild(Object.assign(document.createElement('link'),
+      {rel:'stylesheet', href:'/own1.css'}));
+    el('restyle').onclick = () => { written.textContent = '#e550{display:none}'; };
+    el('swap').onclick = () => { el('e550').className = ''; linked.href = '/own2.css'; };
     for (const [id, name] of [['put', 'away'], ['fade', 'faded'], ['fold', 'folded'], ['slim', 'narrow']]) {
       el(id).onclick = () => { el('e550').className = name; };
     }
@@ -149,16 +157,17 @@ const app = `addEventListener('DOMContentLoaded', () => {
     el('cell557').addEventListener('blur', () => setTimeout(() => sendSoon(), 60));
     el('m558').addEventListener('pointerdown', () => { el('cover').style.display = 'block'; });
   };
-  const redraw = (grey) => {
+  const redraw = (grey, whole = !grey) => {
     const cells = '<td><input id=box542 value=1></td><td><button id=edit542' + (grey ? ' disabled' : '') +
       '>编辑</button></td>';
     const row = el('box542').closest('tr');
-    if (grey) row.innerHTML = cells;
+    if (!whole) row.innerHTML = cells;
     else row.outerHTML = '<tr data-id="542">' + cells + '</tr>';
     el('box542').addEventListener('input', () => sendSoon());
   };
   el('redraw542').onclick = () => redraw(true);
   el('refresh542').onclick = () => redraw(false);
+  el('renew542').onclick = () => redraw(true, true);
   for (const id of ['box540', 'box542']) el(id).addEventListener('input', () => sendSoon());
   window.edit541 = () => sendSoon();
   el('hide542').onclick = () => { el('edit542').style.display = 'none'; };
@@ -327,6 +336,8 @@ async function open(browser) {
   page.on('pageerror', error => errors.push(error.message));
   await page.route('**/*', route => {
     const url = new URL(route.request().url());
+    // A sheet from another address, without CORS: no script can read it.
+    if (url.origin === 'http://cdn.test') return route.fulfill({contentType:'text/css', body:'.none{}'});
     if (url.origin !== origin) return route.abort();
     const line = route.request().headers()['x-xshield-page'];
     if (line) reports.push(JSON.parse(decodeURIComponent(line)));
@@ -334,6 +345,8 @@ async function open(browser) {
       : url.pathname === '/_xshield/visitor-v1.js' ? ['text/javascript', hook]
       : url.pathname === '/frame' ? ['text/html', frame]
       : url.pathname === '/reveal.css' ? ['text/css', '#off{display:inline}']
+      : url.pathname === '/own1.css' ? ['text/css', '.none{}']
+      : url.pathname === '/own2.css' ? ['text/css', '#e550{display:none}']
       : url.pathname === '/app.js' ? ['text/javascript', app]
       : ['application/json', url.pathname === '/api/rows' ? '[{"id":502},{"id":503}]' : '{}'];
     return route.fulfill({contentType:type, body, headers:{'X-Xshield-Request-Id':'req_' + '2'.padStart(32, '0')}});
@@ -944,6 +957,41 @@ async function main() {
       await tab.page.click('#sum');
       await tab.page.click('#look');
     }));
+    // Only the page's own sheets speak for the page.
+    const add = html => console_('document.head.insertAdjacentHTML("beforeend", ' + JSON.stringify(html) + ')');
+    const edit = (selector, text) => async tab => {
+      const {node} = await tab.cdp.send('DOM.describeNode', {nodeId:await tab.node(selector), depth:1});
+      const {nodeIds} = await tab.cdp.send('DOM.pushNodesByBackendIdsToFrontend',
+        {backendNodeIds:[node.children[0].backendNodeId]});
+      await tab.cdp.send('DOM.setNodeValue', {nodeId:nodeIds[0], value:text});
+    };
+    const then = (...acts) => async tab => {
+      for (const act of acts) {
+        await act(tab);
+        await tab.page.waitForTimeout(100);
+      }
+    };
+    const redraw = tab => tab.page.click('#renew542');
+    for (const [at, [put, cause]] of [[add('<style>#edit542{display:none}</style>'), 'script'],
+      [edit('style', '#edit542{display:none}'), 'dom_edit']].entries()) {
+      await report('a sheet not of the page moves a grey button and says so ' + at, put, '#box542', item('542'),
+        ['enabled', cause]);
+      await report('and does not move the button drawn again ' + at, then(put, redraw), '#box542',
+        item('542'), ['disabled', 'none']);
+    }
+    await report('the page writing its sheet again speaks for itself', bed(tab => tab.page.click('#restyle')),
+      '#box550', item('550'), ['enabled', 'none']);
+    await report('and so does a sheet it takes back', bed(then(edit('#written', '.other{}'),
+      tab => tab.page.click('#restyle'))), '#box550', item('550'), ['enabled', 'none']);
+    await report('a sheet swapped for one with as many rules is read again',
+      bed(then(tab => tab.page.click('#put'), tab => tab.page.click('#swap'))), '#box550', item('550'),
+      ['enabled', 'none']);
+    await report('a sheet from elsewhere does not unsettle what the page hides',
+      bed(then(add('<style>.zz{color:red}</style>'), tab => tab.page.click('#put'))), '#box550', item('550'),
+      ['enabled', 'none']);
+    await report('an unreadable sheet not of the page changes nothing',
+      bed(then(add('<link rel=stylesheet href="http://cdn.test/x.css">'), inspector('#e550{display:none}'))),
+      '#box550', item('550'), ['disabled', 'none']);
     // What reaches the server on a press or a click, and what it says.
     const sends = async (name, act, then, pick, expected) => {
       const tab = await open(browser);
