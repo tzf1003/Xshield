@@ -42,6 +42,8 @@ async function integration(browser, port) {
     const result = await response;
     const id = result.headers()['x-xshield-request-id'];
     const item = reports.at(-1)?.items.find(i => i.object === String(row) && i.action === 'edit');
+    // Rows rendered from page.evaluate are marked, as console renders are.
+    delete item?.tamper;
     assert.deepEqual(item, {source:sourceId, object:String(row), action:'edit', state:'enabled'});
     assert.equal(result.status(), 200);
     edits.push({id, object:row, source:sourceId});
@@ -125,6 +127,11 @@ async function standalone(browser) {
       if (wire) {
         assert.equal(report.page, documentId);
         assert.equal(report.v, 1);
+        // These scenarios drive the page from page.evaluate, which the hook
+        // rightly reads as the console. test_business_canary.cjs covers that.
+        delete report.scripted;
+        delete report.tamper;
+        for (const item of report.items) delete item.tamper;
         assert.deepEqual(Object.keys(report).sort(), ['items','page','prefetch','seq','v']);
         for (const item of report.items) {
           if (item.action === 'option') {
@@ -603,6 +610,13 @@ async function checkSelections(open) {
     await render(tab, original.replace(target, change));
     check(await fetchPage('/state'), [item(0,state)]);
   }
+  // A choice lifted from outside the page's own code says so on the wire.
+  await render(tab, original.replace('<option ', '<option selected disabled '));
+  await fetchPage('/state');
+  const forced = page.waitForRequest(request => request.url().endsWith('/forced'));
+  await page.evaluate(() => { document.querySelector('option').disabled = false; fetch('/forced'); });
+  const wire = JSON.parse(decodeURIComponent((await forced).headers()[pageHeader]));
+  assert.equal(wire.items.find(i => i.action === 'option').tamper, 'script');
   await render(tab, original.replace('</fieldset>',
     '<input value="PRIVATE"><textarea>CONFIDENTIAL</textarea></fieldset>'));
   check(await fetchPage('/display'), [item(0)]);

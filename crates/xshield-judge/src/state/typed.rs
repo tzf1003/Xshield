@@ -132,13 +132,16 @@ fn access(
             "fields": safe["fields"],
             "entry": input.entry_matched,
             "complete": safe["incomplete"] == false,
+            "sent_by": business.sent_by,
+            // Reserved: the page script does not observe these yet.
+            "click": "unobserved",
+            "body": "unobserved",
         },
         "session": {
             "role": facts.role,
             "evidence": if business.gap { "gap" } else { "complete" },
-            // Reserved until the page script records tampering and reports
-            // over several channels.
-            "tamper": "unobserved",
+            "tamper": business.session_tamper,
+            // Reserved until the page script reports over several channels.
             "report": "unobserved",
         },
         "targets": targets,
@@ -182,7 +185,12 @@ fn target(item: &TargetEvidence, references: &[Reference<'_>]) -> Value {
         "fields_grant": detail.fields,
         "page": page,
         "page_from": page_from,
-        "tamper": "unobserved",
+        // `none` needs the script to have reported on this very control.
+        "tamper": match item.tamper {
+            Some(cause) => json!(cause),
+            None if page_from == PageFrom::Browser => json!("none"),
+            None => json!("unobserved"),
+        },
         // Reserved: the gateway cannot establish ownership yet.
         "owner": "undeclared",
     })

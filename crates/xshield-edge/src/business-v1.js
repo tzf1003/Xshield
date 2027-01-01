@@ -9,6 +9,288 @@
       tag.src !== location.origin + '/_xshield/visitor-v1.js' || window.top !== window) return;
 
   const header = 'X-Xshield-Page';
+  // Front-end canary. Page code writes the DOM through the calls wrapped
+  // below. A control that becomes usable through any other write was changed
+  // from developer tools, the console or a userscript. This only observes:
+  // nothing is blocked and the page behaves the same.
+  const later = setTimeout.bind(window);
+  const capture = () => {
+    const limit = Error.stackTraceLimit;
+    Error.stackTraceLimit = 100;
+    const trace = new Error();
+    Error.stackTraceLimit = limit;
+    return trace;
+  };
+  // Old pages run strings through javascript: links and timers. Their stacks
+  // look like the console's, so those are not judged.
+  let linkRun = 0;
+  // The outermost frame says who started the work: a console expression that
+  // calls a page function still ends in the console. A stack with no script
+  // frame at all is left unjudged.
+  const fromPage = stack => {
+    const frames = String(stack).split('\n').filter(line => /:\d+/.test(line) &&
+      !line.includes(tag.src) && !/\((?:index \d+|native)\)|\(<anonymous>\)$/.test(line));
+    if (!frames.length) return true;
+    const first = frames[frames.length - 1];
+    return /(?:https?|blob|webpack[\w-]*):/.test(first) ||
+      (performance.now() < linkRun && !/-extension:/.test(first));
+  };
+  let writes = new Map(), forget = 0;
+  // `judged` asks for the caller's stack. Writes that cannot make a control
+  // usable are only noted, because taking a stack costs time.
+  function wrote(node, what, judged = true) {
+    // Nothing is observed on a detached node; attaching it is its own write.
+    if (!node || node.isConnected === false) return;
+    let seen = writes.get(node);
+    if (!seen) writes.set(node, seen = new Map());
+    if (!seen.get(what)) seen.set(what, judged ? capture() : null);
+    // Observer records are delivered before this task ends.
+    forget ||= later(() => { writes = new Map(); forget = 0; });
+  }
+  function foreign(node, what) {
+    const seen = writes.get(node);
+    if (!seen?.has(what)) return 'dom_edit';
+    const write = seen.get(what);
+    return !write || fromPage(write.stack) ? undefined : 'script';
+  }
+  const gates = ['disabled', 'hidden', 'readonly', 'aria-disabled', 'aria-hidden', 'aria-readonly', 'aria-busy',
+    'inert', 'class', 'style'];
+  function attribute(node, name) {
+    name = String(name).toLowerCase();
+    if (gates.includes(name)) wrote(node, name);
+  }
+  function method(type, name, note) {
+    const original = type?.prototype[name];
+    if (typeof original !== 'function') return;
+    type.prototype[name] = function(...args) {
+      try { note(this, args); } catch {}
+      return original.apply(this, args);
+    };
+  }
+  function setter(type, property, note) {
+    const descriptor = type && Object.getOwnPropertyDescriptor(type.prototype, property);
+    if (!descriptor?.set) return;
+    Object.defineProperty(type.prototype, property, {...descriptor, set(value) {
+      try { note(this); } catch {}
+      descriptor.set.call(this, value);
+    }});
+  }
+  for (const name of ['setAttribute', 'removeAttribute', 'toggleAttribute']) {
+    method(Element, name, (el, args) => attribute(el, args[0]));
+  }
+  method(Element, 'setAttributeNS', (el, args) => attribute(el, args[1]));
+  method(Element, 'setAttributeNode', (el, args) => attribute(el, args[0]?.name));
+  method(Element, 'removeAttributeNode', (el, args) => attribute(el, args[0]?.name));
+  for (const type of [window.HTMLButtonElement, window.HTMLInputElement, window.HTMLSelectElement,
+    window.HTMLTextAreaElement, window.HTMLFieldSetElement, window.HTMLOptionElement, window.HTMLOptGroupElement]) {
+    setter(type, 'disabled', el => wrote(el, 'disabled'));
+  }
+  setter(window.HTMLInputElement, 'readOnly', el => wrote(el, 'readonly'));
+  setter(window.HTMLTextAreaElement, 'readOnly', el => wrote(el, 'readonly'));
+  setter(HTMLElement, 'hidden', el => wrote(el, 'hidden'));
+  setter(HTMLElement, 'inert', el => wrote(el, 'inert'));
+  setter(Element, 'ariaDisabled', el => wrote(el, 'aria-disabled'));
+  setter(Element, 'ariaHidden', el => wrote(el, 'aria-hidden'));
+  setter(Element, 'ariaReadOnly', el => wrote(el, 'aria-readonly'));
+  setter(Element, 'ariaBusy', el => wrote(el, 'aria-busy'));
+  setter(Element, 'className', el => wrote(el, 'class'));
+  const owners = new WeakMap();
+  const classList = Object.getOwnPropertyDescriptor(Element.prototype, 'classList');
+  if (classList?.get) {
+    Object.defineProperty(Element.prototype, 'classList', {...classList, get() {
+      const tokens = classList.get.call(this);
+      owners.set(tokens, this);
+      return tokens;
+    }});
+    for (const name of ['add', 'remove', 'toggle', 'replace']) {
+      method(window.DOMTokenList, name, tokens => wrote(owners.get(tokens), 'class'));
+    }
+    setter(window.DOMTokenList, 'value', tokens => wrote(owners.get(tokens), 'class'));
+  }
+  // A style assignment reaches no prototype, so the properties that decide
+  // whether a control shows are redefined on each style object as it is read.
+  const usability = ['display', 'visibility', 'opacity', 'pointer-events', 'content-visibility'];
+  const layout = ['width', 'height', 'max-width', 'max-height', 'transform'];
+  const styled = new WeakMap();
+  const noteStyle = (declaration, name) => {
+    const el = styled.get(declaration);
+    // Any property can give a hidden control a box, so those are all judged.
+    if (el) wrote(el, 'style', name === undefined || usability.includes(String(name)) || usable.get(el) === 'hidden');
+    else if (declaration.parentRule) restyle(declaration.parentRule.parentStyleSheet);
+  };
+  // `owner` is the element whose inline style this is, when it is one.
+  function redefine(declaration, owner) {
+    if (owner) styled.set(declaration, owner);
+    for (const name of [...usability, ...layout]) {
+      const camel = name.replace(/-(\w)/g, (_, letter) => letter.toUpperCase());
+      for (const key of new Set([name, camel])) {
+        try {
+          Object.defineProperty(declaration, key, {configurable:true, enumerable:true,
+            get: () => declaration.getPropertyValue(name),
+            set: value => { declaration.setProperty(name, value === null ? '' : value); }});
+        } catch {}
+      }
+    }
+  }
+  const style = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'style');
+  if (style?.get) {
+    Object.defineProperty(HTMLElement.prototype, 'style', {...style, get() {
+      const declaration = style.get.call(this);
+      if (!styled.has(declaration)) redefine(declaration, this);
+      // Reading the object is how a page script reaches the other properties.
+      wrote(this, 'style', usable.get(this) === 'hidden');
+      return declaration;
+    }, set(value) {
+      wrote(this, 'style');
+      style.set?.call(this, value);
+    }});
+  }
+  const typed = new WeakMap();
+  for (const type of [HTMLElement, window.SVGElement]) {
+    const map = type && Object.getOwnPropertyDescriptor(type.prototype, 'attributeStyleMap');
+    if (!map?.get) continue;
+    Object.defineProperty(type.prototype, 'attributeStyleMap', {...map, get() {
+      const value = map.get.call(this);
+      typed.set(value, this);
+      return value;
+    }});
+  }
+  for (const name of ['set', 'append', 'delete', 'clear']) {
+    method(window.StylePropertyMap, name, map => {
+      const el = typed.get(map);
+      if (el) wrote(el, 'style');
+      // A rule's map does not say which sheet it belongs to.
+      else restyle();
+    });
+  }
+  method(window.CSSStyleDeclaration, 'setProperty', (declaration, args) => noteStyle(declaration, args[0]));
+  method(window.CSSStyleDeclaration, 'removeProperty', (declaration, args) => noteStyle(declaration, args[0]));
+  setter(window.CSSStyleDeclaration, 'cssText', declaration => noteStyle(declaration));
+  const children = (node, args) => wrote(node, 'children');
+  // These can also insert beside the element, into its parent.
+  const around = node => { wrote(node, 'children'); wrote(node.parentNode, 'children'); };
+  const beside = node => wrote(node.parentNode, 'children');
+  for (const name of ['appendChild', 'insertBefore', 'replaceChild', 'moveBefore']) method(Node, name, children);
+  for (const name of ['append', 'prepend', 'replaceChildren', 'setHTMLUnsafe', 'moveBefore']) {
+    method(Element, name, children);
+  }
+  for (const name of ['insertAdjacentHTML', 'insertAdjacentElement']) method(Element, name, around);
+  method(Node, 'removeChild', children);
+  method(Element, 'remove', beside);
+  // Text of a style element changed in place.
+  const styleText = node => { if (node.parentNode?.nodeName === 'STYLE') wrote(node.parentNode, 'text'); };
+  for (const name of ['appendData', 'insertData', 'deleteData', 'replaceData']) {
+    method(window.CharacterData, name, styleText);
+  }
+  setter(window.CharacterData, 'data', styleText);
+  const rewritten = node => {
+    if (node.nodeName === 'STYLE') wrote(node, 'children');
+    else styleText(node);
+  };
+  setter(Node, 'textContent', rewritten);
+  setter(Node, 'nodeValue', rewritten);
+  setter(HTMLElement, 'innerText', rewritten);
+  // Some frameworks insert beside a comment or text anchor.
+  for (const type of [Element, window.CharacterData]) {
+    for (const name of ['replaceWith', 'before', 'after']) method(type, name, beside);
+  }
+  for (const name of ['insertNode', 'surroundContents', 'deleteContents', 'extractContents']) {
+    method(window.Range, name, range => {
+      const start = range.startContainer;
+      wrote(start, 'children');
+      wrote(start.parentNode, 'children');
+    });
+  }
+  setter(Element, 'innerHTML', el => wrote(el, 'children'));
+  setter(Element, 'outerHTML', beside);
+  method(Element, 'setHTML', children);
+  setter(Document, 'body', document => wrote(document.documentElement, 'children'));
+  setter(window.Attr, 'value', attr => { if (attr.ownerElement) attribute(attr.ownerElement, attr.name); });
+
+  document.addEventListener('click', event => {
+    if (event.isTrusted && event.target.closest?.('a[href^="javascript:" i]')) linkRun = performance.now() + 1000;
+  }, true);
+  for (const name of ['setTimeout', 'setInterval']) {
+    const original = window[name];
+    window[name] = function(handler, ...rest) {
+      // A page's string is evaluated from here, so its frames name this script
+      // and that run alone is left unjudged.
+      if (typeof handler === 'string' && fromPage(capture().stack)) {
+        const code = handler;
+        handler = () => { (0, eval)(code); };
+      }
+      return original.call(window, handler, ...rest);
+    };
+  }
+  // Sheets the page changes in place. Replacing a style element's text makes a
+  // new sheet; only the Styles panel changes a sheet without any of these.
+  const sheetRules = new WeakMap(), written = new Set();
+  let writtenAll = false, relearn = 0;
+  const rulesOf = sheet => {
+    // Switching a sheet off, or to other media, shows what its rules hid.
+    let text = sheet.disabled + ' ' + sheet.media?.mediaText;
+    try { for (const rule of sheet.cssRules) text += rule.cssText; } catch { return; }
+    return text;
+  };
+  const sheets = () => [...document.styleSheets, ...(document.adoptedStyleSheets || [])];
+  // Set when code outside the page wrote a stylesheet.
+  let outside = false;
+  // A media list does not say which sheet it belongs to.
+  function restyle(sheet) {
+    if (writtenAll || (sheet && written.has(sheet))) return;
+    if (!fromPage(capture().stack)) {
+      outside = true;
+      return;
+    }
+    if (sheet) written.add(sheet);
+    else writtenAll = true;
+    relearn ||= later(() => {
+      for (const changed of writtenAll ? sheets() : written) sheetRules.set(changed, rulesOf(changed));
+      written.clear();
+      writtenAll = false;
+      relearn = 0;
+    }, 200);
+  }
+  // Records every sheet as it reads now. Returns whether one seen before reads
+  // differently without the page having written it.
+  function learnRules() {
+    let changed = false;
+    for (const sheet of sheets()) {
+      const text = rulesOf(sheet), before = sheetRules.get(sheet);
+      if (before !== undefined && before !== text && !writtenAll && !written.has(sheet)) changed = true;
+      sheetRules.set(sheet, text);
+    }
+    return changed;
+  }
+  for (const [type, names] of [[window.CSSStyleSheet, ['insertRule', 'deleteRule', 'addRule', 'removeRule', 'replace', 'replaceSync']],
+    [window.CSSGroupingRule, ['insertRule', 'deleteRule']], [window.CSSKeyframesRule, ['appendRule', 'deleteRule']]]) {
+    for (const name of names) method(type, name, target => restyle(target.parentStyleSheet || target));
+  }
+  setter(window.StyleSheet, 'disabled', sheet => restyle(sheet));
+  setter(window.HTMLStyleElement, 'disabled', el => restyle(el.sheet));
+  setter(window.HTMLStyleElement, 'media', el => restyle(el.sheet));
+  setter(window.HTMLLinkElement, 'media', el => restyle(el.sheet));
+  // Switching a link off removes its sheet, so the element's record decides.
+  setter(window.HTMLLinkElement, 'disabled', el => wrote(el, 'disabled'));
+  for (const name of ['appendMedium', 'deleteMedium']) method(window.MediaList, name, () => restyle());
+  setter(window.MediaList, 'mediaText', () => restyle());
+  setter(window.CSSStyleRule, 'selectorText', rule => restyle(rule.parentStyleSheet));
+  const redefined = new WeakSet();
+  for (const property of ['style', 'styleMap']) {
+    const descriptor = window.CSSStyleRule && Object.getOwnPropertyDescriptor(CSSStyleRule.prototype, property);
+    if (!descriptor?.get) continue;
+    Object.defineProperty(CSSStyleRule.prototype, property, {...descriptor, get() {
+      const value = descriptor.get.call(this);
+      restyle(this.parentStyleSheet);
+      // A page may keep the object and assign to it much later.
+      if (property === 'style' && !redefined.has(value)) {
+        redefined.add(value);
+        redefine(value);
+      }
+      return value;
+    }});
+  }
+
   const localContext = tag.getAttribute('data-context') === '1';
   const maxBytes = 6144, maxItems = 32, maxControls = 256;
   const sourceWindow = 96; // Leave room in the edge's 128-request ring.
@@ -326,7 +608,10 @@
     if (option.matches('[hidden],[aria-hidden=true]')) states.push('hidden');
     const state = ['hidden','disabled','unknown','enabled'].find(s => states.includes(s));
     if (state === 'enabled' || state === 'disabled') data.shown = true;
-    return {source:data.offer.source, object, action:'option', state, selection:{op, label, panel, hint}};
+    const cause = state === 'enabled' && [select, option, option.parentElement, button]
+      .map(node => tampered.get(node)).find(Boolean);
+    return {source:data.offer.source, object, action:'option', state, selection:{op, label, panel, hint},
+      ...(cause && {tamper: cause})};
   }
 
   // selectedIndex can change silently between two requests, even in the
@@ -371,8 +656,170 @@
     if (!data) return;
     const state = availability(el);
     if (state === 'enabled' || state === 'disabled') data.shown = true;
-    return {source: data.source, object, action: verb, state};
+    const cause = state === 'enabled' && tampered.get(el);
+    return {source: data.source, object, action: verb, state, ...(cause && {tamper: cause})};
   }
+
+  // Which controls became usable through a change the page did not make.
+  const tampered = new Map(), usable = new WeakMap();
+  const liftable = ['disabled', 'hidden', 'readonly', 'inert'];
+  // Set when a mark found no room. It then holds for the whole page.
+  let overflowed;
+  function taint(el, cause) {
+    if (tampered.size >= maxControls && !tampered.has(el)) {
+      for (const marked of tampered.keys()) if (!marked.isConnected) tampered.delete(marked);
+      if (tampered.size >= maxControls) {
+        overflowed ||= cause;
+        return;
+      }
+    }
+    tampered.set(el, cause);
+    dirty = true;
+  }
+  // Styles that would let a control be used, as opposed to restyling it.
+  const revealing = /(?:display|visibility|opacity|pointer-events|content-visibility)\s*:/i;
+  const sheetNode = node => node.nodeName === 'STYLE' || (node.nodeName === 'LINK' && node.rel === 'stylesheet');
+  // A choice has no box of its own to measure; lifting one is enough. Pages
+  // add choices in too many ways for adding one to mean anything.
+  const choice = node => node.nodeName === 'OPTION' || node.nodeName === 'OPTGROUP';
+  // Nothing can be measured in a hidden tab, so findings wait until it shows.
+  const pending = new Map();
+  let pendingStyles;
+  // Styles changed from outside: whatever rose since it was last measured.
+  function revealed(cause) {
+    if (document.visibilityState === 'hidden') {
+      pendingStyles ||= cause;
+      return;
+    }
+    for (const el of [...document.querySelectorAll(controls)].slice(0, maxControls)) {
+      const before = usable.get(el);
+      if (before !== undefined && before !== 'enabled' && availability(el) === 'enabled') taint(el, cause);
+    }
+  }
+  function inspect(records) {
+    const causes = new Map();
+    let styles;
+    // The write nearest to a control explains it, so an unrelated write on an
+    // ancestor (a translator marking <html>) cannot override the page's own.
+    function blame(root, cause, added, lifted) {
+      if (root.nodeType !== 1) return;
+      const found = root.matches(controls) ? [root] : [];
+      for (const el of root.querySelectorAll(controls)) {
+        if (found.length >= maxControls) break;
+        found.push(el);
+      }
+      for (const el of found) {
+        if (causes.size >= maxControls && !causes.has(el)) continue;
+        let distance = 0;
+        for (let node = el; node && node !== root; node = node.parentElement) distance++;
+        const known = causes.get(el);
+        if (!known || distance < known.distance || (distance === known.distance && !known.cause)) {
+          causes.set(el, {distance, cause, added, lifted});
+        }
+      }
+    }
+    for (const record of records) {
+      const target = record.target;
+      if (record.type === 'characterData') {
+        if (target.parentNode?.nodeName === 'STYLE') styles ||= foreign(target.parentNode, 'text');
+        continue;
+      }
+      if (record.type === 'attributes') {
+        if (record.attributeName === 'disabled' && sheetNode(target)) {
+          styles ||= foreign(target, 'disabled');
+          continue;
+        }
+        const lifted = liftable.includes(record.attributeName) && record.oldValue !== null &&
+          !target.hasAttribute(record.attributeName);
+        const cause = foreign(target, record.attributeName);
+        if (cause && lifted && choice(target)) taint(target, cause);
+        blame(target, cause, false, lifted);
+        continue;
+      }
+      // What a person types or pastes into an editor is theirs, not a change.
+      const cause = target.isContentEditable ? undefined : foreign(target, 'children');
+      for (const node of record.addedNodes) {
+        if (cause && node.nodeName === 'LINK' && node.rel === 'stylesheet') {
+          node.addEventListener('load', () => revealed(cause), {once:true});
+        }
+        if (cause && (target.nodeName === 'STYLE' ||
+            (node.nodeName === 'STYLE' && revealing.test(node.textContent)))) styles ||= cause;
+        blame(node, cause, true, false);
+      }
+      for (const node of record.removedNodes) {
+        if (cause && (sheetNode(node) || target.nodeName === 'STYLE')) styles ||= cause;
+      }
+    }
+    if (document.visibilityState === 'hidden') {
+      for (const [el, found] of causes) {
+        if (!found.cause) {
+          // The page's own change: forget the old state, not blame it later.
+          pending.delete(el);
+          usable.delete(el);
+        } else if (pending.size < maxControls || pending.has(el)) pending.set(el, found);
+        else overflowed ||= found.cause;
+      }
+      pendingStyles ||= styles;
+      return;
+    }
+    for (const [el, found] of pending) if (!causes.has(el)) causes.set(el, found);
+    pending.clear();
+    styles ||= pendingStyles;
+    pendingStyles = undefined;
+    for (const [el, {cause, added, lifted}] of causes) {
+      const before = usable.get(el), now = availability(el);
+      usable.set(el, now);
+      // A control first seen already usable counts only if the change shows it was not.
+      if (cause && now === 'enabled' && before !== 'enabled' && (before !== undefined || added || lifted)) {
+        taint(el, cause);
+      }
+    }
+    // Loaded guards the parser, whose style elements are not changes. This runs
+    // after the page's own changes are recorded, so they are not blamed here.
+    if (styles && loaded) revealed(styles);
+  }
+  // Controls that became usable with no element change may have had their
+  // style rules edited.
+  function measure(check) {
+    const risen = [];
+    for (const el of [...document.querySelectorAll(controls)].slice(0, maxControls)) {
+      const before = usable.get(el), now = availability(el);
+      usable.set(el, now);
+      if (check && before !== undefined && before !== 'enabled' && now === 'enabled') risen.push(el);
+    }
+    if (check && !risen.length) return;
+    const cause = outside ? 'script' : 'dom_edit';
+    outside = false;
+    if (learnRules() && check) for (const el of risen) taint(el, cause);
+  }
+  let loaded = false;
+  const canary = new MutationObserver(inspect);
+  const watched = {subtree:true, attributes:true, attributeFilter:gates, attributeOldValue:true, characterData:true};
+  let measured = 0, acted = false;
+  function examine() {
+    if (!loaded || document.visibilityState === 'hidden') return;
+    inspect(canary.takeRecords());
+    // Styles are read for every control, so polling pages are not charged each time.
+    const now = performance.now();
+    if (now - measured < 500 && !acted) return;
+    measured = now;
+    acted = false;
+    measure(true);
+  }
+  // Parsing adds nodes and is not a change. Attributes are watched from the
+  // start, because extensions can run before the document is complete.
+  canary.observe(document.documentElement, watched);
+  function watch() {
+    inspect(canary.takeRecords());
+    canary.observe(document.documentElement, {...watched, childList:true});
+    measure(false);
+    loaded = true;
+  }
+  addEventListener('visibilitychange', () => inspect(canary.takeRecords()), true);
+  if (document.readyState === 'loading') addEventListener('DOMContentLoaded', watch, {once:true});
+  else watch();
+  // Styles may still settle until the load event.
+  addEventListener('load', () => { inspect(canary.takeRecords()); measure(false); }, {once:true});
 
   const mark = () => { dirty = true; };
   const routeChanged = () => {
@@ -399,6 +846,8 @@
       if (!event.isTrusted || (name === 'keydown' && !['Enter',' '].includes(event.key))) return;
       const el = event.composedPath().find(node => node instanceof Element && node.matches(controls));
       interaction = undefined;
+      // Whatever the user just did may be what a forced-open control is for.
+      acted = true;
       if (!el) return;
       // A menu may unmount before its handler starts the request. Capture
       // only the associated control while the original row is still present.
@@ -434,6 +883,7 @@
         found.set(key, null);
         continue;
       }
+      if (other?.tamper) item.tamper ||= other.tamper;
       if (other && other.state !== item.state) {
         if (item.state === 'hidden') continue;
         if (other.state !== 'hidden') item.state = 'unknown';
@@ -451,6 +901,9 @@
   // link fresh origin responses to this document. No separate reporting IO.
   function report(prefetch) {
     if (seq >= 0xffffffff) return;
+    // Called from the wrapped fetch and send, so the caller is on the stack.
+    const scripted = !fromPage(capture().stack);
+    examine();
     const now = performance.now();
     if (now - interval >= 250) { scanCost = 0; interval = now; }
     const current = interaction && now - interaction.at < 1000 && interaction.item;
@@ -458,6 +911,13 @@
     if (dirty && (current || scanCost < 16384)) scan();
     interaction = undefined;
     const stamp = {v:1, page, seq:++seq, prefetch, items:[]};
+    if (scripted) stamp.scripted = true;
+    if (overflowed) stamp.tamper = overflowed;
+    // A changed control the report cannot tie to an object is noted for the page.
+    for (const [el, cause] of tampered) {
+      if (!el.isConnected) tampered.delete(el);
+      else if (!itemFor(el, new Map())) stamp.tamper ||= cause;
+    }
     const encode = value => encodeURIComponent(JSON.stringify(value));
     let size = encode(stamp).length;
     const entries = dirty ? [] : [...snapshot];
@@ -474,7 +934,7 @@
         const ref = item.selection ? binding?.offer : binding;
         return ref?.source === item.source && seq - ref.seq < sourceWindow;
       }))) continue;
-      const signature = item.source + ':' + item.state;
+      const signature = item.source + ':' + item.state + ':' + (item.tamper || '');
       if (!item.selection && sent.get(key) === signature && key !== preferred) continue;
       if (stamp.items.length >= maxItems) break;
       size += encode(item).length + (stamp.items.length ? 3 : 0); // %2C
