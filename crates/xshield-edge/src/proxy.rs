@@ -215,10 +215,12 @@ impl Buffered {
 /// A response body being copied for observation while it streams through.
 struct Capture {
     bytes: Vec<u8>,
-    /// Set once the body outgrew its byte budget or, unsized, its time
-    /// budget: capture gives up, and further chunks pass through untouched.
+    /// Set once the body outgrows its byte budget: capture gives up for
+    /// good, and further chunks pass through unobserved.
     overflow: bool,
     limit: usize,
+    /// Held back from the browser until the body finishes, to rewrite it as
+    /// one piece.
     hold: bool,
     expected: Option<usize>,
     rewrite: Option<Rewrite>,
@@ -246,26 +248,32 @@ impl Capture {
             && self.expected.is_none_or(|n| n == self.bytes.len())
     }
 
+    /// Whether a body without a declared length has been held back long
+    /// enough to stop waiting on it. The script goes near the top, so it can
+    /// still go into what has arrived; the rest keeps streaming and is still
+    /// read, since what it carries (a list's rows, say) still teaches.
+    fn late(&self) -> bool {
+        self.expected.is_none() && self.started.elapsed() >= self.window
+    }
+
     // Hold dependency sources until observe() can enqueue them before the browser sees the body.
     fn push(&mut self, body: &mut Option<Bytes>) {
         let Some(chunk) = body.as_ref() else { return };
         if self.overflow {
             return;
         }
-        if self.bytes.len().saturating_add(chunk.len()) > self.limit
-            || (self.expected.is_none() && self.started.elapsed() >= self.window)
-        {
+        if self.bytes.len().saturating_add(chunk.len()) > self.limit {
             self.overflow = true;
             let mut held = std::mem::take(&mut self.bytes);
             if self.hold && !held.is_empty() {
                 held.extend_from_slice(chunk);
                 *body = Some(Bytes::from(held));
             }
-        } else {
-            self.bytes.extend_from_slice(chunk);
-            if self.hold {
-                *body = None;
-            }
+            return;
+        }
+        self.bytes.extend_from_slice(chunk);
+        if self.hold {
+            *body = None;
         }
     }
 }
@@ -1629,7 +1637,10 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
     ) -> Result<Option<Duration>> {
         if let Some(capture) = ctx.capture.as_mut() {
             capture.push(body);
-            if end_of_stream && capture.hold && !capture.overflow {
+            // Visitor evidence wants the whole page; only the page script does not.
+            let late = !ctx.visit.flow && !ctx.visit.collect && capture.late();
+            if (end_of_stream || late) && capture.hold && !capture.overflow {
+                capture.hold = false;
                 if ctx.visit.flow
                     && capture.complete()
                     && std::str::from_utf8(&capture.bytes).is_ok()
@@ -1827,11 +1838,32 @@ mod tests {
         assert!(capture.overflow && capture.bytes.is_empty());
     }
 
-    /// A hidden, indefinitely-open push channel (an old system's favorite)
-    /// never finishes, so holding its bytes must give up after a while
-    /// rather than leave the page unrendered forever.
+    /// `late()` is what lets an indefinitely open, unsized push channel (an
+    /// old system's favorite) stop being held after a while instead of
+    /// leaving the page unrendered forever; a sized body is never late,
+    /// since its own declared length already says when it is done.
     #[test]
-    fn an_unsized_body_that_never_finishes_is_released_once_its_time_is_up() {
+    fn only_an_unsized_body_can_be_late_and_only_once_its_window_has_passed() {
+        let mut unsized_body = Capture::new(1024, None, true, None);
+        unsized_body.window = Duration::from_millis(1);
+        assert!(!unsized_body.late());
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(unsized_body.late());
+
+        let mut sized_body = Capture::new(1024, Some(13), true, None);
+        sized_body.window = Duration::from_millis(1);
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(!sized_body.late());
+    }
+
+    /// `push()` itself only ever gives up on the byte limit; the time budget
+    /// is read through `late()` by whoever decides a held body should be
+    /// released before it finishes (`response_body_filter`, not `push()`
+    /// itself, since only that caller knows whether this capture is the
+    /// page script's or something that needs the whole page, like visitor
+    /// evidence).
+    #[test]
+    fn push_keeps_holding_an_unsized_body_past_its_window_on_its_own() {
         let mut capture = Capture::new(1024, None, true, None);
         capture.window = Duration::from_millis(1);
         let mut first = Some(Bytes::from_static(b"<html>"));
@@ -1840,26 +1872,9 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         let mut second = Some(Bytes::from_static(b"<body>still open"));
         capture.push(&mut second);
-        assert_eq!(second, Some(Bytes::from_static(b"<html><body>still open")));
-        assert!(capture.overflow && capture.bytes.is_empty());
-    }
-
-    /// A slow but sized response (a declared Content-Length) must finish
-    /// however long it takes: the time budget only gives up on a body whose
-    /// length was never declared, where nothing else says when to stop.
-    #[test]
-    fn a_sized_body_is_held_past_its_time_budget() {
-        let mut capture = Capture::new(1024, Some(13), true, None);
-        capture.window = Duration::from_millis(1);
-        let mut first = Some(Bytes::from_static(b"slow "));
-        capture.push(&mut first);
-        assert_eq!(first, None);
-        std::thread::sleep(Duration::from_millis(5));
-        let mut second = Some(Bytes::from_static(b"response"));
-        capture.push(&mut second);
         assert_eq!(second, None);
-        assert!(!capture.overflow);
-        assert!(capture.complete());
+        assert!(capture.late() && capture.hold && !capture.overflow);
+        assert_eq!(capture.bytes, b"<html><body>still open");
     }
 
     /// A GBK or GB2312 page is not valid UTF-8, but it is still a complete

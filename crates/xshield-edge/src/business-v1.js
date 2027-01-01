@@ -477,7 +477,7 @@
       candidates.set(slot, {...hints, source, seq:stamp.seq, touched, shown:false});
     }
     sources.delete(id);
-    if (sources.size >= 512) sources.delete(sources.keys().next().value);
+    if (sources.size >= 4096) sources.delete(sources.keys().next().value);
     sources.set(id, candidates);
     dirty = true;
   }
@@ -542,7 +542,7 @@
       }
       rows.set(slot, hints);
     }
-    let budget = 2048;
+    let budget = 131072;
     for (let i = 0; i < work.length && budget > 0; i++) {
       const [row, parent, arrayKind] = work[i];
       if (!row || typeof row !== 'object') continue;
@@ -555,7 +555,7 @@
             (sensitive.test(key) && !personKey.test(key) && !personKind.test(key))) continue;
         const value = row[key];
         if (value && typeof value === 'object') {
-          if (work.length < 512) {
+          if (work.length < 8192) {
             const child = collection(key);
             const direct = Array.isArray(value) ? child : Array.isArray(row) ? arrayKind : undefined;
             work.push([value, child || kind, direct]);
