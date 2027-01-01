@@ -14,6 +14,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
+    business::Shown,
     log::{DecisionPath, DecisionRecord, Outcome},
     trace::{Attempt, SafetyVerdict},
 };
@@ -361,8 +362,12 @@ fn findings(record: &DecisionRecord, write: bool, inspected_attack: bool) -> Vec
             for target in &audit.targets {
                 let kind = match target.origin.as_str() {
                     "deny" | "revoked" => RiskKind::Prohibited,
-                    // With part of the context unread, "never shown" is not known.
-                    "absent" if !audit.partial => RiskKind::UnseenObject,
+                    // With part of the context unread, "never shown" is not known. A value
+                    // shown only as another kind of object is no proof either: a request
+                    // that names a field differently looks the same.
+                    "absent" if !audit.partial && target.detail.shown == Shown::Never => {
+                        RiskKind::UnseenObject
+                    }
                     _ => continue,
                 };
                 found.push(access(
