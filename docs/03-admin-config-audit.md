@@ -50,6 +50,7 @@ advanced:                      # 可选：站点级判定参数，省略的项�
 | `on_body_over_limit` | 否 | 默认 `allow`：请求体超过 1 MiB 时只判定前 1 MiB，其余原样转发，记录标 `body_over_limit`（[01 §1.7](01-request-flow.md#17-网关对请求和响应的处理边界)）；设为 `reject` 时，超过 1 MiB 的请求回 413，不判定、不转发，不论观察还是拦截模式，记录为 `body_not_inspectable`。声明的 `Content-Length` 超过 1 MiB 且没有 `Transfer-Encoding` 的请求，请求头到达后即回 413，不读请求体。命中 `bypass` 的路径不读请求体，不受影响；但路由要从请求体取名的请求（`routes` 的 `name_from` 取自 `body.*`）不免于此规则。适合不接受“1 MiB 之后不判定”这一缺口的站点 |
 | `advanced` | 否 | 站点级判定参数：`jev_timeout_ms`、`session_calls_per_minute`、`address_calls_per_minute`、`allow_cache_minutes`、`secret_fields`、`synonyms`、`field_kinds`。每项都可省略，省略时取代码默认值，判定行为不变。取值范围、作用和调整的代价见 [07.6](07-console-architecture.md#76-站点级判定参数advanced) |
 | `objects` | 否 | 对象表：`classes`（对象类别，`id`、`name`、可选 `description`）和 `slots`（已确认的位置，`key` 形如 `GET /doctor/{id} path[1]`（路径须为规范拼写，见 [07.4.7](07-console-architecture.md#747-档位在判定中的使用)），`class`，`source` 为 `admin`、`rule` 或 `agent`；响应位置可选 `identity`，取 `user`、`org` 或 `role`，声明它携带本会话的用户、机构或角色，见 [07.9.15](07-console-architecture.md#7915-对象表的身份位置w1)；可选的 `tier`、`accepts_public`、`reliability`，以及为真时暂停位置的 `paused`（判断保留但不被使用），见 [07.9.16](07-console-architecture.md#7916-对象表的档位与可靠性w3)；超过 64 个值的大机构弃权、分页要求与手工声明 `tier: "org"` 的做法见 [07.9.16 运维小节](07-console-architecture.md#大机构弃权与分页的运维做法)）。省略时为空，判定与之前相同。`functions`（功能表，可选）是 `objects` 下的另一个列表：每项的 `key` 形如 `POST /api/admin/export`（方法大写、一个空格、以 `/` 开头的规范路由模板，占位符有两个：`{id}` 覆盖一个值，即不是纯路由词的段，`{name}` 覆盖任意一段），`source` 为 `admin`、`rule` 或 `agent`，可选的 `tier` 只接受 `admin`（省略表示对所有会话开放），可选的 `reliability` 只能与 `tier` 同在，见 [07.9.18](07-console-architecture.md#7918-功能表)。判定使用它：管理档条目让非管理员会话访问它的请求送 Jev 判定。`objects` 下还有开关 `ask_unknown_functions`（布尔，默认 `false`，与 `functions` 并列）：为真时，功能表里没有的功能也送非管理员会话的请求去 Jev 判定，要求功能表非空。功能表与开关的作用和校验见 [07.9.18](07-console-architecture.md#7918-功能表)。`objects.small_bodies`（字符串列表，可选）是学习任务写入的平时正文较小的路由模板，`auto_learn` 关闭时不生效，控制台不编辑，保存时原样保留，只能由学习设置里的“清除正文大小学习”清掉，见 [02](02-jev.md) 2.4。学习提议只在学习状态里，确认后才写入这里。`learning` 段省略即默认（学习开启，自动收紧关闭，20 次使用、5 个会话，代理关闭）；与默认全部相同时不写入。`learning.over_budget_bodies` 默认为 `observe`，只在 `refuse` 时写入：平时正文较小的路由超出 Jev 批数预算时，拦截模式返回 403，观察模式只记 `WouldBlock` 并照常转发（[02](02-jev.md) 2.4）。`agent.enabled` 为真时，控制面只在配置了学习代理模型时提问，没有模型时位置照常等待，不会出错 |
+| `takeover` | 否 | [加密流量接管](#324-加密流量接管)的配方和钥匙编号。现在只保存和载入，还不解开任何请求 |
 
 Jev 超时、调用限额、追加脱敏字段、同义词可按站点在 `advanced` 里覆盖。放行缓存时长仅对沿用原判定方式的站点有效。上下文容量、会话空闲期限、请求体和响应的解析上限、`state` 大小仍取代码默认值。
 
@@ -147,6 +148,37 @@ on_jev_unavailable: deny
 - **页面观察**。保留 `/_xshield/visitor-v1.js`、`X-Xshield-Page` 和 `X-Xshield-Action` 给网关。页面可为本会话源站已返回的对象补充操作信息。缺报与按钮禁用分别记录。来源匹配不能证明用户实际点击，源站仍需执行权限检查。
 
 **迁移与回退**。先保存原镜像和配置版本，升级控制面及所有网关。在站点配置勾选「使用 Jev 逐次判定业务请求」，改用方法入口，复核公开文件和两项例外策略，再按[上线步骤](04-deployment-testing.md#42-上线步骤)观察。回退时恢复原站点版本，逐台确认配置已加载，再按需恢复旧程序。手工移除整个 `business_ai` 字段可关闭逐次判定，其他配置仍保持当前值。切换后重新经入口建立会话依据。历史日志和迟到的分析保留原请求归属，不能恢复权限。
+
+### 3.2.4 加密流量接管
+
+应用自己加密请求和返回时，`takeover` 写下怎样读出明文。**现在只保存、检查和载入配方，网关还不解开任何请求**，站点的行为不变。写 `takeover` 之前，先把控制面和网关都升级：旧网关不认识这一段，会报 `SITE_CONFIG_MALFORMED` 并继续用旧版本。
+
+```yaml
+takeover:
+  recipes:                     # 1 至 64 条，按书写顺序选用
+    - name: api
+      when:
+        path: ["/api/*"]
+        has: ["json:data"]
+      request:
+        data: "json:data | base64 | aes-cbc secret:app_key iv=secret:app_iv"
+        beside: ["json:ts"]    # 允许和密文并排的明文字段
+      response:
+        when:
+          has: ["json:data"]
+        data: "json:data | base64 | aes-cbc secret:app_key iv=secret:app_iv"
+  secrets:                     # 名字 → 钥匙的编号，由控制面生成
+    app_key: 5f1c2a9e4b7d40c8a3e6f0b1d2c3a4e5
+    app_iv: 0b8e7d6c5a4f4e3d9c2b1a0f9e8d7c6b
+```
+
+- 每条配方有 `name`、`when`（`path` 和可选的 `has`），以及 `request`、`response` 至少一半。一半里用 `data`（一整段密文）或 `fields`（逐字段加密）说明要打开什么，`let` 给取出的值起名字，`sign` 描述签名。步骤从左到右写，用 `|` 分开。完整样例见 `examples/site-takeover.json`。
+- 配方里不能写钥匙本身，只能用 `secret:名字`。钥匙的内容不进配置：接口返回、历史版本和日志里只有编号。
+- `secrets` 里有而配方没用到的名字会被拒绝。配方用到而没有编号的名字，保存时必须同时在请求体的 `takeover_secrets` 里给出内容（见 [07.9.12](07-console-architecture.md#7912-站点写操作的补充校验)）。
+- 需要网关自己钥匙对的步骤（`swap`、`page`）这一版还不能保存。
+- 控制台的 YAML 页能看到和修改这一段，改别的设置再保存会原样保留。现在没有录入钥匙的界面，新钥匙通过接口填写。
+- 钥匙的加密方式与[控制台保存的模型密钥](#331-模型配置在控制台保存)相同：同一个 `XSHIELD_CONTEXT_KEY_HEX` 派生的 AES-256-GCM，站点名和编号作为附加数据。控制面和网关的 `XSHIELD_CONTEXT_KEY_HEX` 必须一致，否则网关读不出钥匙，站点继续用旧版本并显示 `SITE_SECRET_UNREADABLE`。
+- 站点文件来源（`XSHIELD_EDGE_SITES_FILE`，只用于开发和测试）从旁边的文件读钥匙：`sites.json` 对应 `sites.secrets.json`，内容是 `{"<编号>": "<钥匙>"}`。先写钥匙文件再写站点文件，换钥匙要换编号。
 
 ## 3.3 部署级环境变量
 

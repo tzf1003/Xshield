@@ -5,7 +5,7 @@
 import { ApiError } from "../../api/client.ts";
 import type { SiteSpec } from "../../api/types.ts";
 import { functionRefusalWords } from "../../lib/objects-validate.ts";
-import { errorText } from "../../lib/vocab.ts";
+import { errorText, TAKEOVER_REASON_TEXT } from "../../lib/vocab.ts";
 
 export function serverProblem(
   code: string,
@@ -21,6 +21,10 @@ export function serverProblem(
   if (code === "SITE_CONFIG_OBJECTS_INVALID" && field !== undefined) {
     const words = functionRefusalWords(field, reason, spec.objects);
     if (words !== null) return words;
+  }
+  if (code === "SITE_CONFIG_TAKEOVER_INVALID" && field !== undefined) {
+    const words = reason === undefined ? undefined : TAKEOVER_REASON_TEXT[reason];
+    return `${errorText(code)}：${field}${words === undefined ? "" : `，${words}`}`;
   }
   return errorText(code);
 }

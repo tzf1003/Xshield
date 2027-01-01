@@ -2,6 +2,7 @@
 // can point at the field that is wrong. The server remains the authority: its error codes are
 // still shown when a save is refused. Messages here never echo more than the field name.
 
+import { parseTakeover } from "./takeover.ts";
 import type { Advanced, RouteRule, SiteSpec } from "../api/types.ts";
 import { parseAuthorization, validateAuthorization } from "./authorization.ts";
 import { parseBusinessAi, validateBusinessSite } from "./business-ai.ts";
@@ -274,6 +275,8 @@ export function shapeIssues(input: unknown): FieldIssue[] {
       }
     }
   }
+  const takeover = parseTakeover(input.takeover);
+  if (!takeover.ok) add("advanced", "takeover", takeover.message);
   return issues;
 }
 

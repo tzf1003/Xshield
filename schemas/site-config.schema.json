@@ -40,6 +40,7 @@
       "description": "入口统一使用纯路径或带 HTTP 方法的路径。纯路径支持末尾 * 前缀匹配。方法入口支持精确路径或一个独立的 {id} 段，如 GET /share/{id}。"
     },
     "authorization": {"$ref": "#/$defs/authorization"},
+    "takeover": {"$ref": "#/$defs/takeover"},
     "business_ai": {
       "type": "object",
       "additionalProperties": false,
@@ -175,6 +176,86 @@
     }
   },
   "$defs": {
+    "takeover": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["recipes"],
+      "description": "加密流量接管配方（docs/03 3.2）：应用自己加密请求和返回时，网关按它读出明文。现在只保存和载入，还不解开任何请求。步骤的写法以网关代码为准。",
+      "properties": {
+        "recipes": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/takeover_recipe"}},
+        "secrets": {
+          "type": "object",
+          "maxProperties": 64,
+          "propertyNames": {"$ref": "#/$defs/takeover_name"},
+          "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+          "description": "配方里 secret:名字 对应的钥匙编号。编号由控制面生成，钥匙的内容不在配置里。"
+        }
+      }
+    },
+    "takeover_name": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+    "takeover_pipeline": {"type": "string", "minLength": 1, "maxLength": 1024},
+    "takeover_positions": {"type": "array", "maxItems": 64, "items": {"type": "string"}},
+    "takeover_recipe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "when"],
+      "anyOf": [{"required": ["request"]}, {"required": ["response"]}],
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 64},
+        "when": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path"],
+          "properties": {
+            "path": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/path_pattern"}},
+            "has": {"$ref": "#/$defs/takeover_positions"}
+          }
+        },
+        "request": {
+          "allOf": [{"$ref": "#/$defs/takeover_half"}],
+          "properties": {"when": false}
+        },
+        "response": {
+          "allOf": [{"$ref": "#/$defs/takeover_half"}],
+          "properties": {"beside": false}
+        }
+      }
+    },
+    "takeover_half": {
+      "type": "object",
+      "additionalProperties": false,
+      "oneOf": [{"required": ["data"]}, {"required": ["fields"]}],
+      "properties": {
+        "when": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "has": {"$ref": "#/$defs/takeover_positions"},
+            "equals": {"type": "object", "maxProperties": 16, "additionalProperties": {"type": "string"}}
+          }
+        },
+        "let": {
+          "type": "object",
+          "maxProperties": 16,
+          "propertyNames": {"$ref": "#/$defs/takeover_name"},
+          "additionalProperties": {"$ref": "#/$defs/takeover_pipeline"}
+        },
+        "data": {"$ref": "#/$defs/takeover_pipeline"},
+        "fields": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 32,
+          "additionalProperties": {"$ref": "#/$defs/takeover_pipeline"}
+        },
+        "beside": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/takeover_pipeline"}},
+        "sign": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["at", "is"],
+          "properties": {"at": {"$ref": "#/$defs/takeover_pipeline"}, "is": {"$ref": "#/$defs/takeover_pipeline"}}
+        }
+      }
+    },
     "method_entries": {
       "type": "array",
       "uniqueItems": true,

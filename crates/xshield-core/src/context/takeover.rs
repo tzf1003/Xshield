@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::de::{MapAccess, Visitor};
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
@@ -31,6 +32,8 @@ const PIPELINE_BYTES_MAX: usize = 1024;
 const IDENTIFIER_MAX: usize = 64;
 const PARTS_MAX: usize = 64;
 const ROUNDS_MAX: u32 = 1_000_000;
+const SECRETS_MAX: usize = 64;
+const SECRET_ID_LEN: usize = 32;
 const DERIVED_BYTES_MAX: usize = 64;
 
 /// Why a recipe section was rejected.
@@ -54,6 +57,8 @@ pub enum TakeoverReason {
     Misplaced,
     /// A required part is absent, or two parts that exclude each other are both present.
     Parts,
+    /// A stored secret listed under a name that no recipe uses.
+    SecretUnused,
 }
 
 impl TakeoverReason {
@@ -61,15 +66,16 @@ impl TakeoverReason {
     #[must_use]
     pub fn code(self) -> &'static str {
         match self {
-            Self::Shape => "SHAPE",
-            Self::Name => "NAME",
-            Self::Limit => "LIMIT",
-            Self::Syntax => "SYNTAX",
-            Self::Undefined => "UNDEFINED",
-            Self::Cycle => "CYCLE",
-            Self::LiteralKey => "LITERAL_KEY",
-            Self::Misplaced => "MISPLACED",
-            Self::Parts => "PARTS",
+            Self::Shape => "shape",
+            Self::Name => "name",
+            Self::Limit => "limit",
+            Self::Syntax => "syntax",
+            Self::Undefined => "undefined",
+            Self::Cycle => "cycle",
+            Self::LiteralKey => "literal_key",
+            Self::Misplaced => "misplaced",
+            Self::Parts => "parts",
+            Self::SecretUnused => "secret_unused",
         }
     }
 }
@@ -95,6 +101,19 @@ impl fmt::Display for TakeoverError {
 }
 
 impl std::error::Error for TakeoverError {}
+
+impl TakeoverError {
+    /// The item as a field of the site configuration, such as
+    /// `takeover.recipes[0].request.let.key`.
+    #[must_use]
+    pub fn field(&self) -> String {
+        // `section` stands for the whole of it, and for the place of a member it should have.
+        match self.at.strip_prefix("section") {
+            Some(member) => format!("takeover{member}"),
+            None => format!("takeover.{}", self.at),
+        }
+    }
+}
 
 /// A segment of a JSON position: a member name, or `[]` (only in `beside`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -584,8 +603,8 @@ pub struct Recipe {
     pub response: Option<Half>,
 }
 
-/// The validated `takeover` section of a site. Serializes back to the form it was read from.
-#[derive(Debug, Clone, PartialEq)]
+/// The validated recipes of a site. Serializes back to the form they were read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Takeover {
     source: serde_json::Value,
     recipes: Vec<Recipe>,
@@ -598,7 +617,7 @@ impl Serialize for Takeover {
 }
 
 impl Takeover {
-    /// Parses and validates a section.
+    /// Parses and validates `{"recipes": [...]}`.
     ///
     /// # Errors
     /// [`TakeoverError`] names the first invalid item.
@@ -608,7 +627,11 @@ impl Takeover {
         let mut section = members(&raw, "section")?;
         let list = section.require("recipes")?;
         section.finish()?;
-        let list = array(&list, "recipes")?;
+        Self::from_recipes(&list)
+    }
+
+    fn from_recipes(written: &RawValue) -> Result<Self, TakeoverError> {
+        let list = array(written, "recipes")?;
         if !(1..=RECIPES_MAX).contains(&list.len()) {
             return Err(error("recipes", TakeoverReason::Limit));
         }
@@ -622,8 +645,9 @@ impl Takeover {
             }
             recipes.push(recipe);
         }
-        let source =
-            serde_json::from_str(raw.get()).map_err(|_| error("section", TakeoverReason::Shape))?;
+        let written: serde_json::Value = serde_json::from_str(written.get())
+            .map_err(|_| error("section", TakeoverReason::Shape))?;
+        let source = serde_json::json!({ "recipes": written });
         Ok(Self { source, recipes })
     }
 
@@ -631,6 +655,135 @@ impl Takeover {
     #[must_use]
     pub fn recipes(&self) -> &[Recipe] {
         &self.recipes
+    }
+
+    /// Every `secret:` name that a recipe uses.
+    #[must_use]
+    pub fn secret_names(&self) -> BTreeSet<&str> {
+        let mut names = BTreeSet::new();
+        for recipe in &self.recipes {
+            for half in [&recipe.request, &recipe.response].into_iter().flatten() {
+                for item in half.items() {
+                    for value in item.values {
+                        if let Value::Secret(name) = value {
+                            names.insert(name.as_str());
+                        }
+                    }
+                    for step in item.steps {
+                        if let Step::Rsa {
+                            key: PrivateKey::Secret(name),
+                            ..
+                        }
+                        | Step::Sm2 {
+                            key: PrivateKey::Secret(name),
+                            ..
+                        } = step
+                        {
+                            names.insert(name.as_str());
+                        }
+                    }
+                }
+            }
+        }
+        names
+    }
+}
+
+/// The `takeover` section of a site: the recipes, and which stored secret each name stands for.
+///
+/// A secret is listed by the id under which the control plane stored it; its text is never part of
+/// the configuration. A name that a recipe uses may still be missing here, because a secret that is
+/// being typed in has no id yet: loading the recipes is what requires every one of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteTakeover {
+    takeover: Takeover,
+    secrets: BTreeMap<String, String>,
+}
+
+impl Serialize for SiteTakeover {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut section = serializer.serialize_map(None)?;
+        section.serialize_entry("recipes", &self.takeover.source["recipes"])?;
+        if !self.secrets.is_empty() {
+            section.serialize_entry("secrets", &self.secrets)?;
+        }
+        section.end()
+    }
+}
+
+impl SiteTakeover {
+    /// Parses and validates a section: `{"recipes": [...], "secrets": {"name": "id"}}`.
+    ///
+    /// # Errors
+    /// [`TakeoverError`] names the first invalid item.
+    pub fn from_json(text: &str) -> Result<Self, TakeoverError> {
+        let raw: Box<RawValue> =
+            serde_json::from_str(text).map_err(|_| error("section", TakeoverReason::Shape))?;
+        let mut section = members(&raw, "section")?;
+        let list = section.require("recipes")?;
+        let listed = section.take("secrets");
+        section.finish()?;
+        let takeover = Takeover::from_recipes(&list)?;
+        let mut secrets = BTreeMap::new();
+        if let Some(listed) = listed {
+            for (name, id) in members(&listed, "secrets")?.list {
+                // A name that is not one could be a key pasted into the wrong place.
+                if !identifier(&name) {
+                    return Err(error("secrets", TakeoverReason::Name));
+                }
+                let id = string(&id, &format!("secrets.{name}"))?;
+                secrets.insert(name, id);
+            }
+        }
+        let section = Self { takeover, secrets };
+        section.check_secrets()?;
+        Ok(section)
+    }
+
+    /// The same section with these names standing for these stored secrets.
+    ///
+    /// # Errors
+    /// The same as [`SiteTakeover::from_json`] for a secret entry.
+    pub fn with_secrets(mut self, stored: BTreeMap<String, String>) -> Result<Self, TakeoverError> {
+        if stored.keys().any(|name| !identifier(name)) {
+            return Err(error("secrets", TakeoverReason::Name));
+        }
+        self.secrets.extend(stored);
+        self.check_secrets()?;
+        Ok(self)
+    }
+
+    fn check_secrets(&self) -> Result<(), TakeoverError> {
+        if self.secrets.len() > SECRETS_MAX {
+            return Err(error("secrets", TakeoverReason::Limit));
+        }
+        let used = self.takeover.secret_names();
+        for (name, id) in &self.secrets {
+            let at = format!("secrets.{name}");
+            let is_id = id.len() == SECRET_ID_LEN
+                && id
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+            if !is_id {
+                return Err(error(&at, TakeoverReason::Syntax));
+            }
+            if !used.contains(name.as_str()) {
+                return Err(error(&at, TakeoverReason::SecretUnused));
+            }
+        }
+        Ok(())
+    }
+
+    /// The recipes.
+    #[must_use]
+    pub fn takeover(&self) -> &Takeover {
+        &self.takeover
+    }
+
+    /// The id of the stored secret behind each name.
+    #[must_use]
+    pub fn secrets(&self) -> &BTreeMap<String, String> {
+        &self.secrets
     }
 }
 

@@ -31,6 +31,17 @@ fn dev_sites_file_loads_every_site() {
 }
 
 #[test]
+fn the_takeover_sample_loads_with_its_recipes() {
+    let text = example("site-takeover.json");
+    let site = SiteSpec::from_json(&text).unwrap_or_else(|error| panic!("{error:?}"));
+    let section = site.takeover().expect("a takeover section");
+    assert_eq!(
+        section.takeover().secret_names(),
+        section.secrets().keys().map(String::as_str).collect()
+    );
+}
+
+#[test]
 fn decision_log_rows_load() {
     let text = example("decision-log.jsonl");
     let mut rows = 0;

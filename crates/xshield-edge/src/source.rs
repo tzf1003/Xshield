@@ -10,8 +10,16 @@ use std::time::Duration;
 
 use sqlx::{PgPool, Row};
 use xshield_core::context::SiteSpec;
+use xshield_core::context::takeover::SiteTakeover;
+use xshield_judge::takeover::Engine;
+use xshield_postgres::key_seal::KeySealer;
+use xshield_postgres::site_secret_store;
+use zeroize::Zeroizing;
 
-use crate::sites::{EdgeSite, HOST_TAKEN, ORIGIN_INVALID, SiteStatus, SiteTable};
+use crate::sites::{
+    EdgeSite, HOST_TAKEN, ORIGIN_INVALID, SECRET_UNREADABLE, SiteStatus, SiteTable,
+    TAKEOVER_INVALID,
+};
 
 /// How often the table is re-read.
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
@@ -21,7 +29,8 @@ pub const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 pub enum SiteSource {
     /// `SELECT name, spec, version FROM site_configs`.
     Postgres(PgPool),
-    /// A JSON array of site specs, re-read when the file changes.
+    /// A JSON array of site specs, re-read when the file changes. The takeover secrets they name
+    /// are read from the file beside it, `<name>.secrets.json`: `{"<id>": "<text>"}`.
     File(PathBuf),
 }
 
@@ -35,6 +44,8 @@ pub struct SiteLoader {
     /// The version each site was last rejected at, with its status code. A rejected
     /// version is logged once; its status is still published on every read.
     rejected: HashMap<String, (i64, String)>,
+    /// Opens the takeover secrets the database stores.
+    sealer: Option<Arc<KeySealer>>,
 }
 
 /// Why a site was not loaded: the stable code for its status, and the detail for stderr.
@@ -54,7 +65,15 @@ impl SiteLoader {
             losers: Vec::new(),
             last_file: None,
             rejected: HashMap::new(),
+            sealer: None,
         }
+    }
+
+    /// The same loader, able to open the takeover secrets the database stores.
+    #[must_use]
+    pub fn with_sealer(mut self, sealer: Arc<KeySealer>) -> Self {
+        self.sealer = Some(sealer);
+        self
     }
 
     /// Reads the source once, replaces the routes when a site changed, and
@@ -94,7 +113,7 @@ impl SiteLoader {
                 next.insert(name, (version, Arc::clone(site)));
                 continue;
             }
-            match build(&value, version, now) {
+            match self.build(&value, version, now).await {
                 Ok(site) => {
                     statuses.insert(name.clone(), SiteStatus::serving(version, now));
                     next.insert(name, (version, Arc::new(site)));
@@ -148,6 +167,95 @@ impl SiteLoader {
         Ok(())
     }
 
+    async fn build(
+        &self,
+        value: &serde_json::Value,
+        version: i64,
+        loaded_at_millis: i64,
+    ) -> Result<EdgeSite, Rejection> {
+        let spec = SiteSpec::from_value(value).map_err(|error| {
+            let code = error.to_string();
+            Rejection {
+                detail: code.clone(),
+                code,
+            }
+        })?;
+        let site = EdgeSite::new(spec, version, loaded_at_millis).map_err(|error| Rejection {
+            code: ORIGIN_INVALID.to_owned(),
+            detail: error.to_string(),
+        })?;
+        let Some(section) = site.spec().takeover() else {
+            return Ok(site);
+        };
+        let engine = self.load_takeover(site.spec().name(), section).await?;
+        Ok(site.with_takeover(Arc::new(engine)))
+    }
+
+    /// The recipes with their secrets. The rejection names the secret, never its text.
+    async fn load_takeover(&self, site: &str, section: &SiteTakeover) -> Result<Engine, Rejection> {
+        let texts = self.secrets(site, section).await.map_err(|why| Rejection {
+            code: SECRET_UNREADABLE.to_owned(),
+            detail: format!("{SECRET_UNREADABLE}: {why}"),
+        })?;
+        let takeover = section.takeover().clone();
+        let invalid = |why: String| Rejection {
+            code: TAKEOVER_INVALID.to_owned(),
+            detail: format!("{TAKEOVER_INVALID}: {why}"),
+        };
+        // Loading derives keys from passwords, which can take a while.
+        tokio::task::spawn_blocking(move || Engine::load(takeover, texts))
+            .await
+            .map_err(|error| invalid(error.to_string()))?
+            .map_err(|error| invalid(error.to_string()))
+    }
+
+    /// The text of every secret the section lists, by name.
+    async fn secrets(
+        &self,
+        site: &str,
+        section: &SiteTakeover,
+    ) -> Result<BTreeMap<String, Zeroizing<String>>, String> {
+        let listed = section.secrets();
+        if listed.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut texts = BTreeMap::new();
+        match &self.source {
+            SiteSource::Postgres(pool) => {
+                let keys = self.sealer.as_deref().ok_or("no context secret")?;
+                let ids: Vec<String> = listed.values().cloned().collect();
+                let stored = site_secret_store::load(pool, site, &ids)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                for (name, id) in listed {
+                    let row = stored
+                        .get(id)
+                        .ok_or_else(|| format!("{name} is not stored"))?;
+                    let text = site_secret_store::open(keys, site, id, row)
+                        .map_err(|_| format!("{name} does not open"))?;
+                    texts.insert(name.clone(), text);
+                }
+            }
+            SiteSource::File(path) => {
+                let path = path.with_extension("secrets.json");
+                let file = Zeroizing::new(
+                    std::fs::read_to_string(&path)
+                        .map_err(|error| format!("{}: {error}", path.display()))?,
+                );
+                // A parse error may quote what it read, so only the fact is reported.
+                let mut stored: BTreeMap<String, String> = serde_json::from_str(&file)
+                    .map_err(|_| format!("{}: not an object of texts", path.display()))?;
+                for (name, id) in listed {
+                    let text = stored
+                        .remove(id)
+                        .ok_or_else(|| format!("{name} is not in {}", path.display()))?;
+                    texts.insert(name.clone(), Zeroizing::new(text));
+                }
+            }
+        }
+        Ok(texts)
+    }
+
     /// Refreshes forever at [`REFRESH_INTERVAL`], reporting failures on stderr.
     pub async fn run(mut self) {
         loop {
@@ -157,24 +265,6 @@ impl SiteLoader {
             tokio::time::sleep(REFRESH_INTERVAL).await;
         }
     }
-}
-
-fn build(
-    value: &serde_json::Value,
-    version: i64,
-    loaded_at_millis: i64,
-) -> Result<EdgeSite, Rejection> {
-    let spec = SiteSpec::from_value(value).map_err(|error| {
-        let code = error.to_string();
-        Rejection {
-            detail: code.clone(),
-            code,
-        }
-    })?;
-    EdgeSite::new(spec, version, loaded_at_millis).map_err(|error| Rejection {
-        code: ORIGIN_INVALID.to_owned(),
-        detail: error.to_string(),
-    })
 }
 
 type Rows = Vec<(String, i64, serde_json::Value)>;
@@ -424,6 +514,51 @@ mod tests {
         loader.refresh().await.expect("fixed");
         assert!(loader.rejected.is_empty());
         assert_eq!(table.statuses()["a"].error, None);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn the_file_source_reads_takeover_secrets_from_the_file_beside_it() {
+        let dir =
+            std::env::temp_dir().join(format!("xshield-edge-takeover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("sites.json");
+        let secrets = dir.join("sites.secrets.json");
+        let site = |id: &str| {
+            format!(
+                r#"[{{"name":"a","hosts":["a.test"],"origin":"http://127.0.0.1:9",
+                "session":{{"cookie":"sid"}},"entries":["/login"],"takeover":{{
+                "recipes":[{{"name":"login","when":{{"path":["/login"]}},
+                "request":{{"data":"json:d | base64 | aes-ecb secret:k"}}}}],
+                "secrets":{{"k":"{id}"}}}}}}]"#
+            )
+        };
+        let (first, second) = ("0".repeat(32), "1".repeat(32));
+        std::fs::write(&path, site(&first)).expect("write");
+        let table = Arc::new(SiteTable::new());
+        let mut loader = SiteLoader::new(SiteSource::File(path.clone()), Arc::clone(&table));
+
+        // Without the secrets file the site is not served.
+        loader.refresh().await.expect("refresh");
+        assert!(table.find("a.test").is_none());
+        assert_eq!(
+            table.statuses()["a"].error.as_deref(),
+            Some(SECRET_UNREADABLE)
+        );
+
+        std::fs::write(&secrets, format!(r#"{{"{first}":"0123456789abcdef"}}"#)).expect("write");
+        std::fs::write(&path, format!("{}\n", site(&first))).expect("write");
+        loader.refresh().await.expect("with the secrets");
+        assert!(table.find("a.test").expect("served").takeover().is_some());
+
+        // A new id is a new version; one that is not in the file keeps the previous version.
+        std::fs::write(&path, site(&second)).expect("write");
+        loader.refresh().await.expect("missing id");
+        assert!(table.find("a.test").expect("served").takeover().is_some());
+        assert_eq!(
+            table.statuses()["a"].error.as_deref(),
+            Some(SECRET_UNREADABLE)
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -30,6 +30,7 @@ use xshield_judge::slot::{JevSlot, Source};
 use xshield_judge::state::Prompt;
 use xshield_postgres::key_seal::KeySealer;
 use xshield_postgres::model_config_store::{JevSave, revert_jev_to_env, save_jev};
+use xshield_postgres::site_secret_store;
 
 // The schema comes from `migrations/`, the same files the control plane applies
 // (docs/07 section 7.8.1), so a column the edge reads or writes cannot drift from
@@ -403,6 +404,108 @@ async fn sites_follow_the_table_and_report_their_status() {
     assert!(table.statuses().is_empty());
 }
 
+fn takeover_spec(secret_id: &str, data: &str) -> serde_json::Value {
+    let mut spec = spec("a.test", "http://127.0.0.1:1");
+    spec["takeover"] = json!({
+        "recipes": [{
+            "name": "login",
+            "when": {"path": ["/login"]},
+            "request": {"data": data}
+        }],
+        "secrets": {"k": secret_id}
+    });
+    spec
+}
+
+#[tokio::test]
+#[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
+async fn takeover_secrets_are_loaded_with_the_site_and_a_bad_version_keeps_the_old_one() {
+    const DATA: &str = "json:d | base64 | aes-ecb secret:k";
+    let pool = database("takeover").await;
+    let sealer = Arc::new(KeySealer::from_context_secret(&[7; 32]).expect("a 32-byte secret"));
+    let other = KeySealer::from_context_secret(&[8; 32]).expect("a 32-byte secret");
+    let store = async |sealer: &KeySealer, site: &str, text: &str| {
+        let id = site_secret_store::new_id().expect("id");
+        let row = site_secret_store::seal(sealer, site, id.clone(), text).expect("seal the secret");
+        let mut transaction = pool.begin().await.expect("begin");
+        sqlx::query("INSERT INTO site_secrets (id, site, sealed) VALUES ($1, $2, $3)")
+            .bind(row.id())
+            .bind(site)
+            .bind(row.sealed())
+            .execute(&mut *transaction)
+            .await
+            .expect("insert secret");
+        transaction.commit().await.expect("commit");
+        id
+    };
+    let save = async |version: i64, spec: serde_json::Value| {
+        sqlx::query(
+            "INSERT INTO site_configs (name, spec, version) VALUES ('emr', $1, $2)
+             ON CONFLICT (name) DO UPDATE SET spec = $1, version = $2",
+        )
+        .bind(spec)
+        .bind(version)
+        .execute(&pool)
+        .await
+        .expect("save site");
+    };
+    let table = Arc::new(SiteTable::new());
+    let mut loader = SiteLoader::new(SiteSource::Postgres(pool.clone()), Arc::clone(&table))
+        .with_sealer(sealer.clone());
+    let engine = |table: &SiteTable| {
+        let site = table.find("a.test").expect("served");
+        Arc::clone(site.takeover().expect("recipes recipes"))
+    };
+
+    let first = store(&sealer, "emr", "0123456789abcdef").await;
+    save(1, takeover_spec(&first, DATA)).await;
+    loader.refresh().await.expect("first");
+    assert_eq!(table.statuses()["emr"].error, None);
+    let recipes = engine(&table);
+
+    // A changed key has a new id, so the new version loads it.
+    let second = store(&sealer, "emr", "fedcba9876543210").await;
+    save(2, takeover_spec(&second, DATA)).await;
+    loader.refresh().await.expect("second");
+    assert_eq!(table.statuses()["emr"].version, Some(2));
+    let current = engine(&table);
+    assert!(!Arc::ptr_eq(&recipes, &current));
+
+    // Sealed under another context secret, stored for another site, never stored, or of a size the
+    // cipher does not take: the site keeps the version it has and says why.
+    let foreign = store(&other, "emr", "0123456789abcdef").await;
+    let elsewhere = store(&sealer, "other", "0123456789abcdef").await;
+    let short = store(&sealer, "emr", "short").await;
+    let missing = site_secret_store::new_id().expect("id");
+    for (version, spec, code) in [
+        (3, takeover_spec(&foreign, DATA), "SITE_SECRET_UNREADABLE"),
+        (4, takeover_spec(&elsewhere, DATA), "SITE_SECRET_UNREADABLE"),
+        (5, takeover_spec(&missing, DATA), "SITE_SECRET_UNREADABLE"),
+        (
+            6,
+            takeover_spec(&short, DATA),
+            "SITE_CONFIG_TAKEOVER_INVALID",
+        ),
+        (
+            7,
+            takeover_spec(&second, "json:d | rot13"),
+            "SITE_CONFIG_TAKEOVER_INVALID",
+        ),
+    ] {
+        save(version, spec).await;
+        loader.refresh().await.expect("refresh");
+        let status = &table.statuses()["emr"];
+        assert_eq!(status.version, Some(2), "version {version}");
+        assert_eq!(status.error.as_deref(), Some(code), "version {version}");
+        assert!(Arc::ptr_eq(&current, &engine(&table)), "version {version}");
+    }
+
+    // Without takeover the site has no engine.
+    save(8, self::spec("a.test", "http://127.0.0.1:1")).await;
+    loader.refresh().await.expect("removed");
+    assert!(table.find("a.test").expect("served").takeover().is_none());
+}
+
 #[tokio::test]
 #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
 async fn a_batch_lands_with_its_derived_columns() {
@@ -713,11 +816,11 @@ async fn a_site_change_is_reported_without_waiting_for_the_interval() {
         listen: "8080".to_owned(),
         tls: false,
     };
-    // No Jev settings are loaded here: the beat reports that, and nothing is called.
+    // No Jev settings are recipes here: the beat reports that, and nothing is called.
     let jev = Arc::new(JevLoader::new(
         Arc::new(JevSlot::new()),
         environment_settings_from(|_| None),
-        KeySealer::from_context_secret(&[7; 32]).expect("a 32-byte secret"),
+        Arc::new(KeySealer::from_context_secret(&[7; 32]).expect("a 32-byte secret")),
     ));
     let mut expected = [
         judge.prompt().id().to_owned(),
@@ -781,7 +884,7 @@ async fn a_site_change_is_reported_without_waiting_for_the_interval() {
 async fn the_gateway_follows_the_saved_jev_settings() {
     let pool = database("jev_settings").await;
     let saver = KeySealer::from_context_secret(&[7_u8; 32]).expect("a 32-byte secret");
-    let gateway = KeySealer::from_context_secret(&[7_u8; 32]).expect("a 32-byte secret");
+    let gateway = Arc::new(KeySealer::from_context_secret(&[7_u8; 32]).expect("a 32-byte secret"));
     let slot = Arc::new(JevSlot::new());
     let loader = JevLoader::new(
         Arc::clone(&slot),
@@ -789,7 +892,7 @@ async fn the_gateway_follows_the_saved_jev_settings() {
         gateway,
     );
 
-    // Nothing saved and no environment: nothing is loaded, and nothing fails.
+    // Nothing saved and no environment: nothing is recipes, and nothing fails.
     loader.refresh(&pool).await;
     assert_eq!(slot.status().source, None);
     assert_eq!(slot.status().error, None);
@@ -810,7 +913,7 @@ async fn the_gateway_follows_the_saved_jev_settings() {
     assert_eq!(status.error, None);
 
     // A version that cannot be opened keeps the one in use and says why.
-    let other = KeySealer::from_context_secret(&[8_u8; 32]).expect("a 32-byte secret");
+    let other = Arc::new(KeySealer::from_context_secret(&[8_u8; 32]).expect("a 32-byte secret"));
     let wrong_key = JevLoader::new(
         Arc::clone(&slot),
         environment_settings_from(|_| None),

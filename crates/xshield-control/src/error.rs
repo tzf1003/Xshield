@@ -203,6 +203,9 @@ impl From<ConfigError> for ApiError {
                 refused("SITE_CONFIG_AUTHORIZATION_INVALID").in_field("authorization")
             }
             ConfigError::Advanced => refused("SITE_CONFIG_ADVANCED_INVALID").in_field("advanced"),
+            ConfigError::Takeover(issue) => refused("SITE_CONFIG_TAKEOVER_INVALID")
+                .in_field(issue.field())
+                .in_reason(issue.reason.code()),
             ConfigError::Objects(issue) => {
                 let error = refused("SITE_CONFIG_OBJECTS_INVALID").in_field(issue.field());
                 match issue.reason {

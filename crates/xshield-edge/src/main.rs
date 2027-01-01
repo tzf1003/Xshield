@@ -32,13 +32,16 @@ fn run() -> Result<(), Box<dyn Error>> {
     // replace while the gateway runs (docs/03 section 3.3). Nothing loaded is not a
     // start-up error: judgements report JEV_NOT_CONFIGURED until a key is saved in
     // the console or set in the environment.
-    let sealer = KeySealer::from_context_secret(&settings.context_key)
-        .map_err(|error| format!("XSHIELD_CONTEXT_KEY_HEX: {error:?}"))?;
+    // One cipher opens both the saved model keys and the sites' takeover secrets.
+    let sealer = Arc::new(
+        KeySealer::from_context_secret(&settings.context_key)
+            .map_err(|error| format!("XSHIELD_CONTEXT_KEY_HEX: {error:?}"))?,
+    );
     let slot = Arc::new(JevSlot::new());
     let jev = Arc::new(JevLoader::new(
         Arc::clone(&slot),
         environment_settings(),
-        sealer,
+        Arc::clone(&sealer),
     ));
     jev.start();
 
@@ -100,7 +103,7 @@ fn run() -> Result<(), Box<dyn Error>> {
              until one is saved in the console or set in the environment"
         );
     }
-    let mut loader = SiteLoader::new(source, Arc::clone(&table));
+    let mut loader = SiteLoader::new(source, Arc::clone(&table)).with_sealer(sealer);
     // Starting with an unreadable source would serve nothing; fail instead.
     runtime.block_on(loader.refresh())?;
     eprintln!("xshield-edge: {} host name(s) routed", table.len());

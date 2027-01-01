@@ -5,6 +5,7 @@ import type { RouteRule, SiteSpec } from "../api/types.ts";
 import { authorizationChanges } from "./authorization.ts";
 import { businessSummary } from "./business-ai.ts";
 import { declarationChanges, objectChanges } from "./objects-validate.ts";
+import { takeoverChanges } from "./takeover.ts";
 import { ACTION_MODE, orderedActions } from "./visitor-actions.ts";
 import { orderSpec, specToYaml } from "./yaml.ts";
 
@@ -203,6 +204,7 @@ export function semanticChanges(before: SiteSpec | null, after: SiteSpec | null)
   for (const pair of synDiff.removed) changes.push(`同义词 －${pair}`);
   changes.push(...declarationChanges(before.advanced?.field_kinds, after.advanced?.field_kinds));
   changes.push(...objectChanges(before.objects, after.objects));
+  changes.push(...takeoverChanges(before.takeover, after.takeover));
   return changes;
 }
 
