@@ -1705,10 +1705,12 @@
     const parsed = new URL(url, document.baseURI);
     if (parsed.origin !== location.origin || !/^https?:$/.test(parsed.protocol) || parsed.username || parsed.password ||
         parsed.pathname.startsWith('/_xshield/') || parsed.href.length > 4096 ||
-        [...parsed.searchParams.keys()].some(key => /sign(?:ature)?$|credential|access[-_]?key/i.test(key))) return;
+        [...parsed.searchParams.keys()].some(key => /credential|access[-_]?key/i.test(key))) return;
     return parsed;
   }
-  const skip = name => /signature|digest|^x-xshield-page$|^range$|^if-range$|^x-amz-|^x-goog-|^x-sign$/i.test(name);
+  // A request the application signs is reported too: it signs before we add
+  // the header, and the gateway takes the header off before the origin.
+  const skip = name => /^x-xshield-page$|^range$|^if-range$|^x-amz-|^x-goog-/i.test(name);
   const background = (url, hint) => /(?:^|[ ,;])prefetch(?:$|[ ,;])/i.test(hint || '') ||
     /^(1|true)$/i.test(url.searchParams.get('prefetch')) || url.searchParams.get('purpose') === 'prefetch';
   const jsonType = type => /^application\/(?:[\w.+-]+\+)?json(?:\s*;|$)/i.test(type || '');

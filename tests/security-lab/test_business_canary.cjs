@@ -249,6 +249,15 @@ const app = `addEventListener('DOMContentLoaded', () => {
     () => el('edit542').style.display = 'none',
     () => el('edit542').textContent = 'x',
   ];
+  // As an application that signs its requests sends them.
+  window.signed = (url, headers) => fetch(url, {method:'POST', headers, body:'{}'});
+  window.signedXhr = (url, headers) => new Promise(done => {
+    const request = new XMLHttpRequest();
+    request.open('POST', url);
+    for (const [name, value] of Object.entries(headers)) request.setRequestHeader(name, value);
+    request.onload = done;
+    request.send('{}');
+  });
   window.touch = () => { el('edit').style.color = 'red'; };
   // As a client library sends: from a promise, with no caller left on the stack.
   window.sendSoon = () => Promise.resolve().then(() => {}).then(() => fetch('/api/x'));
@@ -871,6 +880,24 @@ async function main() {
       await tab.page.click('#mkcells');
       await tab.run("document.getElementById('late').style.display = ''");
     });
+    // A signature is no reason to leave a request unreported; a credential in
+    // the address, or a header of a pre-signed upload, still is.
+    {
+      const tab = await open(browser);
+      for (const [url, headers, reported] of [
+        ['/api/x', {'X-Sign':'a'}, true], ['/api/x', {signature:'a', digest:'b'}, true],
+        ['/api/x?sign=a', {}, true], ['/api/x?signature=a', {}, true],
+        ['/api/x?credential=a', {}, false], ['/api/x', {'x-amz-date':'a'}, false],
+      ]) {
+        for (const send of ['signed', 'signedXhr']) {
+          const from = tab.reports.length;
+          await tab.page.evaluate(([name, to, with_]) => window[name](to, with_), [send, url, headers]);
+          assert.equal(tab.reports.length - from, reported ? 1 : 0, send + ' ' + url + ' ' + Object.keys(headers));
+          checks++;
+        }
+      }
+      await tab.context.close();
+    }
     // A click borrowed from a frame ends by that frame's clock: a document
     // opened later counts from a later start.
     {
