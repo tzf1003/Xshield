@@ -788,8 +788,9 @@ fn own_base(tag: &str, host: &str) -> bool {
 
 /// A page's declared media is pure-ASCII-superset text that can be scanned
 /// and spliced into without decoding it: UTF-8, or the legacy Chinese
-/// encodings GBK and GB2312, both of which keep every ASCII byte literal and
-/// never place one inside a multi-byte character.
+/// encodings GBK and GB2312. A GBK or GB2312 trail byte can fall in the
+/// ASCII range, but never on the handful of bytes (`<`, `>`, a quote) the
+/// scan and splice actually key on, so both stay byte-safe without decoding.
 fn html_media(mime: &str) -> bool {
     let mut parts = mime.split(';');
     parts
@@ -1601,9 +1602,9 @@ mod tests {
         }
     }
 
-    /// GBK and GB2312 keep every ASCII byte literal and never place one
-    /// inside a multi-byte character, so a page in either encoding can be
-    /// scanned and spliced into without transcoding it. Stand-ins for a
+    /// GBK and GB2312 can place an ASCII-range byte as a trail byte, but
+    /// never on `<`, `>` or a quote, so a page in either encoding can still
+    /// be scanned and spliced into without transcoding it. Stand-ins for a
     /// double-byte name (every byte here is `\xBx`/`\xCx`, a real GBK lead
     /// byte range) exercise that without needing a GBK encoder.
     #[test]
