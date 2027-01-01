@@ -1223,7 +1223,7 @@ fn a_header_the_recipe_opens_is_not_judged() {
 }
 
 /// A recipe over a broad path is for what it can find: an upload in parts holds no JSON, and a
-/// body that only says it is in parts is not one.
+/// body that only says it is in parts may be read as a form.
 #[test]
 fn a_broad_recipe_lets_an_upload_through_and_still_reads_a_form() {
     let gate = gateway(Model::at(OWN_MODEL), application(), |port| {
@@ -1234,6 +1234,8 @@ fn a_broad_recipe_lets_an_upload_through_and_still_reads_a_form() {
         let config = json!({
             "name": "files", "hosts": ["files.test"], "mode": "enforce",
             "session": {"cookie": "SID"}, "entries": ["/login", "/files/*", "/form/*"],
+            "routes": [{"path": "/form/call", "name_from": [["query.method"]]}],
+            "bypass": ["/form/call/ping"],
             "takeover": {"recipes": [
                 recipe("files", "/files/*", "json:data"),
                 recipe("form", "/form/*", "form:data"),
@@ -1268,8 +1270,26 @@ fn a_broad_recipe_lets_an_upload_through_and_still_reads_a_form() {
         .replace('+', "%2B")
         .replace('/', "%2F")
         .replace('=', "%3D");
-    let done = send("/form/put", format!("data={unseen}").as_bytes());
-    assert_eq!(done.reply.status(), 403, "{:?}", done.record);
-    let taken = done.record.trace.takeover.as_ref().expect("a recipe");
-    assert_eq!(taken.recipe, "form");
+    let in_a_file = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.png\"\r\n\r\n\
+         &data={unseen}&\r\n--b--\r\n"
+    );
+    for body in [
+        format!("data={unseen}"),
+        format!("--=1&data={unseen}"),
+        format!("--&data={unseen}"),
+        in_a_file,
+    ] {
+        for target in ["/form/put", "/form/call?method=ping"] {
+            let done = send(target, body.as_bytes());
+            assert_eq!(done.reply.status(), 403, "{target} {:?}", done.record);
+            assert!(done.forwarded.is_none(), "{target}");
+            let taken = done.record.trace.takeover.as_ref().expect("a recipe");
+            assert_eq!(taken.recipe, "form");
+        }
+    }
+    let upload = "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.png\"\r\n\r\n\
+                  \u{89}PNG =&=&\r\n--b--\r\n";
+    let done = send("/form/put", upload.as_bytes());
+    assert_eq!(done.reply.status(), 200, "{:?}", done.record);
 }

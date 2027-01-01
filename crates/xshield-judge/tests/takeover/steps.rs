@@ -111,6 +111,12 @@ fn of_several_recipes_that_fit_the_one_with_something_to_open_is_used() {
         "/./query/detail",
     ] {
         assert_eq!(chosen(path, "d=c2VhbGVk", b""), "asked", "{path}");
+        // A body that holds nothing of the first recipe's does not make it one for it.
+        assert_eq!(
+            chosen(path, "d=c2VhbGVk", br#"{"note":1}"#),
+            "asked",
+            "{path}"
+        );
         assert_eq!(
             chosen(path, "", br#"{"data":"c2VhbGVk"}"#),
             "posted",

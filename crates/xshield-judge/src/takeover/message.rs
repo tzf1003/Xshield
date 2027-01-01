@@ -543,6 +543,14 @@ impl<'a> Reading<'a> {
             if types.len() > 1 && types.last() != types.first() {
                 readings.push(read(types.last()));
             }
+            // And an origin may read a body that is said to be in parts as a form.
+            if types
+                .iter()
+                .any(|value| media_kind(value).starts_with("multipart/"))
+            {
+                let form = "application/x-www-form-urlencoded".to_owned();
+                readings.push(read(Some(&form)));
+            }
             Names::new(readings, unread, wanted)
         })
     }
