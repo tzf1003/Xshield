@@ -342,12 +342,16 @@ fn push(out: &mut ExtractedRequest, at: String, key: Option<String>, value: Stri
         return;
     }
     if let Some(left) = out.budget {
-        if value.len() > left {
+        // A position is stored whole, under a name that can repeat once per
+        // array element; without charging it too, a long field name over many
+        // short values stores far more than the budget ever allowed.
+        let weight = at.len() + key.as_deref().map_or(0, str::len) + value.len();
+        if weight > left {
             // This reading of the body does not fit: the values no longer cover every byte.
             out.truncated = true;
             return;
         }
-        out.budget = Some(left - value.len());
+        out.budget = Some(left - weight);
     }
     let inert = inert_value(key.as_deref(), &value);
     out.values.push(RequestValue {
@@ -2166,6 +2170,26 @@ mod tests {
         );
         assert!(!request.truncated);
         assert!(request.values.len() >= 4);
+    }
+
+    #[test]
+    fn a_long_name_repeated_over_many_short_values_is_capped_by_the_body_budget() {
+        // A field name this long, reused as the position of every element of a
+        // long array, must not let the position strings alone outgrow the
+        // budget that bounds the values themselves.
+        let name = "k".repeat(20_000);
+        let body = format!("{{\"{name}\":[{}]}}", vec!["1"; 20_000].join(","));
+        let request = extract_request("/", None, Some("application/json"), body.as_bytes());
+        assert!(request.truncated);
+        let stored: usize = request
+            .values
+            .iter()
+            .map(|value| {
+                value.at.len() + value.key.as_deref().map_or(0, str::len) + value.value.len()
+            })
+            .sum();
+        let cap = (body.len() * READINGS_PER_BODY_MAX).max(READINGS_MIN_BYTES);
+        assert!(stored <= cap, "{stored} > {cap}");
     }
 
     #[test]
