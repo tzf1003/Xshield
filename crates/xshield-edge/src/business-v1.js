@@ -441,8 +441,8 @@
     // Ignore arbitrary text, long opaque tokens, contact details and unsafe numbers.
     if (/^(?:[0-9]{1,19}|[a-z][a-z0-9_-]{0,14}[-_]?[0-9]{1,16}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/i.test(value)) return value;
   };
-  let seq = 0, objSeq = 0, dirty = true, snapshot = new Map(), interaction, opened, picked;
-  let scanCost = 0, interval = 0;
+  let seq = 0, objSeq = 0, dirty = true, snapshot = new Map(), boxed = new Set(), spoken = new Map(), interaction, opened, picked;
+  let scanCost = 0, interval = 0, downAt = 0, left;
   const sent = new Map();
 
   // Structural hints stay in this document. Never put a URL, field or type
@@ -951,6 +951,13 @@
   // What a person picks a value with, as opposed to types one into.
   const choosing = 'select,input[type=checkbox],input[type=radio],input[type=file],input[type=range],input[type=color],' +
     '[role=combobox],[role=checkbox],[role=radio],[role=option],[role=tab],[role=slider]';
+  // What a person types characters into; leaving one filled in counts the
+  // same as typing.
+  const textual = el => el.matches('textarea,[contenteditable=true],input:not([type=checkbox],[type=radio],' +
+    '[type=range],[type=file],[type=color],[type=button],[type=submit],[type=reset],[type=image])');
+  // A field, a choice or a switch: these only stand in for a record's own
+  // named button, never outrank it, whatever is done with them.
+  const fills = el => textual(el) || el.matches(choosing) || el.matches('[role=textbox],[role=switch]');
   // A link that goes nowhere is a button. Its address must not lend it the
   // number of the page it sits on.
   const bare = el => el.matches('a') &&
@@ -959,9 +966,11 @@
   // its own: only its class names the action.
   const iconLike = el => el.matches('i,em,span,svg,use') &&
     [...el.classList].some(token => /(?:^|[-_])icon(?:$|[-_])/i.test(token) || /^fa-/i.test(token));
-  // What a person presses, as opposed to a field or a way to another page.
-  const pressable = el => bare(el) || iconLike(el) || el.matches('button,[role=button],[role=menuitem],[role=switch],' +
-    'input[type=button],input[type=submit],[data-action],[data-operation],[onclick]:not(select,textarea,input)');
+  // What a person presses, as opposed to a field or a way to choose a value.
+  // A switch reads like a pushbutton in the DOM; fills() above is what keeps
+  // it from outranking a record's own named button.
+  const pressable = el => bare(el) || iconLike(el) || el.matches('button,[role=button],[role=menuitem],' +
+    'input[type=button],input[type=submit],[data-action],[data-operation],[role=switch],[onclick]:not(select,textarea,input)');
   // Set once something other than the page has restyled an element: a spot
   // with no mark of its own (below) then has no earlier look left to compare
   // a click against, so it stops counting until the page loads again.
@@ -1233,25 +1242,55 @@
   // systems bind these to toolbar actions. The browser answers some keys
   // itself (F12, Ctrl+C, ...), so those are never the page's to claim; F2 and
   // Delete keep acting on whatever a prior click or drag picked out, below.
-  const shortcut = event => (event.ctrlKey || event.metaKey ? /^(?:[bdegmqs]|Enter)$/i :
-    event.altKey ? /^[a-z0-9]$/i : /^F(?:[1346-9]|10)$/).test(event.key);
+  // Ctrl/Cmd+Enter is left to the ordinary Enter path below, so it still
+  // answers for a dialog's own opener instead of becoming an object-less
+  // press of its own. AltGr often reports as Ctrl and Alt together (or its
+  // own AltGraph modifier) while a person is only typing a character, not a
+  // shortcut.
+  const shortcut = event => !(event.getModifierState?.('AltGraph') || (event.ctrlKey && event.altKey)) &&
+    (event.ctrlKey || event.metaKey ? /^[bdegmqs]$/i :
+      event.altKey ? /^[a-z0-9]$/i : /^F(?:[1346-9]|10)$/).test(event.key);
+  // When the pointer last went down, and what a field answered for when a
+  // click right afterward landed on nothing: leaving it by clicking
+  // elsewhere on the page is the same act as the field's own evidence, not a
+  // withdrawal of it.
+  addEventListener('mousedown', event => { if (event.isTrusted) downAt = performance.now(); }, true);
   for (const name of ['click','change','keydown','submit','dragstart','drop']) {
     addEventListener(name, event => {
       if (!event.isTrusted) return;
-      // A toolbar shortcut has no control or record of its own to bind to.
-      if (name === 'keydown' && shortcut(event)) {
-        const at = performance.now();
+      const target = event.target instanceof Element ? event.target : undefined;
+      // A form with no save button of its own, or one that saves when a box
+      // is left, fires its own change handler here; record what it leaves
+      // behind before anything clears it.
+      if (name === 'change' && target && textual(target) && !target.closest(overlays)) {
         acted = true;
-        interaction = {button:{action:'unknown', state:'enabled', ...(clean() && {untouched:true})}, el:event.target, at, until:at + 2000};
+        filled(target);
+        left = interaction && {interaction, at: performance.now()};
         mark();
         return;
       }
-      if (name === 'keydown' && !['Enter',' ','F2','Delete'].includes(event.key)) return;
+      // A toolbar shortcut has no control or record of its own to bind to,
+      // unless it is typed while a dialog is open: then it still answers for
+      // whatever opened that dialog, below.
+      const shortcutPress = name === 'keydown' && shortcut(event);
+      if (shortcutPress && !((interaction || opened) && target?.closest(overlays))) {
+        const at = performance.now();
+        acted = true;
+        // Ctrl+S reads as the page's own save, no more usable than that is.
+        const action = /^s$/i.test(event.key) && !event.altKey ? 'edit' : 'unknown';
+        interaction = {button:{action, state:'enabled', ...(clean() && {untouched:true})}, el:target, key:true, at, until:at + 2000};
+        mark();
+        return;
+      }
+      if (name === 'keydown' && !shortcutPress && !['Enter',' ','F2','Delete'].includes(event.key)) return;
       let el = event.submitter;
       for (const node of event.composedPath()) {
         if (el) break;
         el = controlOf(node);
       }
+      // A shortcut that fell through to here, above, answers for the dialog
+      // around it, so it needs a starting element of its own to climb from.
+      if (!el && shortcutPress) el = target;
       // An icon library draws a row's whole control as a bare glyph: the
       // click lands on it directly, with no ancestor a selector would find.
       if (!el && event.target instanceof Element && iconLike(event.target)) el = event.target;
@@ -1281,19 +1320,25 @@
         forced = true;
         picked = undefined;
       }
-      if (!el) return;
+      if (!el) {
+        // A click landing on nothing, right after the mouse went down to
+        // leave a field that had just answered for a record, is the person
+        // clicking elsewhere on the page - not giving up that field's say.
+        if (name === 'click' && left && left.at >= downAt) interaction = left.interaction;
+        return;
+      }
       // A menu may unmount before its handler starts the request. Capture
       // only the associated control while the original row is still present.
       try {
         const item = floated ? undefined : itemFor(el, el.closest('[role=menu]') ? scan() : new Map(), true, forced);
         const at = performance.now();
         const within = el.closest(overlays);
-        if (item) interaction = {item:{...item, clicked:true}, el, at, until:at + 2000};
+        if (item) interaction = done({item:{...item, clicked:true}}, el, 2000);
         // The button of a confirmation or of a form in a dialog names no
         // record. It answers for the control that opened the dialog.
         else if (within && prior && at - prior.at < 600000) {
-          const held = prior.item ? 'item' : 'button';
-          const carried = {...prior[held]};
+          const side = prior.item ? 'item' : 'button';
+          const carried = {...prior[side]};
           if (pressable(el)) {
             // Its own words count when they name something. A word that only
             // confirms, or saves what is being created, keeps the opener's.
@@ -1301,7 +1346,7 @@
             if (verb && !(verb === 'edit' && carried.action === 'create')) carried.action = verb;
             carried.state = availability(el, true);
             // The record's own greyed control for this action still says no.
-            if (carried.action !== prior[held].action &&
+            if (carried.action !== prior[side].action &&
                 snapshot.get(carried.object + ':' + carried.action)?.state === 'disabled') carried.state = 'disabled';
           // A choice from the list the opener put up still speaks for the
           // opener, used though it was not typed into.
@@ -1313,10 +1358,10 @@
           if (tamper && carried.state === 'enabled') carried.tamper = tamper;
           // What was picked may have changed since the dialog opened.
           if (carried.untouched && (tamper || !clean())) delete carried.untouched;
-          interaction = {[held]: carried, el: prior.el, at, until:at + 2000};
+          interaction = {[side]: carried, el: prior.el, said: prior.said, at, until:at + 2000};
         } else {
           const button = buttonFor(el, forced);
-          if (button) interaction = {button, el, at, until:at + 2000};
+          if (button) interaction = done({button}, el, 2000);
         }
         // Anything chosen outside a dialog ends the one before it.
         if (!within || interaction) opened = interaction;
@@ -1328,19 +1373,20 @@
   // left filled in is itself an edit, since some forms save a few seconds
   // after the last keystroke with no button of their own; one inside a dialog
   // still answers for whatever opened the dialog, not for itself.
-  addEventListener('input', event => {
-    if (!(event.isTrusted && event.target.matches?.('textarea,[contenteditable=true],' +
-        'input:not([type=checkbox],[type=radio],[type=range],[type=file],[type=color])'))) return;
-    interaction = undefined;
-    const el = event.target, at = performance.now();
-    if (el.closest(overlays)) return;
-    try {
+  function filled(el) {
+    let act;
+    if (!el.closest(overlays)) try {
       const item = itemFor(el, new Map(), true), state = availability(el, true), tamper = tampered.get(el);
-      if (item) interaction = {item:{...item, clicked:true}, el, at, until:at + 5000};
+      if (item) act = {item:{...item, clicked:true}};
       else if (objectIn(el) === undefined && controlAction(el) === 'edit') {
-        interaction = {button:{action:'edit', state, ...(tamper ? {tamper} : clean() && {untouched:true})}, el, at, until:at + 5000};
+        act = {button:{action:'edit', state, ...(tamper ? {tamper} : clean() && {untouched:true})}};
       }
-    } catch {}
+      if (act) act = done(act, el, 5000);
+    } catch { act = undefined; }
+    interaction = act;
+  }
+  addEventListener('input', event => {
+    if (event.isTrusted && event.target instanceof Element && textual(event.target)) filled(event.target);
   }, true);
   function scan() {
     const found = new Map(), menus = new Map(), nodes = [];
@@ -1355,17 +1401,29 @@
       }
       if (el.matches(controls)) nodes.push(el);
     }
-    // A key whose only entries so far are fillable fields, not buttons (a
-    // date picker's input beside a row's "edit"): a box speaks for the record
-    // only until a real button for the same (object, action) turns up, and an
-    // enabled box among several then still beats a disabled or hidden one.
-    const boxes = new Set();
+    // A key whose only entries so far are fillable fields, switches or other
+    // choices, not pushbuttons (a date picker's input beside a row's "edit"):
+    // a box speaks for the record only until a real, visible button for the
+    // same (object, action) turns up, and an enabled box among several then
+    // still beats a disabled or hidden one.
+    const boxes = boxed = new Set();
+    spoken = new Map();
     for (const el of nodes) {
       scanCost += 16;
       const item = itemFor(el, menus);
-      if (!item) continue;
+      if (!item) {
+        // A toolbar or a form's own "save" names no record of its own; what
+        // it currently says is still worth keeping, by its verb, for the
+        // object-less button evidence a click on it (or on a field beside it)
+        // produces later.
+        const verb = !fills(el) && pressable(el) && objectIn(el) === undefined && controlAction(el);
+        if (verb && spoken.get(verb) !== 'enabled') spoken.set(verb, availability(el));
+        continue;
+      }
       const key = item.object + ':' + item.action;
-      const other = found.get(key), box = !pressable(el);
+      // A hidden button answers for nothing; inline editing commonly hides
+      // the row's own named button and leaves only the box to ask instead.
+      const other = found.get(key), box = fills(el) || !pressable(el) || item.state === 'hidden';
       // The edge accepts one entry per (object, action). Only an explicitly
       // selected control can break a tie between distinct response IDs.
       if (other === null || (other && other.source !== item.source)) {
@@ -1397,13 +1455,44 @@
     dirty = false;
     return menus;
   }
+  // What a record's own button for this, or a page-level one with no record,
+  // currently says - run after a fresh scan, so it is never a stale answer.
+  // A box's own verb stands for 'edit' here, the same as its fallback below.
+  function buttonSays(act) {
+    if (act.button) return spoken.get(act.button.action === 'unknown' && fills(act.el) ? 'edit' : act.button.action);
+    const key = act.item.object + ':' + act.item.action;
+    return boxed.has(key) ? undefined : snapshot.get(key)?.state;
+  }
+  // A box, a choice or a switch only stands in for a record's own button, so
+  // a script - or a shortcut, which names no control of its own either - must
+  // never use one to claim more than that button currently allows; a press
+  // answers for itself unless its own button has since gone grey. A switch a
+  // real click just used is the one exception: flipping it off is often the
+  // only way to reach its row's own edit, so only a script or a shortcut may
+  // still be turned down by the button it shares an action with.
+  function overruled(act, scripted) {
+    if (!(act.el instanceof Element)) return false; // a click borrowed from another frame
+    const says = act.said === 'enabled' ? undefined : buttonSays(act);
+    if (says === 'disabled') return scripted || act.key || (fills(act.el) && !act.el.matches('[role=switch]'));
+    return scripted && says === 'unknown';
+  }
+  // Scans ahead of building a record of an act, so `buttonSays` above never
+  // answers from a scan older than the act it judges; `said` keeps that
+  // answer for `overruled` to compare against what a later report asks for.
+  function done(part, el, lasts) {
+    if (dirty && scanCost < 16384 && interaction?.el !== el) scan();
+    const act = {...part, el, at: performance.now()};
+    return {...act, said: buttonSays(act), until: act.at + lasts};
+  }
+  // The act a request opened now would answer for, while it is still fresh.
+  const live = () => interaction && performance.now() < interaction.until ? interaction : undefined;
 
   // Coalesce DOM changes until actual traffic. Metadata-only reports still
   // link fresh origin responses to this document. No separate reporting IO.
   // Whether the code asking for a request now comes from outside the page.
   // Called from the wrapped fetch and XHR, so the caller is on the stack.
   const fromOutside = () => foreignRun > 0 || !fromPage(capture().stack);
-  function report(prefetch, outside) {
+  function report(prefetch, outside, act = live()) {
     if (seq >= 0xffffffff) return;
     const scripted = outside || fromOutside();
     examine();
@@ -1413,7 +1502,7 @@
     // not start says so beside it, for the gateway to weigh. A frame with
     // none of its own borrows only the click, keeping its own items and
     // bindings: a list an opened frame fetches on its own still gets bound.
-    const clicked = (interaction && now < interaction.until ? interaction : undefined) || borrowedClick();
+    const clicked = (act && now < act.until ? act : undefined) || borrowedClick();
     const current = clicked?.item;
     const unseen = observer.takeRecords();
     rename(unseen);
@@ -1421,8 +1510,9 @@
     if (dirty && ((clicked && now - clicked.at < 1000) || scanCost < 16384)) scan();
     const stamp = {v:1, page, seq:++seq, prefetch, items:[]};
     if (scripted) stamp.scripted = true;
-    // The state at the click, as for a record's control.
-    if (clicked?.button) stamp.button = clicked.button;
+    // The state at the click, as for a record's control - unless its record's
+    // own button has since said otherwise, and this act may no longer use it.
+    if (clicked?.button) stamp.button = {...clicked.button, ...(overruled(clicked, scripted) && {state: buttonSays(clicked)})};
     if (overflowed) stamp.tamper = overflowed;
     // A toolbar acts on rows that carry no control of their own.
     for (const row of shifted) {
@@ -1450,7 +1540,8 @@
       // never downgrade a click's own reading to unknown.
       const known = snapshot.get(preferred), tamper = known?.tamper || current.tamper;
       // A later answer may have listed the record again.
-      entries.unshift([preferred, {...current, ...(known && {source:known.source}), ...(tamper && {tamper})}]);
+      entries.unshift([preferred, {...current, ...(known && {source:known.source}),
+        ...(overruled(clicked, scripted) && {state: buttonSays(clicked)}), ...(tamper && {tamper})}]);
     }
     for (const [key, item] of entries) {
       if (key === preferred && stamp.items.length) continue;
@@ -1586,8 +1677,9 @@
     try {
       const target = args.length <= 1 && local(url);
       // A library may send from a later task; the call that opened it is
-      // still the caller's.
-      if (target) requests.set(this, {url:target, prefetch:background(target), outside:fromOutside()});
+      // still the caller's, and the act it was opened under is the one it
+      // still answers for, not whatever is live by the time it finally sends.
+      if (target) requests.set(this, {url:target, prefetch:background(target), outside:fromOutside(), act:live()});
     } catch {}
     return result;
   };
@@ -1604,7 +1696,7 @@
     const state = requests.get(this);
     requests.delete(this);
     try {
-      const event = state && report(state.prefetch, state.outside);
+      const event = state && report(state.prefetch, state.outside, state.act);
       if (event) {
         setRequestHeader.call(this, header, event.encoded);
         const ready = () => {

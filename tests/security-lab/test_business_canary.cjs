@@ -84,6 +84,28 @@ const app = `addEventListener('DOMContentLoaded', () => {
   // Ant Design numbers its own menu entries; that number is not a record id.
   el('box').insertAdjacentHTML('afterend',
     '<div data-menu-id="9"><button id=menuitem onclick="sendSoon()">menuitem</button></div>');
+  // A box only answers for a record when it has no real, visible button for
+  // the same action; it never overrides a greyed one, but a box still
+  // answers when the only button for the action is hidden (inline editing).
+  el('box').insertAdjacentHTML('afterend',
+    '<table><tbody><tr data-id="530"><td><input id=box530 value=1></td>' +
+    '<td><button id=edit530 disabled>编辑</button></td></tr>' +
+    '<tr data-id="531"><td><input type=checkbox role=switch id=switch531></td>' +
+    '<td><button id=edit531 disabled>编辑</button></td></tr>' +
+    '<tr data-id="532"><td><span contenteditable="true" id=cell532>x</span></td>' +
+    '<td><button id=edit532 style="display:none">编辑</button></td></tr></tbody></table>');
+  // The dialog's own confirm button names no record; Ctrl+Enter and a
+  // character typed with AltGr must not lose track of who opened it.
+  el('box').insertAdjacentHTML('afterend',
+    '<table><tbody><tr data-id="533"><td><button id=open533>审批</button></td></tr></tbody></table>' +
+    '<div id=dlg533 role="dialog" style="display:none"><textarea id=why533></textarea>' +
+    '<button id=confirm533 onclick="sendSoon()">确定</button></div>');
+  el('open533').onclick = () => { el('dlg533').style.display = 'block'; el('why533').focus(); };
+  // A record often has to be switched off before it can be edited; a genuine
+  // press of its own enabled switch, sent by the page, still counts.
+  el('box').insertAdjacentHTML('afterend',
+    '<table><tbody><tr data-id="536"><td><input type=checkbox role=switch id=switch536 onclick="sendSoon()"></td>' +
+    '<td><button id=edit536 disabled>编辑</button></td></tr></tbody></table>');
   fetch('/api/rows').then(response => response.json());
   const sheet = () => Object.assign(document.createElement('link'), {rel:'stylesheet', href:'/reveal.css'});
   window.addSheet = () => document.head.appendChild(sheet());
@@ -537,8 +559,125 @@ async function main() {
       await tab.context.close();
       checks++;
     }
+    // Ctrl+S is the page's own save, no less usable than that is.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.keyboard.press('Control+s');
+      await tab.page.evaluate(() => sendSoon());
+      await sent;
+      assert.equal(tab.reports.at(-1).button?.action, 'edit', 'Ctrl+S reports the same action as the page\'s own save');
+      await tab.context.close();
+      checks++;
+    }
     // A console-driven cursor change now leaves the same mark a class would.
     await expect('console cursor style', ['script'], tab => tab.run("document.getElementById('cursor').style.cursor = ''"));
+    // A disabled button for an action still outranks a box that shares it,
+    // whatever is typed into the box.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#box530');
+      await tab.page.keyboard.type('2');
+      await tab.page.evaluate(() => sendSoon());
+      await sent;
+      const item = tab.reports.at(-1).items.find(i => i.object === '530' && i.action === 'edit');
+      assert.equal(item?.state, 'disabled', 'a disabled button for the action still outranks a filled-in box');
+      await tab.context.close();
+      checks++;
+    }
+    // A switch reads like a pushbutton but is a choice like a checkbox; sent
+    // from the console rather than by the page, it does not outrank the
+    // record's own disabled button.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#switch531');
+      await tab.page.evaluate(() => sendSoon());
+      await sent;
+      const item = tab.reports.at(-1).items.find(i => i.object === '531' && i.action === 'edit');
+      assert.equal(item?.state, 'disabled', 'a switch used from the console does not outrank the record\'s own disabled button');
+      await tab.context.close();
+      checks++;
+    }
+    // A record often must be switched off before it can be edited: a real
+    // press of its own enabled switch, sent by the page itself, still counts
+    // even though the record's own edit button is disabled.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#switch536');
+      await sent;
+      const item = tab.reports.at(-1).items.find(i => i.object === '536' && i.action === 'edit');
+      assert.equal(item?.state, 'enabled', 'a real press of an enabled switch counts even beside a disabled edit button');
+      await tab.context.close();
+      checks++;
+    }
+    // A hidden button answers for nothing; inline editing commonly hides the
+    // row's own named button and leaves only the box to ask instead.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#cell532');
+      await tab.page.keyboard.type('y');
+      await tab.page.evaluate(() => sendSoon());
+      await sent;
+      const item = tab.reports.at(-1).items.find(i => i.object === '532' && i.action === 'edit');
+      assert.equal(item?.state, 'enabled', 'a box still answers when the record\'s only button for the action is hidden');
+      assert.equal(item?.clicked, true, 'typing into the box counts as using it');
+      await tab.context.close();
+      checks++;
+    }
+    // A click on nothing, right after leaving a filled-in box, is the person
+    // clicking elsewhere on the page, not giving up the box's own evidence.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#box530');
+      await tab.page.keyboard.type('3');
+      // A point just inside the page, outside any element: body's own
+      // margin lands on <html>, not on the page's very first button.
+      await tab.page.mouse.click(2, 2);
+      await tab.page.evaluate(() => sendSoon());
+      await sent;
+      const item = tab.reports.at(-1).items.find(i => i.object === '530' && i.action === 'edit');
+      assert.equal(item?.clicked, true, 'a blank click right after leaving a box does not erase its evidence');
+      await tab.context.close();
+      checks++;
+    }
+    // Ctrl+Enter in a dialog must still answer for the control that opened
+    // it, not look like an object-less toolbar shortcut.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#open533');
+      await tab.page.keyboard.type('ok');
+      await tab.page.keyboard.press('Control+Enter');
+      await tab.page.evaluate(() => sendSoon());
+      await sent;
+      const item = tab.reports.at(-1).items.find(i => i.object === '533' && i.action === 'approve');
+      assert.equal(item?.clicked, true, 'Ctrl+Enter in a dialog still answers for the control that opened it');
+      await tab.context.close();
+      checks++;
+    }
+    // AltGr often reports as Ctrl and Alt together while a person is only
+    // typing a character in the dialog, not pressing a shortcut.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#open533');
+      await tab.page.keyboard.down('Control');
+      await tab.page.keyboard.down('Alt');
+      await tab.page.keyboard.press('q');
+      await tab.page.keyboard.up('Alt');
+      await tab.page.keyboard.up('Control');
+      await tab.page.click('#confirm533');
+      await sent;
+      const item = tab.reports.at(-1).items.find(i => i.object === '533' && i.action === 'approve');
+      assert.equal(item?.clicked, true, 'typing a character with AltGr in a dialog is not mistaken for a shortcut');
+      await tab.context.close();
+      checks++;
+    }
     // The first style element of the document holds the .off rule.
     await expect('elements panel removes a style', ['dom_edit'], async tab =>
       tab.cdp.send('DOM.removeNode', {nodeId:await tab.node('style')}));
