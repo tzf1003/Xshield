@@ -69,6 +69,21 @@ const app = `addEventListener('DOMContentLoaded', () => {
   // its own besides the one link.
   el('box').insertAdjacentHTML('afterend',
     '<ul><li class=disabled><a href="#" id=page2 onclick="sendSoon()">2</a></li></ul>');
+  // Font Awesome and an open Bootstrap 3 modal both carry aria-hidden on what
+  // is plainly on screen; only [hidden] names a real hiding.
+  el('box').insertAdjacentHTML('afterend',
+    '<button id=ariahidden aria-hidden="true" onclick="sendSoon()">ariahidden</button>');
+  // A home-grown page writes a word's own press handler, with nothing a
+  // selector would find on the word itself.
+  el('box').insertAdjacentHTML('afterend', '<span id=heardword>heardword</span>');
+  el('heardword').addEventListener('click', () => sendSoon());
+  // A combobox or date picker draws its own read-only input over the real
+  // one; pressing it directly is no different from pressing its opener.
+  el('box').insertAdjacentHTML('afterend',
+    '<input id=combo role=combobox readonly onclick="sendSoon()">');
+  // Ant Design numbers its own menu entries; that number is not a record id.
+  el('box').insertAdjacentHTML('afterend',
+    '<div data-menu-id="9"><button id=menuitem onclick="sendSoon()">menuitem</button></div>');
   fetch('/api/rows').then(response => response.json());
   const sheet = () => Object.assign(document.createElement('link'), {rel:'stylesheet', href:'/reveal.css'});
   window.addSheet = () => document.head.appendChild(sheet());
@@ -468,6 +483,62 @@ async function main() {
       await tab.context.close();
       checks++;
     }
+    // aria-hidden is read-screen-only; a plainly visible button still counts.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#ariahidden');
+      await sent;
+      assert.equal(tab.reports.at(-1).button.state, 'enabled', 'aria-hidden on a button plainly on screen does not hide it');
+      await tab.context.close();
+      checks++;
+    }
+    // A word with only its own listener, nothing a selector would find.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#heardword');
+      await sent;
+      assert.equal(tab.reports.at(-1).button.state, 'enabled', 'a word the page itself wired up is still a control');
+      await tab.context.close();
+      checks++;
+    }
+    // Pressing a combobox or date picker's own read-only input directly.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#combo');
+      await sent;
+      assert.equal(tab.reports.at(-1).button.state, 'enabled', 'a just-pressed combobox\'s own read-only input is not disabled');
+      await tab.context.close();
+      checks++;
+    }
+    // A menu's own numbering names no record; the item is still a control.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#menuitem');
+      await sent;
+      const report = tab.reports.at(-1);
+      assert.ok(!report.items.some(item => item.object === '9'), 'data-menu-id is not a record id');
+      assert.equal(report.button?.state, 'enabled', 'the menu item itself still reports as a button');
+      await tab.context.close();
+      checks++;
+    }
+    // A toolbar shortcut has no control or record of its own to bind to.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.keyboard.press('F3');
+      await tab.page.evaluate(() => sendSoon());
+      await sent;
+      assert.deepEqual(tab.reports.at(-1).button, {action:'unknown', state:'enabled', untouched:true},
+        'an F-key shortcut reports an object-less button');
+      await tab.context.close();
+      checks++;
+    }
+    // A console-driven cursor change now leaves the same mark a class would.
+    await expect('console cursor style', ['script'], tab => tab.run("document.getElementById('cursor').style.cursor = ''"));
     // The first style element of the document holds the .off rule.
     await expect('elements panel removes a style', ['dom_edit'], async tab =>
       tab.cdp.send('DOM.removeNode', {nodeId:await tab.node('style')}));

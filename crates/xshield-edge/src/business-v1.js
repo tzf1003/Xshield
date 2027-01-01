@@ -159,7 +159,7 @@
   }
   // A style assignment reaches no prototype, so the properties that decide
   // whether a control shows are redefined on each style object as it is read.
-  const usability = ['display', 'visibility', 'opacity', 'pointer-events', 'content-visibility'];
+  const usability = ['display', 'visibility', 'opacity', 'pointer-events', 'content-visibility', 'cursor'];
   const layout = ['width', 'height', 'max-width', 'max-height', 'transform'];
   const styled = new WeakMap();
   const noteStyle = (declaration, name) => {
@@ -299,15 +299,19 @@
   const acts = ['click', 'dblclick', 'contextmenu', 'mousedown', 'mouseup', 'pointerdown', 'pointerup',
     'keydown', 'keyup', 'input', 'change', 'submit', 'drop', 'dragend'];
   const standIns = new WeakMap();
+  // A template builds a press out of a word, a picture or a cell by listening
+  // on it itself, with nothing on the element a selector could find; see spot().
+  const heard = new WeakSet();
   const {addEventListener: listen, removeEventListener: unlisten} = EventTarget.prototype;
   EventTarget.prototype.addEventListener = function(type, listener, ...rest) {
     let used = listener;
     try {
-      if (acts.includes(type) && (typeof listener === 'function' || typeof listener?.handleEvent === 'function') &&
-          !fromPage(capture().stack)) {
-        used = standIns.get(listener) || asForeign(typeof listener === 'function' ? listener :
-          event => listener.handleEvent(event));
-        standIns.set(listener, used);
+      if (acts.includes(type) && (typeof listener === 'function' || typeof listener?.handleEvent === 'function')) {
+        if (!fromPage(capture().stack)) {
+          used = standIns.get(listener) || asForeign(typeof listener === 'function' ? listener :
+            event => listener.handleEvent(event));
+          standIns.set(listener, used);
+        } else if (/^(?:dbl)?click$|^(?:mouse|pointer)(?:down|up)$/.test(type) && this instanceof Element) heard.add(this);
       }
     } catch {}
     return listen.call(this, type, used, ...rest);
@@ -799,6 +803,9 @@
         const attr = el.attributes[i];
         if (!attr.name.startsWith('data-') || !idKey(attr.name.slice(5))) continue;
         const value = identifier(attr.value);
+        // A menu numbers its own entries (Ant Design), not the row below it;
+        // a data- attribute with no digit in it names nothing to begin with.
+        if (attr.name === 'data-menu-id' || (!value && !/\d/.test(attr.value))) continue;
         const hint = collection(attr.name.slice(5));
         if (!value || (id && value !== id) || (kind && hint && kind !== hint)) return null;
         id = value;
@@ -831,8 +838,14 @@
     }
     return false;
   }
-  function availability(el) {
-    let disabled = el.matches(':disabled,[readonly],[aria-readonly=true]');
+  // `pressed`: a person just used this very control, so its own read-only
+  // input (a combobox or a date picker draws one to hold the chosen text) is
+  // no obstacle, and neither is an invisible box a library lays over a drawn
+  // one. `opened`: the control has a list or a calendar up, where read-only
+  // means only that it cannot be typed into, not that it cannot be used.
+  function availability(el, pressed, opened) {
+    let disabled = el.matches(':disabled') || (!opened && !(pressed && el.matches('[role=combobox],[aria-haspopup]')) &&
+      el.matches('[readonly],[aria-readonly=true]'));
     let pending = false;
     // A library switch hides its input and draws the control around it.
     if (el.matches('input[role=switch]') && !el.getBoundingClientRect().width && el.parentElement) el = el.parentElement;
@@ -846,8 +859,11 @@
     for (let i = 0; el; i++, el = el.parentElement) {
       if (i >= 32) return 'unknown';
       const style = getComputedStyle(el);
-      if (el.matches('[hidden],[aria-hidden=true]') ||
-          style.display === 'none' || style.opacity === '0' || style.contentVisibility === 'hidden') return 'hidden';
+      // aria-hidden is read-screen-only (Bootstrap 3's open modal and Font
+      // Awesome's icons both carry it on what is plainly on screen); [hidden]
+      // still counts, since the browser itself stops rendering it.
+      if (el.matches('[hidden]') ||
+          style.display === 'none' || (!pressed && style.opacity === '0') || style.contentVisibility === 'hidden') return 'hidden';
       disabled ||= el.matches('[disabled],[inert],[aria-disabled=true]');
       pending ||= el.matches('[aria-busy=true]');
     }
@@ -926,7 +942,15 @@
   }
 
   // A link without an address is how several libraries draw a row's actions.
-  const controls = 'button,a,input,textarea,select,[contenteditable=true],[role=button],[role=link],[role=menuitem],[role=textbox],[role=switch],[data-action],[data-operation]';
+  // Old pages write the press straight into the tag instead of using one of
+  // these elements, on a word, a picture or a cell.
+  const controls = 'button,a,input,textarea,select,[contenteditable=true],[role=button],[role=link],[role=menuitem],[role=textbox],[role=switch],[data-action],[data-operation],' +
+    ['span', 'img', 'i', 'em', 'b', 'strong', 'u', 'font', 'svg', 'td', 'div', 'p', 'area'].map(tag => tag + '[onclick]').join();
+  // A box drawn around other controls is not a control of its own.
+  const lone = el => !el.matches('[onclick]:not(button,a,input)') || !el.querySelector(controls);
+  // What a person picks a value with, as opposed to types one into.
+  const choosing = 'select,input[type=checkbox],input[type=radio],input[type=file],input[type=range],input[type=color],' +
+    '[role=combobox],[role=checkbox],[role=radio],[role=option],[role=tab],[role=slider]';
   // A link that goes nowhere is a button. Its address must not lend it the
   // number of the page it sits on.
   const bare = el => el.matches('a') &&
@@ -937,15 +961,32 @@
     [...el.classList].some(token => /(?:^|[-_])icon(?:$|[-_])/i.test(token) || /^fa-/i.test(token));
   // What a person presses, as opposed to a field or a way to another page.
   const pressable = el => bare(el) || iconLike(el) || el.matches('button,[role=button],[role=menuitem],[role=switch],' +
-    'input[type=button],input[type=submit],[data-action],[data-operation]');
+    'input[type=button],input[type=submit],[data-action],[data-operation],[onclick]:not(select,textarea,input)');
+  // Set once something other than the page has restyled an element: a spot
+  // with no mark of its own (below) then has no earlier look left to compare
+  // a click against, so it stops counting until the page loads again.
+  let restyled = false;
+  // A word, a picture or a cell the page made pressable with no mark a
+  // selector finds: its own onclick, a listener it registered itself (heard),
+  // or, for the clicked node itself, a hand cursor the row it sits in does
+  // not already carry (a row-wide hand does not make every cell in it one).
+  function spot(node) {
+    const row = node.closest(rows), handRow = row && getComputedStyle(row).cursor === 'pointer';
+    for (let el = node, i = 0; el && el !== row && el !== document.body && i < 4; i++, el = el.parentElement) {
+      if (el.querySelector(controls)) return;
+      if (typeof el.onclick === 'function' || heard.has(el) || (!i && !handRow && getComputedStyle(el).cursor === 'pointer')) {
+        return clean() && !restyled ? el : undefined;
+      }
+    }
+  }
   // A clicked control counts even when its words name no action. `forced`
   // is the row or dragged element a prior click or drag picked out, with no
   // control of its own, offered again for a key or a drop that followed it.
   function itemFor(el, menus, clicked, forced) {
     if (localContext && el.matches('form[data-order-id] select[name=option]')) return;
     const target = bare(el) ? undefined : link(el);
-    if (el.matches('a[href]') && !target && !bare(el)) return;
-    const verb = controlAction(el, target) || (clicked && (pressable(el) || forced) ? 'unknown' : undefined);
+    if ((el.matches('a[href]') && !target && !bare(el)) || !lone(el)) return;
+    const verb = controlAction(el, target) || (clicked && (pressable(el) || el.matches(choosing) || forced) ? 'unknown' : undefined);
     if (!verb) return;
     const row = objectIn(el);
     if (row === null) return;
@@ -957,7 +998,7 @@
     if (!object) return;
     const data = resolve(object, ref?.kind || (target?.id && target.kind), ref?.cell && routeKind(new URL(location.href)));
     if (!data) return;
-    const state = availability(el);
+    const state = availability(el, clicked);
     if (state === 'enabled' || state === 'disabled') data.shown = true;
     const cause = state === 'enabled' && (ref?.moved || tampered.get(el));
     return {source: data.source, object, action: verb, state, ...(cause && {tamper: cause})};
@@ -1043,6 +1084,10 @@
         const lifted = liftable.includes(record.attributeName) && record.oldValue !== null &&
           !target.hasAttribute(record.attributeName);
         const cause = foreign(target, record.attributeName);
+        // <html> and <body> carry a translator's or a theme switcher's own
+        // marks; a spot's lack of an earlier look to compare against is a
+        // page-wide concern, not one those two trigger by themselves.
+        if (cause && target !== document.documentElement && target !== document.body) restyled = true;
         if (cause && lifted && choice(target)) taint(target, cause);
         blame(target, cause, false, lifted);
         continue;
@@ -1093,7 +1138,7 @@
     }
     // Loaded guards the parser, whose style elements are not changes. This runs
     // after the page's own changes are recorded, so they are not blamed here.
-    if (styles && loaded) revealed(styles);
+    if (styles && loaded) { revealed(styles); restyled = true; }
   }
   // Controls that became usable with no element change may have had their
   // style rules edited.
@@ -1169,22 +1214,39 @@
     rename(observer.takeRecords());
     return loaded && !touched && !overflowed && document.visibilityState !== 'hidden';
   }
-  function buttonFor(el) {
-    if (!(el.matches('button,[role=button],[role=menuitem],input[type=button],input[type=submit]') ||
-        bare(el)) || objectIn(el) !== undefined) return;
+  // `forced` is a row a prior click or drag picked out, with no button of its
+  // own, offered again for a shortcut with no record of its own either.
+  function buttonFor(el, forced) {
+    if (!(forced || el.matches('button,[role=button],[role=menuitem],input[type=button],input[type=submit],[onclick]') ||
+        el.matches(choosing) || bare(el)) || objectIn(el) !== undefined) return;
     const action = controlAction(el) || 'unknown';
-    const state = availability(el), untouched = clean();
+    const state = availability(el, true), untouched = clean();
     const tamper = state === 'enabled' && tampered.get(el);
     return {action, state, ...(tamper && {tamper}), ...(untouched && !tamper && {untouched})};
   }
   // Dialogs, and the lists and panels they open elsewhere in the page.
-  const overlays = 'dialog,[role=dialog],[role=alertdialog],[aria-modal=true],[role=listbox],[role=tooltip],.modal,.el-popper,.ant-select-dropdown,.ant-picker-dropdown,.ant-popover';
+  const overlays = 'dialog,[role=dialog],[role=alertdialog],[aria-modal=true],[role=listbox],[role=tooltip],.modal,.el-popper,.ant-select-dropdown,.ant-picker-dropdown,.ant-popover,.ant-dropdown';
   // The control itself, or the switch that a library draws around.
   const controlOf = node => node instanceof Element &&
-    (node.matches(controls) ? node : node.querySelector(':scope > [role=switch]'));
-  for (const name of ['click','keydown','submit','dragstart','drop']) {
+    ((node.matches(controls) && lone(node) || node.matches(choosing)) ? node : node.querySelector(':scope > [role=switch]'));
+  // A shortcut with no place of its own on the page: medical and office
+  // systems bind these to toolbar actions. The browser answers some keys
+  // itself (F12, Ctrl+C, ...), so those are never the page's to claim; F2 and
+  // Delete keep acting on whatever a prior click or drag picked out, below.
+  const shortcut = event => (event.ctrlKey || event.metaKey ? /^(?:[bdegmqs]|Enter)$/i :
+    event.altKey ? /^[a-z0-9]$/i : /^F(?:[1346-9]|10)$/).test(event.key);
+  for (const name of ['click','change','keydown','submit','dragstart','drop']) {
     addEventListener(name, event => {
-      if (!event.isTrusted || (name === 'keydown' && !['Enter',' ','F2','Delete'].includes(event.key))) return;
+      if (!event.isTrusted) return;
+      // A toolbar shortcut has no control or record of its own to bind to.
+      if (name === 'keydown' && shortcut(event)) {
+        const at = performance.now();
+        acted = true;
+        interaction = {button:{action:'unknown', state:'enabled', ...(clean() && {untouched:true})}, el:event.target, at, until:at + 2000};
+        mark();
+        return;
+      }
+      if (name === 'keydown' && !['Enter',' ','F2','Delete'].includes(event.key)) return;
       let el = event.submitter;
       for (const node of event.composedPath()) {
         if (el) break;
@@ -1199,13 +1261,22 @@
       acted = true;
       // A row dragged, or merely clicked with no control of its own, may be
       // what a key pressed afterward, or what is dropped, acts on: a desktop
-      // list's way of picking a record before a shortcut or a move.
-      let forced = false;
-      if (el) {
+      // list's way of picking a record before a shortcut or a move. A click
+      // with nothing a selector finds may still land on a word, picture or
+      // cell the page made pressable on its own (spot), or on an item of a
+      // list a control already opened (floated), which answers for that
+      // control rather than for anything of its own.
+      let forced = false, floated = false;
+      if (!el && name === 'click' && event.target instanceof Element) {
+        floated = !!prior && !!event.target.closest(overlays);
+        el = floated ? event.target : spot(event.target);
+        forced = !!el;
+      }
+      if (el && !forced) {
         picked = undefined;
       } else if ((name === 'click' || name === 'dragstart') && event.target instanceof Element) {
         picked = {row: event.target, at: performance.now()};
-      } else if ((name === 'keydown' || name === 'drop') && picked && performance.now() - picked.at < 5000) {
+      } else if ((name === 'keydown' || name === 'drop') && !el && picked && performance.now() - picked.at < 5000) {
         el = picked.row;
         forced = true;
         picked = undefined;
@@ -1214,10 +1285,10 @@
       // A menu may unmount before its handler starts the request. Capture
       // only the associated control while the original row is still present.
       try {
-        const item = itemFor(el, el.closest('[role=menu]') ? scan() : new Map(), true, forced);
+        const item = floated ? undefined : itemFor(el, el.closest('[role=menu]') ? scan() : new Map(), true, forced);
         const at = performance.now();
         const within = el.closest(overlays);
-        if (item) interaction = {item:{...item, clicked:true}, at, until:at + 2000};
+        if (item) interaction = {item:{...item, clicked:true}, el, at, until:at + 2000};
         // The button of a confirmation or of a form in a dialog names no
         // record. It answers for the control that opened the dialog.
         else if (within && prior && at - prior.at < 600000) {
@@ -1228,20 +1299,24 @@
             // confirms, or saves what is being created, keeps the opener's.
             const verb = controlAction(el);
             if (verb && !(verb === 'edit' && carried.action === 'create')) carried.action = verb;
-            carried.state = availability(el);
+            carried.state = availability(el, true);
             // The record's own greyed control for this action still says no.
             if (carried.action !== prior[held].action &&
                 snapshot.get(carried.object + ':' + carried.action)?.state === 'disabled') carried.state = 'disabled';
+          // A choice from the list the opener put up still speaks for the
+          // opener, used though it was not typed into.
+          } else if (floated && prior.el?.isConnected && prior.el.matches('input')) {
+            carried.state = availability(prior.el, true, true);
           }
-          const tamper = carried.tamper || tampered.get(el);
+          const tamper = carried.tamper || tampered.get(el) || (floated && tampered.get(prior.el));
           delete carried.tamper;
           if (tamper && carried.state === 'enabled') carried.tamper = tamper;
           // What was picked may have changed since the dialog opened.
           if (carried.untouched && (tamper || !clean())) delete carried.untouched;
-          interaction = {[held]: carried, at, until:at + 2000};
+          interaction = {[held]: carried, el: prior.el, at, until:at + 2000};
         } else {
-          const button = buttonFor(el);
-          if (button) interaction = {button, at, until:at + 2000};
+          const button = buttonFor(el, forced);
+          if (button) interaction = {button, el, at, until:at + 2000};
         }
         // Anything chosen outside a dialog ends the one before it.
         if (!within || interaction) opened = interaction;
@@ -1249,10 +1324,23 @@
       mark();
     }, true);
   }
-  // Typing is the person's next act, so what follows is not the click's.
+  // Typing is the person's next act, so what follows is not the click's. A box
+  // left filled in is itself an edit, since some forms save a few seconds
+  // after the last keystroke with no button of their own; one inside a dialog
+  // still answers for whatever opened the dialog, not for itself.
   addEventListener('input', event => {
-    if (event.isTrusted && event.target.matches?.('textarea,[contenteditable=true],' +
-        'input:not([type=checkbox],[type=radio],[type=range],[type=file],[type=color])')) interaction = undefined;
+    if (!(event.isTrusted && event.target.matches?.('textarea,[contenteditable=true],' +
+        'input:not([type=checkbox],[type=radio],[type=range],[type=file],[type=color])'))) return;
+    interaction = undefined;
+    const el = event.target, at = performance.now();
+    if (el.closest(overlays)) return;
+    try {
+      const item = itemFor(el, new Map(), true), state = availability(el, true), tamper = tampered.get(el);
+      if (item) interaction = {item:{...item, clicked:true}, el, at, until:at + 5000};
+      else if (objectIn(el) === undefined && controlAction(el) === 'edit') {
+        interaction = {button:{action:'edit', state, ...(tamper ? {tamper} : clean() && {untouched:true})}, el, at, until:at + 5000};
+      }
+    } catch {}
   }, true);
   function scan() {
     const found = new Map(), menus = new Map(), nodes = [];
@@ -1267,20 +1355,37 @@
       }
       if (el.matches(controls)) nodes.push(el);
     }
+    // A key whose only entries so far are fillable fields, not buttons (a
+    // date picker's input beside a row's "edit"): a box speaks for the record
+    // only until a real button for the same (object, action) turns up, and an
+    // enabled box among several then still beats a disabled or hidden one.
+    const boxes = new Set();
     for (const el of nodes) {
       scanCost += 16;
       const item = itemFor(el, menus);
       if (!item) continue;
       const key = item.object + ':' + item.action;
-      const other = found.get(key);
+      const other = found.get(key), box = !pressable(el);
       // The edge accepts one entry per (object, action). Only an explicitly
       // selected control can break a tie between distinct response IDs.
       if (other === null || (other && other.source !== item.source)) {
         found.set(key, null);
         continue;
       }
+      // A box never overrides a button already found, and never overrides
+      // another box unless this one is enabled.
+      if (other && box && !(boxes.has(key) && item.state === 'enabled')) {
+        if (item.tamper) other.tamper ||= item.tamper;
+        continue;
+      }
       if (other?.tamper) item.tamper ||= other.tamper;
-      if (other && other.state !== item.state) {
+      // The first button for this key always replaces whatever box held it.
+      if (!box && boxes.delete(key)) {
+        found.set(key, item);
+        continue;
+      }
+      if (box) boxes.add(key);
+      else if (other && other.state !== item.state) {
         if (item.state === 'hidden') continue;
         if (other.state !== 'hidden') item.state = 'unknown';
       }
@@ -1338,12 +1443,14 @@
     const beside = item => item.object === current?.object;
     if (current) entries.sort(([, a], [, b]) => beside(b) - beside(a));
     if (preferred) {
-      // The state at the click counts. A menu closes and a button locks itself
-      // before the request leaves.
+      // The state at the click counts, not a passive scan's: a menu closes
+      // and a button locks itself before the request leaves, and a background
+      // scan reads a combobox or date picker without knowing it was just
+      // pressed (see availability()'s pressed argument), so it alone must
+      // never downgrade a click's own reading to unknown.
       const known = snapshot.get(preferred), tamper = known?.tamper || current.tamper;
       // A later answer may have listed the record again.
-      entries.unshift([preferred, {...current, ...(known && {source:known.source}),
-        ...(known?.state === 'unknown' && {state:'unknown'}), ...(tamper && {tamper})}]);
+      entries.unshift([preferred, {...current, ...(known && {source:known.source}), ...(tamper && {tamper})}]);
     }
     for (const [key, item] of entries) {
       if (key === preferred && stamp.items.length) continue;
