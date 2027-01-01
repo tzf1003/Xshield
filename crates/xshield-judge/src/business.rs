@@ -2,6 +2,7 @@
 //! untrusted values before entering the session lock. Only the owned model input
 //! leaves the lock. Dispatch checks the same targets again by gateway request ID.
 mod authored;
+mod envelope;
 mod files;
 mod formats;
 mod html;
@@ -32,6 +33,7 @@ use xshield_core::context::SiteSpec;
 use xshield_core::context::business::{BusinessInput, PageReport, Part};
 use xshield_core::kind::{kind_of, kind_words, singular};
 
+pub(crate) use envelope::{Envelopes, Stance};
 pub(crate) use files::{FileAddress, Files};
 pub(crate) use html::{navigation::document_template, style_digest, workflow::incomplete_editor};
 pub(crate) use names::{Kinds, Names};
@@ -67,6 +69,8 @@ pub(crate) struct Shared {
     pub written: Written,
     /// The columns that number the records of the origin.
     pub columns: Columns,
+    /// Whether the origin speaks JSON-RPC.
+    pub envelopes: Envelopes,
 }
 
 /// Native choices are audit output only. Never expose them to the model.
@@ -184,6 +188,11 @@ impl Action {
             "create" | "add" | "insert" | "new" => Some(Self::Create),
             _ => None,
         }
+    }
+
+    /// Whether somebody needs a control for it.
+    fn changes(self) -> bool {
+        !matches!(self, Self::View | Self::Create)
     }
 
     fn name(self) -> &'static str {

@@ -25,6 +25,7 @@ use xshield_core::context::business::{
 };
 
 use self::digits::plain_digits;
+use super::envelope::{self, Asked, Stance};
 use super::numbers;
 use super::place::Place;
 use super::reads::Beyond;
@@ -66,6 +67,7 @@ pub(super) struct Open {
     pub(super) obscure: bool,
     /// The request reads what belongs to the login, unless it is vague.
     pub(super) listable: bool,
+    pub(super) by: filters::Conditions,
 }
 
 // The wire format carries an ordered union of fields. Keep row membership
@@ -94,8 +96,11 @@ pub(super) struct Submitted {
     pub(super) last_word: bool,
     // That word looks like a random code, such as `kRbQ`.
     code: bool,
-    // What the verb in that word would do, if the word is no title.
-    verb: Option<(&'static str, bool)>,
+    // What the request would do by that word, if the word is no title.
+    verb: Option<Meaning>,
+    /// The change that the request names, although another of its words is not
+    /// known, and so its action.
+    pub(super) told: Option<Action>,
     pub(super) open: Open,
     /// What the fields called their numbers.
     pub(super) numbers: Vec<numbers::Sent>,
@@ -517,6 +522,10 @@ pub struct RequestEvidence<'a> {
     pub(super) word: Option<String>,
     pub(super) report: Option<Report>,
     pub(super) sent: HashSet<Digest16>,
+    // How the `id` of a JSON-RPC call reads at this address.
+    pub(super) stance: Stance,
+    // What the answer may teach about JSON-RPC.
+    pub(crate) asked: Option<Asked>,
     // Values that may name an object without a field that says so.
     typed: Vec<Target>,
     pub(super) written: super::planted::Links,
@@ -557,7 +566,7 @@ impl<'a> RequestEvidence<'a> {
         values: &ExtractedRequest,
         report: Option<&PageReport>,
     ) -> Self {
-        Self::extract_for(key, site, req, values, report, None).0
+        Self::extract_for(key, site, req, values, report, None, Stance::default()).0
     }
 
     // Decode a closed, typed form before the general ID heuristics: a
@@ -569,12 +578,15 @@ impl<'a> RequestEvidence<'a> {
         values: &ExtractedRequest,
         report: Option<&PageReport>,
         local_generation: Option<u64>,
+        stance: Stance,
     ) -> (Self, Option<super::local::Capture>) {
         let req = &*as_run(req);
         let parsed = report.and_then(|r| Report::extract(key, r));
         let mut data = Self {
             key,
             policy: site.policy_digest(),
+            stance,
+            asked: None,
             id: request_number(req.request_id),
             now: req.now_ms,
             ttl: site
@@ -939,10 +951,12 @@ impl<'a> RequestEvidence<'a> {
             self.list_unless_vague();
         }
         // `export-all-data` is a title only if the origin gave it as a name.
-        if !given && let Some((action, incomplete)) = self.fields.verb {
-            self.input.action = action.into();
-            self.input.incomplete |= incomplete;
-            self.suppress |= incomplete;
+        if !given && let Some(verb) = self.fields.verb {
+            self.input.action = verb.action.into();
+            self.fields.told = verb.told;
+            self.input.reading.unread |= verb.disagrees();
+            self.input.incomplete |= verb.unclear;
+            self.suppress |= verb.unclear;
             self.list_unless_vague();
         }
     }
@@ -957,10 +971,23 @@ impl<'a> RequestEvidence<'a> {
     ) -> Vec<RequestValue> {
         let mut implied = Self::empty_form_fields(req);
         implied.extend(after_semicolons(req, values));
-        let (filters, more) = filters::implied(&values.values, document, guard);
-        self.input.incomplete |= more;
-        implied.extend(filters);
+        let found = filters::implied(&values.values, document, guard);
+        self.input.incomplete |= found.more;
+        self.fields.open.by = found.by;
+        implied.extend(found.values);
         implied
+    }
+
+    /// Whether the `id` of this document numbers a JSON-RPC message, and what
+    /// its answer may teach about that.
+    fn message_number(&mut self, req: &RequestFacts<'_>, document: Option<&Value>) -> bool {
+        let Some(root) = document else { return false };
+        self.asked = Asked::new(self.key, req.method, req.path, root);
+        let numbered = envelope::call_id(root).is_some() && self.stance != Stance::Object;
+        if numbered && self.stance == Stance::Unsure {
+            self.stance = Stance::Leaned;
+        }
+        numbered
     }
 
     fn read(&mut self, site: &SiteSpec, req: &RequestFacts<'_>, values: &ExtractedRequest) {
@@ -982,7 +1009,7 @@ impl<'a> RequestEvidence<'a> {
         let collection = self.collect(req, path, route, verbs.candidate.is_some());
         let mut rows = Vec::new();
         let (json, document) = self.read_document(req.body, &guard, collection, &mut rows);
-        let rpc = matches!(&document, Some(root) if root.get("jsonrpc").is_some());
+        let message = self.message_number(req, document.as_ref());
         let polls = long_polling(req);
         let quiet = polls && keeps_connection(req);
         let mut documents = Documents::default();
@@ -1011,9 +1038,14 @@ impl<'a> RequestEvidence<'a> {
             if selector(name) {
                 verbs.add(By::field(name, &value.value), &value.value, &guard);
                 self.fields.select(self.key, &value.value);
+                if numbered(&value.value) {
+                    // `{"op": "901"}` is not about a row with another number.
+                    let id = self.key.mac("value", value.value.as_bytes());
+                    self.number(name, Target::untyped(id), false);
+                }
                 continue;
             }
-            if rpc && field == "id"
+            if message && value.at == "body.id"
                 || polls && (polling_parameter(&value.at) || quiet && value.at == "body")
                 || self.background_marker(name, &value.value)
             {
@@ -1048,6 +1080,10 @@ impl<'a> RequestEvidence<'a> {
         if runs {
             self.document_kinds(collection, &documents);
             verbs = documents.verbs().unwrap_or(verbs);
+        } else if documents.changes {
+            // Another address may run it as well, or know nothing of it.
+            documents.tell(&mut verbs);
+            verbs.ambiguous = true;
         }
         self.settle(
             req,
@@ -1058,14 +1094,6 @@ impl<'a> RequestEvidence<'a> {
             guard.visible(route).then_some(route),
             route,
         );
-        if documents.changes && !runs {
-            // Another address may run it as well, or know nothing of it.
-            self.deed = Some(Deed {
-                behind: true,
-                told: true,
-                ..Deed::default()
-            });
-        }
         self.settle_kept(quiet, opening);
     }
 
@@ -1487,30 +1515,27 @@ impl<'a> RequestEvidence<'a> {
             // A GET creates nothing, whatever the word says.
             let harmless = matches!(req.method, "GET" | "HEAD") && *action != Action::Export;
             if self.fields.last_word && !harmless {
-                let mut incomplete = false;
-                let action = verbs.action(req, route, registered, false, &mut incomplete);
-                self.fields.verb = Some((action, incomplete));
+                self.fields.verb = Some(verbs.meaning(req, route, registered, false));
             }
             self.fields.last_word || harmless
         });
         let asks = req.method == "POST" && asks(route, values);
         if asks && self.fields.last_word {
             // Unless the origin gave this word as the name of a record.
-            self.fields.verb = Some(("view", false));
+            self.fields.verb = Some(Meaning::plain("view"));
         }
         let route = if numbered || title.is_some() || asks && self.fields.last_word {
             ""
         } else {
             route
         };
-        let mut unclear = false;
         let targets = !self.targets.is_empty();
-        self.input.action = verbs
-            .action(req, route, registered, targets, &mut unclear)
-            .into();
+        let mut meaning = verbs.meaning(req, route, registered, targets);
+        self.input.action = meaning.action.into();
+        self.fields.told = meaning.told;
         if targets && self.fields.doubtful.len() == self.targets.len() {
-            let action = verbs.action(req, route, registered, false, &mut false);
-            self.fields.without = Some(action);
+            let without = verbs.meaning(req, route, registered, false);
+            self.fields.without = Some(without.action);
         }
         let post = req.method == "POST" && !(self.fields.last_word || verbs.selected());
         if post && self.input.action == "view" && words::reads(route) == words::Reads::AndMore {
@@ -1535,7 +1560,7 @@ impl<'a> RequestEvidence<'a> {
                 .for_each(|n| n.does.reads = true);
             self.fields.open.vague |= self.fields.open.obscure;
             self.fields.open.vague |= self.fields.numbers.iter().any(|number| number.does.narrows);
-            unclear = false;
+            meaning.unclear = false;
             self.list_unless_vague();
         }
         // `GET /getInfo` reads what belongs to the login itself.
@@ -1564,10 +1589,8 @@ impl<'a> RequestEvidence<'a> {
                 self.input.action = "unknown".into();
             }
         }
-        // Two verbs that disagree have no name that covers both.
-        self.input.reading.unread |=
-            self.input.incomplete || unclear && self.input.action != "unknown";
-        self.input.incomplete |= unclear;
+        self.input.reading.unread |= self.input.incomplete || meaning.disagrees();
+        self.input.incomplete |= meaning.unclear;
         self.suppress |= self.input.incomplete;
         if matches!(req.method, "GET" | "HEAD") {
             // Following a link writes nothing down.
@@ -2196,16 +2219,22 @@ impl Documents {
         self.reads > 0 && self.reads == self.found
     }
 
+    fn tell(&self, verbs: &mut Verbs) {
+        for deed in self.deeds.iter().flatten() {
+            verbs.tell(*deed);
+        }
+    }
+
     /// What they do. Mutations have to agree about it.
     fn verbs(&self) -> Option<Verbs> {
         if !self.changes {
             return self.only_read().then(Verbs::listing);
         }
-        let first = self.deeds.first().copied().flatten();
-        Some(Verbs {
-            explicit: first.filter(|own| self.deeds.iter().all(|deed| *deed == Some(*own))),
-            ..Verbs::default()
-        })
+        let mut verbs = Verbs::default();
+        self.tell(&mut verbs);
+        // `mutation { deletePatient(id: 101) zzz }`
+        verbs.ambiguous |= verbs.explicit.is_some() && self.deeds.contains(&None);
+        Some(verbs)
     }
 }
 
@@ -2575,11 +2604,41 @@ pub(super) fn authority_field(name: &str) -> bool {
         )
 }
 
+/// What the words of a request say that it does.
+#[derive(Clone, Copy, Debug)]
+struct Meaning {
+    action: &'static str,
+    /// Not all of the words are known, or they disagree.
+    unclear: bool,
+    /// Two of them name different changes, and no control does both.
+    split: bool,
+    /// The change that one of them names, if its action is not known.
+    told: Option<Action>,
+}
+
+impl Meaning {
+    const fn plain(action: &'static str) -> Self {
+        Self {
+            action,
+            unclear: false,
+            split: false,
+            told: None,
+        }
+    }
+
+    /// Two verbs that disagree have no name that covers both.
+    fn disagrees(&self) -> bool {
+        self.split || self.unclear && self.action != "unknown"
+    }
+}
+
 #[derive(Default)]
 struct Verbs {
     explicit: Option<Action>,
     candidate: Option<String>,
     ambiguous: bool,
+    /// Two of them name different changes.
+    split: bool,
     list: bool,
     by: By,
 }
@@ -2627,8 +2686,8 @@ impl Verbs {
         ) {
             (self.list, self.by) = (true, self.by.max(by));
         } else if let Some(action) = operation(value) {
-            self.ambiguous |= self.explicit.is_some_and(|a| a != action);
-            (self.explicit, self.by) = (Some(action), self.by.max(by));
+            self.tell(action);
+            self.by = self.by.max(by);
         } else if super::operation_name(value) && guard.visible(value) {
             self.ambiguous |= self.candidate.as_deref().is_some_and(|s| s != value);
             self.candidate = Some(value.to_owned());
@@ -2637,14 +2696,32 @@ impl Verbs {
         }
     }
 
-    fn action(
-        &self,
-        req: &RequestFacts<'_>,
-        route: &str,
-        entry: bool,
-        targets: bool,
-        incomplete: &mut bool,
-    ) -> &'static str {
+    fn tell(&mut self, action: Action) {
+        let prior = self.explicit.replace(action).filter(|own| *own != action);
+        let Some(prior) = prior else { return };
+        self.ambiguous = true;
+        if prior.changes() {
+            // `?action=view` beside `op=delete`
+            self.split |= action.changes();
+            self.explicit = Some(prior);
+        }
+    }
+
+    /// What is left if a word beside the known ones is not.
+    fn puzzle(&self, fixed: Option<Action>) -> Meaning {
+        let fixed = fixed.filter(|action| action.changes());
+        let explicit = self.explicit.filter(|action| action.changes());
+        let told = explicit.or(fixed);
+        let split = self.split || fixed.is_some() && fixed != told;
+        Meaning {
+            unclear: true,
+            split,
+            told: told.filter(|_| !split),
+            ..Meaning::plain("unknown")
+        }
+    }
+
+    fn meaning(&self, req: &RequestFacts<'_>, route: &str, entry: bool, targets: bool) -> Meaning {
         // A preflight asks for nothing yet.
         let method = if req.method == "OPTIONS" {
             "GET"
@@ -2681,14 +2758,12 @@ impl Verbs {
                 && targets
                 && method == "POST"
             {
-                return "declared";
+                return Meaning::plain("declared");
             }
-            *incomplete = true;
-            return "unknown";
+            return self.puzzle(fixed);
         }
         if self.ambiguous || self.list && self.explicit.is_some() {
-            *incomplete = true;
-            return fixed.map_or("unknown", Action::name);
+            return self.puzzle(fixed);
         }
         // An exact POST entry may open a session. Object references, RPC
         // selectors and write verbs still describe the actual operation.
@@ -2699,22 +2774,24 @@ impl Verbs {
             && !self.list
             && fixed == Some(Action::View)
         {
-            return "entry";
+            return Meaning::plain("entry");
         }
         if let Some(action) = fixed {
-            *incomplete |= self.explicit.is_some_and(|other| other != action) || self.list;
-            return action.name();
+            return Meaning {
+                unclear: self.explicit.is_some_and(|other| other != action) || self.list,
+                ..Meaning::plain(action.name())
+            };
         }
         if let Some(action) = self.explicit {
-            return action.name();
+            return Meaning::plain(action.name());
         }
         if self.list {
-            return if targets { "view" } else { "list" };
+            return Meaning::plain(if targets { "view" } else { "list" });
         }
         if let Some(action) = route_action {
-            return action.name();
+            return Meaning::plain(action.name());
         }
-        match method {
+        Meaning::plain(match method {
             // `GET /patients/102/setDischarged`
             "GET" | "HEAD" if targets && words::changes(route) => "edit",
             "GET" | "HEAD" if targets => "view",
@@ -2734,11 +2811,13 @@ impl Verbs {
             // `POST /settings` does not say so.
             "POST" if words::creates(route) || words::renews(req.path) => "create",
             "POST" if super::html::is_form(req) => {
-                *incomplete = true;
-                "unknown"
+                return Meaning {
+                    unclear: true,
+                    ..Meaning::plain("unknown")
+                };
             }
             _ => "unknown",
-        }
+        })
     }
 }
 

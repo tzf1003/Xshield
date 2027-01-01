@@ -47,8 +47,15 @@ fn select(
         body_over_limit: false,
     };
     let values = extract_request(path, None, req.content_type, req.body);
-    let (candidate, mut extra) =
-        RequestEvidence::extract_for(&lab.key, &lab.site, &req, &values, page, Some(7));
+    let (candidate, mut extra) = RequestEvidence::extract_for(
+        &lab.key,
+        &lab.site,
+        &req,
+        &values,
+        page,
+        Some(7),
+        crate::business::Stance::default(),
+    );
     let input = candidate.apply_for(
         Some(lab.store.session([4; 16], [7; 16], lab.now)),
         None,

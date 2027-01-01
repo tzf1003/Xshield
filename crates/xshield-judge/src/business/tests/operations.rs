@@ -296,3 +296,140 @@ fn a_document_is_read_up_to_its_limits_and_not_beyond() {
         );
     }
 }
+
+#[test]
+fn a_condition_that_is_turned_around_twice_selects_its_number() {
+    let twice = [
+        json!({"filter": {"$not": {"id": {"$ne": 0}}}}),
+        json!({"filter": {"$nor": [{"id": {"$nin": [0]}}]}}),
+        json!({"filter": {"id": {"$not": {"$ne": 0}}}}),
+        json!({"filter": {"$not": {"id__ne": 0}}}),
+        json!({"where": ["!", ["id", "!=", 0]]}),
+        json!({"filter": {"not": true, "rules": [
+            {"field": "id", "operator": "not_equal", "value": 0}]}}),
+        json!({"filter": {"op": "not", "filters": [
+            {"column": "id", "op": "nin", "value": [0]}]}}),
+        // A word that negates nothing takes no negation away.
+        json!({"filter": {"$not": {"id": {"$ne": 0}}}, "sort": "not"}),
+    ];
+    let fill = |body: &Value, id: u32| {
+        let text = body.to_string().replace("[0]", &format!("[{id}]"));
+        let text = text.replace(":0", &format!(":{id}"));
+        text.replace(",0]", &format!(",{id}]"))
+    };
+    for body in &twice {
+        for (id, allowed) in [(7001, true), (901, false)] {
+            let body = fill(body, id);
+            let input = lab().request(2, "POST", "/api/patients/query", &body, None);
+            assert_eq!(passes(&input), allowed, "{body}: {input:?}");
+        }
+    }
+    for (id, allowed) in [(7001, true), (901, false)] {
+        let path = format!("/api/patients/query?filter[$not][id][$ne]={id}");
+        let input = lab().request(2, "GET", &path, "", None);
+        assert_eq!(passes(&input), allowed, "{path}: {input:?}");
+    }
+    // Once around, a condition leaves its number out.
+    for body in [
+        json!({"filter": {"id": {"$ne": 901}}}),
+        json!({"filter": {"id": {"$nin": [901]}}}),
+        json!({"filter": [["id", "not in", [901]]]}),
+        json!({"column": "id", "op": "ne", "value": 901}),
+    ] {
+        let input = post("/api/patients/query", &body);
+        assert!(passes(&input), "{body}: {input:?}");
+    }
+}
+
+/// A complete JSON-RPC call whose message has the number `id`.
+fn call(params: &Value, id: u32) -> String {
+    json!({"jsonrpc": "2.0", "method": "call", "params": params, "id": id}).to_string()
+}
+
+/// A call that changes something.
+fn change(lab: &mut Lab, request: u128, id: u32) -> BusinessInput {
+    let body = json!({"jsonrpc": "2.0", "method": "record.delete", "params": {}, "id": id});
+    lab.request(request, "POST", "/rpc", &body.to_string(), None)
+}
+
+/// Whether a number that this login was never shown is asked about.
+fn asks(input: &BusinessInput) -> bool {
+    input.targets.iter().any(|t| t.origin == "absent")
+}
+
+#[test]
+fn a_plain_request_in_an_envelope_has_its_id_checked() {
+    let shown = call(&json!({"id": 7001}), 901);
+    for path in [
+        "/api/patients/detail",
+        "/api/patients/update",
+        "/api/patients/delete",
+        "/api/patients/zzz",
+    ] {
+        let input = lab().request(2, "POST", path, &shown, None);
+        assert!(asks(&input), "{path}: {input:?}");
+    }
+}
+
+#[test]
+fn an_origin_that_answers_in_envelopes_numbers_its_messages() {
+    let mut lab = lab();
+    let none = json!({});
+    // Nothing is known yet: a read goes on, a change counts as not read.
+    let first = lab.request(2, "POST", "/web/action/load", &call(&none, 901), None);
+    assert!(!asks(&first), "{first:?}");
+    let refused = change(&mut lab, 3, 902);
+    assert!(refused.incomplete, "{refused:?}");
+    // None of these answers that call in an envelope.
+    for answer in [
+        r#"{"ok":true}"#,
+        r#"{"jsonrpc":"2.0","id":5,"result":{}}"#,
+        r#"{"jsonrpc":"2.0","id":901,"method":"call","params":{},"error":{}}"#,
+    ] {
+        lab.request(4, "POST", "/other/load", &call(&none, 901), None);
+        lab.response(4, "/other/load", answer);
+        let refused = change(&mut lab, 5, 902);
+        assert!(refused.incomplete, "{answer}: {refused:?}");
+    }
+    // Nor does an envelope that answers what was no call.
+    lab.request(6, "POST", "/other/load", r#"{"id":7001}"#, None);
+    let answer = r#"{"jsonrpc":"2.0","id":7001,"result":{}}"#;
+    lab.response(6, "/other/load", answer);
+    let refused = change(&mut lab, 7, 902);
+    assert!(refused.incomplete, "{refused:?}");
+    let answer = r#"{"jsonrpc":"2.0","id":901,"result":{}}"#;
+    lab.response(2, "/web/action/load", answer);
+    let allowed = change(&mut lab, 8, 902);
+    assert!(passes(&allowed), "{allowed:?}");
+    // Anything beside the four names makes the id the number of a record.
+    let mut more: Value = serde_json::from_str(&call(&none, 901)).unwrap();
+    more["note"] = "x".into();
+    let input = lab.request(9, "POST", "/web/dataset/run", &more.to_string(), None);
+    assert!(asks(&input), "{input:?}");
+}
+
+#[test]
+fn an_address_that_takes_plain_documents_keeps_its_ids() {
+    let mut lab = lab();
+    let (none, shown) = (json!({}), json!({"id": 7001}));
+    lab.request(2, "POST", "/web/action/load", &call(&none, 1), None);
+    let answer = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+    lab.response(2, "/web/action/load", answer);
+    let wrapped = lab.request(3, "POST", "/api/patients/delete", &call(&shown, 901), None);
+    assert!(!asks(&wrapped), "{wrapped:?}");
+    lab.answers = "POST";
+    lab.request(
+        4,
+        "POST",
+        "/api/patients/update",
+        r#"{"id":7001,"xm":"a"}"#,
+        None,
+    );
+    lab.response(4, "/api/patients/update", r#"{"ok":true}"#);
+    for path in ["/api/patients/delete", "/api/patients/detail"] {
+        let wrapped = lab.request(5, "POST", path, &call(&shown, 901), None);
+        assert!(asks(&wrapped), "{path}: {wrapped:?}");
+    }
+    let other = lab.request(6, "POST", "/web/dataset/run", &call(&none, 901), None);
+    assert!(!asks(&other), "{other:?}");
+}

@@ -385,6 +385,9 @@ impl Evidence {
         if (deed.told || changes && !req.targets.is_empty())
             && !listed.is_some_and(|offer| offer.source.live(req.now))
         {
+            // `{"op": "delete"}` beside `/discharge` may be all that it does.
+            let told = Action::parse(&req.input.action).filter(|_| deed.told);
+            req.fields.told = told.filter(|action| action.changes()).or(req.fields.told);
             req.input.action = "unknown".into();
         }
     }

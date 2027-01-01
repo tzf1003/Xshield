@@ -1370,13 +1370,23 @@ impl<J: JevPort> Judge<J> {
         let mut style = false;
         let mut writes = business::Writes::default();
         let business = site.business_ai().map(|_| {
-            let (candidate, frame) = business::RequestEvidence::extract_for(
+            let stance = if request.body.trim_ascii_start().starts_with(b"{") {
+                let guard = site_entry.lock();
+                guard
+                    .business
+                    .envelopes
+                    .stance(&self.key, request.path, &guard.business.kinds)
+            } else {
+                business::Stance::default()
+            };
+            let (mut candidate, frame) = business::RequestEvidence::extract_for(
                 &self.key,
                 site,
                 request,
                 &extracted,
                 page,
                 business::local::generation(&self.jev),
+                stance,
             );
             capture = frame;
             let may_read_file = inspection == Some(SafetyVerdict::Benign)
@@ -1396,6 +1406,10 @@ impl<J: JevPort> Judge<J> {
             let SiteState {
                 store, business, ..
             } = &mut *guard;
+            if let Some(asked) = candidate.asked.take() {
+                let id = crate::context::request_number(request.request_id);
+                business.envelopes.expect(id, asked);
+            }
             let session = session_id.and_then(|id| store.existing(id, request.now_ms));
             let mut form = business::FormAudit::default();
             let mut input =
@@ -3466,6 +3480,17 @@ impl<J: JevPort> Judge<J> {
             guard.business.names.learn(evidence.names());
             guard.business.kinds.learn(evidence.kinds());
             guard.business.columns.learn(evidence.numbers());
+            let request = crate::context::request_number(observation.request_id);
+            if let Some(asked) = guard.business.envelopes.answered(request) {
+                guard.business.envelopes.learn(
+                    &self.key,
+                    asked,
+                    observation.status,
+                    observation.content_type,
+                    observation.delivery,
+                    observation.body,
+                );
+            }
         }
         // A JSON login answered to a client with no credential is held until the credential it
         // issues starts a session (docs/01 section 1.7). Values the request sent are left out, as

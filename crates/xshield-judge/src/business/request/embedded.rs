@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use serde_json::Value;
 
-use super::filters::comparator;
+use super::filters::{comparator, condition, either, negates, opened, widens};
 use super::{Action, Privacy, id_field, identifier, operation, pagination, selector};
 use crate::business::origin::scalar;
 use crate::business::written::measure;
@@ -58,6 +58,10 @@ pub(super) struct Embedded {
     pub defaults: Vec<(String, String)>,
     /// The other fields, such as `zyh`, and the numbers written there.
     pub numbers: Vec<(String, String)>,
+    /// How many arguments hold conditions, as `where` does.
+    pub conditions: usize,
+    /// How many conditions on a record do not say which one.
+    wide: usize,
     /// How much was kept of them.
     size: usize,
 }
@@ -124,6 +128,8 @@ enum Says {
 struct Name<'a> {
     text: &'a str,
     says: Says,
+    /// It turns what is below it around, or makes it one of several conditions.
+    turns: bool,
 }
 
 impl<'a> Name<'a> {
@@ -139,7 +145,11 @@ impl<'a> Name<'a> {
         } else {
             Says::Other
         };
-        Self { text, says }
+        Self {
+            text,
+            says,
+            turns: negates(text) || either(text),
+        }
     }
 }
 
@@ -155,6 +165,8 @@ struct Level<'a> {
     id: Option<Name<'a>>,
     /// `zyh` in `patient(zyh: 999)` and `where: {zyh: {_eq: 999}}`.
     other: Option<Name<'a>>,
+    /// Below `_not` or `_or`.
+    turned: bool,
 }
 
 impl<'a> Level<'a> {
@@ -175,6 +187,7 @@ impl<'a> Level<'a> {
             other: name
                 .filter(|name| name.says != Says::Compare)
                 .or(self.other),
+            turned: self.turned || name.is_some_and(|name| name.turns),
         }
     }
 }
@@ -290,7 +303,10 @@ impl Embedded {
                 }
                 '$' => end = 1 + word(rest.get(1..).unwrap_or_default(), ""),
                 // A fragment adds fields that are not looked for.
-                '.' if first => self.deed(None),
+                '.' if first => {
+                    self.unread = true;
+                    self.deed(None);
+                }
                 _ if c.is_alphabetic() || c == '_' => {
                     end = word(rest, "");
                     let (found, after) = rest.split_at(end);
@@ -302,6 +318,9 @@ impl Embedded {
                         field = Some(found);
                     }
                     if ignored(after).starts_with(':') {
+                        let open = opened(found) || here.id.is_some() && widens(found);
+                        self.wide += usize::from(here.within && open);
+                        self.conditions += usize::from(here.within && condition(found));
                         name = Some(Name::new(found));
                     } else if first && mark != '@' {
                         // `openBed` changes it, whatever `open` means elsewhere.
@@ -338,10 +357,12 @@ impl Embedded {
             }
             rest = rest.get(end..).unwrap_or_default();
         }
+        self.unread |= self.wide > 0 && self.changes;
     }
 
     /// `zyh: $x`
     fn bind(&mut self, variable: &str, at: Level<'_>) {
+        self.wide += usize::from(at.turned && at.id.is_some());
         let other = at.other.filter(|name| at.within && name.text != variable);
         if let Some(field) = at.id.or(other)
             && !self.full(self.bound.len())
@@ -375,6 +396,7 @@ impl Embedded {
     }
 
     fn literal(&mut self, at: Level<'_>, name: Option<Name<'_>>, literal: Option<&str>) {
+        self.wide += usize::from(at.turned && at.id.is_some());
         let other = at.other.filter(|_| at.within && at.id.is_none());
         match (other, literal) {
             (Some(field), Some(text)) => self.number(field.text, text),

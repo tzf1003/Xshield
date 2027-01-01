@@ -302,6 +302,12 @@ impl Evidence {
         right
     }
 
+    /// Whether the origin gave this number to the row with this id.
+    pub(super) fn has_number(&self, row: Digest16, sent: &Sent, now: u64) -> bool {
+        let number = self.numbers.get(sent, now).filter(|n| !n.doubted);
+        number.is_some_and(|number| number.rows.iter().any(|own| own.id == row))
+    }
+
     /// Whether this row has every number by which the request calls the target.
     pub(super) fn row_has(
         &self,

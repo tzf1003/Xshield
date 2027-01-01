@@ -15,6 +15,7 @@ use xshield_core::context::business::{
     TargetEvidence,
 };
 
+use super::envelope::Stance;
 use super::files::Files;
 use super::kinds::Scope;
 use super::origin::{Body, Identity, Linked, PLACES, Row};
@@ -751,11 +752,28 @@ fn answerable(evidence: &TargetEvidence) -> bool {
         && matches!(evidence.page.as_str(), "missing" | "unknown")
 }
 
-/// The action to look up. `None` if it has no name here.
-fn asked(key: &crate::context::ContextKey, candidate: Option<&str>, name: &str) -> Option<Action> {
-    candidate
-        .map(|name| Action::declared(key, name))
-        .or_else(|| Action::parse(name))
+/// Whether a control may do what the request names. `clear` is `None` if that
+/// is not known.
+fn says(button: &PageButton, clear: Option<Action>) -> bool {
+    button.action == "unknown" || clear.is_none_or(|action| action.name() == button.action)
+}
+
+/// The action to look up. `None` if it has no name here. It may also be the
+/// change that the request names beside words that are not known.
+fn weigh(req: &mut RequestEvidence<'_>) -> Option<Action> {
+    let told = req.fields.told.filter(|_| req.input.action == "unknown");
+    req.input.incomplete |= told.is_some();
+    // Nobody can say which records a change with such a condition reaches, or
+    // whether the id beside it is the number of a message.
+    let open = req.fields.open.by.open || req.stance == Stance::Leaned;
+    if open && !matches!(req.input.action.as_str(), "view" | "list" | "entry") {
+        req.input.incomplete = true;
+        req.input.reading.unread = true;
+    }
+    (req.candidate.as_deref())
+        .map(|name| Action::declared(req.key, name))
+        .or_else(|| Action::parse(&req.input.action))
+        .or(told)
 }
 
 fn bind_declared_operation(input: &mut BusinessInput, name: String) {
@@ -1021,6 +1039,7 @@ impl Evidence {
         if req.report.is_some() {
             req.input.hook = "mismatch".into();
         }
+        weigh(&mut req);
         let display = req.visit.as_ref().and_then(|v| v.display(&req.targets));
         let parts = req.fields.parts(req.key, &req.targets, &req.input.action);
         for (target, part) in req.targets.iter().zip(parts) {
@@ -1105,20 +1124,23 @@ impl Evidence {
         checks: &[(Target, Proof)],
     ) {
         if let Some(report) = report.filter(|report| self.newest(report, input)) {
-            self.clicked_row(report, action, (fields, now), input, checks);
-            self.clicked_beside(report, (fields, now), input, checks);
-            Self::clicked_button(report, input);
+            let clear = action.filter(|action| !matches!(action, Action::Declared(_)));
+            self.clicked_row(report, clear, (fields, now), input, checks);
+            self.clicked_beside(report, clear, (fields, now), input, checks);
+            self.clicked_button(report, clear, (fields, now), input);
         }
     }
 
     /// The row that a clicked control belongs to answers for the request, also
-    /// if one of the two has no known action. A request from the console is no
-    /// part of what the control does and must have the same action. What the origin refused, and a
-    /// control for this very action that cannot be used, still count.
+    /// if one of the two has no known action. `clear` is the one that the
+    /// request names, perhaps beside a word that is not known. A request from
+    /// the console is no part of what the control does and must have the same
+    /// action. What the origin refused, and a control for this very action that
+    /// cannot be used, still count.
     fn clicked_row(
         &self,
         report: &Report,
-        action: Option<Action>,
+        clear: Option<Action>,
         (fields, now): (&Submitted, u64),
         input: &mut BusinessInput,
         checks: &[(Target, Proof)],
@@ -1126,7 +1148,6 @@ impl Evidence {
         let Some(click) = &report.click else {
             return;
         };
-        let clear = action.filter(|action| !matches!(action, Action::Declared(_)));
         if matches!(input.action.as_str(), "view" | "list" | "entry")
             || clear.is_some_and(|asked| click.action.is_some_and(|clicked| clicked != asked))
             || report.scripted && (clear.is_none() || click.action != clear)
@@ -1158,7 +1179,8 @@ impl Evidence {
             .iter()
             .filter(|target| target.detail.part == Part::Operated);
         let usable = !input.targets.is_empty() && operated.all(|target| target.page == "enabled");
-        Self::explain(input, usable && clear.is_none());
+        let open = matches!(input.action.as_str(), "unknown" | "declared");
+        Self::explain(input, usable && open);
     }
 
     /// A button above a table, on a detail page or in a menu works on what was
@@ -1169,6 +1191,7 @@ impl Evidence {
     fn clicked_beside(
         &self,
         report: &Report,
+        clear: Option<Action>,
         (fields, now): (&Submitted, u64),
         input: &mut BusinessInput,
         checks: &[(Target, Proof)],
@@ -1183,7 +1206,7 @@ impl Evidence {
             || report.scripted
             || self.tampering.altered(report.page)
             || matches!(input.action.as_str(), "view" | "list" | "entry" | "create")
-            || button.action != input.action && !unnamed(&button.action) && !unnamed(&input.action)
+            || !says(button, clear)
         {
             return;
         }
@@ -1293,16 +1316,24 @@ impl Evidence {
     /// clicked for it. A click for another action says nothing here. The
     /// report must be the newest of a known page. A list control it also names
     /// may be stale; that says nothing about the click.
-    fn clicked_button(report: &Report, input: &mut BusinessInput) {
-        // `POST /track/click` names no record, whichever row was clicked.
-        let row = report.click.as_ref().map(|click| PageButton {
-            action: click.action.map_or("unknown", Action::name).into(),
-            state: click.state.name().into(),
-            tamper: click.tamper,
-            untouched: false,
-        });
+    fn clicked_button(
+        &self,
+        report: &Report,
+        clear: Option<Action>,
+        (fields, now): (&Submitted, u64),
+        input: &mut BusinessInput,
+    ) {
+        let row = (report.click.as_ref())
+            .filter(|click| self.concerns(click, clear, fields, now))
+            .map(|click| PageButton {
+                action: click.action.map_or("unknown", Action::name).into(),
+                state: click.state.name().into(),
+                tamper: click.tamper,
+                untouched: false,
+            });
         if input.targets.is_empty()
             && let Some(button) = report.button.clone().or(row)
+            && says(&button, clear)
             && (button.action == input.action && input.action != "unknown"
                 || !report.scripted && (button.action == "unknown" || input.action == "unknown"))
         {
@@ -1313,6 +1344,25 @@ impl Evidence {
                 ..button
             });
         }
+    }
+
+    /// A control in a row works on that row. It also explains a request that
+    /// names no record and no change, as `POST /track/click` does, but not
+    /// `POST /patients/deleteAll`, no condition that selects records, and no
+    /// number that is not one of the row's.
+    fn concerns(
+        &self,
+        click: &super::request::Click,
+        clear: Option<Action>,
+        fields: &Submitted,
+        now: u64,
+    ) -> bool {
+        if fields.open.by.any || fields.numbers.is_empty() {
+            return !fields.open.by.any && clear.is_none();
+        }
+        fields.numbers.iter().all(|sent| {
+            [sent.target.id, sent.plain].contains(&click.id) || self.has_number(click.id, sent, now)
+        })
     }
 
     /// The button of a known form names what its submission does.
@@ -1368,8 +1418,8 @@ impl Evidence {
         if navigation.is_none() || req.fields.sent.address.is_some() {
             self.doubt_read(&mut req);
         }
+        let action = weigh(&mut req);
         let fields = req.fields;
-        let action = asked(req.key, req.candidate.as_deref(), &req.input.action);
         let mut checks = Vec::with_capacity(req.targets.len());
         let mut mentioned = Vec::new();
         req.input.reading.gap = self.gap;

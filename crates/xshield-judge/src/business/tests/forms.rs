@@ -354,8 +354,15 @@ fn login_controls_describe_one_registered_entry_before_a_session_exists() {
     assert!(input.declared_operation.is_none());
 
     // The order-specific adapter has no independent safety result for this form.
-    let (_, capture) =
-        RequestEvidence::extract_for(&lab.key, &lab.site, &req, &values, None, Some(1));
+    let (_, capture) = RequestEvidence::extract_for(
+        &lab.key,
+        &lab.site,
+        &req,
+        &values,
+        None,
+        Some(1),
+        crate::business::Stance::default(),
+    );
     let frame = capture.unwrap().freeze(&input).unwrap();
     let mut wire = br#"{"model":"fixture"}"#.to_vec();
     assert!(frame.attach(1, &mut wire));

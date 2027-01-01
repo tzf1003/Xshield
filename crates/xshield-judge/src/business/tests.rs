@@ -29,6 +29,7 @@ mod clicks;
 mod entries;
 mod formats;
 mod forms;
+mod narrowed;
 mod numbers;
 mod offers;
 mod operations;
@@ -147,7 +148,18 @@ impl Lab {
             body_over_limit: false,
         };
         let values = extract_request(path, query, req.content_type, req.body);
-        let pending = RequestEvidence::extract(&self.key, &self.site, &req, &values, page);
+        let stance = (self.site_wide.as_ref())
+            .map_or_else(crate::business::Stance::default, |shared| {
+                shared.envelopes.stance(&self.key, path, &shared.kinds)
+            });
+        let mut pending =
+            RequestEvidence::extract_for(&self.key, &self.site, &req, &values, page, None, stance)
+                .0;
+        if let Some(shared) = self.site_wide.as_mut()
+            && let Some(asked) = pending.asked.take()
+        {
+            shared.envelopes.expect(id, asked);
+        }
         let session = self.store.session([4; 16], [7; 16], self.now);
         let mut audit = super::FormAudit::default();
         let input = pending.apply_for(Some(session), self.site_wide.as_ref(), None, &mut audit);
@@ -196,6 +208,16 @@ impl Lab {
             shared.names.learn(evidence.names());
             shared.kinds.learn(evidence.kinds());
             shared.columns.learn(evidence.numbers());
+            if let Some(asked) = shared.envelopes.answered(id) {
+                shared.envelopes.learn(
+                    &self.key,
+                    asked,
+                    obs.status,
+                    obs.content_type,
+                    obs.delivery,
+                    obs.body,
+                );
+            }
         }
         evidence.publish(self.session());
     }

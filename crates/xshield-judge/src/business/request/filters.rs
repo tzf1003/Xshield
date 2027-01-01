@@ -3,6 +3,7 @@
 //! and `patient(id: $x)` with `{"x": 901}`. Each of them selects a record as
 //! `id=901` does.
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use serde_json::Value;
 
@@ -17,17 +18,18 @@ const DEPTH: usize = 32;
 /// A condition under names this long comes from no application, and its place
 /// would be written out again for every value.
 const PLACE: usize = 1024;
+/// How many fields one row may name. An application names one.
+const NAMES: usize = 8;
 
-/// The same values under the plain name of the field that they select, and
-/// whether there are more than it can keep.
+/// The same values under the plain name of the field that they select.
 pub(super) fn implied(
     values: &[RequestValue],
     document: Option<&Value>,
     guard: &Privacy<'_>,
-) -> (Vec<RequestValue>, bool) {
+) -> Found {
     let mut found = Found::default();
     if let Some(root) = document {
-        found.walk(root, "body", None, guard, 0);
+        found.walk(root, "body", Under::default(), guard, 0);
     }
     let flat = || {
         values.iter().filter_map(|value| {
@@ -36,8 +38,21 @@ pub(super) fn implied(
             (read && guard.visible(&value.at)).then_some((from, field, value))
         })
     };
+    // `searchField=id&searchString=901`
+    let mut rows = Rows::default();
+    if flat().any(|(_, field, value)| names_field(field) && selects(&value.value)) {
+        for (_, field, value) in flat() {
+            let text = value.value.as_str();
+            rows.put(field, parent(&value.at), Some(text), text);
+        }
+    }
     for (from, field, value) in flat() {
-        if let Some(name) = compared(field) {
+        found.by.open |= opened(field);
+        found.by.any |= parts(field).any(|part| part.starts_with('$'))
+            || condition(field)
+                && !value.value.trim().is_empty()
+                && selects_by(field, &value.value);
+        if let Some(name) = compared(field, false) {
             for id in value.value.split(',') {
                 found.add(from, name, id);
             }
@@ -49,31 +64,51 @@ pub(super) fn implied(
         if text.starts_with(['{', '['])
             && let Some(root) = readable_document(text.as_bytes())
         {
-            found.walk(&root, &value.at, None, guard, 0);
+            let under = Under {
+                negated: parts(field).any(negates),
+                either: parts(field).any(either),
+                ..Under::default()
+            };
+            found.walk(&root, &value.at, under, guard, 0);
         }
-        // `searchField=id&searchString=901`
-        if names_field(field) && selects(&value.value) {
-            let beside = |other: &str, name: &str| other == from && parent(name) == parent(field);
-            let excludes = flat().any(|(other, name, sign)| {
-                beside(other, name) && !holds_value(name) && negative(&sign.value)
+        if let Some(row) = rows.take(field, parent(&value.at)) {
+            found.pair(&row, false, |found, field, text| {
+                text.split(',').for_each(|id| found.add(from, field, id));
             });
-            for (other, name, text) in flat().filter(|_| !excludes) {
-                if beside(other, name) && holds_value(name) {
-                    for id in text.value.split(',') {
-                        found.add(from, &value.value, id);
-                    }
-                }
-            }
         }
     }
     found.variables(values, document, guard);
-    (found.values, found.more)
+    found
+}
+
+/// What stands around a node.
+#[derive(Clone, Copy, Default)]
+struct Under<'a> {
+    /// The field that a condition here compares, and how often it is negated
+    /// below that field.
+    field: Option<(&'a str, usize)>,
+    /// Whether anything further out negates. Only ever adds numbers to check.
+    negated: bool,
+    /// Whether this is one of several conditions, of which one is enough.
+    either: bool,
 }
 
 #[derive(Default)]
-struct Found {
-    values: Vec<RequestValue>,
-    more: bool,
+pub(super) struct Found {
+    pub values: Vec<RequestValue>,
+    /// There are more than it can keep.
+    pub more: bool,
+    pub by: Conditions,
+}
+
+/// How a request selects what it works on.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::business) struct Conditions {
+    /// There is a condition, on whatever field.
+    pub any: bool,
+    /// One on the number of a record does not say which record it is:
+    /// `{"id": {"$ne": 0}}`, `id > 0`, `id = 101 or 1 = 1`.
+    pub open: bool,
 }
 
 impl Found {
@@ -110,7 +145,7 @@ impl Found {
         &mut self,
         node: &Value,
         path: &str,
-        above: Option<&str>,
+        under: Under<'_>,
         guard: &Privacy<'_>,
         depth: usize,
     ) {
@@ -122,28 +157,65 @@ impl Found {
             Value::Object(map) => {
                 // `{"column": "id", "value": 901}`
                 let text = |name: &str| map.get(name).and_then(Value::as_str);
-                let excludes = map
-                    .iter()
-                    .any(|(name, sign)| !holds_value(name) && sign.as_str().is_some_and(negative));
-                let field = (map.keys()).filter(|name| !excludes && names_field(name));
-                for field in field.filter_map(|name| text(name)).filter(|f| selects(f)) {
-                    for (_, value) in map.iter().filter(|(name, _)| holds_value(name)) {
-                        self.each(value, path, field);
+                let named = || map.keys().filter(|name| names_field(name));
+                // `{"not": true, "rules": [..]}`, `{"op": "not", "filters": [..]}`
+                let group = named().next().is_none();
+                let negated = under.negated
+                    || map.iter().any(|(name, sign)| {
+                        negates(name) && sign.as_bool() == Some(true)
+                            || group && !holds_value(name) && sign.as_str().is_some_and(negates)
+                    });
+                let either = under.either
+                    || map
+                        .iter()
+                        .any(|(name, word)| joins(name) && word.as_str().is_some_and(either));
+                if named().filter_map(|name| text(name)).any(selects) {
+                    self.by.open |= negated || either;
+                    let mut rows = Rows::default();
+                    for (name, value) in map {
+                        rows.put(name, parent(name), value.as_str(), value);
+                    }
+                    for row in map.keys().filter_map(|name| rows.take(name, parent(name))) {
+                        self.pair(&row, negated, |found, field, value| {
+                            found.each(value, path, field);
+                        });
                     }
                 }
                 for (name, value) in map.iter().filter(|(name, _)| guard.visible(name)) {
-                    let suffixed = compared(name);
-                    let above = above.filter(|_| !negative(name));
-                    if let Some(field) = suffixed.or(above.filter(|_| comparator(name))) {
+                    let filled = !value.is_null() && value != "";
+                    self.by.open |= opened(name)
+                        || under.field.is_some() && widens(name)
+                        || (negated || either) && id_field(name) && filled;
+                    self.by.any |= name.starts_with('$')
+                        || condition(name)
+                            && filled
+                            && value.as_str().is_none_or(|text| selects_by(name, text));
+                    if let Some(field) = compared(name, negated) {
+                        self.each(value, path, field);
+                    }
+                    let flips = negates(name);
+                    let above = (under.field)
+                        .filter(|_| comparator(name) || flips)
+                        .map(|(field, own)| (field, own + usize::from(flips)));
+                    // Two negations select again. One negation around the field
+                    // and one below it do too, and so a number that both
+                    // surround is checked, however many stand around them.
+                    if let Some((field, own)) = above.filter(|_| comparator(name))
+                        && (own % 2 == 0 || negated)
+                    {
                         self.each(value, path, field);
                     }
                     if let Some(text) = value.as_str().filter(|_| condition(name)) {
                         self.equations(path, text);
                     }
-                    let above = if id_field(name) {
-                        Some(name.as_str())
-                    } else {
-                        above.filter(|_| comparator(name))
+                    let below_under = Under {
+                        field: if id_field(name) {
+                            Some((name.as_str(), 0))
+                        } else {
+                            above
+                        },
+                        negated: negated || flips,
+                        either: either || self::either(name),
                     };
                     // Past the bound nothing is added: the path need not grow.
                     let below = if path.len() > PLACE {
@@ -151,23 +223,57 @@ impl Found {
                     } else {
                         Cow::Owned(format!("{path}.{name}"))
                     };
-                    self.walk(value, &below, above, guard, depth + 1);
+                    self.walk(value, &below, below_under, guard, depth + 1);
                 }
             }
             Value::Array(items) => {
+                let mut under = under;
+                // `[["id", "=", 901], "or", ["id", ">", 0]]`
+                under.either |= items.iter().any(|item| item.as_str().is_some_and(either));
+                if let [Value::String(field), Value::String(sign), _] = items.as_slice()
+                    && selects(field)
+                {
+                    self.by.open |= widens(sign) || under.negated || under.either;
+                }
                 // `["id", "=", 901]`
                 if let [Value::String(field), Value::String(sign), value] = items.as_slice()
                     && selects(field)
                     && (comparator(sign) && !negative(sign)
-                        || sign.trim_matches(['=', '<', '>']).is_empty())
+                        || sign.trim_matches(['=', '<', '>']).is_empty()
+                        || under.negated && negates(sign))
                 {
                     self.each(value, path, field);
                 }
                 for item in items {
-                    self.walk(item, path, above, guard, depth + 1);
+                    self.walk(item, path, under, guard, depth + 1);
+                    // `["!", ["id", "!=", 901]]`
+                    under.negated |= item.as_str().is_some_and(negates);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// What one row compares, each name with each value. One that leaves its
+    /// numbers out selects them where something further out negates it.
+    fn pair<V: Copy>(
+        &mut self,
+        row: &Row<'_, V>,
+        negated: bool,
+        mut add: impl FnMut(&mut Self, &str, V),
+    ) {
+        self.by.open |= row.widens;
+        self.more |= row.fields.len() > NAMES;
+        if row.excludes && !negated {
+            return;
+        }
+        for field in &row.fields {
+            for value in &row.values {
+                if self.more {
+                    return;
+                }
+                add(self, field, *value);
+            }
         }
     }
 
@@ -190,6 +296,8 @@ impl Found {
             return;
         }
         let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+        let mut words = text.split(|c| !word(c));
+        let open = text.contains(['|', '!']) || words.any(|word| either(word) || negates(word));
         let mut rest = text;
         while let Some(start) = rest.find(word) {
             rest = rest.get(start..).unwrap_or_default();
@@ -199,9 +307,18 @@ impl Found {
             if !selects(name) {
                 continue;
             }
-            let Some(mut right) = sign(after.trim_start_matches(['"', '`', ']', '\''])) else {
+            let after = after.trim_start_matches(['"', '`', ']', '\'']);
+            let Some(mut right) = sign(after) else {
                 continue;
             };
+            // `id > 0`, `id = id`, `id in (select ..)`
+            let value = right.trim_start_matches([' ', '(', '[']);
+            let plain = value.starts_with(|c: char| matches!(c, '"' | '\'') || c.is_ascii_digit())
+                || value
+                    .split(|c| !word(c))
+                    .next()
+                    .is_some_and(|value| value.bytes().any(|b| b.is_ascii_digit()));
+            self.by.open |= open || !plain || !equal(after);
             loop {
                 right = right.trim_start_matches([' ', '(', '[', '"', '\'', '%', '*']);
                 let end = right.find(|c| !word(c)).unwrap_or(right.len());
@@ -278,6 +395,55 @@ impl Found {
     }
 }
 
+/// Names that stand together and spell one condition: `a[0][column]`, `a[0][op]`
+/// and `a[0][value]`.
+struct Row<'a, V> {
+    fields: Vec<&'a str>,
+    values: Vec<V>,
+    excludes: bool,
+    widens: bool,
+}
+
+/// The rows of a request or of one object, by what their names have in common.
+/// Collected once: a request may hold thousands.
+struct Rows<'a, V>(HashMap<&'a str, Row<'a, V>>);
+
+impl<V> Default for Rows<'_, V> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<'a, V> Rows<'a, V> {
+    fn put(&mut self, name: &str, parent: &'a str, text: Option<&'a str>, value: V) {
+        let row = self.0.entry(parent).or_insert_with(|| Row {
+            fields: Vec::new(),
+            values: Vec::new(),
+            excludes: false,
+            widens: false,
+        });
+        if holds_value(name) {
+            row.values.push(value);
+        } else if let Some(text) = text {
+            row.excludes |= negative(text);
+            row.widens |= widens(text);
+            let new = row.fields.len() <= NAMES && !row.fields.contains(&text);
+            if new && names_field(name) && selects(text) {
+                row.fields.push(text);
+            }
+        }
+    }
+
+    /// The row of a name that says which field it is about, once, if it is about
+    /// the number of a record.
+    fn take(&mut self, name: &str, parent: &str) -> Option<Row<'a, V>> {
+        if self.0.is_empty() || !names_field(name) {
+            return None;
+        }
+        self.0.remove(parent).filter(|row| !row.fields.is_empty())
+    }
+}
+
 /// The value of a field that says what another field is compared with.
 fn holds_value(field: &str) -> bool {
     let name = super::leaf(field).to_ascii_lowercase().replace('_', "");
@@ -304,8 +470,19 @@ fn names_field(field: &str) -> bool {
     )
 }
 
+/// Whether the text of such a field selects records. The mutation in `query`
+/// does so only by an argument such as `where`. `{status: "x"}` may be either.
+fn selects_by(field: &str, text: &str) -> bool {
+    let text = embedded::blank(text);
+    let mut read = Embedded::default();
+    if embedded::graphql(super::leaf(field), text) {
+        read.graphql(text);
+    }
+    !read.changes || read.conditions > 0 || read.unread
+}
+
 /// `filter`, `where`: a field that holds conditions as text.
-fn condition(field: &str) -> bool {
+pub(super) fn condition(field: &str) -> bool {
     field.split(['.', '[', ']']).any(|part| {
         matches!(
             part.trim_start_matches(['$', '_'])
@@ -334,7 +511,7 @@ fn condition(field: &str) -> bool {
 
 /// Whether a parameter only narrows what a list shows.
 pub(in crate::business) fn narrows(field: &str) -> bool {
-    compared(field).is_some()
+    compared(field, false).is_some()
         || names_search(field)
         || condition(field) && !field.to_ascii_lowercase().contains("sql")
 }
@@ -359,28 +536,60 @@ fn selects(field: &str) -> bool {
             .any(|end| lower.ends_with(end))
 }
 
-/// The field that `id__in`, `id_gte` or `filter[id][_eq]` compares.
-fn compared(field: &str) -> Option<&str> {
-    let mut parts = field
-        .rsplit(['.', '[', ']'])
-        .filter(|part| !part.is_empty() && !part.bytes().all(|b| b.is_ascii_digit()));
+/// The field that `id__in`, `id_gte` or `filter[id][_eq]` compares, unless it
+/// only leaves that number out.
+fn compared(field: &str, negated: bool) -> Option<&str> {
+    let mut parts = parts(field);
     let mut last = parts.next()?;
     let mut nested = false;
-    while comparator(last) {
-        if negative(last) {
-            return None;
-        }
+    let mut own = 0;
+    while comparator(last) || nested && negates(last) {
+        own += usize::from(negates(last));
         last = parts.next()?;
         nested = true;
     }
     let plain = |name: &&str| id_field(name) && !pagination(name) && !name.ends_with("key");
-    if nested {
-        return Some(last).filter(plain);
+    let field = if nested {
+        Some(last).filter(plain)?
+    } else {
+        let (name, sign) = last.rsplit_once('_')?;
+        own += usize::from(negates(sign));
+        comparator(sign)
+            .then(|| name.trim_end_matches('_'))
+            .filter(plain)?
+    };
+    (own % 2 == 0 || negated || parts.any(negates)).then_some(field)
+}
+
+/// Whether a name such as `id__gt`, `filter[id][_neq]` or `_or[0][id]` holds a
+/// condition on a record that does not say which one.
+pub(super) fn opened(field: &str) -> bool {
+    let sign = |word: &str| comparator(word) || widens(word);
+    let mut parts = parts(field);
+    let mut open = false;
+    let Some(mut name) = parts.find(|part| {
+        open |= widens(part);
+        !sign(part)
+    }) else {
+        return false;
+    };
+    while let Some((rest, last)) = name.rsplit_once('_')
+        && (last.is_empty() || sign(last))
+    {
+        open |= widens(last);
+        name = rest;
     }
-    let (name, sign) = last.rsplit_once('_')?;
-    (comparator(sign) && !negative(sign))
-        .then(|| name.trim_end_matches('_'))
-        .filter(plain)
+    id_field(name)
+        && !pagination(name)
+        && !name.ends_with("key")
+        && (open || parts.any(|part| negates(part) || either(part)))
+}
+
+/// The names in `filter[id][_eq]`, the last one first.
+fn parts(field: &str) -> impl Iterator<Item = &str> {
+    field
+        .rsplit(['.', '[', ']'])
+        .filter(|part| !part.is_empty() && !part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// A word that compares, as `_eq`, `$in` and `gte` do.
@@ -419,6 +628,75 @@ fn negative(word: &str) -> bool {
     )
 }
 
+/// A word that turns a condition around, as `$not`, `nor` and `!` do.
+pub(super) fn negates(word: &str) -> bool {
+    let word = word
+        .trim_start_matches(['$', '_'])
+        .to_ascii_lowercase()
+        .replace(' ', "");
+    negative(&word)
+        || matches!(
+            word.as_str(),
+            "nor" | "!" | "exclude" | "negate" | "negated"
+        )
+}
+
+/// A word that compares, and does not say which record is meant.
+pub(super) fn widens(word: &str) -> bool {
+    let plain = word.trim_start_matches(['$', '_']).to_ascii_lowercase();
+    let plain = plain.replace([' ', '_'], "");
+    let pins = matches!(
+        plain.as_str(),
+        "eq" | "equals" | "equal" | "is" | "in" | "any" | "exact" | "iexact"
+    );
+    !pins
+        && (comparator(word)
+            || negates(word)
+            || word.len() > 1 && word.starts_with('$') && !id_field(&plain)
+            || matches!(
+                plain.as_str(),
+                "regex"
+                    | "iregex"
+                    | "regexp"
+                    | "exists"
+                    | "null"
+                    | "isnull"
+                    | "notnull"
+                    | "isnotnull"
+                    | "startswith"
+                    | "istartswith"
+                    | "endswith"
+                    | "iendswith"
+                    | "matches"
+                    | ">"
+                    | ">="
+                    | "<"
+                    | "<="
+            ))
+}
+
+/// A word that joins conditions of which one is enough.
+pub(super) fn either(word: &str) -> bool {
+    let word = word.trim_start_matches(['$', '_']);
+    word.eq_ignore_ascii_case("or") || word == "||"
+}
+
+/// `{"logic": "or", "filters": [..]}`
+fn joins(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "logic"
+            | "condition"
+            | "connector"
+            | "conjunction"
+            | "combinator"
+            | "relation"
+            | "operator"
+            | "op"
+            | "groupop"
+    )
+}
+
 /// `where[0]` for `where[0][value]`
 fn parent(field: &str) -> &str {
     let field = field.trim_end_matches("[]");
@@ -428,14 +706,39 @@ fn parent(field: &str) -> &str {
         .unwrap_or_default()
 }
 
+/// Whether the sign at the start says that two things are equal.
+fn equal(text: &str) -> bool {
+    let text = text.trim_start();
+    if let Some(rest) = text.strip_prefix(['=', ':']) {
+        let rest = rest.trim_start_matches('=');
+        // `id=gt=0`
+        let (word, after) = first_word(rest);
+        return !(rest.starts_with(['<', '>']) || after.starts_with('=') && widens(word));
+    }
+    let (word, _) = first_word(text);
+    comparator(word) && !widens(word)
+}
+
 /// What follows `=`, `==`, `=in=`, `:`, ` eq ` or ` in `.
 fn sign(text: &str) -> Option<&str> {
     let text = text.trim_start();
+    let text = text
+        .strip_prefix('!')
+        .filter(|t| t.starts_with('='))
+        .unwrap_or(text);
     if let Some(rest) = text.strip_prefix(['=', ':', '<', '>']) {
         let rest = rest.trim_start_matches(['=', '>', '<']);
-        let inner = rest.split_once('=').filter(|(word, _)| comparator(word));
-        return Some(inner.map_or(rest, |(_, rest)| rest));
+        let (word, after) = first_word(rest);
+        let inner = after.strip_prefix('=').filter(|_| comparator(word));
+        return Some(inner.unwrap_or(rest));
     }
-    let (word, _) = text.split_once([' ', '('])?;
-    comparator(word).then(|| text.get(word.len()..)).flatten()
+    let (word, after) = first_word(text);
+    (after.starts_with([' ', '(']) && comparator(word)).then_some(after)
+}
+
+/// The word at the start, and what follows it. Looks no further than that: a
+/// long text may hold thousands of names.
+fn first_word(text: &str) -> (&str, &str) {
+    let end = text.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$')));
+    text.split_at(end.unwrap_or(text.len()))
 }
