@@ -337,23 +337,31 @@ pub fn json_unescape(text: &str) -> String {
     out
 }
 
-fn push(out: &mut ExtractedRequest, at: String, key: Option<String>, value: String) {
+fn push(out: &mut ExtractedRequest, at: &str, key: Option<&str>, value: String) {
     if value.is_empty() {
         return;
     }
     if let Some(left) = out.budget {
-        if value.len() > left {
+        // A position is stored whole, under a name that can repeat once per array
+        // element; an ordinary name stays free (as it always did, before this
+        // budget existed), and only the part of it past AT_MAX is charged, same
+        // as the position itself. Checking this before cloning `at` and `key`
+        // also keeps a long name that is already over budget from being copied
+        // again for every remaining element.
+        let named = at.len() + key.map_or(0, str::len);
+        let weight = named.saturating_sub(AT_MAX) + value.len();
+        if weight > left {
             // This reading of the body does not fit: the values no longer cover every byte.
             out.truncated = true;
             return;
         }
-        out.budget = Some(left - value.len());
+        out.budget = Some(left - weight);
     }
-    let inert = inert_value(key.as_deref(), &value);
+    let inert = inert_value(key, &value);
     out.values.push(RequestValue {
-        at,
+        at: at.to_owned(),
         value,
-        key,
+        key: key.map(str::to_owned),
         inert,
     });
 }
@@ -575,7 +583,7 @@ pub fn extract_request_prefix(
     for (index, segment) in segments.iter().enumerate() {
         let value = percent_decode(segment, false);
         let route = index + 1 < segments.len() && is_route_word(&value);
-        push(&mut out, format!("path[{index}]"), None, value);
+        push(&mut out, &format!("path[{index}]"), None, value);
         if let Some(last) = out.values.last_mut().filter(|_| route) {
             last.inert = true;
         }
@@ -682,7 +690,7 @@ fn whole_body(out: &mut ExtractedRequest, body: &[u8]) {
     out.truncated = true;
     push(
         out,
-        "body".to_owned(),
+        "body",
         None,
         String::from_utf8_lossy(body).into_owned(),
     );
@@ -706,7 +714,8 @@ fn form_shaped(body: &[u8]) -> bool {
 fn walk_json(out: &mut ExtractedRequest, bytes: &[u8], at: &str, key: Option<&str>) -> bool {
     match serde_json::from_slice::<Json>(bytes) {
         Ok(json) => {
-            walk_request(out, &json, at, key, 0);
+            let mut at = at.to_owned();
+            walk_request(out, &json, &mut at, key, 0);
             true
         }
         Err(_) => false,
@@ -980,7 +989,7 @@ fn multipart_part(out: &mut ExtractedRequest, block: &[u8]) -> bool {
         out.truncated = true;
         push(
             out,
-            "body".to_owned(),
+            "body",
             None,
             String::from_utf8_lossy(block).into_owned(),
         );
@@ -1056,7 +1065,12 @@ fn multipart_part(out: &mut ExtractedRequest, block: &[u8]) -> bool {
         out.truncated = true;
         for (at, _) in &places {
             for file_name in &file_names {
-                push(out, format!("{at}#filename"), None, (*file_name).to_owned());
+                push(
+                    out,
+                    &format!("{at}#filename"),
+                    None,
+                    (*file_name).to_owned(),
+                );
             }
         }
         return false;
@@ -1122,8 +1136,8 @@ fn read_text(
     for (at, key) in places {
         push(
             out,
-            at.clone(),
-            key.clone(),
+            at,
+            key.as_deref(),
             String::from_utf8_lossy(content).into_owned(),
         );
     }
@@ -1266,7 +1280,7 @@ fn push_unusual_key(out: &mut ExtractedRequest, at: &str, name: &str) {
             )
         });
     if unusual {
-        push(out, format!("{at}#name"), None, name.to_owned());
+        push(out, &format!("{at}#name"), None, name.to_owned());
     }
 }
 
@@ -1282,10 +1296,10 @@ fn pairs(out: &mut ExtractedRequest, prefix: &str, text: &str) {
         let blanks = trimmed != key;
         push_unusual_key(out, &format!("{prefix}.{key}"), &key);
         if blanks {
-            push(out, format!("{prefix}.{key}"), Some(key), value.clone());
-            push(out, format!("{prefix}.{trimmed}"), Some(trimmed), value);
+            push(out, &format!("{prefix}.{key}"), Some(&key), value.clone());
+            push(out, &format!("{prefix}.{trimmed}"), Some(&trimmed), value);
         } else {
-            push(out, format!("{prefix}.{key}"), Some(key), value);
+            push(out, &format!("{prefix}.{key}"), Some(&key), value);
         }
     }
 }
@@ -1310,8 +1324,8 @@ fn loose_pairs(out: &mut ExtractedRequest, text: &str) {
         push_unusual_key(out, &format!("body.{key}"), &key);
         push(
             out,
-            format!("body.{key}"),
-            Some(key),
+            &format!("body.{key}"),
+            Some(&key),
             percent_decode(value, true),
         );
     }
@@ -1323,8 +1337,13 @@ fn loose_pairs(out: &mut ExtractedRequest, text: &str) {
 /// decides how the value is judged.
 fn member_key(parent: Option<&str>, name: &str) -> String {
     match parent {
+        // A name this long is already read as itself, never qualified by a
+        // parent (docs/01 section 1.3's position cap); skipping `kind_words`
+        // on it keeps a long name repeated under many siblings or array
+        // elements from being rescanned for every one of them.
         Some(parent)
-            if is_id_like(name)
+            if parent.len() <= AT_MAX
+                && is_id_like(name)
                 && kind_words(name).is_empty()
                 && !is_wrapper_key(parent)
                 && !kind_words(parent).is_empty() =>
@@ -1410,7 +1429,7 @@ impl<'de> Visitor<'de> for JsonVisitor {
 fn walk_request(
     out: &mut ExtractedRequest,
     json: &Json,
-    at: &str,
+    at: &mut String,
     key: Option<&str>,
     depth: usize,
 ) {
@@ -1418,31 +1437,35 @@ fn walk_request(
         // A container below the depth limit is one value at this position: its JSON text
         // (docs/01 section 1.3). Scalars are values wherever they sit.
         Json::Object(_) | Json::Array(_) if depth > JSON_DEPTH_MAX => {
-            push(out, at.to_owned(), key.map(str::to_owned), json_text(json));
+            push(out, at, key, json_text(json));
         }
         Json::Object(members) => {
+            let base = at.len();
             for (name, inner) in members {
-                push_unusual_key(out, &format!("{at}.{name}"), name);
+                at.push('.');
+                at.push_str(name);
+                push_unusual_key(out, at, name);
                 let named = member_key(key, name);
-                walk_request(out, inner, &format!("{at}.{name}"), Some(&named), depth + 1);
+                walk_request(out, inner, at, Some(&named), depth + 1);
+                at.truncate(base);
             }
         }
         Json::Array(items) => {
+            // The suffix is the same for every element: appended once here, not
+            // once per element, so a long position is not re-copied per item.
+            let base = at.len();
+            at.push_str("[]");
             for inner in items {
-                walk_request(out, inner, &format!("{at}[]"), key, depth + 1);
+                walk_request(out, inner, at, key, depth + 1);
             }
+            at.truncate(base);
         }
-        Json::Text(text) => push(out, at.to_owned(), key.map(str::to_owned), text.clone()),
-        Json::Number(number) => push(
-            out,
-            at.to_owned(),
-            key.map(str::to_owned),
-            number.to_string(),
-        ),
+        Json::Text(text) => push(out, at, key, text.clone()),
+        Json::Number(number) => push(out, at, key, number.to_string()),
         Json::Bool(value) => push(
             out,
-            at.to_owned(),
-            key.map(str::to_owned),
+            at,
+            key,
             if *value { "true" } else { "false" }.to_owned(),
         ),
         Json::Null => {}
@@ -2166,6 +2189,57 @@ mod tests {
         );
         assert!(!request.truncated);
         assert!(request.values.len() >= 4);
+    }
+
+    #[test]
+    fn a_long_name_repeated_over_many_short_values_is_capped_by_the_body_budget() {
+        // A field name this long, reused as the position of every element of a
+        // long array, must not let the position strings alone outgrow the
+        // budget that bounds the values themselves.
+        let name = "k".repeat(20_000);
+        let body = format!("{{\"{name}\":[{}]}}", vec!["1"; 20_000].join(","));
+        let request = extract_request("/", None, Some("application/json"), body.as_bytes());
+        assert!(request.truncated);
+        let stored: usize = request
+            .values
+            .iter()
+            .map(|value| {
+                value.at.len() + value.key.as_deref().map_or(0, str::len) + value.value.len()
+            })
+            .sum();
+        let cap = (body.len() * READINGS_PER_BODY_MAX).max(READINGS_MIN_BYTES);
+        assert!(stored <= cap, "{stored} > {cap}");
+    }
+
+    #[test]
+    fn ordinary_field_names_nested_deep_in_a_large_body_are_read_in_full() {
+        // A survey submission: ordinary, short field names repeated many times
+        // by nesting rather than by one long name. Charging every position and
+        // key in full, with no free allowance, would make a body shaped like
+        // this hit the budget long before an unstructured one of the same size
+        // would, even though none of its names are themselves unusual.
+        let mut questions = String::new();
+        let mut len = 0;
+        let mut i = 0;
+        while len < 1_000_000 {
+            if i > 0 {
+                questions.push(',');
+            }
+            let question = format!(
+                r#"{{"id":{i},"answers":[{{"id":1,"v":0}},{{"id":2,"v":1}},{{"id":3,"v":0}}]}}"#
+            );
+            len += question.len() + 1;
+            questions.push_str(&question);
+            i += 1;
+        }
+        let body = format!(
+            r#"{{"data":{{"attributes":{{"sections":[{{"questions":[{questions}]}}]}}}}}}"#
+        );
+        let request = extract_request("/", None, Some("application/json"), body.as_bytes());
+        assert!(
+            !request.truncated,
+            "an ordinary nested body must not be cut"
+        );
     }
 
     #[test]

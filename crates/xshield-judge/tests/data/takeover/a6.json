@@ -1,0 +1,97 @@
+{
+ "protocol": "a6",
+ "about": "CryptoJS with a passphrase",
+ "takeover": {
+  "recipes": [
+   {
+    "name": "a6",
+    "when": {
+     "path": [
+      "/a6/*"
+     ]
+    },
+    "request": {
+     "data": "json:p | base64 | cryptojs secret:a6"
+    },
+    "response": {
+     "data": "json:p | base64 | cryptojs secret:a6"
+    }
+   }
+  ]
+ },
+ "keys": {
+  "secrets": {
+   "a6": "test phrase $a6"
+  }
+ },
+ "exchanges": [
+  {
+   "name": "list",
+   "request": {
+    "method": "POST",
+    "path": "/a6/list",
+    "query": "",
+    "headers": [
+     [
+      "x-token",
+      "tok-a6"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"p\":\"U2FsdGVkX1/83XjiGyem5nh36VOJluJhoa4Fn40trdzBV5bOr2K9R6caEdzL6oDC\"}"
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"p\":\"U2FsdGVkX18wqJcpgSi0lYbhHxxpNMpKaaCqn4ywOhHUcerOgPWdo9q3vwzt6rjhCCWF8CyWmDavAM0nSqXGkFBLKWEETFPwywa9BwtosVGag1TMGo4ezP+BlRTqJB4AzqWT5Ku1giJXw8teu4qmWA==\"}"
+   },
+   "recipe": "a6",
+   "opens": {
+    "body": "{\"page\":1,\"kw\":\"王\"}"
+   },
+   "answerOpens": "{\"code\":200,\"rows\":[{\"userId\":7,\"name\":\"王护士\"},{\"userId\":8,\"name\":\"李护士\"}],\"page\":1}"
+  },
+  {
+   "name": "reset",
+   "request": {
+    "method": "POST",
+    "path": "/a6/reset",
+    "query": "",
+    "headers": [
+     [
+      "x-token",
+      "tok-a6"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"p\":\"U2FsdGVkX1+E5BhzNI0CsHTOVfUFtklzu0daC+9xKZ/AFM0cnyQOtbmS3dvdyAYf4tM2gkg/IGYxzvAUCVfAuoP+ojW8fwwzc1xHln8yaLrHpjwEFAuzI3Mp4+ZuVif3tv3uZrU/CLHM4RY5dTJla22f0o5QNOYlsNVtP56xkfMbm9s2hwPD0ZD9puoWY/8xkhFwKdWhhR6jF1NGB+T38g==\"}"
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"p\":\"U2FsdGVkX19E3+jGafpYoD6Ivm5Oox1ptpazQygsRyMW3A6lbYJErc7N97nk8Tsq\"}"
+   },
+   "recipe": "a6",
+   "opens": {
+    "body": "{\"userId\":7,\"password\":\"New#\\\"\\\\a6\",\"remark\":\"备注 é 😀 <b>&amp;</b> 1+1=2, 50%\\n第二行\",\"tags\":[\"a\",\"b\"],\"keep\":null,\"n\":12.5}"
+   },
+   "answerOpens": "{\"code\":200,\"reset\":7}"
+  }
+ ]
+}

@@ -1,0 +1,146 @@
+{
+ "protocol": "a1",
+ "about": "AES-256-ECB, a different fixed key per direction; the answer to a plain GET is encrypted too",
+ "takeover": {
+  "recipes": [
+   {
+    "name": "a1",
+    "when": {
+     "path": [
+      "/a1/*"
+     ]
+    },
+    "request": {
+     "data": "body | base64 | aes-ecb secret:a1req"
+    },
+    "response": {
+     "data": "body | base64 | aes-ecb secret:a1res"
+    }
+   }
+  ]
+ },
+ "keys": {
+  "secrets": {
+   "a1req": "0123456789abcdefghijklmnopqrstuv",
+   "a1res": "vutsrqponmlkjihgfedcba9876543210"
+  }
+ },
+ "exchanges": [
+  {
+   "name": "list",
+   "request": {
+    "method": "POST",
+    "path": "/a1/list",
+    "query": "",
+    "headers": [
+     [
+      "x-token",
+      "tok-a1"
+     ],
+     [
+      "content-type",
+      "text/plain;charset=UTF-8"
+     ],
+     [
+      "x-api-encrypt",
+      "true"
+     ]
+    ],
+    "body": "/pu4FWGZPdReX2OybK741AbsdHvOYkDKM/eOVdw0IPM="
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "text/plain"
+     ],
+     [
+      "x-api-encrypt",
+      "true"
+     ]
+    ],
+    "body": "S5V58g/M0T7VeLi0mfAU0wupHe7ALalUoAWNC3esIRsiXNG7lpod7Y6T8kDaK6w4YLnW0BlVP6i872QMutJuHZDfmnAvOKqftMVi6rLVY8yBxqotEpFvgr5ujSwA+cUG"
+   },
+   "recipe": "a1",
+   "opens": {
+    "body": "{\"page\":1,\"kw\":\"王\"}"
+   },
+   "answerOpens": "{\"code\":200,\"rows\":[{\"userId\":7,\"name\":\"王护士\"},{\"userId\":8,\"name\":\"李护士\"}],\"page\":1}"
+  },
+  {
+   "name": "reset",
+   "request": {
+    "method": "POST",
+    "path": "/a1/reset",
+    "query": "",
+    "headers": [
+     [
+      "x-token",
+      "tok-a1"
+     ],
+     [
+      "content-type",
+      "text/plain;charset=UTF-8"
+     ],
+     [
+      "x-api-encrypt",
+      "true"
+     ]
+    ],
+    "body": "wglYEAa0BIyF6fPC0H/HDU27/GBGAHNozh1A/yapb+ldDRGYpiBbmvQ0w4vhVYKpqB5v6U2KW1nV4YmdYuVSGoIXmpmNiEs+YA4OHijOUIjKEhgJ3aIFeH7NDoEvQ9NraYmQPCGxTgwevFbazhPjKHbYkP9vXtUDh0UE1s4eyU0irwu+algdN4P7y381AxqV"
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "text/plain"
+     ],
+     [
+      "x-api-encrypt",
+      "true"
+     ]
+    ],
+    "body": "hzh/q1+nrsFQZ9/EThgeIKpNPv7JJyDIaoeBWJ+P3sk="
+   },
+   "recipe": "a1",
+   "opens": {
+    "body": "{\"userId\":7,\"password\":\"New#\\\"\\\\a1\",\"remark\":\"备注 é 😀 <b>&amp;</b> 1+1=2, 50%\\n第二行\",\"tags\":[\"a\",\"b\"],\"keep\":null,\"n\":12.5}"
+   },
+   "answerOpens": "{\"code\":200,\"reset\":7}"
+  },
+  {
+   "name": "get",
+   "request": {
+    "method": "GET",
+    "path": "/a1/list",
+    "query": "n=3",
+    "headers": [
+     [
+      "x-token",
+      "tok-a1"
+     ]
+    ],
+    "body": ""
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "text/plain"
+     ],
+     [
+      "x-api-encrypt",
+      "true"
+     ]
+    ],
+    "body": "S5V58g/M0T7VeLi0mfAU0wupHe7ALalUoAWNC3esIRsiXNG7lpod7Y6T8kDaK6w4YLnW0BlVP6i872QMutJuHZDfmnAvOKqftMVi6rLVY8wKzCKZT7ZWzCQYdOucak9c"
+   },
+   "recipe": "a1",
+   "opens": "nothing",
+   "answerOpens": "{\"code\":200,\"rows\":[{\"userId\":7,\"name\":\"王护士\"},{\"userId\":8,\"name\":\"李护士\"}],\"page\":3}"
+  }
+ ]
+}

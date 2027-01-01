@@ -17,6 +17,8 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-rustls.workspace = true
 hyper-util.workspace = true
+# Ciphers and keys of the takeover engine (Apache-2.0, already in Cargo.lock for edge and control).
+openssl.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

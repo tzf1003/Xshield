@@ -1,0 +1,116 @@
+{
+ "protocol": "a4",
+ "about": "AES-CFB with the key as IV; on a GET every parameter is encrypted by itself and percent-encoded twice",
+ "takeover": {
+  "recipes": [
+   {
+    "name": "a4 list",
+    "when": {
+     "path": [
+      "/a4/list"
+     ]
+    },
+    "request": {
+     "data": "query:* | url | base64 | aes-cfb secret:a4 iv=secret:a4"
+    },
+    "response": {
+     "data": "json:encryption | base64 | aes-cfb secret:a4 iv=secret:a4"
+    }
+   },
+   {
+    "name": "a4 write",
+    "when": {
+     "path": [
+      "/a4/*"
+     ]
+    },
+    "request": {
+     "data": "json:encryption | base64 | aes-cfb secret:a4 iv=secret:a4"
+    },
+    "response": {
+     "data": "json:encryption | base64 | aes-cfb secret:a4 iv=secret:a4"
+    }
+   }
+  ]
+ },
+ "keys": {
+  "secrets": {
+   "a4": "test-key-a4-0016"
+  }
+ },
+ "exchanges": [
+  {
+   "name": "list",
+   "request": {
+    "method": "GET",
+    "path": "/a4/list",
+    "query": "page=PQ%253D%253D&kw=653e",
+    "headers": [
+     [
+      "x-token",
+      "tok-a4"
+     ]
+    ],
+    "body": ""
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"encryption\":\"dzE2DVCJoWz1dZeTjxVWeTIqPySNPdYZ+A3o25EOitSyXOphmMMqd8b1ITzXYJoIbV36opuFC1n2w/7dHlR8SYOVOHB3o9BRjTXdsGMEnIxKFVvf4tD+yExwU9VCOAgf\"}"
+   },
+   "recipe": "a4 list",
+   "opens": {
+    "query": [
+     [
+      "page",
+      "1"
+     ],
+     [
+      "kw",
+      "王"
+     ]
+    ]
+   },
+   "answerOpens": "{\"code\":200,\"rows\":[{\"userId\":7,\"name\":\"王护士\"},{\"userId\":8,\"name\":\"李护士\"}],\"page\":\"1\"}"
+  },
+  {
+   "name": "reset",
+   "request": {
+    "method": "POST",
+    "path": "/a4/reset",
+    "query": "",
+    "headers": [
+     [
+      "x-token",
+      "tok-a4"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"encryption\":\"dzEgEVGeyjLlf5CTjxdYfaSH5XEC8rn7fzNUn1JhAFCy0lCZCGRlBiPL2SaRnFHZUF3hXOxia/t/fJwAruywjVd60m/ijcMZXu4hHStTMTZPn1RiUIIe3tNp3qc1NFylRnno5WECPkXeRTkL48zvykOr1TFTz1h/TSwK8YNjwK3/+NnSmjAy\"}"
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"encryption\":\"dzE2DVCJoWz1dZeTjxVcfYLI82zQnA==\"}"
+   },
+   "recipe": "a4 write",
+   "opens": {
+    "body": "{\"userId\":7,\"password\":\"New#\\\"\\\\a4\",\"remark\":\"备注 é 😀 <b>&amp;</b> 1+1=2, 50%\\n第二行\",\"tags\":[\"a\",\"b\"],\"keep\":null,\"n\":12.5}"
+   },
+   "answerOpens": "{\"code\":200,\"reset\":7}"
+  }
+ ]
+}

@@ -1,0 +1,136 @@
+{
+ "protocol": "b1",
+ "about": "RuoYi-Vue-Plus: the AES key of each message is wrapped with RSA in a header",
+ "takeover": {
+  "recipes": [
+   {
+    "name": "b1",
+    "when": {
+     "path": [
+      "/b1/*"
+     ],
+     "has": [
+      "header:encrypt-key"
+     ]
+    },
+    "request": {
+     "let": {
+      "key": "header:encrypt-key | base64 | rsa-pkcs1 swap | base64"
+     },
+     "data": "body | base64 | aes-ecb key"
+    },
+    "response": {
+     "when": {
+      "has": [
+       "header:encrypt-key"
+      ]
+     },
+     "let": {
+      "key": "header:encrypt-key | base64 | rsa-pkcs1 page | base64"
+     },
+     "data": "body | base64 | aes-ecb key"
+    }
+   }
+  ]
+ },
+ "keys": {
+  "secrets": {},
+  "swap": [
+   {
+    "kind": "rsa",
+    "gateway": "MIICdwIBADANBgkqhkiG9w0BAQEFAASCAmEwggJdAgEAAoGBAMOU001SQggD/qL226Q5tVszV++dTMwuZ+uLnijW3esWGFD3TAWRfuBaFOP8Ijon1Mph+gI8FEWUwODVL0ojxo29PPgbaJ3fpj0RF0LtiQFUcxNwbaB5kBQIpCY4R6Vh+DUyxThSIXty33x4+FIqDhDoVadQ92ZmxFpBq9Unm7N9AgMBAAECgYAu0IXPgTwK/SHLUjl60tFlNiH7WfSS/xyi1fWSovPVnKFPaBJLVus+unE7rRNoRjZ6Bv+33zee/B868exy26NfyNUXWy8dpiYJiTl2uoQEu7CwcOGT/EazNPpBt0hmLb985beuzkw69aRG61+NyA+G/RhQluon3qMhv3Ux+Ag5QQJBAOhL7qY9qvvuuXBVWjawOO4+lqmfj2E8Zjp0G6FOVvk3XjvhbtmczRJ0J9m9pA1dJqbX/Tj7Ne2+yraREG9Oz5ECQQDXidCMSNDTskwSrp7WXQeoSoQo7qiSmIWdyyT8SCdBxaSyohwcm5Km/wK0gHVs4Pl0iFN3pxaHTRC7tEbQMEctAkAgwTw4cq+ecI3zWgWrenO8nFSwPFCCXHrpuR+AQkSfRYBjHyl7Q9HizUAlQslUHRNrKT+KflmfWWzKC3Bu0YURAkEAo3kpLV0E1asDO6ApZFhGuINb3Ve1jwoTPWyX7qgi7iWjFsERJTlxbys2uAQ+C4hOau4CsFuQIKp4qITAuKIFOQJBAK7zOzLj2StKtRQu/fjoJi1nLd6sMoBpD+5MdSunbNYe7fQHKpRZusVKAGm3ZZsNBRb3BgcxS6PeSdeAi3KH2NY=",
+    "origin": "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC4Of7aBVZIHTYZvTWqZ7WZmhs6TUugAp4HravdqUhZmBW8aQhYIlcn207cs7Erm8glnRHtwI8HMyjHYn/A0io/cTAwxWJVaJDkN3WHT7I7ehvuIsRgKk7a4xFZMXnkQ8QVAoSrZgXTr7fr6kIUS0DFIRqxTubhF0Zriwx3YaV+wwIDAQAB",
+    "originPrivate": "MIICeAIBADANBgkqhkiG9w0BAQEFAASCAmIwggJeAgEAAoGBALg5/toFVkgdNhm9NapntZmaGzpNS6ACngetq92pSFmYFbxpCFgiVyfbTtyzsSubyCWdEe3AjwczKMdif8DSKj9xMDDFYlVokOQ3dYdPsjt6G+4ixGAqTtrjEVkxeeRDxBUChKtmBdOvt+vqQhRLQMUhGrFO5uEXRmuLDHdhpX7DAgMBAAECgYB1cpvT+LUSEnVsIWE2OxneTA3xtFdzMlf3QzQfg42ZeMjargdg0LvJsBntwC1CRPVrbWCBt1I339iujFAv6Ix/gsfMBzipHGQUq+5IzHy9DutMrIjXZSUPCW+GJf8prEK87cdl1WxZxt1cXbA0JswNpUbupeHekGdCNVQtsKcsqQJBANwH5mOrlSvuNZRaaAe4EXPL9CgQwnmKSGlmmRhRbQQRnQJ/3cWtAbWXLJfDNSITtKpzI+y1AZq0XsMcfPJgtL8CQQDWV7dV0RiF7xA01dG5gSrRMZHa2wCA9GM7S3/rPsIwFrPGE/0gGpKp3GWs0bAROT4Q7Wo4hUkpGESxsX/MzqL9AkEAyhsfjpG+1bla0cgxIlX7Aehnfp3WZJmWZept2Z6Bimk7VV5qMPb3SPtxZH1UQtbi7mYQq46fyKDBImr6ghA+NQJBAIM5gpG0iPn+iYJ/YX3buZYHbg96Qs2wUUxNBczFSGfejkN3m2HbQu1hdJIgclWpIPmGEKD34Pma1Pug+ugtnhUCQQCeO86i/rpO2tnbwVRP0uUhVMcZPeZDkG/YCf1cVy5g8Cn/mE10Ww+vZQx0eJdklSwHcCheZD23DdEnyAdJv+2D"
+   }
+  ],
+  "page": [
+   "MIICeAIBADANBgkqhkiG9w0BAQEFAASCAmIwggJeAgEAAoGBALtP6Z1KankiuSccDgDpblkUvt/QLQmO4YYWDlyTBk7iAskd7d6NEmO+bgmqobJnTfX675dN+Km1OPur/fG0GAbe8DYI+px1RuS8taIRN31Zd9shfnL/83l7qST3R/e67b352KNJWDmAUHXAMGGZJQUn39Q7Ehj72fXqMPbSPgFfAgMBAAECgYEAnvcj+VRFZka8wd9CVy3Ec59ymjlvb3QuG4CucYxpRxryaEKZNE2fNL1RX6zLC8A2XrK3ET6f8U8WbCg8HRvNYtuXFfoO9OZTWTPGTpYsMhVFeD0YBCljI6R3yqUiKSC/SUPd0DRUx6vR4R84uChE5ZdR2Jdet0a/FR2ydj6RcdkCQQDgZT3L6t0+m4OIdK7FsYi39ow5KNnR0teXsUAXO+RYy0JMVFNnC363Jd2aRfue7+tV3OT+GSrFlVafyuNEXX6TAkEA1bGaPZmvzo8Q2CCg1H4iZNC9cvVot05m5POKEWhrWyL5vdxfFOJKimC5DXr6XYLpL9A4zrP6exPR6aDEKCAlhQJBAL0QUDrpzjOb7/0e4sqqxJjLYGYgpzYEwaWLsIZi7ghqaZfKTOM7ai6B9u6vHExTtSMJFN+K8OC87NmBpm7Jn4UCQA5TzA2ZQkpNGUoEVgQpONEdlbYhchXoMcnj8jvcjmYb4Da0kcNqsKi6d23J8wNWBaBpC4YAVyjtWUOavcwa66kCQQCncUQGz1Gv4howJFmsIeZE0id7roJKuppE5ThFH6k9hNraOWqidk48gcsgPTrvSpoDoR4nHkjVxdcjXXrU+Qf4"
+  ]
+ },
+ "exchanges": [
+  {
+   "name": "list",
+   "request": {
+    "method": "POST",
+    "path": "/b1/list",
+    "query": "",
+    "headers": [
+     [
+      "encrypt-key",
+      "bPDfDf3KE8RRWTQfJ+BG4M4gMeJ4VLdpAauw9i0xjxieLlswSKIcTkzI2H3y0+OTLVfuXNG7XOw3e/nGja3jQfZ04PTot7+JhTHBCkYyJdq2vTspTr/OxAZBHhmLUkQy4rae0uhmUoJLxTAu7+SbddryhjJNup82M69c/Ory3L0="
+     ],
+     [
+      "x-token",
+      "tok-b1"
+     ],
+     [
+      "content-type",
+      "text/plain;charset=UTF-8"
+     ]
+    ],
+    "body": "EUrhvjfKaGtuKxk+R57sfZ5RH9/hSpv7ex5c3bWY0/c="
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "text/plain"
+     ],
+     [
+      "encrypt-key",
+      "PeJv9sdeQcILhR04eQyc6Ay8/1iFciBqE1L3BWLjf+p4+g5XfwZL3qoNMBJPAVFou49DNS0KzFaZrTNIh615hAZgk4bsMeYcJ3mDKTUdHmCGJU/X9OhdVPRRXcNoP4IW2yKtxdgvTBADf/2g2wsv4KzuG5P39oNjAzJoD6hrseQ="
+     ]
+    ],
+    "body": "mp+CTlitQYezvjTylHNNJeo/9N6iVDfmNtYEl55PGY0sWHOP1+54pxPycwJoMNh/+PUENJ/b5fW2OrV2zdcBGTPoqysJ3VMY+doictZ+b+/0tEbqL0535XODAw4G9usf"
+   },
+   "recipe": "b1",
+   "opens": {
+    "body": "{\"page\":1,\"kw\":\"王\"}"
+   },
+   "answerOpens": "{\"code\":200,\"rows\":[{\"userId\":7,\"name\":\"王护士\"},{\"userId\":8,\"name\":\"李护士\"}],\"page\":1}"
+  },
+  {
+   "name": "reset",
+   "request": {
+    "method": "POST",
+    "path": "/b1/reset",
+    "query": "",
+    "headers": [
+     [
+      "encrypt-key",
+      "qg99R2mpiClApQhqDUtTyywwowMc3mHZ1LE85O/9Xm83xURkmj6CZBu/CaeHILk5cEVtjm+foVnOD5P7brLUzE4yKMAx6OXDuf4ZPPuW2BvO8asFGOMVF652+lO+CJDccomdz6CKlZJFTtBJxuAQijaPejgt19+cKhokQxdisHw="
+     ],
+     [
+      "x-token",
+      "tok-b1"
+     ],
+     [
+      "content-type",
+      "text/plain;charset=UTF-8"
+     ]
+    ],
+    "body": "8GYzp8RPhEnCt6recZnNoqwN0nnSEFtADT0Gjtk+04KiiCPPfWAYAUDOBsadmACWgUZu5VEuZsa5PjjVzUm1gDDSPuE2jQGtaLR6DrAcWwRYDjoe0F8z9Wf2dsnCCMehJ2h550zJMJ+E/B28EBKS5ZAL4lw/1yNkp8scthviIEtb8OnlhSZgGFtanhNSHHNM"
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "text/plain"
+     ],
+     [
+      "encrypt-key",
+      "Qy17qxLT0nUNJEdBG5Ex6IUiT0MSO9bLhNMD/vQyD27+D52CccQStrVyD+VzXKLdZs/Qq2IBQ9azfx5E/0ArqaZWB1snz8hBgyJfKuR0ey2dZZV0qzts5j2EyZakSxwEznATrd6N1J9phn31WKEyb5BnTR/9ccF4BbJcHdBK/HA="
+     ]
+    ],
+    "body": "pk+GySyVx653J95yZBh4oVMTW02RPNGZXCjkdzWFnok="
+   },
+   "recipe": "b1",
+   "opens": {
+    "body": "{\"userId\":7,\"password\":\"New#\\\"\\\\b1\",\"remark\":\"备注 é 😀 <b>&amp;</b> 1+1=2, 50%\\n第二行\",\"tags\":[\"a\",\"b\"],\"keep\":null,\"n\":12.5}"
+   },
+   "answerOpens": "{\"code\":200,\"reset\":7}"
+  }
+ ]
+}

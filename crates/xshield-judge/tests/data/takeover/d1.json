@@ -1,0 +1,98 @@
+{
+ "protocol": "d1",
+ "about": "One field encrypted with RSA, the rest in clear; the answer is not encrypted",
+ "takeover": {
+  "recipes": [
+   {
+    "name": "d1",
+    "when": {
+     "path": [
+      "/d1/*"
+     ]
+    },
+    "request": {
+     "fields": {
+      "json:password": "base64 | rsa-pkcs1 swap"
+     }
+    }
+   }
+  ]
+ },
+ "keys": {
+  "secrets": {},
+  "swap": [
+   {
+    "kind": "rsa",
+    "gateway": "MIICdwIBADANBgkqhkiG9w0BAQEFAASCAmEwggJdAgEAAoGBAMOU001SQggD/qL226Q5tVszV++dTMwuZ+uLnijW3esWGFD3TAWRfuBaFOP8Ijon1Mph+gI8FEWUwODVL0ojxo29PPgbaJ3fpj0RF0LtiQFUcxNwbaB5kBQIpCY4R6Vh+DUyxThSIXty33x4+FIqDhDoVadQ92ZmxFpBq9Unm7N9AgMBAAECgYAu0IXPgTwK/SHLUjl60tFlNiH7WfSS/xyi1fWSovPVnKFPaBJLVus+unE7rRNoRjZ6Bv+33zee/B868exy26NfyNUXWy8dpiYJiTl2uoQEu7CwcOGT/EazNPpBt0hmLb985beuzkw69aRG61+NyA+G/RhQluon3qMhv3Ux+Ag5QQJBAOhL7qY9qvvuuXBVWjawOO4+lqmfj2E8Zjp0G6FOVvk3XjvhbtmczRJ0J9m9pA1dJqbX/Tj7Ne2+yraREG9Oz5ECQQDXidCMSNDTskwSrp7WXQeoSoQo7qiSmIWdyyT8SCdBxaSyohwcm5Km/wK0gHVs4Pl0iFN3pxaHTRC7tEbQMEctAkAgwTw4cq+ecI3zWgWrenO8nFSwPFCCXHrpuR+AQkSfRYBjHyl7Q9HizUAlQslUHRNrKT+KflmfWWzKC3Bu0YURAkEAo3kpLV0E1asDO6ApZFhGuINb3Ve1jwoTPWyX7qgi7iWjFsERJTlxbys2uAQ+C4hOau4CsFuQIKp4qITAuKIFOQJBAK7zOzLj2StKtRQu/fjoJi1nLd6sMoBpD+5MdSunbNYe7fQHKpRZusVKAGm3ZZsNBRb3BgcxS6PeSdeAi3KH2NY=",
+    "origin": "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC4Of7aBVZIHTYZvTWqZ7WZmhs6TUugAp4HravdqUhZmBW8aQhYIlcn207cs7Erm8glnRHtwI8HMyjHYn/A0io/cTAwxWJVaJDkN3WHT7I7ehvuIsRgKk7a4xFZMXnkQ8QVAoSrZgXTr7fr6kIUS0DFIRqxTubhF0Zriwx3YaV+wwIDAQAB",
+    "originPrivate": "MIICeAIBADANBgkqhkiG9w0BAQEFAASCAmIwggJeAgEAAoGBALg5/toFVkgdNhm9NapntZmaGzpNS6ACngetq92pSFmYFbxpCFgiVyfbTtyzsSubyCWdEe3AjwczKMdif8DSKj9xMDDFYlVokOQ3dYdPsjt6G+4ixGAqTtrjEVkxeeRDxBUChKtmBdOvt+vqQhRLQMUhGrFO5uEXRmuLDHdhpX7DAgMBAAECgYB1cpvT+LUSEnVsIWE2OxneTA3xtFdzMlf3QzQfg42ZeMjargdg0LvJsBntwC1CRPVrbWCBt1I339iujFAv6Ix/gsfMBzipHGQUq+5IzHy9DutMrIjXZSUPCW+GJf8prEK87cdl1WxZxt1cXbA0JswNpUbupeHekGdCNVQtsKcsqQJBANwH5mOrlSvuNZRaaAe4EXPL9CgQwnmKSGlmmRhRbQQRnQJ/3cWtAbWXLJfDNSITtKpzI+y1AZq0XsMcfPJgtL8CQQDWV7dV0RiF7xA01dG5gSrRMZHa2wCA9GM7S3/rPsIwFrPGE/0gGpKp3GWs0bAROT4Q7Wo4hUkpGESxsX/MzqL9AkEAyhsfjpG+1bla0cgxIlX7Aehnfp3WZJmWZept2Z6Bimk7VV5qMPb3SPtxZH1UQtbi7mYQq46fyKDBImr6ghA+NQJBAIM5gpG0iPn+iYJ/YX3buZYHbg96Qs2wUUxNBczFSGfejkN3m2HbQu1hdJIgclWpIPmGEKD34Pma1Pug+ugtnhUCQQCeO86i/rpO2tnbwVRP0uUhVMcZPeZDkG/YCf1cVy5g8Cn/mE10Ww+vZQx0eJdklSwHcCheZD23DdEnyAdJv+2D"
+   }
+  ]
+ },
+ "exchanges": [
+  {
+   "name": "list",
+   "request": {
+    "method": "POST",
+    "path": "/d1/list",
+    "query": "",
+    "headers": [
+     [
+      "x-token",
+      "tok-d1"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"page\":1,\"kw\":\"王\"}"
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"code\":200,\"rows\":[{\"userId\":7,\"name\":\"王护士\"},{\"userId\":8,\"name\":\"李护士\"}],\"page\":1}"
+   },
+   "recipe": "d1",
+   "opens": "nothing"
+  },
+  {
+   "name": "reset",
+   "request": {
+    "method": "POST",
+    "path": "/d1/reset",
+    "query": "",
+    "headers": [
+     [
+      "x-token",
+      "tok-d1"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"userId\":7,\"password\":\"LTAkIMGW7d/k2/hDJDPanuLkpyCCJwEUkCQbmhTqOiNr4vvyQ084RjmrJQTNgNDlXhRhFlxvbhbt3Hpo4uY6Ma3rto11YYDQm+FC3lQL802c4cdvLZJltVRDu8HHsm0VmYd05sD++q73Wvr8COgliBTdZM3ewg6qNG9QSZ/OK74=\",\"remark\":\"备注 é 😀 <b>&amp;</b> 1+1=2, 50%\\n第二行\",\"tags\":[\"a\",\"b\"],\"keep\":null,\"n\":12.5}"
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"code\":200,\"reset\":7}"
+   },
+   "recipe": "d1",
+   "opens": {
+    "body": "{\"userId\":7,\"password\":\"New#\\\"\\\\d1\",\"remark\":\"备注 é 😀 <b>&amp;</b> 1+1=2, 50%\\n第二行\",\"tags\":[\"a\",\"b\"],\"keep\":null,\"n\":12.5}"
+   }
+  }
+ ]
+}

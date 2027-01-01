@@ -1,0 +1,114 @@
+{
+ "protocol": "f1",
+ "about": "An old-style form: DES-CBC with zero padding, HMAC signature",
+ "takeover": {
+  "recipes": [
+   {
+    "name": "f1",
+    "when": {
+     "path": [
+      "/f1/*"
+     ]
+    },
+    "request": {
+     "data": "form:data | base64 | des-cbc secret:f1key iv=secret:f1key pad=zero",
+     "sign": {
+      "at": "form:sign",
+      "is": "= {form:ts}|{form:data} | hmac-sha256 secret:f1salt | hex | to base64"
+     }
+    },
+    "response": {
+     "data": "json:data | base64 | des-cbc secret:f1key iv=secret:f1key pad=zero"
+    }
+   }
+  ]
+ },
+ "keys": {
+  "secrets": {
+   "f1key": "test#f1k",
+   "f1salt": "f1-sign-key-5c"
+  }
+ },
+ "exchanges": [
+  {
+   "name": "list",
+   "request": {
+    "method": "POST",
+    "path": "/f1/list",
+    "query": "",
+    "headers": [
+     [
+      "x-token",
+      "tok-f1"
+     ],
+     [
+      "content-type",
+      "application/x-www-form-urlencoded"
+     ]
+    ],
+    "body": "data=RSU6ybbCo1vwop%2FrGIh%2BHZjfYAPkHlKB&ts=1798772229917&sign=lsZzdOo%2BJnn2KlbQ4Z841ehjNF0IZFoGhIhpvM2cdt0%3D"
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"data\":\"OUChIrGlw2PkMXTVJVYc/nJuceJH8xJJxWGN/Xk6fxjtG1G8hxDKsBQk7+evoQYoGstN5YXEr4RwNCWv3jt7Ln6cG6pGkvs70DWfCunnpH1Q9B19hbHbss1hQbcQYTqx\"}"
+   },
+   "recipe": "f1",
+   "opens": {
+    "body": "{\"page\":1,\"kw\":\"王\"}",
+    "query": [
+     [
+      "ts",
+      "1798772229917"
+     ]
+    ]
+   },
+   "answerOpens": "{\"code\":200,\"rows\":[{\"userId\":7,\"name\":\"王护士\"},{\"userId\":8,\"name\":\"李护士\"}],\"page\":1}"
+  },
+  {
+   "name": "reset",
+   "request": {
+    "method": "POST",
+    "path": "/f1/reset",
+    "query": "",
+    "headers": [
+     [
+      "x-token",
+      "tok-f1"
+     ],
+     [
+      "content-type",
+      "application/x-www-form-urlencoded"
+     ]
+    ],
+    "body": "data=ONS9rh4LW1qlVI3K1rHFcQvA%2BqoYplUZz1JGH%2FRSlDfQu3r0JGCgt7cM7Wsdwy5fguvAfDDE2Fm4t0Wn4iwXdlu4AbvjUWptUhTv944j4FUeCM3vI%2BdYEJvI88emPY2Ofz5t%2FG02gAG%2Bv%2F9KH%2BlgfxLR9AP4%2FHETApJeur88wu61CPGAJYalqw%3D%3D&ts=1798772229968&sign=Mwwnx%2B75moU%2FYu6lyMu1MzIpCT9aYl%2Fb4RR6X0FG%2FxA%3D"
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"data\":\"OUChIrGlw2OCEKUvm/HkMJfDE+x+98Qe\"}"
+   },
+   "recipe": "f1",
+   "opens": {
+    "body": "{\"userId\":7,\"password\":\"New#\\\"\\\\f1\",\"remark\":\"备注 é 😀 <b>&amp;</b> 1+1=2, 50%\\n第二行\",\"tags\":[\"a\",\"b\"],\"keep\":null,\"n\":12.5}",
+    "query": [
+     [
+      "ts",
+      "1798772229968"
+     ]
+    ]
+   },
+   "answerOpens": "{\"code\":200,\"reset\":7}"
+  }
+ ]
+}
