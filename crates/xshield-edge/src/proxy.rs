@@ -1521,8 +1521,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         let bodiless = request.method == http::Method::HEAD
             || matches!(ctx.status, 204 | 304)
             || sized == Some(0);
-        ctx.unread = unread;
-        ctx.content_type = content_type;
+        (ctx.unread, ctx.content_type) = (unread, content_type);
         ctx.location = header_text(&response.headers, "location").map(str::to_owned);
         if bodiless {
             self.observe(session, ctx);
