@@ -21,6 +21,7 @@ DECISION_SCHEMA = 'decision-record'
 EMR_SITE = 'examples/site-emr.yaml'
 TEMPLATE_SITE = 'templates/site.yaml'
 DEV_SITES = 'examples/sites-dev.json'
+TAKEOVER_SITE = 'examples/site-takeover.json'
 DECISION_LOG = 'examples/decision-log.jsonl'
 # The outcomes each decision path can end in (docs/03 section 3.4 and
 # crates/xshield-core/src/context/log.rs).
@@ -89,6 +90,17 @@ SITE_NEGATIVES = [
     ('switch_without_functions', lambda site: site.update(objects={'ask_unknown_functions': True})),
     ('switch_not_boolean', lambda site: site.update(objects={
         'functions': [{'key': 'GET /api/search', 'source': 'rule'}], 'ask_unknown_functions': 'yes'})),
+]
+
+# Each mutation of the takeover sample's section must be refused by the schema.
+TAKEOVER_NEGATIVES = [
+    ('takeover_without_recipes', lambda section: section.update(recipes=[])),
+    ('takeover_secret_in_clear', lambda section: section.update(secrets={'app_key': '0123456789abcdef'})),
+    ('takeover_unknown_key', lambda section: section.update(paused=True)),
+    ('takeover_without_halves', lambda section: [section['recipes'][0].pop(side) for side in ('request', 'response')]),
+    ('takeover_data_and_fields', lambda section: section['recipes'][0]['request'].update(fields={'json:a': 'base64'})),
+    ('takeover_request_when', lambda section: section['recipes'][0]['request'].update(when={'has': ['json:data']})),
+    ('takeover_response_beside', lambda section: section['recipes'][0]['response'].update(beside=['json:ts'])),
 ]
 
 checks: list[dict[str, object]] = []
@@ -190,6 +202,12 @@ def check_sites(schema: dict) -> list[str]:
     for label, mutate in SITE_NEGATIVES:
         site = copy.deepcopy(emr)
         mutate(site)
+        check(f'negative:site_{label}', not valid(schema, site))
+    takeover = json.loads(read(TAKEOVER_SITE))
+    check('site:example_takeover', valid(schema, takeover), errors(schema, takeover))
+    for label, mutate in TAKEOVER_NEGATIVES:
+        site = copy.deepcopy(takeover)
+        mutate(site['takeover'])
         check(f'negative:site_{label}', not valid(schema, site))
     sites = json.loads(read(DEV_SITES))
     check('sites_dev:nonempty_array', isinstance(sites, list) and bool(sites))

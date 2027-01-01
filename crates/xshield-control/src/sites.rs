@@ -34,6 +34,7 @@ use crate::{
     ControlState,
     error::{ApiError, ApiResult, ValidationBody},
     params::{DAY_MILLIS, Params, json_body, now_millis},
+    site_takeover::{self, Typed},
 };
 
 /// Names a site may not take: they are routes of the API.
@@ -368,6 +369,8 @@ async fn detail_view(state: &ControlState, record: &SiteRecord) -> ApiResult<Sit
 #[derive(Deserialize)]
 pub(crate) struct SiteWrite {
     spec: Option<Box<RawValue>>,
+    /// The text of new takeover secrets, by name. Kept apart from `fields`.
+    takeover_secrets: Option<Box<RawValue>>,
     #[serde(flatten)]
     fields: Value,
 }
@@ -470,9 +473,13 @@ pub async fn create(
 ) -> ApiResult<(StatusCode, Json<SiteDetailBody>)> {
     let body: SiteWrite = json_body(&headers, &body)?;
     let spec = spec_from_body(&body)?;
+    let typed = Typed::read(body.takeover_secrets.as_deref())?;
     let note = note_from(&body.fields)?;
     check_hosts_free(&state.pool, &spec).await?;
-    let record = site_spec_store::create(&state.pool, &spec, note.as_deref()).await?;
+    let ready = site_takeover::ready(&state, spec, typed).await?;
+    let record =
+        site_spec_store::create_with(&state.pool, &ready.spec, &ready.secrets, note.as_deref())
+            .await?;
     Ok((
         StatusCode::CREATED,
         Json(detail_view(&state, &record).await?),
@@ -511,6 +518,7 @@ pub async fn update(
     if spec.name() != name {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "SITE_NAME_MISMATCH"));
     }
+    let typed = Typed::read(body.takeover_secrets.as_deref())?;
     let expected = expected_version(&body.fields)?;
     let note = note_from(&body.fields)?;
     let event = match event_from(&body.fields)? {
@@ -521,7 +529,17 @@ pub async fn update(
         None => None,
     };
     check_hosts_free(&state.pool, &spec).await?;
-    match site_spec_store::update(&state.pool, &name, &spec, expected, note.as_deref()).await? {
+    let ready = site_takeover::ready(&state, spec, typed).await?;
+    let outcome = site_spec_store::update_with(
+        &state.pool,
+        &name,
+        &ready.spec,
+        &ready.secrets,
+        expected,
+        note.as_deref(),
+    )
+    .await?;
+    match outcome {
         WriteOutcome::Applied(record) => {
             if let Some(event) = &event {
                 crate::object_map::mark_saved(&state, event, record.version).await;
@@ -569,15 +587,20 @@ pub async fn validate(
     body: Bytes,
 ) -> ApiResult<Json<ValidationBody>> {
     let body: SiteWrite = json_body(&headers, &body)?;
-    let outcome = match spec_from_body(&body) {
-        Ok(spec) => check_hosts_free(&state.pool, &spec).await,
-        Err(error) => Err(error),
-    };
+    let outcome = checked(&state, &body).await;
     match outcome {
         Ok(()) => Ok(Json(ValidationBody::accepted())),
         Err(error) if error.status() == StatusCode::INTERNAL_SERVER_ERROR => Err(error),
         Err(error) => Ok(Json(error.validation_report())),
     }
+}
+
+// The checks of a write, without writing.
+async fn checked(state: &ControlState, body: &SiteWrite) -> ApiResult<()> {
+    let spec = spec_from_body(body)?;
+    let typed = Typed::read(body.takeover_secrets.as_deref())?;
+    check_hosts_free(&state.pool, &spec).await?;
+    site_takeover::ready(state, spec, typed).await.map(drop)
 }
 
 /// A history row: its version, what changed, when, and the summary of the change from
@@ -681,6 +704,14 @@ pub async fn rollback(
         .ok_or_else(|| ApiError::invalid_body("to_version"))?;
     let expected = expected_version(&body)?;
     let note = note_from(&body)?;
+    // A history row is never changed, so what is checked here is what the rollback restores.
+    if let Some(target) = site_spec_store::version(&state.pool, &name, to_version)
+        .await?
+        .and_then(|entry| entry.spec)
+        && target.takeover().is_some()
+    {
+        site_takeover::check(&state, target).await?;
+    }
     let outcome =
         site_spec_store::rollback(&state.pool, &name, to_version, expected, note.as_deref())
             .await?;

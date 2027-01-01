@@ -1,0 +1,28 @@
+{
+  "name": "orders",
+  "hosts": ["orders.example.com"],
+  "origin": "http://10.0.0.12:8080",
+  "session": {"header": "Authorization"},
+  "entries": ["/api/login"],
+  "mode": "observe",
+  "takeover": {
+    "recipes": [
+      {
+        "name": "api",
+        "when": {"path": ["/api/*"], "has": ["json:data"]},
+        "request": {
+          "data": "json:data | base64 | aes-cbc secret:app_key iv=secret:app_iv",
+          "beside": ["json:ts"]
+        },
+        "response": {
+          "when": {"has": ["json:data"]},
+          "data": "json:data | base64 | aes-cbc secret:app_key iv=secret:app_iv"
+        }
+      }
+    ],
+    "secrets": {
+      "app_key": "5f1c2a9e4b7d40c8a3e6f0b1d2c3a4e5",
+      "app_iv": "0b8e7d6c5a4f4e3d9c2b1a0f9e8d7c6b"
+    }
+  }
+}

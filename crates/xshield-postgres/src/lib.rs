@@ -22,4 +22,5 @@ pub mod object_public_share_store;
 pub mod object_tier_judgement_store;
 pub mod object_tier_store;
 pub mod partitions;
+pub mod site_secret_store;
 pub mod site_spec_store;

@@ -3098,6 +3098,7 @@ dependencies = [
  "xshield-core",
  "xshield-judge",
  "xshield-postgres",
+ "zeroize",
 ]
 
 [[package]]

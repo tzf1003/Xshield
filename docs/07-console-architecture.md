@@ -670,6 +670,20 @@ CREATE TABLE jev_prompts (
 );
 ```
 
+迁移 `0017_site_secrets.sql` 增加加密流量接管的钥匙（[03.2.4](03-admin-config-audit.md#324-加密流量接管)）：
+
+```sql
+CREATE TABLE site_secrets (
+    id         text PRIMARY KEY CHECK (id ~ '^[0-9a-f]{32}$'),  -- 16 个随机字节
+    site       text NOT NULL,
+    sealed     bytea NOT NULL,                                  -- AES-256-GCM，站点名和编号为附加数据
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX site_secrets_site_idx ON site_secrets (site);
+```
+
+钥匙单独存表：放进 `site_configs.spec` 会跟着历史版本和接口返回到处走。行写进去就不改也不删：换钥匙是新增一行，删除站点时也保留，因为历史版本仍指着它们，重建同名站点后还能回滚到那些版本。钥匙与站点配置在同一个事务里写入。
+
 与 PR #73 草稿的差异：`site_config_history` 从“修改前 / 修改后”改为“版本号 + 全文 + 变更类型 + 备注”；`decision_log` 加列、分区；新增 `edge_status`、`jev_prompts`。网关与控制面之间的表契约以本节为准，`crates/xshield-edge/tests/postgres.rs` 的建表语句随之更新。
 
 迁移 `0011_function_evidence.sql`（功能的学习证据，见 [7.9.19](#7919-功能的学习证据与管理档提议)）只把 `object_response_evidence_kind_check` 换成允许四个功能类型（`function`、`function_anon`、`function_admin`、`function_refused`）的约束，并更新表和列的注释；不建表、不回填、不改其他约束。已应用的迁移不改动，`_sqlx_migrations` 的校验和因此不变。
@@ -976,6 +990,14 @@ CREATE TABLE jev_prompts (
 - `hosts` 中有其他站点已占用的主机名：409 `SITE_HOST_TAKEN`，`field` 指出哪一项。现状是网关按站点名顺序先到先得、落选站点只写 stderr，控制面在保存时就拒绝。
 - 请求体最大 64 KiB；`note` 最长 500 字符。
 - `SiteSpec::from_json` 的错误码（`SITE_CONFIG_*`，含新增的 `SITE_CONFIG_ADVANCED_INVALID`）原样返回；错误信息不回显配置值（现有约定）。界面另做逐项的本地校验，指出具体哪一行（[06.4.9](06-console-ui.md#649-站点详情)）。对象表的错误还带 `field`（如 `objects.slots[3]`，从 0 数）和 `reason`：`class_unknown`（位置指向未声明的类别）、`duplicate_key`（类别或位置重复；功能的键忽略模板大小写后重复）、`key_invalid`（位置或功能的键格式不对或过长）、`too_many`（超过 64 个类别、2,048 个位置或 2,048 条功能）、`class_id_invalid`（类别 id 格式不对）、`judgement_conflict`（一个条目同时带 `tier` 和 `accepts_public`）、`reliability_without_judgement`（`reliability` 没有 `tier` 或 `accepts_public` 与之同在；功能条目的 `reliability` 没有 `tier` 同在也是它）、`function_tier_unsupported`（功能的 `tier` 不是 `admin`，见 7.9.18）；其余对象表错误只带 `field`。
+
+**加密接管**（[03.2.4](03-admin-config-audit.md#324-加密流量接管)）。`POST /api/sites`、`PUT /api/sites/{name}`、`POST /api/sites/validate` 的请求体多一个可选字段 `takeover_secrets`（名字 → 钥匙文字），与 `spec` 并列：
+
+- `spec.takeover.secrets` 里写着的编号沿用已有钥匙；`takeover_secrets` 里的每一项得到新编号，替换同名的旧编号。钥匙是 1 字节到 16 KiB 的文字，不含 NUL，首尾空白去掉，每站最多 64 个名字。
+- 保存前用全部钥匙试载一次配方，载不进就不保存；`validate` 做同样检查但不写库。回滚到带接管的版本时先做同样检查。
+- 失败返回 400 `SITE_CONFIG_TAKEOVER_INVALID`，`field` 指出哪一项（如 `takeover.recipes[0].request.data`、`takeover.secrets.k`），`reason` 取 `shape`、`name`、`limit`、`syntax`、`undefined`、`cycle`、`literal_key`、`misplaced`、`parts`、`not_supported`、`secret_unused`、`secret_missing`、`secret_invalid`、`secret_unknown`（编号不属于本站点）、`secret_unreadable`（换过 `XSHIELD_CONTEXT_KEY_HEX`，需重新填写）。
+- 控制面没有设置 `XSHIELD_CONTEXT_KEY_HEX` 时，带钥匙的配置返回 503 `SITE_SECRET_UNAVAILABLE`，其他站点不受影响。
+- 网关载入时取不到或解不开钥匙报 `SITE_SECRET_UNREADABLE`，配方或钥匙不对报 `SITE_CONFIG_TAKEOVER_INVALID`；两种情况都继续用旧版本，每 5 秒再试。
 
 **方法入口与授权规则**。`entries` 需有 1–64 项。纯路径保留 `PathPattern` 的精确匹配与末尾 `*` 前缀匹配。方法入口要求每项为大写方法、一个空格和绝对路径，整组格式一致，方法键不得重复。方法支持 `GET`、`HEAD`、`POST`、`PUT`、`PATCH`、`DELETE`、`OPTIONS`。路径最多 256 字节，区分大小写和末尾斜杠。字面段只含 ASCII 字母、数字和 `-._~`，禁止 `//`、`.` 或 `..` 段、百分号编码及通配符。最多用一段独立的 `{id}` 匹配一个非空段，如 `GET /share/{id}`。方法入口站点的 `bypass` 仍填写路径，仅限 GET、HEAD 的精确静态文件。
 

@@ -14,6 +14,8 @@ use chrono::{DateTime, Utc};
 use sqlx::{AssertSqlSafe, PgPool, Postgres, Row, Transaction, postgres::PgRow};
 use xshield_core::context::SiteSpec;
 
+use crate::site_secret_store::{self, SealedSecret};
+
 /// Longest note accepted with a write, in characters.
 pub const NOTE_MAX_CHARS: usize = 500;
 
@@ -313,6 +315,19 @@ pub async fn create(
     spec: &SiteSpec,
     note: Option<&str>,
 ) -> Result<SiteRecord, SiteSpecStoreError> {
+    create_with(pool, spec, &[], note).await
+}
+
+/// [`create`] that also stores the new secrets the configuration names, all or nothing.
+///
+/// # Errors
+/// The same as [`create`].
+pub async fn create_with(
+    pool: &PgPool,
+    spec: &SiteSpec,
+    secrets: &[SealedSecret],
+    note: Option<&str>,
+) -> Result<SiteRecord, SiteSpecStoreError> {
     let json = spec_to_json(spec)?;
     let mut transaction = pool.begin().await?;
     let version = next_version(&mut transaction, spec.name()).await?;
@@ -326,6 +341,7 @@ pub async fn create(
         .bind(version)
         .fetch_one(&mut *transaction)
         .await?;
+    site_secret_store::insert(&mut transaction, spec.name(), secrets).await?;
     insert_history(
         &mut transaction,
         spec.name(),
@@ -357,6 +373,31 @@ pub async fn update(
     write(pool, name, spec, expected_version, Change::Update, note).await
 }
 
+/// [`update`] that also stores the new secrets the configuration names, all or nothing: a stale
+/// `expected_version` writes neither.
+///
+/// # Errors
+/// The same as [`update`].
+pub async fn update_with(
+    pool: &PgPool,
+    name: &str,
+    spec: &SiteSpec,
+    secrets: &[SealedSecret],
+    expected_version: i64,
+    note: Option<&str>,
+) -> Result<WriteOutcome, SiteSpecStoreError> {
+    write_with(
+        pool,
+        name,
+        spec,
+        secrets,
+        expected_version,
+        Change::Update,
+        note,
+    )
+    .await
+}
+
 /// Replaces a site's configuration as a version recorded as `change`, when the site is
 /// still at `expected_version`. The learning task records its automatic changes this way.
 ///
@@ -366,6 +407,18 @@ pub async fn write(
     pool: &PgPool,
     name: &str,
     spec: &SiteSpec,
+    expected_version: i64,
+    change: Change,
+    note: Option<&str>,
+) -> Result<WriteOutcome, SiteSpecStoreError> {
+    write_with(pool, name, spec, &[], expected_version, change, note).await
+}
+
+async fn write_with(
+    pool: &PgPool,
+    name: &str,
+    spec: &SiteSpec,
+    secrets: &[SealedSecret],
     expected_version: i64,
     change: Change,
     note: Option<&str>,
@@ -392,6 +445,7 @@ pub async fn write(
         .bind(version)
         .fetch_one(&mut *transaction)
         .await?;
+    site_secret_store::insert(&mut transaction, name, secrets).await?;
     insert_history(
         &mut transaction,
         name,

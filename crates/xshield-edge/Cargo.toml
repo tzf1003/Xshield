@@ -19,6 +19,7 @@ uuid.workspace = true
 xshield-core = { path = "../xshield-core" }
 xshield-judge = { path = "../xshield-judge" }
 xshield-postgres = { path = "../xshield-postgres" }
+zeroize.workspace = true
 
 [dev-dependencies]
 # `migrate` lets tests/postgres.rs build its database from migrations/ instead of a copy.

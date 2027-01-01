@@ -32,6 +32,7 @@ mod preview;
 mod proxies;
 mod requests;
 mod sessions;
+mod site_takeover;
 mod sites;
 mod static_files;
 mod stats;
