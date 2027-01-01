@@ -42,6 +42,10 @@ const PREREAD_SLOTS: usize = 64;
 /// The longest the pre-read of one request may take, waiting for a slot included. Pingora's own read
 /// timeout is per read, and an HTTP/2 downstream has none.
 const PREREAD_WINDOW: Duration = Duration::from_secs(30);
+/// The longest a response with no declared length may be held back, waiting
+/// for it to finish, before its bytes so far are let through unrewritten. An
+/// old system's hidden, indefinitely-open push channel must still render.
+const CAPTURE_HOLD_WINDOW: Duration = Duration::from_secs(5);
 const ORIGIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const ORIGIN_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest `Host` value a decision row keeps (docs/07 section 7.4.2).
@@ -208,11 +212,15 @@ impl Buffered {
 /// A response body being copied for observation while it streams through.
 struct Capture {
     bytes: Vec<u8>,
+    /// Set once the body outgrew its byte budget or, unsized, its time
+    /// budget: capture gives up, and further chunks pass through untouched.
     overflow: bool,
     limit: usize,
     hold: bool,
     expected: Option<usize>,
     rewrite: Option<Rewrite>,
+    started: Instant,
+    window: Duration,
 }
 
 impl Capture {
@@ -224,6 +232,8 @@ impl Capture {
             hold: hold || rewrite.is_some(),
             expected,
             rewrite,
+            started: Instant::now(),
+            window: CAPTURE_HOLD_WINDOW,
         }
     }
 
@@ -239,7 +249,9 @@ impl Capture {
         if self.overflow {
             return;
         }
-        if self.bytes.len().saturating_add(chunk.len()) > self.limit {
+        if self.bytes.len().saturating_add(chunk.len()) > self.limit
+            || self.started.elapsed() >= self.window
+        {
             self.overflow = true;
             let mut held = std::mem::take(&mut self.bytes);
             if self.hold && !held.is_empty() {
@@ -1794,17 +1806,11 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
 #[cfg(test)]
 mod tests {
     use super::{Bytes, Capture, declared_body_framing};
+    use std::time::Duration;
 
     #[test]
     fn an_unknown_length_page_releases_held_bytes_once_on_overflow() {
-        let mut capture = Capture {
-            bytes: Vec::new(),
-            overflow: false,
-            limit: 5,
-            hold: true,
-            expected: None,
-            rewrite: None,
-        };
+        let mut capture = Capture::new(5, None, true, None);
         let mut output = Vec::new();
         for part in ["first", "second", "third"] {
             let mut body = Some(Bytes::from_static(part.as_bytes()));
@@ -1817,18 +1823,28 @@ mod tests {
         assert!(capture.overflow && capture.bytes.is_empty());
     }
 
+    /// A hidden, indefinitely-open push channel (an old system's favorite)
+    /// never finishes, so holding its bytes must give up after a while
+    /// rather than leave the page unrendered forever.
+    #[test]
+    fn an_unsized_body_that_never_finishes_is_released_once_its_time_is_up() {
+        let mut capture = Capture::new(1024, None, true, None);
+        capture.window = Duration::from_millis(1);
+        let mut first = Some(Bytes::from_static(b"<html>"));
+        capture.push(&mut first);
+        assert_eq!(first, None);
+        std::thread::sleep(Duration::from_millis(5));
+        let mut second = Some(Bytes::from_static(b"<body>still open"));
+        capture.push(&mut second);
+        assert_eq!(second, Some(Bytes::from_static(b"<html><body>still open")));
+        assert!(capture.overflow && capture.bytes.is_empty());
+    }
+
     /// A GBK or GB2312 page is not valid UTF-8, but it is still a complete
     /// capture: the page script scans it byte by byte without decoding it.
     #[test]
     fn a_complete_capture_need_not_be_valid_utf8() {
-        let mut capture = Capture {
-            bytes: Vec::new(),
-            overflow: false,
-            limit: 1024,
-            hold: true,
-            expected: Some(4),
-            rewrite: None,
-        };
+        let mut capture = Capture::new(1024, Some(4), true, None);
         let mut body = Some(Bytes::from_static(&[b'<', 0xD5, 0xC5, b'>']));
         capture.push(&mut body);
         assert!(capture.complete());
