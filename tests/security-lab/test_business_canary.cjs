@@ -54,6 +54,21 @@ const app = `addEventListener('DOMContentLoaded', () => {
     '<form id=f1 action="/patient/edit.do" method=post><button id=save>保存</button></form></td></tr>' +
     '<tr data-id="521"><td><button id=save2 form=f2>保存</button></td></tr></tbody></table>' +
     '<form id=f2 action="/patient/view.do" method=post></form>');
+  // A dialog turns the pointer off for its own frame and back on for its
+  // content (Ant Design Vue, Bootstrap): the control's own resolved value
+  // already accounts for that, so the frame's own style must not grey it.
+  el('box').insertAdjacentHTML('afterend',
+    '<div id=mask style="pointer-events:none"><div style="pointer-events:auto">' +
+    '<button id=indialog onclick="sendSoon()">确定</button></div></div>');
+  // A class on the body that locks page scroll while a dialog is open, not a
+  // word about any button.
+  document.body.classList.add('scroll-disabled');
+  el('box').insertAdjacentHTML('afterend',
+    '<button id=besidebody onclick="sendSoon()">besidebody</button>');
+  // Bootstrap 3 greys a disabled page-link by its li, which has no control of
+  // its own besides the one link.
+  el('box').insertAdjacentHTML('afterend',
+    '<ul><li class=disabled><a href="#" id=page2 onclick="sendSoon()">2</a></li></ul>');
   fetch('/api/rows').then(response => response.json());
   const sheet = () => Object.assign(document.createElement('link'), {rel:'stylesheet', href:'/reveal.css'});
   window.addSheet = () => document.head.appendChild(sheet());
@@ -421,6 +436,38 @@ async function main() {
     }
     await expect('elements panel lifts a cursor-only disabled look', ['dom_edit'], async tab =>
       tab.cdp.send('DOM.removeAttribute', {nodeId:await tab.node('#cursor'), name:'style'}));
+    // pointer-events is inherited: a dialog frame that turns it off and its
+    // own content that turns it back on (Ant Design Vue, Bootstrap) must not
+    // grey a button whose own resolved value is back to auto.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#indialog');
+      await sent;
+      assert.equal(tab.reports.at(-1).button.state, 'enabled', 'a dialog reopening the pointer for its content stays enabled');
+      await tab.context.close();
+      checks++;
+    }
+    // A class that locks page scroll while a dialog is open names no button.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#besidebody');
+      await sent;
+      assert.equal(tab.reports.at(-1).button.state, 'enabled', 'a scroll-lock class on the body does not grey an unrelated button');
+      await tab.context.close();
+      checks++;
+    }
+    // Bootstrap 3 greys a page-link by its li, which has no other control.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#page2');
+      await sent;
+      assert.equal(tab.reports.at(-1).button.state, 'disabled', 'a disabled class on a link\'s sole-control li still greys it');
+      await tab.context.close();
+      checks++;
+    }
     // The first style element of the document holds the .off rule.
     await expect('elements panel removes a style', ['dom_edit'], async tab =>
       tab.cdp.send('DOM.removeNode', {nodeId:await tab.node('style')}));

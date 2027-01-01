@@ -821,8 +821,14 @@
   }
   // A class-only "disabled" look: no attribute of its own, just a word the
   // page's own stylesheet happens to grey out by (EasyUI, LayUI, home-grown).
+  // On a box around the control (Bootstrap 3 greys the li around its link) the
+  // word counts only while that box holds nothing else to press: a class like
+  // scroll-disabled on the body says nothing about a button.
   function disabledClass(el) {
-    for (const token of el.classList) if (/(?:^|[-_])disabled$/i.test(token)) return true;
+    for (let box = el, i = 0; box && box !== document.body && i < 3; i++, box = box.parentElement) {
+      if (i && box.querySelectorAll(controls).length > 1) return false;
+      for (const token of box.classList) if (/(?:^|[-_])disabled$/i.test(token)) return true;
+    }
     return false;
   }
   function availability(el) {
@@ -830,15 +836,19 @@
     let pending = false;
     // A library switch hides its input and draws the control around it.
     if (el.matches('input[role=switch]') && !el.getBoundingClientRect().width && el.parentElement) el = el.parentElement;
-    const rect = el.getBoundingClientRect();
-    if (!rect.width || !rect.height || document.visibilityState === 'hidden') return 'hidden';
+    const rect = el.getBoundingClientRect(), own = getComputedStyle(el);
+    // These three are inherited, so what the control ends up with already
+    // counts every box around it. Asking the boxes themselves is wrong: a
+    // dialog turns the pointer off for its frame and on again for its content
+    // (Ant Design, Bootstrap).
+    if (!rect.width || !rect.height || document.visibilityState === 'hidden' || own.visibility !== 'visible') return 'hidden';
+    disabled ||= own.pointerEvents === 'none' || own.cursor === 'not-allowed' || disabledClass(el);
     for (let i = 0; el; i++, el = el.parentElement) {
       if (i >= 32) return 'unknown';
       const style = getComputedStyle(el);
-      if (el.matches('[hidden],[aria-hidden=true]') || style.visibility !== 'visible' ||
+      if (el.matches('[hidden],[aria-hidden=true]') ||
           style.display === 'none' || style.opacity === '0' || style.contentVisibility === 'hidden') return 'hidden';
-      disabled ||= el.matches('[disabled],[inert],[aria-disabled=true]') || style.pointerEvents === 'none' ||
-        style.cursor === 'not-allowed' || disabledClass(el);
+      disabled ||= el.matches('[disabled],[inert],[aria-disabled=true]');
       pending ||= el.matches('[aria-busy=true]');
     }
     return pending ? 'unknown' : disabled ? 'disabled' : 'enabled';
