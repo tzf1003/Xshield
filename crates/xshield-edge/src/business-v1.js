@@ -15,7 +15,6 @@
   } catch { return; }
 
   const header = 'X-Xshield-Page';
-  const cookieSet = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie').set;
   // Front-end canary. Page code writes the DOM through the calls wrapped
   // below. A control that becomes usable through any other write was changed
   // from developer tools, the console or a userscript. This only observes:
@@ -126,8 +125,15 @@
     setter(window.HTMLButtonElement, property, el => wrote(el, name));
     setter(window.HTMLInputElement, property, el => wrote(el, name));
   }
-  // A shared form's own action or method, as old pages rewrite before
+  // Old pages renumber a dynamic form's rows by rewriting a shared
+  // control's own name or value rather than recreating it.
+  setter(window.HTMLSelectElement, 'name', el => wrote(el, 'name'));
+  setter(window.HTMLTextAreaElement, 'name', el => wrote(el, 'name'));
+  setter(window.HTMLOptionElement, 'value', el => wrote(el, 'value'));
+  setter(window.HTMLLIElement, 'value', el => wrote(el, 'value'));
+  // A shared form's own name, action or method, as old pages rewrite before
   // submitting a row's delete or edit through the one form on the page.
+  setter(window.HTMLFormElement, 'name', el => wrote(el, 'name'));
   setter(window.HTMLFormElement, 'action', el => wrote(el, 'action'));
   setter(window.HTMLFormElement, 'method', el => wrote(el, 'method'));
   setter(window.HTMLButtonElement, 'value', el => wrote(el, 'value'));
@@ -452,16 +458,13 @@
     return collection(url.searchParams.get('objectType')) || collection(url.searchParams.get('collection')) ||
       collection(url.searchParams.get('type'));
   }
-  function bind(id, slot, hints, source, stamp) {
+  function bind(id, slot, hints, source, stamp, touched) {
     const candidates = sources.get(id) || new Map();
     const previous = candidates.get(slot);
     if (previous?.seq >= stamp.seq || (stamp.prefetch && previous?.shown)) return;
     // Cached pages may return. On overflow keep an ambiguity marker so
     // dropping a candidate cannot make a different one appear unique.
     if (candidates.has(null)) return;
-    // How stale a binding is counts only requests that could have replaced
-    // it, not a list's own background refreshes in between (exp59).
-    const touched = ++objSeq;
     if (candidates.size >= 4 && !previous) {
       candidates.clear();
       candidates.set(null, null);
@@ -516,6 +519,10 @@
   // order, and preloading cannot rebind a control already shown on this page.
   function remember(json, source, stamp, url) {
     if (seq - stamp.seq >= sourceWindow) return;
+    // How stale a binding is counts only responses that could have replaced
+    // it, not a list's own background refreshes in between (exp59); every
+    // object this one response names shares a single value.
+    const touched = ++objSeq;
     const work = [[json, routeKind(url)]], seen = new Map();
     const orderList = localContext && Array.isArray(json.orders);
     const orders = orderList && json.orders.length <= maxControls ? new Set(json.orders) : undefined;
@@ -594,7 +601,7 @@
     // The wire can identify only (source, object). A mixed response remains
     // ambiguous even if a later request refreshes just one of its kinds.
     for (const [id, rows] of seen) {
-      for (const [slot, hints] of rows) bind(id, slot, hints, rows.size === 1 ? source : undefined, stamp);
+      for (const [slot, hints] of rows) bind(id, slot, hints, rows.size === 1 ? source : undefined, stamp, touched);
     }
   }
 
@@ -1370,72 +1377,6 @@
   function answered(click) {
     if (click) click.until = Math.min(click.at + 10000, Math.max(click.until, performance.now() + 1000));
   }
-
-  // Carried only on a top-level navigation the page script cannot otherwise
-  // report: a script-built address, a submitted form, a new tab or window.
-  function navCookie(event, to) {
-    try {
-      if (!event || !to || to.length > 2048 || event.encoded.length > 3800) return;
-      const secure = location.protocol === 'https:' ? ';Secure' : '';
-      cookieSet.call(document, '_pgc=' + event.encoded + ':' + encodeURIComponent(to) +
-        ';Path=/;Max-Age=10;SameSite=Strict' + secure);
-    } catch {}
-  }
-  function destination(url) {
-    try {
-      const parsed = new URL(url, document.baseURI);
-      if (parsed.origin === location.origin) return parsed.pathname + parsed.search;
-    } catch {}
-  }
-  // A target naming a frame of this tab, not a window or this document itself.
-  function targetsFrame(target) {
-    if (!target || /^_(?:self|blank|parent|top)$/i.test(target)) return false;
-    try { return !!window.frames[target]; } catch { return false; }
-  }
-  if (window.navigation) {
-    navigation.addEventListener('navigate', ev => {
-      if (ev.hashChange || ev.destination?.sameDocument || ev.navigationType === 'reload' || !ev.canIntercept) return;
-      const to = destination(ev.destination?.url);
-      if (!to) return;
-      // A submission leaves no useful stack; the wrapped `submit` judged it already.
-      const outside = ev.formData ? formForeign : !fromPage(capture().stack);
-      navCookie(report(false, outside), to);
-    });
-  }
-  const originalSubmit = window.HTMLFormElement.prototype.submit;
-  let formForeign = false;
-  window.HTMLFormElement.prototype.submit = function(...args) {
-    formForeign = foreignRun > 0 || !fromPage(capture().stack);
-    try { return originalSubmit.apply(this, args); } finally { formForeign = false; }
-  };
-  const originalOpen = window.open;
-  window.open = function(url, ...rest) {
-    navCookie(report(false, foreignRun > 0 || !fromPage(capture().stack)), destination(url));
-    return originalOpen.call(this, url, ...rest);
-  };
-  // A form aimed at a frame of this tab navigates that frame, not this
-  // document; its own `navigate` event never reaches us.
-  addEventListener('submit', event => {
-    const form = event.target;
-    if (form instanceof HTMLFormElement && targetsFrame(form.target)) {
-      navCookie(report(false, foreignRun > 0 || !fromPage(capture().stack)), destination(form.action));
-    }
-  }, true);
-  // Loading a frame by address is a navigation of its own.
-  {
-    const descriptor = Object.getOwnPropertyDescriptor(window.HTMLIFrameElement.prototype, 'src');
-    if (descriptor?.set) {
-      Object.defineProperty(window.HTMLIFrameElement.prototype, 'src', {...descriptor, set(value) {
-        navCookie(report(false, foreignRun > 0 || !fromPage(capture().stack)), destination(value));
-        descriptor.set.call(this, value);
-      }});
-    }
-  }
-  method(window.HTMLIFrameElement, 'setAttribute', (el, args) => {
-    if (String(args[0]).toLowerCase() === 'src') {
-      navCookie(report(false, foreignRun > 0 || !fromPage(capture().stack)), destination(args[1]));
-    }
-  });
 
   function local(url) {
     if (!(typeof url === 'string' || url instanceof URL)) return;

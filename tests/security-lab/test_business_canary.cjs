@@ -36,6 +36,8 @@ const app = `addEventListener('DOMContentLoaded', () => {
     '<select id=pick><option>a</option><option id=off2 disabled>b</option></select>' +
     '<div id=editor contenteditable=true>text</div>');
   el('box').insertAdjacentHTML('afterend',
+    '<textarea id=note2 name=n1></textarea><ol><li id=li1 value=1></li></ol>');
+  el('box').insertAdjacentHTML('afterend',
     '<button id=zero style="width:0;height:0;padding:0;border:0;overflow:hidden">zero</button>');
   // Rows that name their record in an attribute and in the first cell.
   el('box').insertAdjacentHTML('afterend', '<table><tbody><tr id=r1 data-id="501"><td>x</td>' +
@@ -128,6 +130,13 @@ const app = `addEventListener('DOMContentLoaded', () => {
     () => history.pushState({}, '', '/patients/508'),
     () => location.hash = '#/patient/508',
     () => el('bare').cells[0].textContent = '507',
+    // Old pages renumber a dynamic form's rows by rewriting a shared
+    // control's own name or value rather than recreating it.
+    () => el('which').name = 'row_509',
+    () => el('note2').name = 'row_509',
+    () => el('f2').name = 'row_509',
+    () => el('off2').value = '510',
+    () => el('li1').value = 2,
   ];
   window.touch = () => { el('edit').style.color = 'red'; };
   // As a client library sends: from a promise, with no caller left on the stack.
@@ -225,7 +234,10 @@ async function main() {
   }
   try {
     // The page enabling its own controls, in the ways applications do.
-    for (let way = 0; way < 60; way++) {
+    const tab0 = await open(browser);
+    const ways = await tab0.page.evaluate(() => window.ways.length);
+    await tab0.context.close();
+    for (let way = 0; way < ways; way++) {
       await expect('page way ' + way, [], tab => tab.page.evaluate(n => { window.way = window.ways[n]; }, way)
         .then(() => ping(tab.page)).then(() => tab.page.waitForTimeout(50)), true);
     }
