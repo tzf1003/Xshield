@@ -107,6 +107,7 @@ mod tests {
         let id = Digest16::default();
         let mut tampering = Tampering::default();
         tampering.record(&Report {
+            button: None,
             tamper: None,
             scripted: false,
             page: 7,

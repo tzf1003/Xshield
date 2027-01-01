@@ -202,6 +202,30 @@ fn page_fetch(header: &RequestHeader, eligible: bool) -> PageFetch {
     }
 }
 
+/// Whether a redirect leads the browser to another host or port. An XHR follows
+/// it by itself and repeats its added headers there. The scheme is not compared:
+/// a gateway behind a TLS terminator sees plain HTTP for an HTTPS page.
+pub fn leaves_host(location: &str, host: &str) -> bool {
+    let Some((scheme, rest)) = location.split_once("//") else {
+        return false;
+    };
+    if !["", "http:", "https:"]
+        .iter()
+        .any(|known| scheme.eq_ignore_ascii_case(known))
+    {
+        return false;
+    }
+    let target = rest.split(['/', '?', '#', '\\']).next().unwrap_or_default();
+    let target = target.rsplit_once('@').map_or(target, |(_, host)| host);
+    let split = |value: &str| {
+        value.parse::<http::uri::Authority>().ok().map(|parsed| {
+            let port = parsed.port_u16().filter(|port| !matches!(port, 80 | 443));
+            (parsed.host().to_ascii_lowercase(), port)
+        })
+    };
+    split(target) != split(host)
+}
+
 fn authority(host: &str, tls: bool) -> Option<String> {
     let parsed = host.parse::<http::uri::Authority>().ok()?;
     let name = parsed.host();
@@ -231,17 +255,16 @@ fn same_origin(text: &str, origin_header: bool, tls: bool, expected: &str) -> bo
 
 /// A single media type with at most one UTF-8 charset declaration.
 pub fn utf8_media(mime: &str, expected: &str) -> bool {
-    let (kind, charset) = mime
-        .split_once(';')
-        .map_or((mime, None), |(k, c)| (k, Some(c)));
-    kind.trim().eq_ignore_ascii_case(expected)
-        && charset.is_none_or(|param| {
-            param.split_once('=').is_some_and(|(key, value)| {
-                key.trim().eq_ignore_ascii_case("charset")
-                    && ["utf-8", "\"utf-8\""]
-                        .iter()
-                        .any(|v| value.trim().eq_ignore_ascii_case(v))
-            })
+    let mut parts = mime.split(';');
+    parts
+        .next()
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case(expected))
+        && parts.all(|param| {
+            let (key, value) = param.split_once('=').unwrap_or((param, ""));
+            !key.trim().eq_ignore_ascii_case("charset")
+                || ["utf-8", "\"utf-8\""]
+                    .iter()
+                    .any(|v| value.trim().eq_ignore_ascii_case(v))
         })
 }
 
@@ -343,7 +366,7 @@ pub fn set(response: &mut ResponseHeader, tls: bool, token: Option<&str>) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::{Origin, RequestHeader, ResponseHeader, set, take};
+    use super::{Origin, RequestHeader, ResponseHeader, leaves_host, set, take};
 
     #[test]
     fn document_and_chat_share_the_full_origin_only_for_unambiguous_requests() {
@@ -454,5 +477,22 @@ mod tests {
         assert_eq!(request.headers["cookie"], "theme=dark");
         request.append_header("Cookie", pair).unwrap();
         assert_eq!(take(&mut request, true).unwrap(), Some(synthetic));
+    }
+
+    #[test]
+    fn only_a_redirect_to_another_host_leaves_the_site() {
+        for (location, leaves) in [
+            ("/login", false),
+            ("next?from=//other.test", false),
+            ("https://app.test/login", false),
+            ("http://APP.test:80/login", false),
+            ("//app.test:443/", false),
+            ("https://sso.test/login", true),
+            ("//app.test:8443/", true),
+            ("https://app.test@sso.test/", true),
+            ("ftp://sso.test/", false),
+        ] {
+            assert_eq!(leaves_host(location, "app.test"), leaves, "{location}");
+        }
     }
 }

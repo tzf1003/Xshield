@@ -41,6 +41,7 @@ fn rid(index: u128) -> String {
 
 fn report(document: u128, seq: u32, source: u128, id: &str, state: &str) -> PageReport {
     PageReport {
+        button: None,
         tamper: None,
         scripted: false,
         v: 1,
@@ -49,6 +50,7 @@ fn report(document: u128, seq: u32, source: u128, id: &str, state: &str) -> Page
         prefetch: false,
         items: vec![PageItem {
             tamper: None,
+            clicked: false,
             source: rid(source),
             object: id.into(),
             action: "edit".into(),
@@ -298,6 +300,7 @@ fn prefetch_waits_for_display_of_this_action_and_preserves_other_pages() {
     lab.fetch(1, "/", "<html></html>");
     lab.fetch(2, "/orders?page=1", r#"[{"id":11,"canEdit":true}]"#);
     let prefetch = PageReport {
+        button: None,
         tamper: None,
         scripted: false,
         v: 1,

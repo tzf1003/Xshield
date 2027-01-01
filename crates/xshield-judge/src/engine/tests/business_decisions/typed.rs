@@ -1,6 +1,6 @@
 use super::*;
 use crate::state::typed::MODEL;
-use xshield_core::context::business::Tamper;
+use xshield_core::context::business::{PageButton, Tamper};
 
 /// The test model behind the name and the address that ask for the typed input.
 struct TypedPort {
@@ -86,6 +86,7 @@ async fn open(judge: &Judge<TypedPort>, site: &SiteSpec, body: &[u8]) {
 
 fn report(seq: u32, items: &[(&str, &str, &str)]) -> PageReport {
     PageReport {
+        button: None,
         tamper: None,
         scripted: false,
         v: 1,
@@ -96,6 +97,7 @@ fn report(seq: u32, items: &[(&str, &str, &str)]) -> PageReport {
             .iter()
             .map(|(object, action, state)| PageItem {
                 tamper: None,
+                clicked: false,
                 source: A.into(),
                 object: (*object).into(),
                 action: (*action).into(),
@@ -257,6 +259,46 @@ async fn a_request_sent_from_outside_the_page_is_marked_apart_from_its_control()
         .await;
     let sent = last(&judge)["input"]["access"]["request"]["sent_by"].clone();
     assert_eq!(sent, "unobserved");
+}
+
+#[tokio::test]
+async fn a_request_without_objects_carries_the_control_clicked_for_it() {
+    let site = policy("deny", "deny");
+    let judge = typed_judge(MODEL, LOCAL);
+    open(&judge, &site, br#"[{"id":1001}]"#).await;
+    let clicked = |seq, action: &str| PageReport {
+        button: Some(PageButton {
+            action: action.into(),
+            state: "enabled".into(),
+            tamper: None,
+            untouched: false,
+        }),
+        ..report(seq, &[])
+    };
+    let export: &[u8] = br#"{"action":"export"}"#;
+    // The page was passed on without a judgement, so nothing was learned of it.
+    let mut page = clicked(2, "export");
+    page.page = "req_00000000000000000000000000000021".into();
+    for (request, body, report, expected) in [
+        (B, export, page.clone(), "enabled"),
+        // The same report again is no new click.
+        (C, export, page, "unobserved"),
+        // A click on another kind of control says nothing about this request.
+        (D, export, clicked(3, "delete"), "unobserved"),
+        // A request that operates an object keeps the object's own evidence.
+        (
+            B,
+            br#"{"id":1001,"action":"delete"}"#,
+            clicked(4, "delete"),
+            "unobserved",
+        ),
+    ] {
+        judge
+            .judge_with_page(&site, &save(request, body), None, Some(&report), "valid")
+            .await;
+        let access = last(&judge)["input"]["access"].clone();
+        assert_eq!(access["request"]["page"], expected, "{access}");
+    }
 }
 
 #[tokio::test]

@@ -6,7 +6,13 @@
   const page = tag?.dataset.page;
   const requestId = /^req_(?!0{32}$)[0-9a-f]{32}$/;
   if (tag?.dataset.business !== '1' || !requestId.test(page) ||
-      tag.src !== location.origin + '/_xshield/visitor-v1.js' || window.top !== window) return;
+      tag.src !== location.origin + '/_xshield/visitor-v1.js') return;
+  // Observe frames of the site itself, never a page that another site embeds.
+  try {
+    for (let view = window; view !== window.top; view = view.parent) {
+      if (view.parent.location.origin !== location.origin) return;
+    }
+  } catch { return; }
 
   const header = 'X-Xshield-Page';
   // Front-end canary. Page code writes the DOM through the calls wrapped
@@ -55,9 +61,22 @@
   }
   const gates = ['disabled', 'hidden', 'readonly', 'aria-disabled', 'aria-hidden', 'aria-readonly', 'aria-busy',
     'inert', 'class', 'style'];
+  // What a control is told to do, and the words it is known by.
+  const told = ['onclick', 'name', 'value', 'type', 'formaction', 'href', 'title', 'aria-label', 'action', 'method'];
+  // Attributes that say which records are picked and whether they can be acted on.
+  const picks = ['class', 'aria-selected', 'aria-checked', 'checked', 'selected', 'value', 'disabled',
+    'aria-disabled', 'hidden', 'readonly'];
+  const rows = 'tr,[role=row],li,article';
+  // Where a button finds what it acts on.
+  const subjects = rows + ',button,a,input,select,textarea,[role=button],[role=menuitem],[role=switch],' +
+    '[role=checkbox],[role=option]';
+  // Set once something other than the page's code or the person has changed
+  // what a button would act on. It holds until the page is loaded again.
+  let touched = false;
   function attribute(node, name) {
     name = String(name).toLowerCase();
-    if (gates.includes(name)) wrote(node, name);
+    if (gates.includes(name) || told.includes(name) || picks.includes(name) || name === 'id' ||
+        name.startsWith('data-')) wrote(node, name);
   }
   function method(type, name, note) {
     const original = type?.prototype[name];
@@ -93,7 +112,38 @@
   setter(Element, 'ariaHidden', el => wrote(el, 'aria-hidden'));
   setter(Element, 'ariaReadOnly', el => wrote(el, 'aria-readonly'));
   setter(Element, 'ariaBusy', el => wrote(el, 'aria-busy'));
+  setter(Element, 'ariaSelected', el => wrote(el, 'aria-selected'));
+  setter(Element, 'ariaChecked', el => wrote(el, 'aria-checked'));
+  setter(window.HTMLInputElement, 'defaultChecked', el => wrote(el, 'checked'));
+  setter(window.HTMLInputElement, 'defaultValue', el => wrote(el, 'value'));
+  setter(window.HTMLOptionElement, 'defaultSelected', el => wrote(el, 'selected'));
   setter(Element, 'className', el => wrote(el, 'class'));
+  setter(Element, 'id', el => { if (el.matches(rows)) wrote(el, 'id'); });
+  setter(HTMLElement, 'title', el => wrote(el, 'title'));
+  setter(Element, 'ariaLabel', el => wrote(el, 'aria-label'));
+  for (const [property, name] of [['name', 'name'], ['type', 'type'], ['formAction', 'formaction']]) {
+    setter(window.HTMLButtonElement, property, el => wrote(el, name));
+    setter(window.HTMLInputElement, property, el => wrote(el, name));
+  }
+  // Old pages renumber a dynamic form's rows by rewriting a shared
+  // control's own name or value rather than recreating it.
+  setter(window.HTMLSelectElement, 'name', el => wrote(el, 'name'));
+  setter(window.HTMLTextAreaElement, 'name', el => wrote(el, 'name'));
+  setter(window.HTMLOptionElement, 'value', el => wrote(el, 'value'));
+  setter(window.HTMLLIElement, 'value', el => wrote(el, 'value'));
+  // A shared form's own name, action or method, as old pages rewrite before
+  // submitting a row's delete or edit through the one form on the page.
+  setter(window.HTMLFormElement, 'name', el => wrote(el, 'name'));
+  setter(window.HTMLFormElement, 'action', el => wrote(el, 'action'));
+  setter(window.HTMLFormElement, 'method', el => wrote(el, 'method'));
+  setter(window.HTMLButtonElement, 'value', el => wrote(el, 'value'));
+  // Elsewhere an input's value is what it holds now, not an attribute.
+  setter(window.HTMLInputElement, 'value', el => {
+    if (/^(?:button|submit|reset|image|hidden|checkbox|radio)$/.test(el.type)) wrote(el, 'value');
+  });
+  for (const name of ['href', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) {
+    setter(window.HTMLAnchorElement, name, el => wrote(el, 'href'));
+  }
   const owners = new WeakMap();
   const classList = Object.getOwnPropertyDescriptor(Element.prototype, 'classList');
   if (classList?.get) {
@@ -145,6 +195,13 @@
       style.set?.call(this, value);
     }});
   }
+  const dataset = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'dataset');
+  if (dataset?.get) {
+    Object.defineProperty(HTMLElement.prototype, 'dataset', {...dataset, get() {
+      wrote(this, 'dataset');
+      return dataset.get.call(this);
+    }});
+  }
   const typed = new WeakMap();
   for (const type of [HTMLElement, window.SVGElement]) {
     const map = type && Object.getOwnPropertyDescriptor(type.prototype, 'attributeStyleMap');
@@ -177,14 +234,29 @@
   for (const name of ['insertAdjacentHTML', 'insertAdjacentElement']) method(Element, name, around);
   method(Node, 'removeChild', children);
   method(Element, 'remove', beside);
-  // Text of a style element changed in place.
-  const styleText = node => { if (node.parentNode?.nodeName === 'STYLE') wrote(node.parentNode, 'text'); };
+  // A table builds its own rows and cells.
+  const sections = table => {
+    for (const part of [table, table.tHead, table.tFoot, ...table.tBodies]) if (part) wrote(part, 'children');
+  };
+  for (const name of ['insertRow', 'deleteRow']) {
+    method(window.HTMLTableElement, name, sections);
+    method(window.HTMLTableSectionElement, name, children);
+  }
+  for (const name of ['insertCell', 'deleteCell']) method(window.HTMLTableRowElement, name, children);
+  method(Element, 'insertAdjacentText', around);
+  // Text of a style element, of a row or of a control changed in place.
+  const styleText = node => {
+    if (node.parentNode?.nodeName === 'STYLE') wrote(node.parentNode, 'text');
+    else if (node.parentElement?.closest(subjects)) wrote(node, 'text');
+  };
   for (const name of ['appendData', 'insertData', 'deleteData', 'replaceData']) {
     method(window.CharacterData, name, styleText);
   }
   setter(window.CharacterData, 'data', styleText);
   const rewritten = node => {
-    if (node.nodeName === 'STYLE') wrote(node, 'children');
+    if (node.nodeName === 'STYLE' || (node.nodeType === 1 && (node.firstElementChild || node.closest(subjects)))) {
+      wrote(node, 'children');
+    }
     else styleText(node);
   };
   setter(Node, 'textContent', rewritten);
@@ -208,11 +280,56 @@
   setter(window.Attr, 'value', attr => { if (attr.ownerElement) attribute(attr.ownerElement, attr.name); });
 
   document.addEventListener('click', event => {
-    if (event.isTrusted && event.target.closest?.('a[href^="javascript:" i]')) linkRun = performance.now() + 1000;
+    // A link with no real code (bare, `#`, `void(0)`) runs nothing, and opens
+    // no window; one that does is given just long enough to finish running.
+    const link = event.isTrusted && event.target.closest?.('a[href^="javascript:" i]');
+    if (link && !bare(link)) linkRun = performance.now() + 50;
   }, true);
+  // A listener or timer that something outside the page set up, the console
+  // say, is outside the page when it runs, and so is what its promises go on
+  // to do: a library that sends from one leaves only the page's own frames.
+  let foreignRun = 0;
+  const micro = queueMicrotask.bind(window);
+  // Outlasts the promise chain, and ends before the page's next listener.
+  const settle = ticks => { if (ticks) micro(() => settle(ticks - 1)); else foreignRun--; };
+  const asForeign = run => function(...args) {
+    foreignRun++;
+    try { return run.apply(this, args); } finally { settle(32); }
+  };
+  const acts = ['click', 'dblclick', 'contextmenu', 'mousedown', 'mouseup', 'pointerdown', 'pointerup',
+    'keydown', 'keyup', 'input', 'change', 'submit', 'drop', 'dragend'];
+  const standIns = new WeakMap();
+  const {addEventListener: listen, removeEventListener: unlisten} = EventTarget.prototype;
+  EventTarget.prototype.addEventListener = function(type, listener, ...rest) {
+    let used = listener;
+    try {
+      if (acts.includes(type) && (typeof listener === 'function' || typeof listener?.handleEvent === 'function') &&
+          !fromPage(capture().stack)) {
+        used = standIns.get(listener) || asForeign(typeof listener === 'function' ? listener :
+          event => listener.handleEvent(event));
+        standIns.set(listener, used);
+      }
+    } catch {}
+    return listen.call(this, type, used, ...rest);
+  };
+  EventTarget.prototype.removeEventListener = function(type, listener, ...rest) {
+    const used = listener && standIns.get(listener);
+    if (used) unlisten.call(this, type, used, ...rest);
+    return unlisten.call(this, type, listener, ...rest);
+  };
+  // Which box is ticked or which option chosen leaves no attribute behind.
+  const meddle = () => { if (!touched && (foreignRun || !fromPage(capture().stack))) touched = true; };
+  for (const [type, names] of [[window.HTMLInputElement, ['checked', 'indeterminate']],
+    [window.HTMLOptionElement, ['selected']], [window.HTMLSelectElement, ['value', 'selectedIndex']]]) {
+    for (const name of names) setter(type, name, meddle);
+  }
+  method(window.HTMLElement, 'click', meddle);
+  // The address names records too.
+  window.navigation?.addEventListener('navigate', event => { if (!event.userInitiated) meddle(); });
   for (const name of ['setTimeout', 'setInterval']) {
     const original = window[name];
     window[name] = function(handler, ...rest) {
+      if (typeof handler === 'function' && (foreignRun || !fromPage(capture().stack))) handler = asForeign(handler);
       // A page's string is evaluated from here, so its frames name this script
       // and that run alone is left unjudged.
       if (typeof handler === 'string' && fromPage(capture().stack)) {
@@ -295,8 +412,11 @@
   const maxBytes = 6144, maxItems = 32, maxControls = 256;
   const sourceWindow = 96; // Leave room in the edge's 128-request ring.
   const sources = new Map();
-  const sensitive = /pass(?:word|wd)?|pwd|secret|token|session|cookie|credential|auth|csrf|otp|answer|cvv|api[-_]?key|e-?mail|phone|account|user[-_]?id|tenant[-_]?id|owner[-_]?id|^(?:user|owner|identity|tenant|profile|sid)$/i;
-  const idKey = key => !sensitive.test(key) &&
+  const sensitive = /pass(?:word|wd)?|pwd|secret|token|session|cookie|credential|auth(?!or(?!i[sz]))|csrf|otp|answer|cvv|api[-_]?key|e-?mail|phone|account|user[-_]?id|tenant[-_]?id|owner[-_]?id|^(?:user|owner|identity|tenant|profile|sid)$/i;
+  // A user, account, owner or tenant number names a record of an admin page.
+  const personKey = /^(?:user|account|owner|tenant)[-_]?id$/i;
+  const personKind = /^(?:user|account|owner|tenant)s?$/i;
+  const idKey = key => (personKey.test(key) || !sensitive.test(key)) &&
     /^(?:id|uuid|key|pk|object|record|target|identifier|[a-z][a-z0-9_-]{0,24}(?:Id|ID|Key|[-_]id|[-_]key))$/.test(key);
   // Match business_number and kind_words on JSON keys only. A short serial
   // (No/Num) needs the same word boundary and exclusions as Number here.
@@ -317,14 +437,15 @@
     // Ignore arbitrary text, long opaque tokens, contact details and unsafe numbers.
     if (/^(?:[0-9]{1,19}|[a-z][a-z0-9_-]{0,14}[-_]?[0-9]{1,16}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/i.test(value)) return value;
   };
-  let seq = 0, dirty = true, snapshot = new Map(), interaction;
+  let seq = 0, objSeq = 0, dirty = true, snapshot = new Map(), interaction, opened, picked;
   let scanCost = 0, interval = 0;
   const sent = new Map();
 
   // Structural hints stay in this document. Never put a URL, field or type
   // name on the wire. Unqualified controls need one unambiguous source.
   function collection(name) {
-    if (typeof name !== 'string' || !/^[a-z][a-z_-]{0,47}$/i.test(name) || sensitive.test(name)) return;
+    if (typeof name !== 'string' || !/^[a-z][a-z_-]{0,47}$/i.test(name) ||
+        (sensitive.test(name) && !personKey.test(name) && !personKind.test(name))) return;
     const kind = name.replace(/(?:Id|ID|Key|[-_](?:id|key))$/, '').toLowerCase().replace(/s$/, '');
     if (kind && !/^(?:id|uuid|pk|key|object|record|target|identifier|row|item|data|result|value|node|response|payload|list|api|rest|query|search|fetch|batch|page|all|byid)$/.test(kind)) return kind;
   }
@@ -337,7 +458,7 @@
     return collection(url.searchParams.get('objectType')) || collection(url.searchParams.get('collection')) ||
       collection(url.searchParams.get('type'));
   }
-  function bind(id, slot, hints, source, stamp) {
+  function bind(id, slot, hints, source, stamp, touched) {
     const candidates = sources.get(id) || new Map();
     const previous = candidates.get(slot);
     if (previous?.seq >= stamp.seq || (stamp.prefetch && previous?.shown)) return;
@@ -353,23 +474,28 @@
       if (source && previous?.source && previous.offer && !Object.hasOwn(hints, 'offer')) {
         hints.offer = previous.offer;
       }
-      candidates.set(slot, {...hints, source, seq:stamp.seq, shown:false});
+      candidates.set(slot, {...hints, source, seq:stamp.seq, touched, shown:false});
     }
     sources.delete(id);
-    if (sources.size >= 512) sources.delete(sources.keys().next().value);
+    if (sources.size >= 4096) sources.delete(sources.keys().next().value);
     sources.set(id, candidates);
-    if (interaction?.item.object === id) interaction = undefined;
     dirty = true;
   }
-  function resolve(id, kind) {
-    const candidates = sources.get(id);
+  function resolve(id, kind, shownAs) {
+    let candidates = sources.get(id);
     if (!candidates) return {source:page};
+    // A table row names no type. Where one number is known for several, the
+    // type the page's own address names is the one in its table.
+    if (!kind && shownAs && candidates.size > 1) {
+      const own = [...candidates].filter(([, data]) => data && (data.kind === shownAs || data.type === shownAs));
+      if (own.length === 1) candidates = new Map(own);
+    }
     let match;
     for (const data of candidates.values()) {
       if (!data) return;
       const soleUntyped = candidates.size === 1 && !data.kind && !data.type;
       if (kind && !soleUntyped && data.kind !== kind && data.type !== kind) continue;
-      if (match || !data.source || seq - data.seq >= sourceWindow) return;
+      if (match || !data.source || objSeq - data.touched >= sourceWindow) return;
       match = data;
     }
     return match;
@@ -393,6 +519,10 @@
   // order, and preloading cannot rebind a control already shown on this page.
   function remember(json, source, stamp, url) {
     if (seq - stamp.seq >= sourceWindow) return;
+    // How stale a binding is counts only responses that could have replaced
+    // it, not a list's own background refreshes in between (exp59); every
+    // object this one response names shares a single value.
+    const touched = ++objSeq;
     const work = [[json, routeKind(url)]], seen = new Map();
     const orderList = localContext && Array.isArray(json.orders);
     const orders = orderList && json.orders.length <= maxControls ? new Set(json.orders) : undefined;
@@ -412,7 +542,7 @@
       }
       rows.set(slot, hints);
     }
-    let budget = 2048;
+    let budget = 131072;
     for (let i = 0; i < work.length && budget > 0; i++) {
       const [row, parent, arrayKind] = work[i];
       if (!row || typeof row !== 'object') continue;
@@ -421,10 +551,11 @@
       let primary, serial;
       for (const key in row) {
         if (--budget < 0) break;
-        if (!Object.hasOwn(row, key) || key.length > 48 || sensitive.test(key)) continue;
+        if (!Object.hasOwn(row, key) || key.length > 48 ||
+            (sensitive.test(key) && !personKey.test(key) && !personKind.test(key))) continue;
         const value = row[key];
         if (value && typeof value === 'object') {
-          if (work.length < 512) {
+          if (work.length < 8192) {
             const child = collection(key);
             const direct = Array.isArray(value) ? child : Array.isArray(row) ? arrayKind : undefined;
             work.push([value, child || kind, direct]);
@@ -470,22 +601,37 @@
     // The wire can identify only (source, object). A mixed response remains
     // ambiguous even if a later request refreshes just one of its kinds.
     for (const [id, rows] of seen) {
-      for (const [slot, hints] of rows) bind(id, slot, hints, rows.size === 1 ? source : undefined, stamp);
+      for (const [slot, hints] of rows) bind(id, slot, hints, rows.size === 1 ? source : undefined, stamp, touched);
     }
   }
 
+  // An English word stands alone. A Chinese label often names its object
+  // after the verb (编辑患者, 重置密码), so there the verb may lead a short label.
   const actions = [
-    ['view', /^(?:view|read|show|open|details?|查看|详情|浏览)$/i],
-    ['edit', /^(?:edit|save|update|modify|change|编辑|修改|保存|更新)$/i],
-    ['delete', /^(?:delete|remove|删除|移除)$/i],
-    ['approve', /^(?:approve|approval|审批|审核|通过|批准)$/i],
-    ['export', /^(?:export|download|导出|下载)$/i],
-    ['create', /^(?:create|add|new|创建|新增|新建)$/i],
+    ['view', /^(?:(?:view|read|show|open|details?)$|查看|详情|浏览)/i],
+    ['edit', /^(?:(?:edit|save|update|modify|change)$|编辑|修改|保存|更新|重置|分配|授权|启用|停用|解锁)/i],
+    ['delete', /^(?:(?:delete|remove)$|删除|移除|清空|强退)/i],
+    ['approve', /^(?:(?:approve|approval)$|通过$|审批|审核|批准)/i],
+    ['export', /^(?:(?:export|download)$|导出|下载)/i],
+    ['create', /^(?:(?:create|add|new)$|创建|新增|新建|添加)/i],
   ];
   function action(text) {
     if (typeof text !== 'string' || text.length > 64) return;
     const word = text.trim().split(/[\s:_-]/, 1)[0];
+    if (word.length > 8) return;
     return actions.find(([,pattern]) => pattern.test(word))?.[0];
+  }
+  // A component library wraps the words of a button, puts icons before them
+  // and spaces two characters apart. The label is the text the user reads.
+  function labelled(el) {
+    const text = el?.textContent;
+    if (text && text.length <= 64) return action(text.trim().replace(/(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])/g, ''));
+  }
+  // An icon button is named by the tooltip that shows while it is pointed at.
+  function tooltip(el) {
+    const id = el.getAttribute('aria-describedby');
+    const tip = id && id.length < 64 && document.getElementById(id);
+    return tip && tip.getAttribute('role') === 'tooltip' ? labelled(tip) : undefined;
   }
   function link(el) {
     if (!el.matches('a[href]')) return;
@@ -509,6 +655,7 @@
     } catch { /* Unresolvable links are not observations. */ }
   }
   function controlAction(el, target) {
+    if (el.matches('[role=switch]')) return 'edit';
     if (el.matches('input:not([type=button],[type=submit]),textarea,select,[contenteditable=true],[role=textbox]')) {
       if (el.matches('input') && !['text','number','date','time','datetime-local','month','week'].includes(el.type)) return;
       if (sensitive.test([el.name, el.id, el.autocomplete].join(' '))) return;
@@ -521,12 +668,132 @@
     if (el.matches('input[type=button],input[type=submit]')) return action(el.getAttribute('value'));
     // Only a short label on a control can produce a canonical action. Never
     // include text, field values, HTML, URL or context in the wire record.
-    const label = el.firstChild;
-    const verb = action(label?.nodeType === Node.TEXT_NODE ? label.data : label?.firstChild?.data);
+    const verb = labelled(el) || tooltip(el);
     return verb || target?.verb || (target?.id ? 'view' : undefined);
   }
+  // The first cell that holds words. A table may lead with checkboxes, and a
+  // component library wraps the value in its own elements and comments.
+  function leading(row) {
+    let cell = row.firstElementChild;
+    for (let i = 0; cell && i < 3; i++, cell = cell.nextElementSibling) {
+      if (!cell.matches('td,th,[role=cell],[role=gridcell]')) return;
+      if (!cell.textContent.trim()) continue;
+      let node = cell;
+      for (let depth = 0; depth < 4; depth++) {
+        const held = [...node.childNodes].filter(child => child.nodeType === Node.ELEMENT_NODE ||
+          (child.nodeType === Node.TEXT_NODE && child.data.trim()));
+        if (held.length !== 1) return;
+        if (held[0].nodeType === Node.TEXT_NODE) return held[0].data.trim();
+        node = held[0];
+      }
+      return;
+    }
+  }
+  // Rows whose number was read, and those that something other than the
+  // page's own code has given another one since.
+  const named = new WeakMap(), renamed = new WeakMap(), shifted = new Set();
+  function shift(el, cause) {
+    touched = true;
+    renamed.set(el, cause);
+    if (shifted.size < maxControls) shifted.add(el);
+  }
+  // Attributes that something other than the page put on an element. Their
+  // later values are that program's own business.
+  const foreignOwn = new WeakMap();
+  // A value the page gave a control, changed by something else: what it sends
+  // or which operation it is may no longer be what the page put up.
+  function reword({target, attributeName:name, oldValue}) {
+    const value = target.getAttribute(name);
+    if (oldValue === value) return;
+    const data = name.startsWith('data-');
+    if (!data && name !== 'class' && !told.includes(name)) return;
+    if (oldValue === null) {
+      if (foreign(target, name)) foreignOwn.set(target, (foreignOwn.get(target) || new Set()).add(name));
+      return;
+    }
+    if (foreignOwn.get(target)?.has(name)) return;
+    const control = target.closest(controls);
+    if (name === 'class') {
+      // Only a class that other controls carry can tell the page what to do.
+      const before = oldValue.split(/\s+/);
+      const gained = (value || '').split(/\s+/).filter(word => word && !before.includes(word));
+      if (!control || !gained.length || ![...document.querySelectorAll(controls)].slice(0, maxControls)
+        .some(other => other !== control && gained.some(word => other.classList.contains(word)))) return;
+    } else if (name === 'title' || name === 'aria-label' ||
+        (name === 'value' && target.matches('input[type=button],input[type=submit],input[type=reset]'))) {
+      // A translator rewrites words. Only naming another operation counts.
+      if (action(oldValue) === action(value ?? '')) return;
+    }
+    let cause = foreign(target, name);
+    if (cause && data && writes.get(target)?.has('dataset')) cause = foreign(target, 'dataset');
+    if (!cause) return;
+    // A button outside the form still submits it through its own `form=`.
+    const linked = (name === 'action' || name === 'method') ?
+      [...document.querySelectorAll('[form]')].slice(0, maxControls).filter(other => other.form === target) : [];
+    const held = control ? [control] : [...target.querySelectorAll(controls), ...linked].slice(0, maxControls);
+    for (const el of held) taint(el, cause);
+  }
+  const identityName = name => name === 'id' || (name.startsWith('data-') && idKey(name.slice(5)));
+  const identityOf = el => [...el.attributes].slice(0, 24).filter(attr => identityName(attr.name))
+    .map(attr => attr.value).join(' ') || leading(el) || '';
+  // Remembers what a row the page puts up says, before anyone asks.
+  function noteRows(root) {
+    if (root.nodeType !== 1) return;
+    const found = root.matches(rows) ? [root] : [...root.querySelectorAll(rows)].slice(0, maxControls);
+    for (const row of found) named.set(row, identityOf(row));
+  }
+  // Whether one change alters what a button would act on.
+  function weigh(record) {
+    const node = record.target, el = node.nodeType === 1 ? node : node.parentElement;
+    if (touched || !el || el.isContentEditable) return;
+    let cause;
+    if (record.type === 'attributes') {
+      const name = record.attributeName, data = name.startsWith('data-');
+      if ((!data && !picks.includes(name)) || el === document.documentElement || el === document.body ||
+          record.oldValue === el.getAttribute(name)) return;
+      // Programs add data attributes of their own. These pick or number.
+      if (data && !idKey(name.slice(5)) && !/select|check|current|active/.test(name) &&
+          (record.oldValue === null || foreignOwn.get(el)?.has(name))) return;
+      cause = foreign(el, name);
+      if (cause && data && writes.get(el)?.has('dataset')) cause = foreign(el, 'dataset');
+    } else if (record.type === 'characterData') {
+      if (el.closest(subjects)) cause = foreign(node, 'text');
+    } else if (!el.closest('select,datalist')) {
+      // A node still on the page was moved, and counts where it arrived.
+      const changed = [...record.addedNodes, ...[...record.removedNodes].filter(child => !child.isConnected)];
+      if (changed.length && (el.closest(subjects) || changed.some(child => child.nodeType === 1 &&
+          (child.matches(subjects) || child.querySelector(subjects))))) cause = foreign(node, 'children');
+    }
+    if (cause) touched = true;
+  }
+  function rename(records) {
+    if (!loaded) return;
+    for (const record of records) {
+      weigh(record);
+      const target = record.target, name = record.attributeName;
+      if (record.type === 'attributes') {
+        reword(record);
+        // An element's own id numbers a record only on a row.
+        if (!identityName(name) || record.oldValue === target.getAttribute(name) ||
+            (name === 'id' && !target.matches(rows))) continue;
+        let cause = foreign(target, name);
+        if (cause && name.startsWith('data-') && writes.get(target)?.has('dataset')) cause = foreign(target, 'dataset');
+        if (cause) shift(target, cause);
+        continue;
+      }
+      const cause = foreign(target, record.type === 'characterData' ? 'text' : 'children');
+      const row = (target.nodeType === 1 ? target : target.parentElement)?.closest(rows);
+      if (row && named.has(row) && identityOf(row) !== named.get(row)) {
+        if (cause) shift(row, cause);
+        else named.set(row, identityOf(row));
+      }
+      if (!cause) for (const node of record.addedNodes || []) noteRows(node);
+    }
+  }
   function objectIn(el) {
+    let moved;
     for (let n = 0; el && n < 12; n++, el = el.parentElement) {
+      moved ||= renamed.get(el);
       let id, kind = collection(el.getAttribute('data-object-type'));
       for (let i = 0; i < Math.min(24, el.attributes.length); i++) {
         const attr = el.attributes[i];
@@ -537,30 +804,51 @@
         id = value;
         kind ||= hint;
       }
-      if (id) return {id, kind};
-      if (el.matches('tr,[role=row],li,article')) {
+      if (id) {
+        const row = el.closest(rows);
+        if (row) named.set(row, identityOf(row));
+        return {id, kind, moved: moved || (row && renamed.get(row))};
+      }
+      if (el.matches(rows)) {
+        named.set(el, identityOf(el));
         const rowId = /^(?:row|item|record|order)[-_](.+)$/i.exec(el.id);
-        if (rowId && identifier(rowId[1])) return {id:rowId[1], kind};
-        const cell = el.firstElementChild;
-        if (cell?.matches('td,th,[role=cell],[role=gridcell]') && cell.childNodes.length === 1) {
-          const number = cell.firstChild.data;
-          if (typeof number === 'string' && number.length < 32 && sources.has(number.trim())) return {id:number.trim(), kind};
-        }
+        if (rowId && identifier(rowId[1])) return {id:rowId[1], kind, moved};
+        const number = leading(el);
+        if (number && number.length < 32 && sources.has(number)) return {id:number, kind, cell:true, moved};
         break;
       }
     }
   }
+  // A class-only "disabled" look: no attribute of its own, just a word the
+  // page's own stylesheet happens to grey out by (EasyUI, LayUI, home-grown).
+  // On a box around the control (Bootstrap 3 greys the li around its link) the
+  // word counts only while that box holds nothing else to press: a class like
+  // scroll-disabled on the body says nothing about a button.
+  function disabledClass(el) {
+    for (let box = el, i = 0; box && box !== document.body && i < 3; i++, box = box.parentElement) {
+      if (i && box.querySelectorAll(controls).length > 1) return false;
+      for (const token of box.classList) if (/(?:^|[-_])disabled$/i.test(token)) return true;
+    }
+    return false;
+  }
   function availability(el) {
     let disabled = el.matches(':disabled,[readonly],[aria-readonly=true]');
     let pending = false;
-    const rect = el.getBoundingClientRect();
-    if (!rect.width || !rect.height || document.visibilityState === 'hidden') return 'hidden';
+    // A library switch hides its input and draws the control around it.
+    if (el.matches('input[role=switch]') && !el.getBoundingClientRect().width && el.parentElement) el = el.parentElement;
+    const rect = el.getBoundingClientRect(), own = getComputedStyle(el);
+    // These three are inherited, so what the control ends up with already
+    // counts every box around it. Asking the boxes themselves is wrong: a
+    // dialog turns the pointer off for its frame and on again for its content
+    // (Ant Design, Bootstrap).
+    if (!rect.width || !rect.height || document.visibilityState === 'hidden' || own.visibility !== 'visible') return 'hidden';
+    disabled ||= own.pointerEvents === 'none' || own.cursor === 'not-allowed' || disabledClass(el);
     for (let i = 0; el; i++, el = el.parentElement) {
       if (i >= 32) return 'unknown';
       const style = getComputedStyle(el);
-      if (el.matches('[hidden],[aria-hidden=true]') || style.visibility !== 'visible' ||
+      if (el.matches('[hidden],[aria-hidden=true]') ||
           style.display === 'none' || style.opacity === '0' || style.contentVisibility === 'hidden') return 'hidden';
-      disabled ||= el.matches('[disabled],[inert],[aria-disabled=true]') || style.pointerEvents === 'none';
+      disabled ||= el.matches('[disabled],[inert],[aria-disabled=true]');
       pending ||= el.matches('[aria-busy=true]');
     }
     return pending ? 'unknown' : disabled ? 'disabled' : 'enabled';
@@ -637,12 +925,27 @@
     return entries;
   }
 
-  const controls = 'button,a[href],input,textarea,select,[contenteditable=true],[role=button],[role=link],[role=menuitem],[role=textbox],[data-action],[data-operation]';
-  function itemFor(el, menus) {
+  // A link without an address is how several libraries draw a row's actions.
+  const controls = 'button,a,input,textarea,select,[contenteditable=true],[role=button],[role=link],[role=menuitem],[role=textbox],[role=switch],[data-action],[data-operation]';
+  // A link that goes nowhere is a button. Its address must not lend it the
+  // number of the page it sits on.
+  const bare = el => el.matches('a') &&
+    /^\s*(?:#|javascript:\s*(?:void\s*\(?\s*0\s*\)?)?;?)?\s*$/i.test(el.getAttribute('href') || '');
+  // An icon library draws a row's actions as a bare glyph with no label of
+  // its own: only its class names the action.
+  const iconLike = el => el.matches('i,em,span,svg,use') &&
+    [...el.classList].some(token => /(?:^|[-_])icon(?:$|[-_])/i.test(token) || /^fa-/i.test(token));
+  // What a person presses, as opposed to a field or a way to another page.
+  const pressable = el => bare(el) || iconLike(el) || el.matches('button,[role=button],[role=menuitem],[role=switch],' +
+    'input[type=button],input[type=submit],[data-action],[data-operation]');
+  // A clicked control counts even when its words name no action. `forced`
+  // is the row or dragged element a prior click or drag picked out, with no
+  // control of its own, offered again for a key or a drop that followed it.
+  function itemFor(el, menus, clicked, forced) {
     if (localContext && el.matches('form[data-order-id] select[name=option]')) return;
-    const target = link(el);
-    if (el.matches('a[href]') && !target) return;
-    const verb = controlAction(el, target);
+    const target = bare(el) ? undefined : link(el);
+    if (el.matches('a[href]') && !target && !bare(el)) return;
+    const verb = controlAction(el, target) || (clicked && (pressable(el) || forced) ? 'unknown' : undefined);
     if (!verb) return;
     const row = objectIn(el);
     if (row === null) return;
@@ -652,20 +955,28 @@
     if (ref?.kind && target?.id && target.kind && ref.kind !== target.kind) return;
     const object = ref?.id || target?.id;
     if (!object) return;
-    const data = resolve(object, ref?.kind || (target?.id && target.kind));
+    const data = resolve(object, ref?.kind || (target?.id && target.kind), ref?.cell && routeKind(new URL(location.href)));
     if (!data) return;
     const state = availability(el);
     if (state === 'enabled' || state === 'disabled') data.shown = true;
-    const cause = state === 'enabled' && tampered.get(el);
+    const cause = state === 'enabled' && (ref?.moved || tampered.get(el));
     return {source: data.source, object, action: verb, state, ...(cause && {tamper: cause})};
   }
 
   // Which controls became usable through a change the page did not make.
-  const tampered = new Map(), usable = new WeakMap();
+  const tampered = new Map(), usable = new WeakMap(), home = new WeakMap();
+  // The row or numbered box a control sits in.
+  function holderOf(el) {
+    for (let n = el, i = 0; n && i < 12; n = n.parentElement, i++) {
+      if (n.matches(rows) || [...n.attributes].slice(0, 24).some(attr =>
+        attr.name.startsWith('data-') && idKey(attr.name.slice(5)))) return n;
+    }
+  }
   const liftable = ['disabled', 'hidden', 'readonly', 'inert'];
   // Set when a mark found no room. It then holds for the whole page.
   let overflowed;
   function taint(el, cause) {
+    touched = true;
     if (tampered.size >= maxControls && !tampered.has(el)) {
       for (const marked of tampered.keys()) if (!marked.isConnected) tampered.delete(marked);
       if (tampered.size >= maxControls) {
@@ -769,6 +1080,12 @@
     for (const [el, {cause, added, lifted}] of causes) {
       const before = usable.get(el), now = availability(el);
       usable.set(el, now);
+      if (added) {
+        const holder = holderOf(el);
+        // Moved by something else, it now speaks for another record.
+        if (cause && home.has(el) && home.get(el) !== holder) taint(el, cause);
+        home.set(el, holder);
+      }
       // A control first seen already usable counts only if the change shows it was not.
       if (cause && now === 'enabled' && before !== 'enabled' && (before !== undefined || added || lifted)) {
         taint(el, cause);
@@ -785,6 +1102,7 @@
     for (const el of [...document.querySelectorAll(controls)].slice(0, maxControls)) {
       const before = usable.get(el), now = availability(el);
       usable.set(el, now);
+      if (!home.has(el)) home.set(el, holderOf(el));
       if (check && before !== undefined && before !== 'enabled' && now === 'enabled') risen.push(el);
     }
     if (check && !risen.length) return;
@@ -814,6 +1132,7 @@
     canary.observe(document.documentElement, {...watched, childList:true});
     measure(false);
     loaded = true;
+    noteRows(document.documentElement);
   }
   addEventListener('visibilitychange', () => inspect(canary.takeRecords()), true);
   if (document.readyState === 'loading') addEventListener('DOMContentLoaded', watch, {once:true});
@@ -824,11 +1143,12 @@
   const mark = () => { dirty = true; };
   const routeChanged = () => {
     sent.clear();
-    interaction = undefined;
+    interaction = opened = undefined;
     mark();
   };
-  const observer = new MutationObserver(mark);
-  observer.observe(document, {subtree:true, childList:true, attributes:true, characterData:true});
+  const observer = new MutationObserver(records => { rename(records); mark(); });
+  observer.observe(document, {subtree:true, childList:true, attributes:true, characterData:true,
+    attributeOldValue:true, characterDataOldValue:true});
   for (const name of ['hashchange','popstate','pageshow']) addEventListener(name, routeChanged, true);
   for (const method of ['pushState', 'replaceState']) {
     const original = history[method];
@@ -841,23 +1161,99 @@
   for (const name of ['resize','visibilitychange','transitionend','animationend']) {
     addEventListener(name, mark, true);
   }
-  for (const name of ['click','keydown','submit']) {
+  // A control that names no record: saving a profile, changing a password,
+  // exporting a table or opening an empty form.
+  // Nothing but the page's code and the person has changed what a button acts on.
+  function clean() {
+    examine();
+    rename(observer.takeRecords());
+    return loaded && !touched && !overflowed && document.visibilityState !== 'hidden';
+  }
+  function buttonFor(el) {
+    if (!(el.matches('button,[role=button],[role=menuitem],input[type=button],input[type=submit]') ||
+        bare(el)) || objectIn(el) !== undefined) return;
+    const action = controlAction(el) || 'unknown';
+    const state = availability(el), untouched = clean();
+    const tamper = state === 'enabled' && tampered.get(el);
+    return {action, state, ...(tamper && {tamper}), ...(untouched && !tamper && {untouched})};
+  }
+  // Dialogs, and the lists and panels they open elsewhere in the page.
+  const overlays = 'dialog,[role=dialog],[role=alertdialog],[aria-modal=true],[role=listbox],[role=tooltip],.modal,.el-popper,.ant-select-dropdown,.ant-picker-dropdown,.ant-popover';
+  // The control itself, or the switch that a library draws around.
+  const controlOf = node => node instanceof Element &&
+    (node.matches(controls) ? node : node.querySelector(':scope > [role=switch]'));
+  for (const name of ['click','keydown','submit','dragstart','drop']) {
     addEventListener(name, event => {
-      if (!event.isTrusted || (name === 'keydown' && !['Enter',' '].includes(event.key))) return;
-      const el = event.composedPath().find(node => node instanceof Element && node.matches(controls));
+      if (!event.isTrusted || (name === 'keydown' && !['Enter',' ','F2','Delete'].includes(event.key))) return;
+      let el = event.submitter;
+      for (const node of event.composedPath()) {
+        if (el) break;
+        el = controlOf(node);
+      }
+      // An icon library draws a row's whole control as a bare glyph: the
+      // click lands on it directly, with no ancestor a selector would find.
+      if (!el && event.target instanceof Element && iconLike(event.target)) el = event.target;
+      const prior = interaction || opened;
       interaction = undefined;
       // Whatever the user just did may be what a forced-open control is for.
       acted = true;
+      // A row dragged, or merely clicked with no control of its own, may be
+      // what a key pressed afterward, or what is dropped, acts on: a desktop
+      // list's way of picking a record before a shortcut or a move.
+      let forced = false;
+      if (el) {
+        picked = undefined;
+      } else if ((name === 'click' || name === 'dragstart') && event.target instanceof Element) {
+        picked = {row: event.target, at: performance.now()};
+      } else if ((name === 'keydown' || name === 'drop') && picked && performance.now() - picked.at < 5000) {
+        el = picked.row;
+        forced = true;
+        picked = undefined;
+      }
       if (!el) return;
       // A menu may unmount before its handler starts the request. Capture
       // only the associated control while the original row is still present.
       try {
-        const item = itemFor(el, el.closest('[role=menu]') ? scan() : new Map());
-        if (item) interaction = {item, at:performance.now()};
+        const item = itemFor(el, el.closest('[role=menu]') ? scan() : new Map(), true, forced);
+        const at = performance.now();
+        const within = el.closest(overlays);
+        if (item) interaction = {item:{...item, clicked:true}, at, until:at + 2000};
+        // The button of a confirmation or of a form in a dialog names no
+        // record. It answers for the control that opened the dialog.
+        else if (within && prior && at - prior.at < 600000) {
+          const held = prior.item ? 'item' : 'button';
+          const carried = {...prior[held]};
+          if (pressable(el)) {
+            // Its own words count when they name something. A word that only
+            // confirms, or saves what is being created, keeps the opener's.
+            const verb = controlAction(el);
+            if (verb && !(verb === 'edit' && carried.action === 'create')) carried.action = verb;
+            carried.state = availability(el);
+            // The record's own greyed control for this action still says no.
+            if (carried.action !== prior[held].action &&
+                snapshot.get(carried.object + ':' + carried.action)?.state === 'disabled') carried.state = 'disabled';
+          }
+          const tamper = carried.tamper || tampered.get(el);
+          delete carried.tamper;
+          if (tamper && carried.state === 'enabled') carried.tamper = tamper;
+          // What was picked may have changed since the dialog opened.
+          if (carried.untouched && (tamper || !clean())) delete carried.untouched;
+          interaction = {[held]: carried, at, until:at + 2000};
+        } else {
+          const button = buttonFor(el);
+          if (button) interaction = {button, at, until:at + 2000};
+        }
+        // Anything chosen outside a dialog ends the one before it.
+        if (!within || interaction) opened = interaction;
       } catch {}
       mark();
     }, true);
   }
+  // Typing is the person's next act, so what follows is not the click's.
+  addEventListener('input', event => {
+    if (event.isTrusted && event.target.matches?.('textarea,[contenteditable=true],' +
+        'input:not([type=checkbox],[type=radio],[type=range],[type=file],[type=color])')) interaction = undefined;
+  }, true);
   function scan() {
     const found = new Map(), menus = new Map(), nodes = [];
     const walker = document.createTreeWalker(document, NodeFilter.SHOW_ELEMENT);
@@ -899,20 +1295,35 @@
 
   // Coalesce DOM changes until actual traffic. Metadata-only reports still
   // link fresh origin responses to this document. No separate reporting IO.
-  function report(prefetch) {
+  // Whether the code asking for a request now comes from outside the page.
+  // Called from the wrapped fetch and XHR, so the caller is on the stack.
+  const fromOutside = () => foreignRun > 0 || !fromPage(capture().stack);
+  function report(prefetch, outside) {
     if (seq >= 0xffffffff) return;
-    // Called from the wrapped fetch and send, so the caller is on the stack.
-    const scripted = !fromPage(capture().stack);
+    const scripted = outside || fromOutside();
     examine();
     const now = performance.now();
     if (now - interval >= 250) { scanCost = 0; interval = now; }
-    const current = interaction && now - interaction.at < 1000 && interaction.item;
-    if (observer.takeRecords().length) dirty = true;
-    if (dirty && (current || scanCost < 16384)) scan();
-    interaction = undefined;
+    // Every request made while the click is being answered. One the page did
+    // not start says so beside it, for the gateway to weigh. A frame with
+    // none of its own borrows only the click, keeping its own items and
+    // bindings: a list an opened frame fetches on its own still gets bound.
+    const clicked = (interaction && now < interaction.until ? interaction : undefined) || borrowedClick();
+    const current = clicked?.item;
+    const unseen = observer.takeRecords();
+    rename(unseen);
+    if (unseen.length) dirty = true;
+    if (dirty && ((clicked && now - clicked.at < 1000) || scanCost < 16384)) scan();
     const stamp = {v:1, page, seq:++seq, prefetch, items:[]};
     if (scripted) stamp.scripted = true;
+    // The state at the click, as for a record's control.
+    if (clicked?.button) stamp.button = clicked.button;
     if (overflowed) stamp.tamper = overflowed;
+    // A toolbar acts on rows that carry no control of their own.
+    for (const row of shifted) {
+      if (!row.isConnected) shifted.delete(row);
+      else stamp.tamper ||= renamed.get(row);
+    }
     // A changed control the report cannot tie to an object is noted for the page.
     for (const [el, cause] of tampered) {
       if (!el.isConnected) tampered.delete(el);
@@ -923,26 +1334,68 @@
     const entries = dirty ? [] : [...snapshot];
     if (localContext) entries.unshift(...selections());
     const preferred = current && current.object + ':' + current.action;
+    // The clicked record's other controls, greyed ones above all, travel with it.
+    const beside = item => item.object === current?.object;
+    if (current) entries.sort(([, a], [, b]) => beside(b) - beside(a));
     if (preferred) {
-      const observed = snapshot.get(preferred);
-      entries.unshift([preferred, observed?.source === current.source ? observed : current]);
+      // The state at the click counts. A menu closes and a button locks itself
+      // before the request leaves.
+      const known = snapshot.get(preferred), tamper = known?.tamper || current.tamper;
+      // A later answer may have listed the record again.
+      entries.unshift([preferred, {...current, ...(known && {source:known.source}),
+        ...(known?.state === 'unknown' && {state:'unknown'}), ...(tamper && {tamper})}]);
     }
     for (const [key, item] of entries) {
       if (key === preferred && stamp.items.length) continue;
       const bindings = sources.get(item.object);
-      if (item.source !== page && (!bindings || ![...bindings.values()].some(binding => {
-        const ref = item.selection ? binding?.offer : binding;
-        return ref?.source === item.source && seq - ref.seq < sourceWindow;
+      // The clicked control was bound when it was clicked. The form a dialog
+      // loaded may have mixed the number since; the gateway checks the source.
+      if (key !== preferred && item.source !== page && (!bindings || ![...bindings.values()].some(binding => {
+        if (item.selection) return binding?.offer?.source === item.source && seq - binding.offer.seq < sourceWindow;
+        return binding?.source === item.source && objSeq - binding.touched < sourceWindow;
       }))) continue;
       const signature = item.source + ':' + item.state + ':' + (item.tamper || '');
-      if (!item.selection && sent.get(key) === signature && key !== preferred) continue;
+      if (!item.selection && sent.get(key) === signature && !beside(item)) continue;
       if (stamp.items.length >= maxItems) break;
       size += encode(item).length + (stamp.items.length ? 3 : 0); // %2C
       if (size > maxBytes) break;
       stamp.items.push(item);
       if (!item.selection && snapshot.has(key)) sent.set(key, signature);
     }
-    return {encoded:encode(stamp), stamp:{seq, prefetch}};
+    return {encoded:encode(stamp), stamp:{seq, prefetch}, click:clicked};
+  }
+
+  // A same-origin sibling frame of this tab, asking for this document's most
+  // recent click itself, not a whole report: the asking frame keeps its own
+  // items and bindings. Only reachable through the frame tree, never across tabs.
+  try { window.__xshieldClick = () => {
+    const now = performance.now();
+    return interaction && now < interaction.until ? interaction : undefined;
+  }; } catch {}
+  // The nearest click held by a sibling frame, when this document has none.
+  // The top frame is its own starting point everywhere but here: queued as
+  // itself it would only match the seen set and end the search at once,
+  // finding none of its own iframes.
+  function borrowedClick() {
+    const top = window.top;
+    const seen = new Set([window]);
+    const queue = [];
+    if (window === top) { for (let j = 0; j < top.frames.length && j < 8; j++) queue.push(top.frames[j]); }
+    else queue.push(top);
+    for (let i = 0; i < 24 && queue.length; i++) {
+      const view = queue.shift();
+      if (!view || seen.has(view)) continue;
+      seen.add(view);
+      try {
+        const lent = view.__xshieldClick?.();
+        if (lent) return lent;
+      } catch {}
+      try { for (let j = 0; j < view.frames.length && j < 8; j++) queue.push(view.frames[j]); } catch {}
+    }
+  }
+  // A click lasts while what it set off is still being answered.
+  function answered(click) {
+    if (click) click.until = Math.min(click.at + 10000, Math.max(click.until, performance.now() + 1000));
   }
 
   function local(url) {
@@ -1006,14 +1459,17 @@
     const result = fetch.call(this, input, next);
     if (!event) return result;
     return result.then(response => {
-      try { track(response, event.stamp); } catch {}
+      if (event.click) answered(event.click);
+      if (event.stamp) try { track(response, event.stamp); } catch {}
       return response;
     });
   };
 
-  // XHR automatically follows redirects. Require an existing same-origin
-  // connect policy before adding any report to an XHR.
-  if (tag.dataset.xhr !== 'self') return;
+  // XHR follows redirects by itself and keeps added headers. Applications
+  // add their own headers to same-origin requests in the same way.
+  // The gateway omits this once it has seen the site redirect a reported
+  // request to another host.
+  if (!tag.dataset.xhr) return;
   const proto = XMLHttpRequest.prototype;
   const {open, setRequestHeader, send} = proto;
   const requests = new WeakMap();
@@ -1022,7 +1478,9 @@
     const result = open.call(this, method, url, ...args);
     try {
       const target = args.length <= 1 && local(url);
-      if (target) requests.set(this, {url:target, prefetch:background(target)});
+      // A library may send from a later task; the call that opened it is
+      // still the caller's.
+      if (target) requests.set(this, {url:target, prefetch:background(target), outside:fromOutside()});
     } catch {}
     return result;
   };
@@ -1039,12 +1497,13 @@
     const state = requests.get(this);
     requests.delete(this);
     try {
-      const event = state && report(state.prefetch);
+      const event = state && report(state.prefetch, state.outside);
       if (event) {
         setRequestHeader.call(this, header, event.encoded);
         const ready = () => {
           if (this.readyState !== 4 && this.readyState !== 1) return;
           this.removeEventListener('readystatechange', ready, true);
+          if (this.readyState === 4 && event.click) answered(event.click);
           try {
             const url = local(this.responseURL);
             if (this.readyState !== 4 || this.status < 200 || this.status >= 300 ||

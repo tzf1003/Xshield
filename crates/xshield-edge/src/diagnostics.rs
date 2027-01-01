@@ -17,7 +17,7 @@ use xshield_judge::context::{SESSIONS_MAX, request_number};
 use xshield_judge::values::{RESPONSE_PARSE_MAX, percent_decode};
 
 use crate::sites::EdgeSite;
-use crate::visitor::{Origin, utf8_media};
+use crate::visitor::Origin;
 
 const HEADER: &str = "x-xshield-action";
 const PAGE_HEADER: &str = "x-xshield-page";
@@ -267,6 +267,22 @@ fn parse_page(encoded: &str, site_words: &[String]) -> Option<PageReport> {
     {
         return None;
     }
+    if report.button.as_ref().is_some_and(|button| {
+        !matches!(
+            button.action.as_str(),
+            "view" | "edit" | "delete" | "approve" | "export" | "create" | "unknown"
+        ) || !matches!(
+            button.state.as_str(),
+            "enabled" | "disabled" | "hidden" | "unknown"
+        )
+    }) {
+        return None;
+    }
+    // One click made the request, on a record's control or on one that names none.
+    let clicks = report.items.iter().filter(|item| item.clicked).count();
+    if clicks + usize::from(report.button.is_some()) > 1 {
+        return None;
+    }
     let mut controls = BTreeSet::new();
     for item in &report.items {
         if !canonical_id(&item.source)
@@ -285,6 +301,7 @@ fn parse_page(encoded: &str, site_words: &[String]) -> Option<PageReport> {
         }
         match (item.action.as_str(), &item.selection) {
             ("view" | "edit" | "delete" | "approve" | "export" | "create", None) => {}
+            ("unknown", None) if item.clicked => {}
             ("option", Some(choice))
                 if item.source != report.page
                     && choice.op.strip_prefix("op_").is_some_and(|op| {
@@ -337,6 +354,8 @@ impl<T> Page<T> {
 pub struct Reports {
     visitors: Mutex<BTreeMap<String, Page<String>>>,
     documents: Mutex<BTreeMap<String, Page<VecDeque<u128>>>>,
+    /// Sites seen redirecting a reported request to another host.
+    redirecting: Mutex<BTreeSet<String>>,
 }
 
 impl Reports {
@@ -374,6 +393,27 @@ impl Reports {
         );
     }
 
+    /// Stop adding reports to XHR on a site that sends them elsewhere.
+    pub fn redirects_away(&self, site: &str) {
+        let mut sites = self
+            .redirecting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if sites.insert(site.to_owned()) {
+            eprintln!(
+                "xshield-edge: site {site} redirected a reported request to another host; pages stop reporting on XHR unless their policy keeps connections on the site"
+            );
+        }
+    }
+
+    pub fn may_report_xhr(&self, site: &str) -> bool {
+        !self
+            .redirecting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(site)
+    }
+
     pub fn take_page(
         &self,
         request: &mut RequestHeader,
@@ -392,7 +432,7 @@ impl Reports {
         let Some(site) = site.filter(|s| s.spec().business_ai().is_some()) else {
             return (None, "missing");
         };
-        let Some(report) = value
+        let Some(mut report) = value
             .filter(|_| !repeated)
             .and_then(|v| parse_page(v.to_str().ok()?, site.spec().advanced().secret_fields()))
         else {
@@ -412,14 +452,23 @@ impl Reports {
             || page.version != site.version()
             || page.authority != authority
             || !canonical_id(request_id)
-            || report.items.iter().any(|item| {
-                item.source != report.page && !page.binding.contains(&request_number(&item.source))
-            })
         {
             return (None, "mismatch");
         }
+        // A control of a response this page was never seen to ask for says
+        // nothing. A report that names only such responses is not this page's.
+        let named = report.items.len();
+        report.items.retain(|item| {
+            let seen =
+                item.source == report.page || page.binding.contains(&request_number(&item.source));
+            if !seen {
+                report.tamper = report.tamper.or(item.tamper);
+            }
+            seen
+        });
+        let foreign = named > 0 && report.items.is_empty() && report.button.is_none();
         let status = page.check(at, report.seq, DOCUMENT_LIFETIME);
-        if status != "matched" {
+        if !matches!(status, "matched" | "late") {
             return (None, status);
         }
         // Only gateway IDs go in this window. Whether a response actually
@@ -427,7 +476,15 @@ impl Reports {
         if page.binding.len() >= PAGE_SOURCES {
             page.binding.pop_front();
         }
+        // The page made this request even when its report does not count, and
+        // may name what it returned.
         page.binding.push_back(request_number(request_id));
+        if foreign {
+            return (None, "mismatch");
+        }
+        if status != "matched" {
+            return (None, status);
+        }
         (Some(report), "valid")
     }
 
@@ -517,15 +574,44 @@ impl Reports {
     }
 }
 
+/// A script may report on XHR where the policy keeps connections on the site.
+fn xhr_attribute(allowed: &Allowed) -> &'static str {
+    if allowed.xhr {
+        " data-xhr=\"self\""
+    } else {
+        ""
+    }
+}
+
 /// Only a known, bounded representation can be held for the digest check.
 /// Headers go out before the body, so both the rewritten and original fallback
 /// representations use fresh framing and private caching.
 pub struct Rewrite {
     sha256: String,
     targets: String,
-    xhr: bool,
+    allowed: Allowed,
+    /// The response header names the encoding, so the page's own tag is moot.
+    declared: bool,
     business: bool,
     local_context: bool,
+    /// Report on XHR although no connect policy confines it.
+    /// The `data-xhr` attribute that asks the script to report on XHR.
+    xhr: &'static str,
+    /// This request's own Host, so an absolute `<base href>` naming it is
+    /// still the site's own.
+    host: String,
+}
+
+/// The Host a browser sent, or the request line's own authority when a proxy
+/// stripped it.
+fn request_host(request: &RequestHeader) -> String {
+    request
+        .headers
+        .get("host")
+        .and_then(|value| value.to_str().ok())
+        .or_else(|| request.uri.authority().map(http::uri::Authority::as_str))
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn transformable(headers: &http::HeaderMap) -> bool {
@@ -544,45 +630,118 @@ fn transformable(headers: &http::HeaderMap) -> bool {
                     | "if-range"
                     | "trailer"
             )
-    }) && headers.get_all("cache-control").iter().all(|v| {
-        v.to_str()
+    })
+}
+
+fn no_transform(headers: &http::HeaderMap) -> bool {
+    headers.get_all("cache-control").iter().any(|v| {
+        !v.to_str()
             .is_ok_and(|s| !s.to_ascii_lowercase().contains("no-transform"))
     })
 }
 
-fn compatible_policy(headers: &http::HeaderMap, business: bool) -> Option<bool> {
-    let mut xhr = false;
-    for header in headers.get_all("content-security-policy") {
+/// What the origin's policies leave to the page script.
+#[derive(Default)]
+struct Allowed {
+    /// An XHR cannot leave the site, so it may carry a report.
+    xhr: bool,
+    /// The origin accepts scripts by this nonce, not by address.
+    nonce: Option<String>,
+}
+
+fn compatible_policy(headers: &http::HeaderMap, business: bool) -> Option<Allowed> {
+    let mut allowed = Allowed::default();
+    let policies = headers.get_all("content-security-policy");
+    if business {
+        for header in policies {
+            for policy in header.to_str().ok()?.split(',') {
+                business_policy(policy, &mut allowed)?;
+            }
+        }
+        return Some(allowed);
+    }
+    for header in policies {
         for directive in header.to_str().ok()?.split(';').map(str::trim) {
             match directive {
                 "" | "script-src 'self'" => {}
-                "default-src 'self'" => xhr |= business,
-                "frame-ancestors 'none'"
-                | "frame-ancestors 'self'"
-                | "object-src 'none'"
-                | "base-uri 'none'"
-                | "base-uri 'self'"
-                    if business => {}
-                "connect-src 'self'" => xhr = true,
+                "connect-src 'self'" => allowed.xhr = true,
                 _ => return None,
             }
         }
     }
-    Some(xhr)
+    Some(allowed)
+}
+
+/// Every policy of a page applies, so each one must let the script load.
+fn business_policy(policy: &str, allowed: &mut Allowed) -> Option<()> {
+    let mut directives: Vec<(String, Vec<&str>)> = Vec::new();
+    for directive in policy.split(';') {
+        let mut words = directive.split_ascii_whitespace();
+        let Some(name) = words.next().map(str::to_ascii_lowercase) else {
+            continue;
+        };
+        if matches!(
+            name.as_str(),
+            "sandbox" | "trusted-types" | "require-trusted-types-for" | "require-sri-for"
+        ) {
+            return None;
+        }
+        // A browser reads the first of two directives of one name.
+        if !directives.iter().any(|(known, _)| *known == name) {
+            directives.push((name, words.collect()));
+        }
+    }
+    let list = |names: &[&str]| {
+        names.iter().find_map(|name| {
+            let (_, words) = directives.iter().find(|(known, _)| known == name)?;
+            Some(words.as_slice())
+        })
+    };
+    if let Some(words) = list(&["connect-src", "default-src"]) {
+        allowed.xhr |= words.len() == 1 && words[0].eq_ignore_ascii_case("'self'");
+    }
+    let Some(words) = list(&["script-src-elem", "script-src", "default-src"]) else {
+        return Some(());
+    };
+    let has = |word: &str| words.iter().any(|known| known.eq_ignore_ascii_case(word));
+    if has("'self'") && !has("'strict-dynamic'") {
+        return Some(());
+    }
+    let nonce = words.iter().find_map(|word| {
+        let value = word.strip_prefix("'nonce-")?.strip_suffix('\'')?;
+        (!value.is_empty()
+            && value.len() <= 256
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+/-_=".contains(&b)))
+        .then_some(value)
+    })?;
+    if allowed.nonce.as_deref().is_some_and(|known| known != nonce) {
+        return None;
+    }
+    allowed.nonce = Some(nonce.to_owned());
+    Some(())
 }
 
 fn rewrite_policy(
     request: &RequestHeader,
     headers: &http::HeaderMap,
     business: bool,
-) -> Option<bool> {
+) -> Option<Allowed> {
     if !matches!(
         request.version,
         http::Version::HTTP_11 | http::Version::HTTP_2
     ) || !transformable(&request.headers)
         || !transformable(headers)
+        || no_transform(&request.headers)
+        // The site's operator turned page observation on. The origin's
+        // directive addresses caches it does not run, such as a CDN.
+        || !business && (no_transform(headers) || headers.contains_key("transfer-encoding"))
+        || headers
+            .get_all("transfer-encoding")
+            .iter()
+            .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"chunked"))
         || [
-            "transfer-encoding",
             "content-encoding",
             "content-disposition",
             "content-security-policy-report-only",
@@ -597,12 +756,97 @@ fn rewrite_policy(
     compatible_policy(headers, business)
 }
 
+/// A base address inside the site: a root-relative path, or an absolute
+/// address whose host is this site's own, as `MyEclipse`'s JSP scaffold writes
+/// it. The script's own address is absolute.
+fn own_base(tag: &str, host: &str) -> bool {
+    tag.strip_prefix("<base href=")
+        .and_then(|rest| {
+            let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            let (href, end) = rest.get(1..)?.split_once(quote)?;
+            if !matches!(end.split_once('>')?.0.trim(), "" | "/") {
+                return Some(false);
+            }
+            let path = href
+                .strip_prefix("http://")
+                .or_else(|| href.strip_prefix("https://"))
+                .and_then(|rest| {
+                    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+                    authority
+                        .eq_ignore_ascii_case(host)
+                        .then(|| format!("/{path}"))
+                });
+            let path = path.as_deref().unwrap_or(href);
+            Some(
+                path.starts_with('/')
+                    && !path.starts_with("//")
+                    && !path.contains(['\\', '&', '<', '\n', '\r', '\t']),
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// A page's declared media is pure-ASCII-superset text that can be scanned
+/// and spliced into without decoding it: UTF-8, or the legacy Chinese
+/// encodings GBK and GB2312. A GBK or GB2312 trail byte can fall in the
+/// ASCII range, but never on the handful of bytes (`<`, `>`, a quote) the
+/// scan and splice actually key on, so both stay byte-safe without decoding.
+fn html_media(mime: &str) -> bool {
+    let mut parts = mime.split(';');
+    parts
+        .next()
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/html"))
+        && parts.all(|param| {
+            let (key, value) = param.split_once('=').unwrap_or((param, ""));
+            !key.trim().eq_ignore_ascii_case("charset")
+                || [
+                    "utf-8",
+                    "\"utf-8\"",
+                    "gbk",
+                    "\"gbk\"",
+                    "gb2312",
+                    "\"gb2312\"",
+                ]
+                .iter()
+                .any(|v| value.trim().eq_ignore_ascii_case(v))
+        })
+}
+
+/// Skip past any run of comments and XML declarations/processing
+/// instructions: old JSP scaffolding and IE's conditional comments leave
+/// these before and around the real markup. A comment ends at the first
+/// literal `-->`, so one that opens another `<!--` inside its own text (as a
+/// `<!--[if !IE]><!-->` conditional comment does, for every browser that
+/// is not IE) closes early and exposes what follows as real markup.
+fn skip_noise(mut rest: &str) -> Option<&str> {
+    loop {
+        rest = if let Some(after) = rest.strip_prefix("<!--") {
+            after.split_once("-->")?.1
+        } else if let Some(after) = rest.strip_prefix("<?") {
+            after.split_once("?>")?.1
+        } else {
+            return Some(rest);
+        }
+        .trim_start();
+    }
+}
+
 /// A blocking script at a document boundary observes a SPA's initial requests.
 /// Do not search through arbitrary HTML for a tag that may be quoted or inert.
 fn document_start(lower: &str) -> Option<usize> {
-    let mut rest = lower.trim_start_matches('\u{feff}').trim_start();
-    if let Some(after) = rest.strip_prefix("<!doctype html>") {
-        rest = after.trim_start();
+    let mut rest = skip_noise(lower.trim_start_matches('\u{feff}').trim_start())?;
+    if let Some(after) = rest.strip_prefix("<!doctype html") {
+        rest = if let Some(tail) = after.strip_prefix('>') {
+            tail
+        } else if after.starts_with(char::is_whitespace) {
+            // A PUBLIC/SYSTEM identifier follows (XHTML 1.0, HTML 4.01), with
+            // no '<' of its own and balanced quotes, like an ordinary tag.
+            let (attrs, after) = after.split_once('>')?;
+            (!attrs.contains('<') && attrs.matches('"').count() % 2 == 0).then_some(after)?
+        } else {
+            return None;
+        };
+        rest = skip_noise(rest.trim_start())?;
     }
     for tag in ["<html", "<head", "<body"] {
         let Some(attrs) = rest.strip_prefix(tag) else {
@@ -621,15 +865,32 @@ fn document_start(lower: &str) -> Option<usize> {
         if tag != "<html" {
             return Some(lower.len() - after.len());
         }
-        rest = after.trim_start();
+        rest = skip_noise(after.trim_start())?;
     }
     // HTML permits implicit head and body tags.
     [
         "<meta ", "<title>", "<script", "<main", "<div", "<table", "<form", "<section", "<app-",
+        "<link", "<style", "<center", "<input",
     ]
     .iter()
     .any(|tag| rest.starts_with(tag))
     .then_some(lower.len() - rest.len())
+}
+
+/// A page load of a window or of a frame inside the site. A service worker
+/// that fetches the page on the browser's behalf leaves the destination empty,
+/// but only a real navigation carries this mode.
+fn navigation(headers: &http::HeaderMap) -> bool {
+    let text = |name| headers.get(name).map(http::HeaderValue::as_bytes);
+    let mode = text("sec-fetch-mode");
+    let inside = text("sec-fetch-site") == Some(b"same-origin");
+    mode.is_none_or(|mode| mode == b"navigate")
+        && match text("sec-fetch-dest") {
+            None | Some(b"document") => true,
+            Some(b"empty") => mode.is_some() && inside,
+            Some(b"iframe" | b"frame") => inside,
+            Some(_) => false,
+        }
 }
 
 impl Rewrite {
@@ -640,41 +901,59 @@ impl Rewrite {
     ) -> Option<Self> {
         site.business_ai()?;
         let headers = &response.headers;
-        let length = headers.get("content-length")?.to_str().ok()?.trim();
-        if request.method != http::Method::GET
+        // A page of unknown length is held up to the same limit, and passed on
+        // unchanged beyond it.
+        let framed = match headers.get("content-length") {
+            None => true,
+            Some(length) => {
+                let length = length.to_str().ok()?.trim();
+                headers.get_all("content-length").iter().count() == 1
+                    && !headers.contains_key("transfer-encoding")
+                    && length.bytes().all(|b| b.is_ascii_digit())
+                    && (1..=RESPONSE_PARSE_MAX).contains(&length.parse().ok()?)
+            }
+        };
+        let media = headers.get("content-type")?.to_str().ok()?;
+        if !matches!(request.method, http::Method::GET | http::Method::POST)
             || response.status != http::StatusCode::OK
-            || request
-                .headers
-                .get("sec-fetch-dest")
-                .is_some_and(|dest| dest != "document")
-            || request
-                .headers
-                .get("sec-fetch-mode")
-                .is_some_and(|mode| mode != "navigate")
+            || !navigation(&request.headers)
             || request.headers.contains_key("transfer-encoding")
-            || request
-                .headers
-                .get("content-length")
-                .is_some_and(|value| value != "0")
-            || headers.get_all("content-length").iter().count() != 1
-            || !length.bytes().all(|b| b.is_ascii_digit())
-            || !(1..=RESPONSE_PARSE_MAX).contains(&length.parse().ok()?)
+            || (request.method == http::Method::GET
+                && request
+                    .headers
+                    .get("content-length")
+                    .is_some_and(|value| value != "0"))
+            || !framed
             || headers.get_all("content-type").iter().count() != 1
-            || !utf8_media(headers.get("content-type")?.to_str().ok()?, "text/html")
+            || !html_media(media)
         {
             return None;
         }
+        let allowed = rewrite_policy(request, headers, true)?;
         Some(Self {
             sha256: String::new(),
             targets: String::new(),
-            xhr: rewrite_policy(request, headers, true)?,
+            xhr: xhr_attribute(&allowed),
+            allowed,
+            declared: media.to_ascii_lowercase().contains("charset"),
             business: true,
             local_context: false,
+            host: request_host(request),
         })
     }
 
     pub fn is_business(&self) -> bool {
         self.business
+    }
+
+    /// Report page state on XHR too, unless the site is known to redirect
+    /// such requests elsewhere.
+    #[must_use]
+    pub fn with_reported_xhr(mut self, enabled: bool) -> Self {
+        if enabled && self.business && self.xhr.is_empty() {
+            self.xhr = " data-xhr=\"report\"";
+        }
+        self
     }
 
     /// Opt eligible business documents into closed-choice observations.
@@ -696,7 +975,7 @@ impl Rewrite {
         if !visitor_enabled(site) || site.action_conflict(rule) {
             return None;
         }
-        let xhr = rewrite_policy(request, &response.headers, false)?;
+        let allowed = rewrite_policy(request, &response.headers, false)?;
         let targets = rules
             .iter()
             .enumerate()
@@ -714,9 +993,12 @@ impl Rewrite {
         Some(Self {
             sha256: rule.from.html_sha256.clone(),
             targets,
-            xhr,
+            xhr: xhr_attribute(&allowed),
+            allowed,
+            declared: false,
             business: Self::business(site, request, response).is_some(),
             local_context: false,
+            host: request_host(request),
         })
     }
 
@@ -760,31 +1042,62 @@ impl Rewrite {
     }
 
     pub fn render(&self, bytes: &[u8], id: &str) -> Option<Bytes> {
-        let html = std::str::from_utf8(bytes).ok()?;
         let visitor = self.matches_manifest(bytes);
         if !canonical_id(id) || (!visitor && !self.business) {
             return None;
         }
-        let lower = html.to_ascii_lowercase();
-        if lower.contains("content-security-policy")
+        // Structural scanning only has to find ASCII markup bytes. A byte
+        // outside the ASCII range is page content in every encoding this
+        // handles (a UTF-8 continuation byte, or a GBK/GB2312 lead or trail
+        // byte), never one of ours, so blanking it out keeps every offset
+        // lined up with `bytes` without decoding a body that may not even be
+        // valid UTF-8.
+        let lower: String = bytes
+            .iter()
+            .map(|&b| {
+                if b.is_ascii() {
+                    (b as char).to_ascii_lowercase()
+                } else {
+                    '#'
+                }
+            })
+            .collect();
+        // The script goes before any policy the page itself declares, and a
+        // policy applies to what follows it.
+        if !self.business && lower.contains("content-security-policy")
             || lower.contains('\0')
             || lower.split("<meta").skip(1).any(|part| {
                 let tag = part.split('>').next().unwrap_or_default();
                 (self.business && tag.contains("http-equiv") && tag.contains('&'))
-                    || tag.contains("charset")
-                        && !["charset=\"utf-8\"", "charset='utf-8'", "charset=utf-8"]
-                            .iter()
-                            .any(|item| tag.contains(item))
+                    || !self.declared
+                        && tag.contains("charset")
+                        && ![
+                            "charset=\"utf-8\"",
+                            "charset='utf-8'",
+                            "charset=utf-8",
+                            "charset=\"gbk\"",
+                            "charset='gbk'",
+                            "charset=gbk",
+                            "charset=\"gb2312\"",
+                            "charset='gb2312'",
+                            "charset=gb2312",
+                        ]
+                        .iter()
+                        .any(|item| tag.contains(item))
             })
             || lower.contains(SCRIPT)
             || lower.match_indices("<base").any(|(index, _)| {
+                let tag = &lower[index..];
+                if self.business {
+                    return !own_base(tag, &self.host);
+                }
                 ![
                     "<base href=\"/\">",
                     "<base href='/'>",
                     "<base href=\"/\" />",
                 ]
                 .iter()
-                .any(|tag| lower[index..].starts_with(tag))
+                .any(|known| tag.starts_with(known))
             })
         {
             return None;
@@ -802,7 +1115,6 @@ impl Rewrite {
         } else {
             return None;
         };
-        let xhr = if self.xhr { " data-xhr=\"self\"" } else { "" };
         let mode = if self.local_context {
             r#" data-business="1" data-context="1""#
         } else if self.business {
@@ -811,8 +1123,14 @@ impl Rewrite {
             " defer"
         };
         let targets = if visitor { self.targets.as_str() } else { "" };
+        let nonce = self
+            .allowed
+            .nonce
+            .as_ref()
+            .map_or_else(String::new, |nonce| format!(r#" nonce="{nonce}""#));
         let tag = format!(
-            r#"<script src="{SCRIPT}" data-page="{id}" data-targets="{targets}"{xhr}{mode}></script>"#
+            r#"<script src="{SCRIPT}"{nonce} data-page="{id}" data-targets="{targets}"{}{mode}></script>"#,
+            self.xhr
         );
         // Keep encoding declarations in the browser's initial 1024 bytes.
         // Bound each scan even for malformed documents with no closing '>'.
@@ -822,14 +1140,16 @@ impl Rewrite {
                 let close = part.iter().take(4096).position(|&b| b == b'>')?;
                 let meta = lower.get(index + 5..index + close)?;
                 if meta.contains('<')
-                    || meta.contains("charset") && index + close + 1 + tag.len() > 1024
+                    || !self.declared
+                        && meta.contains("charset")
+                        && index + close + 1 + tag.len() > 1024
                 {
                     return None;
                 }
             }
         }
-        let (before, after) = html.split_at(at);
-        Some(Bytes::from([before, &tag, after].concat()))
+        let (before, after) = bytes.split_at(at);
+        Some(Bytes::from([before, tag.as_bytes(), after].concat()))
     }
 }
 
@@ -913,6 +1233,22 @@ mod tests {
         assert_eq!(take(&site, 7, &edit), (None, "duplicate"));
         edit["seq"] = json!(2);
         assert_eq!(take(&site, 8, &edit), (None, "late"));
+        // The late request's response can still be named. A source the page
+        // never asked for is left out and the rest of the report counts.
+        edit["seq"] = json!(4);
+        edit["items"] = json!([
+            {"source":id(8),"object":"1002","action":"edit","state":"enabled"},
+            {"source":id(99),"object":"1003","action":"edit","state":"enabled"}
+        ]);
+        let (accepted, status) = take(&site, 9, &edit);
+        assert_eq!(status, "valid");
+        let objects: Vec<_> = accepted
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.object)
+            .collect();
+        assert_eq!(objects, ["1002"]);
         edit["page"] = json!(id(2));
         edit["items"][0]["source"] = json!(id(2));
         assert_eq!(take(&site, 9, &edit).1, "valid");
@@ -982,6 +1318,30 @@ mod tests {
         let mut extra = valid.clone();
         extra["items"][0]["text"] = json!("unnecessary");
         check(page_request(&extra), "invalid");
+        for button in [
+            json!({"action":"save","state":"enabled"}),
+            json!({"action":"edit","state":"open"}),
+            json!({"action":"edit","state":"enabled","label":"保存"}),
+        ] {
+            let mut bad = valid.clone();
+            bad["button"] = button;
+            check(page_request(&bad), "invalid");
+        }
+        // Only the clicked control may leave its action unnamed, and one
+        // click makes a request.
+        let mut clicked = valid.clone();
+        clicked["items"][0]["action"] = json!("unknown");
+        check(page_request(&clicked), "invalid");
+        clicked["items"][0]["clicked"] = json!(true);
+        assert!(parse_page(&encoded(&clicked), &[]).is_some());
+        let mut with_button = clicked.clone();
+        with_button["button"] = json!({"action":"unknown","state":"enabled"});
+        check(page_request(&with_button), "invalid");
+        let mut twice = clicked.clone();
+        let mut second = twice["items"][0].clone();
+        second["object"] = json!("8102");
+        twice["items"].as_array_mut().unwrap().push(second);
+        check(page_request(&twice), "invalid");
         check(page_request(&valid), "valid");
     }
 
@@ -1076,6 +1436,23 @@ mod tests {
             assert!(output.contains(r#"data-xhr="self""#));
             assert!(output.find(SCRIPT).unwrap() < output.find("/app.js").unwrap());
             assert!(rewrite.render(output.as_bytes(), &id(2)).is_none());
+            // A policy that leaves XHR unrestricted: reports go on it until the
+            // site is seen redirecting such a request to another host.
+            response.remove_header("Content-Security-Policy");
+            for (reported, expected) in [(true, true), (false, false)] {
+                let output = Rewrite::business(site.spec(), &request, &response)
+                    .unwrap()
+                    .with_reported_xhr(reported)
+                    .render(html, &id(1))
+                    .unwrap();
+                let output = std::str::from_utf8(&output).unwrap();
+                assert_eq!(
+                    output.contains(r#"data-xhr="report""#),
+                    expected,
+                    "{output}"
+                );
+                assert!(!output.contains(r#"data-xhr="self""#));
+            }
             let enabled = rewrite.with_local_context(true);
             let opted_in = enabled.render(html, &id(1)).unwrap();
             assert!(
@@ -1097,10 +1474,27 @@ mod tests {
     fn skip_unsafe_business_documents() {
         let site = app();
         let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+        request.append_header("Host", "app.test").unwrap();
         let mut response = ResponseHeader::build(200, None).unwrap();
         response.insert_header("Content-Type", "text/html").unwrap();
-        assert!(Rewrite::business(site.spec(), &request, &response).is_none());
+        for coding in [None, Some("chunked")] {
+            let mut open = response.clone();
+            open.insert_header("Cache-Control", "private, no-transform")
+                .unwrap();
+            if let Some(coding) = coding {
+                open.insert_header("Transfer-Encoding", coding).unwrap();
+            }
+            assert!(Rewrite::business(site.spec(), &request, &open).is_some());
+            open.insert_header("Transfer-Encoding", "gzip, chunked")
+                .unwrap();
+            assert!(Rewrite::business(site.spec(), &request, &open).is_none());
+        }
+        let mut stored = request.clone();
+        stored
+            .insert_header("Cache-Control", "no-transform")
+            .unwrap();
         response.insert_header("Content-Length", "128").unwrap();
+        assert!(Rewrite::business(site.spec(), &stored, &response).is_none());
         for (key, value) in [
             ("Content-Security-Policy", "script-src 'none'"),
             (
@@ -1113,9 +1507,8 @@ mod tests {
             ("Content-Digest", "test"),
             ("Integrity-Policy", "blocked-destinations=(script)"),
             ("Transfer-Encoding", "chunked"),
-            ("Cache-Control", "private, no-transform"),
             ("Content-Encoding", "gzip"),
-            ("Content-Type", "text/html;charset=gbk"),
+            ("Content-Type", "text/html;charset=shift_jis"),
             ("Content-Length", "1048577"),
             ("Content-Range", "bytes 0-127/512"),
         ] {
@@ -1128,16 +1521,204 @@ mod tests {
         }
         let rewrite = Rewrite::business(site.spec(), &request, &response).unwrap();
         for html in [
-            "<html><head><meta http-equiv=content-security-policy></head></html>",
-            "<head><meta charset='gbk'></head>",
-            "<body><base href='/other/'></body>",
+            "<head><meta charset='shift_jis'></head>",
+            "<body><base href='//other.test/'></body>",
+            "<body><base href='https://other.test/'></body>",
+            "<body><base href='http://other.test/his/'></body>",
             "<script src='/_xshield/visitor-v1.js'></script>",
             "<html><head title='a>b'>",
         ] {
             assert!(rewrite.render(html.as_bytes(), &id(1)).is_none());
         }
+        for html in [
+            "<html><head><base href=\"/admin/\" /></head></html>",
+            "<html><head><base href=\"http://app.test/admin/\"></head></html>",
+            "<html><head><meta charset='gbk'></head></html>",
+            "<html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'self'\">",
+        ] {
+            let page = rewrite.render(html.as_bytes(), &id(1)).unwrap();
+            assert!(page.starts_with(b"<html><head><script src="));
+        }
+        let late = format!("<html><head>{}<meta charset='gbk'>", " ".repeat(1100));
+        assert!(rewrite.render(late.as_bytes(), &id(1)).is_none());
+        response
+            .insert_header("Content-Type", "text/html; Language=UTF-8;charset=UTF-8")
+            .unwrap();
+        let declared = Rewrite::business(site.spec(), &request, &response).unwrap();
+        assert!(declared.render(late.as_bytes(), &id(1)).is_some());
         request.append_header("Sec-Fetch-Dest", "iframe").unwrap();
         assert!(Rewrite::business(site.spec(), &request, &response).is_none());
+    }
+
+    /// Old doctypes (XHTML 1.0, HTML 4.01), comments and an XML declaration
+    /// around them, and pages that never open `<html>`/`<head>` at all, as
+    /// ASP.NET, old JSP scaffolding and hand-written admin pages write them.
+    #[test]
+    fn business_pages_of_older_doctypes_still_get_the_script() {
+        let site = app();
+        let mut request = RequestHeader::build("GET", b"/list", None).unwrap();
+        request.append_header("Host", "app.test").unwrap();
+        let mut response = ResponseHeader::build(200, None).unwrap();
+        response.insert_header("Content-Type", "text/html").unwrap();
+        let rewrite = Rewrite::business(site.spec(), &request, &response).unwrap();
+        let head = r#"<head><meta charset="utf-8"><title>t</title></head>"#;
+        let body = "<body><table><tr><td>101</td></tr></table></body></html>";
+        for html in [
+            format!("<!DOCTYPE html>\n<html>{head}{body}"),
+            format!("<html>{head}{body}"),
+            format!(
+                "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">\r\n\r\n<html xmlns=\"http://www.w3.org/1999/xhtml\">{head}{body}"
+            ),
+            format!(
+                "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\">\n<html>{head}{body}"
+            ),
+            format!(
+                "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.0 Transitional//EN\">\n<html>{head}{body}"
+            ),
+            format!("\r\n\r\n\r\n\r\n<!DOCTYPE html>\n<html>{head}{body}"),
+            format!("<!-- a note -->\n<!DOCTYPE html>\n<html>{head}{body}"),
+            format!("<!DOCTYPE html>\n<!-- a note -->\n<html>{head}{body}"),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd\">\n<html>{head}{body}"
+            ),
+            format!(
+                "<!DOCTYPE html>\n<!--[if IE 8]><html class=\"ie8\"><![endif]-->\n<!--[if !IE]><!--><html><!--<![endif]-->\n{head}{body}"
+            ),
+            "<link rel=\"stylesheet\" href=\"/a.css\"><table><tr><td>101</td></tr></table>"
+                .to_owned(),
+            "<style>td{color:red}</style><table><tr><td>101</td></tr></table>".to_owned(),
+            "<center><font size=2>old</font></center><table><tr><td>101</td></tr></table>"
+                .to_owned(),
+            "<input type=\"hidden\" id=\"pid\" value=\"101\"><button>go</button>".to_owned(),
+        ] {
+            assert!(rewrite.render(html.as_bytes(), &id(1)).is_some(), "{html}");
+        }
+        // Malformed or ambiguous starts still refuse, same as before.
+        for html in [
+            "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.0//EN\"\n<html>",
+            "<!-- unterminated",
+        ] {
+            assert!(rewrite.render(html.as_bytes(), &id(1)).is_none(), "{html}");
+        }
+    }
+
+    /// GBK and GB2312 can place an ASCII-range byte as a trail byte, but
+    /// never on `<`, `>` or a quote, so a page in either encoding can still
+    /// be scanned and spliced into without transcoding it. Stand-ins for a
+    /// double-byte name (every byte here is `\xBx`/`\xCx`, a real GBK lead
+    /// byte range) exercise that without needing a GBK encoder.
+    #[test]
+    fn business_pages_in_gbk_or_gb2312_still_get_the_script() {
+        let site = app();
+        let mut request = RequestHeader::build("GET", b"/list", None).unwrap();
+        request.append_header("Host", "app.test").unwrap();
+        let name: &[u8] = &[0xD5, 0xC5, 0xC8, 0xFD]; // 张三 in real GBK bytes
+        let mut gbk = b"<!DOCTYPE html>\n<html><head><meta http-equiv=\"Content-Type\" \
+                        content=\"text/html; charset=gb2312\"><title>t</title></head>\
+                        <body><table><tr><td>101</td><td>"
+            .to_vec();
+        gbk.extend_from_slice(name);
+        gbk.extend_from_slice(b"</td></tr></table></body></html>");
+        // charset said by the header: no body sniff needed.
+        let mut response = ResponseHeader::build(200, None).unwrap();
+        response
+            .insert_header("Content-Type", "text/html; charset=GBK")
+            .unwrap();
+        let rewrite = Rewrite::business(site.spec(), &request, &response).unwrap();
+        let out = rewrite.render(&gbk, &id(1)).unwrap();
+        assert!(out.starts_with(b"<!DOCTYPE html>\n<html><head><script src="));
+        assert!(out.ends_with(b"</table></body></html>"));
+        assert!(out.windows(name.len()).any(|w| w == name));
+        // charset said only by the page's own meta tag.
+        let mut silent = ResponseHeader::build(200, None).unwrap();
+        silent.insert_header("Content-Type", "text/html").unwrap();
+        let sniffed = Rewrite::business(site.spec(), &request, &silent).unwrap();
+        assert!(sniffed.render(&gbk, &id(1)).is_some());
+    }
+
+    /// A `WebForms` postback or a JSP conditional-query page answers its own
+    /// POST with the next full page, not a redirect.
+    #[test]
+    fn a_post_that_answers_with_the_next_page_still_gets_the_script() {
+        let site = app();
+        let mut request = RequestHeader::build("POST", b"/list", None).unwrap();
+        request.append_header("Host", "app.test").unwrap();
+        request.append_header("Content-Length", "3").unwrap();
+        let mut response = ResponseHeader::build(200, None).unwrap();
+        response.insert_header("Content-Type", "text/html").unwrap();
+        assert!(Rewrite::business(site.spec(), &request, &response).is_some());
+        let mut get = RequestHeader::build("GET", b"/list", None).unwrap();
+        get.append_header("Host", "app.test").unwrap();
+        get.append_header("Content-Length", "3").unwrap();
+        assert!(Rewrite::business(site.spec(), &get, &response).is_none());
+    }
+
+    #[test]
+    fn business_pages_keep_the_origins_script_policy() {
+        let site = app();
+        let request = RequestHeader::build("GET", b"/", None).unwrap();
+        for (policy, expected) in [
+            ("frame-src 'self'", Some((false, None))),
+            (
+                "default-src 'none'; connect-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.test; img-src * data:",
+                Some((true, None)),
+            ),
+            ("script-src 'self' 'nonce-aZ09+/=='", Some((false, None))),
+            (
+                "script-src http: https: 'nonce-aZ09' 'strict-dynamic'; object-src 'none'",
+                Some((false, Some("aZ09"))),
+            ),
+            ("connect-src 'self' https://api.test", Some((false, None))),
+            ("SCRIPT-SRC 'none'; script-src 'self'", None),
+            ("script-src https://cdn.test", None),
+            ("script-src 'self'; script-src-elem 'none'", None),
+            ("script-src 'nonce-a\"b'", None),
+            (
+                "script-src 'self', script-src 'nonce-one'",
+                Some((false, Some("one"))),
+            ),
+            ("script-src 'nonce-one', script-src 'nonce-two'", None),
+            ("sandbox allow-scripts", None),
+            ("require-trusted-types-for 'script'", None),
+        ] {
+            let mut response = ResponseHeader::build(200, None).unwrap();
+            response.insert_header("Content-Type", "text/html").unwrap();
+            response
+                .insert_header("Content-Security-Policy", policy)
+                .unwrap();
+            let rewrite = Rewrite::business(site.spec(), &request, &response);
+            let found = rewrite
+                .as_ref()
+                .map(|r| (r.allowed.xhr, r.allowed.nonce.as_deref()));
+            assert_eq!(found, expected, "{policy}");
+            if let Some((_, Some(nonce))) = expected {
+                let page = rewrite.unwrap().render(b"<html><head>", &id(1)).unwrap();
+                let nonce = format!("visitor-v1.js\" nonce=\"{nonce}\"");
+                assert!(std::str::from_utf8(&page).unwrap().contains(&nonce));
+            }
+        }
+    }
+
+    #[test]
+    fn page_loads_of_frames_and_service_workers_are_navigations() {
+        for (dest, mode, site, expected) in [
+            ("document", "navigate", "none", true),
+            ("iframe", "navigate", "same-origin", true),
+            ("iframe", "navigate", "cross-site", false),
+            ("empty", "navigate", "same-origin", true),
+            ("empty", "cors", "same-origin", false),
+            ("object", "navigate", "same-origin", false),
+        ] {
+            let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+            request.insert_header("Sec-Fetch-Dest", dest).unwrap();
+            request.insert_header("Sec-Fetch-Mode", mode).unwrap();
+            request.insert_header("Sec-Fetch-Site", site).unwrap();
+            assert_eq!(
+                navigation(&request.headers),
+                expected,
+                "{dest} {mode} {site}"
+            );
+        }
     }
 
     #[test]

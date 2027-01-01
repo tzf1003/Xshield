@@ -581,6 +581,7 @@ async fn an_evicted_form_still_makes_the_same_revision_ambiguous() {
             .await;
         }
         let old = PageReport {
+            button: None,
             v: 1,
             page: B.into(),
             seq: 1,

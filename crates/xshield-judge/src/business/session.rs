@@ -969,6 +969,25 @@ impl Evidence {
         }
     }
 
+    /// A request that operates no object is answered by the control that was
+    /// clicked for it. A click for another action says nothing here. The
+    /// report must be the newest of a known page. A list control it also names
+    /// may be stale; that says nothing about the click.
+    fn clicked_button(&self, report: Option<&Report>, input: &mut BusinessInput) {
+        if input.targets.is_empty()
+            && input.hook != "duplicate"
+            && let Some(report) = report
+            && self
+                .documents
+                .get(&report.page)
+                .is_some_and(|document| document.seq == report.seq)
+            && let Some(button) = report.button.as_ref()
+            && button.action == input.action
+        {
+            input.button = Some(button.clone());
+        }
+    }
+
     pub(super) fn prepare(
         &mut self,
         mut req: RequestEvidence<'_>,
@@ -1038,6 +1057,7 @@ impl Evidence {
         let page = req.report.as_ref().map(|report| report.page);
         self.tampering
             .apply(&mut req.input, &ids, action, page, scripted);
+        self.clicked_button(req.report.as_ref(), &mut req.input);
         if let (Some(capture), Some(selected)) = (capture, fields.selection.as_deref()) {
             capture.input = Some(self.snapshot(req.key, selected, &checks, &req.input));
         }
@@ -1080,10 +1100,11 @@ impl Evidence {
         if report.page >= request || report.page <= self.evicted_before {
             return "late";
         }
-        // A login SPA may have loaded its shell while anonymous. Only an
-        // edge-validated document can arrive here. Import no visitor facts:
-        // every referenced row must have an independent live session source.
-        if !self.documents.contains_key(&report.page) && report.page < self.generation {
+        // A login SPA may have loaded its shell while anonymous, and a page
+        // passed on without a judgement taught nothing. Only an edge-validated
+        // document can arrive here. Import no facts from it: every referenced
+        // row must have an independent live session source.
+        if !self.documents.contains_key(&report.page) {
             self.document(report.page, now.saturating_add(ttl));
         }
         let Some(page) = self.documents.get_mut(&report.page) else {

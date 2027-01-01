@@ -44,7 +44,8 @@ async function integration(browser, port) {
     const item = reports.at(-1)?.items.find(i => i.object === String(row) && i.action === 'edit');
     // Rows rendered from page.evaluate are marked, as console renders are.
     delete item?.tamper;
-    assert.deepEqual(item, {source:sourceId, object:String(row), action:'edit', state:'enabled'});
+    assert.deepEqual(item, {source:sourceId, object:String(row), action:'edit', state:'enabled',
+      ...(!shortcut && {clicked:true})});
     assert.equal(result.status(), 200);
     edits.push({id, object:row, source:sourceId});
   }
@@ -103,7 +104,7 @@ async function standalone(browser) {
     const page = await context.newPage();
     page.setDefaultTimeout(4000);
     const documentId = req(++counter), traffic = [];
-    const xhr = options.xhr ? ' data-xhr="self"' : '';
+    const xhr = options.xhr ? ' data-xhr="' + (options.xhr === 'report' ? 'report' : 'self') + '"' : '';
     const visitor = options.visitor ? ' data-targets="1:/chat:"' : '';
     const business = options.legacy ? '' : ' data-business="1"';
     const localContext = options.context ? ' data-context="' + options.context + '"' : '';
@@ -117,7 +118,7 @@ async function standalone(browser) {
       const url = new URL(request.url());
       const id = req(++counter);
       if (request.isNavigationRequest()) {
-        const headers = options.xhr ? {'Content-Security-Policy':"default-src 'self'; connect-src 'self'"} : {};
+        const headers = options.xhr === true ? {'Content-Security-Policy':"default-src 'self'; connect-src 'self'"} : {};
         return route.fulfill({contentType:'text/html', body:html, headers});
       }
       if (url.pathname === scriptPath) return route.fulfill({contentType:'text/javascript', body:source});
@@ -131,14 +132,22 @@ async function standalone(browser) {
         // rightly reads as the console. test_business_canary.cjs covers that.
         delete report.scripted;
         delete report.tamper;
+        delete report.button?.tamper;
+        delete report.button?.untouched;
         for (const item of report.items) delete item.tamper;
-        assert.deepEqual(Object.keys(report).sort(), ['items','page','prefetch','seq','v']);
+        assert.deepEqual(Object.keys(report).filter(key => key !== 'button').sort(),
+          ['items','page','prefetch','seq','v']);
+        if (report.button) assert.deepEqual(Object.keys(report.button).sort(), ['action','state']);
         for (const item of report.items) {
           if (item.action === 'option') {
             assert.equal(options.context, '1');
             assert.deepEqual(Object.keys(item).sort(), ['action','object','selection','source','state']);
             assert.deepEqual(Object.keys(item.selection).sort(), ['hint','label','op','panel']);
-          } else assert.deepEqual(Object.keys(item).sort(), ['action','object','source','state']);
+          } else {
+            assert.deepEqual(Object.keys(item).filter(key => key !== 'clicked').sort(),
+              ['action','object','source','state']);
+            assert.notEqual(item.clicked, false);
+          }
         }
         assert.ok(report.items.length <= 32 && Buffer.byteLength(wire) <= 6144);
         assert.doesNotMatch(decodeURIComponent(wire), /PRIVATE|CONFIDENTIAL|synthetic|secret|payload|free text|session/i);
@@ -154,6 +163,9 @@ async function standalone(browser) {
         '/withdrawn': {orders:[{orderId:8101,options:[{...choices[0],right:'withdrawn'}]}]},
         '/duplicate-choice': {orders:[{orderId:8101,options:[choices[0],choices[0]]}]},
         '/duplicate-order': {orders:[{orderId:8101,options:choices},{orderId:8101,options:choices}]},
+        '/system/user/list': {rows:[{userId:114,deptId:100},{userId:115,deptId:100}]},
+        '/api/accounts': {accounts:[{accountId:4150},{accountId:4151}]},
+        '/api/authors': [{authorId:4160}],
         '/orders': [{id:1001},{id:1002},{id:1003},{id:1004},{id:1005},{id:1006}],
         '/xhr': [{orderId:2001}],
         '/xhr-text': [{orderId:2002}],
@@ -244,7 +256,32 @@ async function standalone(browser) {
   const saving = page.waitForResponse(r => r.url().endsWith('/save'));
   await page.getByRole('menuitem').press('Enter');
   await saving;
-  compare(traffic.at(-1), [[list.id,'1001','edit','enabled'],[list.id,'1002','approve','enabled']]);
+  compare(traffic.at(-1), [[list.id,'1001','edit','enabled'],[list.id,'1002','approve','enabled'],
+    // Sent before, and again beside the clicked control of the same record.
+    [list.id,'1002','view','enabled']]);
+  // The button in a confirmation names no object. The control that opened
+  // the dialog was usable when it was clicked, and is hidden by now.
+  await page.evaluate(() => {
+    document.querySelector('main').insertAdjacentHTML('beforeend',
+      '<article data-id="1003" id="more"><button>删除</button></article>' +
+      '<div role="dialog" hidden><form><button>OK</button></form></div>');
+    document.querySelector('#more button').onclick = () => {
+      document.querySelector('#more').hidden = true;
+      document.querySelector('[role=dialog]').hidden = false;
+    };
+    document.querySelector('[role=dialog] form').onsubmit = event => {
+      event.preventDefault();
+      document.querySelector('[role=dialog]').remove();
+      document.querySelector('#more').remove();
+      fetch('/confirmed', {method:'POST', body:'free text'});
+    };
+  });
+  await page.locator('#more button').click();
+  const confirmed = page.waitForResponse(r => r.url().endsWith('/confirmed'));
+  await page.getByRole('button', {name:'OK'}).click();
+  await confirmed;
+  assert.deepEqual(traffic.at(-1).report.items[0], {source:list.id, object:'1003', action:'delete', state:'enabled',
+    clicked:true});
   const cache = await fetchPage('/prefetched?page=2&prefetch=1');
   assert.equal(cache.report.prefetch, true);
   assert.ok(!cache.report.items.some(i => i.object === '1018'));
@@ -295,6 +332,165 @@ async function standalone(browser) {
   });
   const newer = traffic.find(r => r.path === '/newer');
   compare(await fetchPage('/after-race'), [[newer.id,'3001','edit','disabled']]);
+  // A component library keeps the row number in the first cell, names icon
+  // buttons with a tooltip, and confirms in a dialog outside the table.
+  const library = await open({xhr:'report'});
+  const accounts = await library.fetchPage('/system/user/list');
+  await library.page.evaluate(() => {
+    window.write = (method, url) => new Promise(resolve => {
+      const request = new XMLHttpRequest();
+      request.open(method, url);
+      request.onload = resolve;
+      request.send();
+    });
+    document.querySelector('main').innerHTML =
+      '<button id="export"><span>导 出</span></button><button id="create">新 增</button>' +
+      '<table><tbody><tr><td><div class="cell"><!---->114<!----></div></td>' +
+      '<td><div class="el-switch"><input type="checkbox" role="switch" style="width:0;opacity:0">' +
+      '<span style="display:inline-block;width:40px;height:20px"></span></div></td>' +
+      '<td><button id="remove" aria-describedby="tip"><svg width="14" height="14"></svg></button></td>' +
+      '</tr></tbody></table><div role="tooltip" id="tip">删除</div>';
+    document.querySelector('#export').onclick = () => write('POST', '/system/user/export');
+    document.querySelector('#remove').onclick = () => {
+      document.body.insertAdjacentHTML('beforeend',
+        '<div role="dialog" aria-modal="true" id="ask"><button>确 定</button></div>');
+      document.querySelector('#ask button').onclick = () => {
+        document.querySelector('#ask').remove();
+        write('DELETE', '/system/user/114');
+      };
+    };
+  });
+  compare(await library.fetchPage('/observe'),
+    [[accounts.id,'114','delete','enabled'],[accounts.id,'114','edit','enabled']]);
+  async function after(click, path) {
+    const response = library.page.waitForResponse(r => r.url().endsWith(path));
+    await click();
+    await response;
+    return library.traffic.at(-1).report;
+  }
+  // A control of no object is described by what it does.
+  const exported = await after(() => library.page.click('#export'), '/system/user/export');
+  assert.deepEqual(exported.button, {action:'export', state:'enabled'});
+  await library.page.click('#remove');
+  const removed = await after(() => library.page.getByRole('button', {name:'确 定'}).click(),
+    '/system/user/114');
+  const row = (action, state, clicked) => ({source:accounts.id, object:'114', action, state,
+    ...(clicked && {clicked})});
+  // The row's other controls travel with the clicked one, already sent or not.
+  assert.deepEqual(removed.items,
+    [row('delete', 'enabled', true), row('edit', 'enabled')]);
+  assert.equal(removed.button, undefined);
+  checks += 2;
+  // A click counts even when the words name nothing, and a button inside a
+  // record's dialog speaks for that record.
+  await library.page.evaluate(() => {
+    document.querySelector('main').innerHTML = '<button id="create">新 增</button><table><tbody>' +
+      '<tr data-id="114"><td><button id="assign">指派</button><button disabled>审批</button>' +
+      '<button id="open">查看</button></td></tr></tbody></table>';
+    const dialog = words => {
+      document.body.insertAdjacentHTML('beforeend', '<div role="dialog" aria-modal="true" id="ask">' +
+        words.map(word => '<button>' + word + '</button>').join('') + '</div>');
+      for (const button of document.querySelectorAll('#ask button')) button.onclick = () => {
+        document.querySelector('#ask').remove();
+        write('POST', '/dialog');
+      };
+    };
+    document.querySelector('#assign').onclick = () => write('POST', '/assign');
+    document.querySelector('#open').onclick = () => dialog(['删除', '保存', '确 定', '审批']);
+    document.querySelector('#create').onclick = () => dialog(['保存']);
+  });
+  const assigned = await after(() => library.page.click('#assign'), '/assign');
+  assert.deepEqual(assigned.items[0], row('unknown', 'enabled', true));
+  assert.deepEqual(assigned.items.slice(1).map(item => [item.action, item.state, item.clicked]),
+    [['approve', 'disabled', undefined], ['view', 'enabled', undefined]]);
+  checks += 2;
+  for (const [word, action, state] of [['删除', 'delete', 'enabled'], ['保存', 'edit', 'enabled'],
+    ['确 定', 'view', 'enabled'], ['审批', 'approve', 'disabled']]) {
+    await library.page.click('#open');
+    const chosen = await after(() => library.page.getByRole('button', {name:word}).last().click(), '/dialog');
+    assert.deepEqual(chosen.items[0], row(action, state, true));
+    assert.equal(chosen.items.filter(item => item.clicked).length, 1);
+    checks += 1;
+  }
+  // One click answers for all it sets off: a key fetched first, the write,
+  // and what follows after a pause or a slow answer.
+  await library.page.evaluate(() => {
+    document.querySelector('main').insertAdjacentHTML('beforeend', '<input id="note">');
+    document.querySelector('#assign').onclick = async () => {
+      await write('GET', '/key');
+      await write('POST', '/assign');
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      await write('POST', '/later');
+    };
+  });
+  const carried = () => library.traffic.at(-1).report.items.some(item => item.clicked);
+  const before = library.traffic.length;
+  await after(() => library.page.click('#assign'), '/later');
+  assert.deepEqual(library.traffic.slice(before).map(sent =>
+    [sent.path, sent.report.items.some(item => item.clicked)]),
+  [['/key', true], ['/assign', true], ['/later', true]]);
+  // Typing is the person's next act, and a click left alone runs out.
+  await after(() => library.page.click('#assign'), '/later');
+  await library.page.fill('#note', 'x');
+  await after(() => library.page.evaluate(() => write('POST', '/typed')), '/typed');
+  assert.equal(carried(), false);
+  await after(() => library.page.click('#assign'), '/later');
+  await library.page.waitForTimeout(2200);
+  await after(() => library.page.evaluate(() => write('POST', '/idle')), '/idle');
+  assert.equal(carried(), false);
+  checks += 3;
+  await library.page.click('#create');
+  const added = await after(() => library.page.getByRole('button', {name:'保存'}).click(), '/dialog');
+  assert.deepEqual(added.button, {action:'create', state:'enabled'});
+  assert.ok(added.items.every(item => !item.clicked));
+  checks += 1;
+  // A drag that moves a card, a row picked and then a shortcut key, and an
+  // icon with no real words of its own: none of them is a recognized
+  // control by itself, but the click or drag still names it.
+  await library.page.evaluate(() => {
+    document.querySelector('main').innerHTML =
+      '<table><tbody><tr data-id="114"><td><i class="icon-edit">x</i></td></tr>' +
+      '<tr data-id="115"><td>115</td></tr></tbody></table>' +
+      '<div class="card" draggable="true" data-id="114">114</div>' +
+      '<div id="dropzone" style="height:40px">zone</div>';
+    document.querySelector('.icon-edit').onclick = () => write('POST', '/icon');
+    for (const line of document.querySelectorAll('tr')) line.onclick = () => {};
+    document.onkeydown = event => { if (event.key === 'F2') write('POST', '/key'); };
+    const card = document.querySelector('.card'), zone = document.querySelector('#dropzone');
+    card.ondragstart = () => {};
+    zone.ondragover = event => event.preventDefault();
+    zone.ondrop = () => write('POST', '/drop');
+  });
+  const icon = await after(() => library.page.click('.icon-edit'), '/icon');
+  assert.deepEqual(icon.items[0], row('unknown', 'enabled', true));
+  const picked = await after(async () => {
+    await library.page.click('tr[data-id="115"]');
+    await library.page.keyboard.press('F2');
+  }, '/key');
+  assert.deepEqual(picked.items[0],
+    {source:accounts.id, object:'115', action:'unknown', state:'enabled', clicked:true});
+  const dropped = await after(() => library.page.dragAndDrop('.card', '#dropzone'), '/drop');
+  assert.deepEqual(dropped.items[0], row('unknown', 'enabled', true));
+  checks += 3;
+  // Links that go nowhere are row actions; "account" and "author" are
+  // ordinary record names.
+  const links = await open({xhr:true});
+  const owners = await links.fetchPage('/api/accounts');
+  const writers = await links.fetchPage('/api/authors');
+  await links.page.evaluate(() => {
+    document.querySelector('main').innerHTML = '<table><tbody>' +
+      '<tr data-id="4150"><td><a class="b">编辑</a></td></tr>' +
+      '<tr data-id="4151"><td><a href="javascript:void(0);">删除</a></td></tr>' +
+      '<tr data-id="4160"><td><a href="#">审批</a></td></tr></tbody></table><a>导 出</a>';
+    document.querySelector('main > a').onclick = () => fetch('/export', {method:'POST', body:'free text'});
+  });
+  compare(await links.fetchPage('/observe'), [[owners.id,'4150','edit','enabled'],
+    [owners.id,'4151','delete','enabled'],[writers.id,'4160','approve','enabled']]);
+  const download = links.page.waitForResponse(r => r.url().endsWith('/export'));
+  await links.page.getByText('导 出').click();
+  await download;
+  assert.deepEqual(links.traffic.at(-1).report.button, {action:'export', state:'enabled'});
+  checks += 1;
   const collision = await open({xhr:true});
   const orders = await collision.fetchPage('/api/orders?page=1');
   const loans = await collision.fetchPage('/api/loans?page=1');
@@ -446,6 +642,8 @@ async function standalone(browser) {
   ]);
   const invoiceDetail = await invoices.fetchPage('/invoices/311');
   compare(await invoices.fetchPage('/refreshed'), [[invoiceDetail.id,'311','edit','enabled']]);
+  // The person's next act ends the click on 311.
+  await invoices.page.mouse.click(1200, 700);
   // A table's first cell needs a unique JSON row. The two lists share 71.
   const desk = await invoices.fetchPage('/desk');
   await invoices.page.evaluate(() => {
@@ -603,6 +801,9 @@ async function checkSelections(open) {
   for (const [target, change, state] of [
     ['<select ', '<select disabled ', 'disabled'],
     ['<button ', '<button disabled ', 'disabled'],
+    // A library that greys a button out with a class, no disabled attribute
+    // of its own (EasyUI, LayUI, and home-grown admin panels).
+    ['<button ', '<button class="l-btn-disabled" ', 'disabled'],
     ['<option ', '<option selected disabled ', 'disabled'],
     ['<fieldset>', '<fieldset hidden>', 'hidden'],
     ['<button ', '<button aria-busy="true" ', 'unknown'],
@@ -662,7 +863,10 @@ async function checkSelections(open) {
   await pending;
   const bounded = traffic.at(-1).report.items;
   assert.ok(bounded.length < 20);
-  assert.deepEqual(bounded[0], item(0,'enabled','5019',many.id));
+  // The button pressed comes first, then what the form beside it offered.
+  assert.deepEqual(bounded.slice(0, 2), [
+    {source:many.id, object:'5019', action:'unknown', state:'enabled', clicked:true},
+    item(0,'enabled','5019',many.id)]);
   // A later receipt can reference an order, but cannot renew its list window.
   await render(tab, '');
   await fetchPage('/choices');

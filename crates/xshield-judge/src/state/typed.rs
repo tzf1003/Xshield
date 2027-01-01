@@ -114,6 +114,12 @@ fn access(
         .collect();
     // An identifier can be unique only inside its parent. A parent segment the
     // origin never returned tells the same number of another parent apart.
+    // The clicked control of a request without objects. Absent is unobserved,
+    // never disabled.
+    let button = business
+        .button
+        .as_ref()
+        .filter(|button| matches!(button.state.as_str(), "enabled" | "disabled" | "hidden"));
     let path: Vec<Value> = facts
         .path
         .iter()
@@ -133,6 +139,11 @@ fn access(
             "entry": input.entry_matched,
             "complete": safe["incomplete"] == false,
             "sent_by": business.sent_by,
+            "page": button.map_or("unobserved", |button| button.state.as_str()),
+            "tamper": button.map_or_else(
+                || json!("unobserved"),
+                |button| button.tamper.map_or_else(|| json!("none"), |cause| json!(cause)),
+            ),
             // Reserved: the page script does not observe these yet.
             "click": "unobserved",
             "body": "unobserved",

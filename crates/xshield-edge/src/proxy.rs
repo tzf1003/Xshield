@@ -43,6 +43,10 @@ const PREREAD_SLOTS: usize = 64;
 /// The longest the pre-read of one request may take, waiting for a slot included. Pingora's own read
 /// timeout is per read, and an HTTP/2 downstream has none.
 const PREREAD_WINDOW: Duration = Duration::from_secs(30);
+/// The longest a response with no declared length may be held back, waiting
+/// for it to finish, before its bytes so far are let through unrewritten. An
+/// old system's hidden, indefinitely-open push channel must still render.
+const CAPTURE_HOLD_WINDOW: Duration = Duration::from_secs(5);
 const ORIGIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const ORIGIN_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest `Host` value a decision row keeps (docs/07 section 7.4.2).
@@ -211,11 +215,17 @@ impl Buffered {
 /// A response body being copied for observation while it streams through.
 struct Capture {
     bytes: Vec<u8>,
+    /// Set once the body outgrows its byte budget: capture gives up for
+    /// good, and further chunks pass through unobserved.
     overflow: bool,
     limit: usize,
+    /// Held back from the browser until the body finishes, to rewrite it as
+    /// one piece.
     hold: bool,
     expected: Option<usize>,
     rewrite: Option<Rewrite>,
+    started: Instant,
+    window: Duration,
 }
 
 impl Capture {
@@ -227,6 +237,8 @@ impl Capture {
             hold: hold || rewrite.is_some(),
             expected,
             rewrite,
+            started: Instant::now(),
+            window: CAPTURE_HOLD_WINDOW,
         }
     }
 
@@ -234,7 +246,14 @@ impl Capture {
         !self.overflow
             && !self.bytes.is_empty()
             && self.expected.is_none_or(|n| n == self.bytes.len())
-            && std::str::from_utf8(&self.bytes).is_ok()
+    }
+
+    /// Whether a body without a declared length has been held back long
+    /// enough to stop waiting on it. The script goes near the top, so it can
+    /// still go into what has arrived; the rest keeps streaming and is still
+    /// read, since what it carries (a list's rows, say) still teaches.
+    fn late(&self) -> bool {
+        self.expected.is_none() && self.started.elapsed() >= self.window
     }
 
     // Hold dependency sources until observe() can enqueue them before the browser sees the body.
@@ -250,11 +269,11 @@ impl Capture {
                 held.extend_from_slice(chunk);
                 *body = Some(Bytes::from(held));
             }
-        } else {
-            self.bytes.extend_from_slice(chunk);
-            if self.hold {
-                *body = None;
-            }
+            return;
+        }
+        self.bytes.extend_from_slice(chunk);
+        if self.hold {
+            *body = None;
         }
     }
 }
@@ -434,6 +453,27 @@ fn observable_type(content_type: &str) -> bool {
     is_json_media(&kind) || kind.starts_with("text/html")
 }
 
+/// Why a response's body will not be read, if any.
+fn skip_reason(
+    bypass: bool,
+    method: &http::Method,
+    headers: &http::HeaderMap,
+    sized: Option<usize>,
+    limit: usize,
+) -> Option<Skip> {
+    if bypass {
+        Some(Skip::Bypass)
+    } else if *method == http::Method::HEAD {
+        Some(Skip::Head)
+    } else if headers.contains_key("content-encoding") {
+        Some(Skip::Compressed)
+    } else if sized.is_some_and(|length| length > limit) {
+        Some(Skip::TooLarge)
+    } else {
+        None
+    }
+}
+
 /// Visitor pages, dependencies and flow documents need a single media type
 /// and a complete, unencoded representation within their own size limit.
 fn visitor_document(headers: &http::HeaderMap, sized: Option<usize>, limit: usize) -> bool {
@@ -535,9 +575,13 @@ impl RequestContext {
                 && !asset
                 && !self.origin.authority.is_empty()
                 && self.record.as_ref().is_some_and(|r| {
-                    r.outcome == Outcome::Allowed
-                        && r.trace.body_bytes == 0
-                        && !r.trace.body_over_limit
+                    // A page passed on in observe mode, or unjudged, is
+                    // observed too; the script only reports. A WebForms or
+                    // JSP postback's own body was already judged and does
+                    // not disqualify the full page it answers with.
+                    r.outcome != Outcome::Blocked
+                        && (request.method == http::Method::POST
+                            || (r.trace.body_bytes == 0 && !r.trace.body_over_limit))
                 })
             {
                 Rewrite::business(site, request, response)
@@ -579,6 +623,32 @@ impl RequestContext {
 }
 
 impl<J: JevPort + 'static> EdgeProxy<J> {
+    /// A request the browser added a page report to ("valid") that the site
+    /// sends to another host would take the report along on XHR.
+    fn note_redirect(
+        &self,
+        site: &EdgeSite,
+        hook: &str,
+        request: &RequestHeader,
+        response: &ResponseHeader,
+    ) {
+        if hook == "valid"
+            && response.status.is_redirection()
+            && header_text(&response.headers, "location")
+                .zip(request_host(request))
+                .is_some_and(|(location, host)| visitor::leaves_host(location, &host))
+        {
+            self.reports.redirects_away(site.spec().name());
+        }
+    }
+
+    /// The page script's settings for this site.
+    fn configured(&self, site: &EdgeSite, rewrite: Rewrite) -> Rewrite {
+        rewrite
+            .with_local_context(self.judging.judge.local_context())
+            .with_reported_xhr(self.reports.may_report_xhr(site.spec().name()))
+    }
+
     async fn evaluate(
         &self,
         session: &mut Session,
@@ -1510,17 +1580,8 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         } else {
             RESPONSE_PARSE_MAX
         };
-        let unread = if ctx.bypass {
-            Some(Skip::Bypass)
-        } else if request.method == http::Method::HEAD {
-            Some(Skip::Head)
-        } else if response.headers.contains_key("content-encoding") {
-            Some(Skip::Compressed)
-        } else if sized.is_some_and(|length| length > limit) {
-            Some(Skip::TooLarge)
-        } else {
-            None
-        };
+        let unread = skip_reason(ctx.bypass, &request.method, &response.headers, sized, limit);
+        self.note_redirect(&site, ctx.hook, request, response);
         let readable = unread.is_none()
             && content_type.as_deref().is_some_and(observable_type)
             && (200..300).contains(&ctx.status);
@@ -1542,7 +1603,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         if readable || ctx.visit.collect {
             let rewrite = ctx
                 .rewrite(site.spec(), request, response, readable, asset, sized)
-                .map(|r| r.with_local_context(self.judging.judge.local_context()));
+                .map(|rewrite| self.configured(&site, rewrite));
             if rewrite.is_some() {
                 Rewrite::prepare(response, request.version)?;
             }
@@ -1576,9 +1637,13 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
     ) -> Result<Option<Duration>> {
         if let Some(capture) = ctx.capture.as_mut() {
             capture.push(body);
-            if end_of_stream && capture.hold && !capture.overflow {
+            // Visitor evidence wants the whole page; only the page script does not.
+            let late = !ctx.visit.flow && !ctx.visit.collect && capture.late();
+            if (end_of_stream || late) && capture.hold && !capture.overflow {
+                capture.hold = false;
                 if ctx.visit.flow
                     && capture.complete()
+                    && std::str::from_utf8(&capture.bytes).is_ok()
                     && let (Some(site), Some(visitor), Some(record)) =
                         (&ctx.site, ctx.visit.visitor, ctx.record.as_mut())
                 {
@@ -1756,17 +1821,11 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
 #[cfg(test)]
 mod tests {
     use super::{Bytes, Capture, declared_body_framing};
+    use std::time::Duration;
 
     #[test]
     fn an_unknown_length_page_releases_held_bytes_once_on_overflow() {
-        let mut capture = Capture {
-            bytes: Vec::new(),
-            overflow: false,
-            limit: 5,
-            hold: true,
-            expected: None,
-            rewrite: None,
-        };
+        let mut capture = Capture::new(5, None, true, None);
         let mut output = Vec::new();
         for part in ["first", "second", "third"] {
             let mut body = Some(Bytes::from_static(part.as_bytes()));
@@ -1777,6 +1836,55 @@ mod tests {
         }
         assert_eq!(output, b"firstsecondthird");
         assert!(capture.overflow && capture.bytes.is_empty());
+    }
+
+    /// `late()` is what lets an indefinitely open, unsized push channel (an
+    /// old system's favorite) stop being held after a while instead of
+    /// leaving the page unrendered forever; a sized body is never late,
+    /// since its own declared length already says when it is done.
+    #[test]
+    fn only_an_unsized_body_can_be_late_and_only_once_its_window_has_passed() {
+        let mut unsized_body = Capture::new(1024, None, true, None);
+        unsized_body.window = Duration::from_millis(1);
+        assert!(!unsized_body.late());
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(unsized_body.late());
+
+        let mut sized_body = Capture::new(1024, Some(13), true, None);
+        sized_body.window = Duration::from_millis(1);
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(!sized_body.late());
+    }
+
+    /// `push()` itself only ever gives up on the byte limit; the time budget
+    /// is read through `late()` by whoever decides a held body should be
+    /// released before it finishes (`response_body_filter`, not `push()`
+    /// itself, since only that caller knows whether this capture is the
+    /// page script's or something that needs the whole page, like visitor
+    /// evidence).
+    #[test]
+    fn push_keeps_holding_an_unsized_body_past_its_window_on_its_own() {
+        let mut capture = Capture::new(1024, None, true, None);
+        capture.window = Duration::from_millis(1);
+        let mut first = Some(Bytes::from_static(b"<html>"));
+        capture.push(&mut first);
+        assert_eq!(first, None);
+        std::thread::sleep(Duration::from_millis(5));
+        let mut second = Some(Bytes::from_static(b"<body>still open"));
+        capture.push(&mut second);
+        assert_eq!(second, None);
+        assert!(capture.late() && capture.hold && !capture.overflow);
+        assert_eq!(capture.bytes, b"<html><body>still open");
+    }
+
+    /// A GBK or GB2312 page is not valid UTF-8, but it is still a complete
+    /// capture: the page script scans it byte by byte without decoding it.
+    #[test]
+    fn a_complete_capture_need_not_be_valid_utf8() {
+        let mut capture = Capture::new(1024, Some(4), true, None);
+        let mut body = Some(Bytes::from_static(&[b'<', 0xD5, 0xC5, b'>']));
+        capture.push(&mut body);
+        assert!(capture.complete());
     }
 
     fn framing(content_lengths: &[&str], chunked: bool) -> (Option<usize>, bool) {

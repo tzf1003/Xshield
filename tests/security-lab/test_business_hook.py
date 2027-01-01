@@ -54,9 +54,12 @@ document.addEventListener("keydown", event => {
   }
 });
 </script></body></html>'''
+LARGE = HTML + b"<!--" + b"x" * (1 << 20) + b"-->"
 
 
 class Origin(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, *args):
         pass
 
@@ -71,8 +74,22 @@ class Origin(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def stream(self, body):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "max-age=0, private, no-transform")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        for part in (body[:200], body[200:]):
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+        self.wfile.write(b"0\r\n\r\n")
+
     def do_GET(self):
-        if self.path in ("/", "/dashboard"):
+        if self.path == "/stream":
+            self.stream(HTML)
+        elif self.path == "/stream-large":
+            self.stream(LARGE)
+        elif self.path in ("/", "/dashboard"):
             self.reply(HTML, "text/html; charset=utf-8")
         elif self.path == "/orders?screen=inbox":
             self.reply(b'[{"id":1001,"canArchive":true},{"id":1002,"canArchive":false}]')
@@ -98,7 +115,8 @@ def gateway():
     model = FakeJev()
     model.start()
     spec = {"name": "hook", "hosts": [HOST], "origin": f"http://{HOST}:{origin.server_port}",
-            "session": {"cookie": "SID"}, "entries": ["GET /", "POST /login", "GET /orders", "GET /dashboard"],
+            "session": {"cookie": "SID"}, "entries": ["GET /", "POST /login", "GET /orders", "GET /dashboard",
+                        "GET /stream", "GET /stream-large"],
             "mode": "enforce", "business_ai": {}}
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -163,6 +181,16 @@ class BusinessHook(unittest.TestCase):
             self.assertEqual((veto["mode"], veto["policy"]), ("async", "gateway_deny"))
             self.assertNotIn("privatekeyword", json.dumps(model.bodies))
             self.assertNotIn("privatekeyword", json.dumps(edge.records))
+
+    def test_a_page_of_unknown_length_gets_the_observer_up_to_the_limit(self):
+        navigation = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
+        with gateway() as (edge, _, _):
+            page = request(edge.port, HOST, "GET", "/stream", headers=navigation)
+            self.assertEqual(page.status, 200)
+            self.assertIn(b"/_xshield/visitor-v1.js", page.body)
+            self.assertTrue(page.body.endswith(b"</script></body></html>"))
+            large = request(edge.port, HOST, "GET", "/stream-large", headers=navigation)
+            self.assertEqual((large.status, large.body), (200, LARGE))
 
     # The explicit browser lab uses Chrome in addition to the built gateway.
     # The console's Playwright job exercises the same DOM observer in CI.

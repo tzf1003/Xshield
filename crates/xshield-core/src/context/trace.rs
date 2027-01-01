@@ -1280,7 +1280,8 @@ pub enum Skip {
     ContentType,
     /// The response is compressed, so it cannot be read.
     Compressed,
-    /// The body is larger than the observation limit.
+    /// The body is larger than the observation limit, or an unsized body
+    /// kept the gateway waiting past its time budget.
     TooLarge,
     /// The request was a HEAD, which has no body.
     Head,

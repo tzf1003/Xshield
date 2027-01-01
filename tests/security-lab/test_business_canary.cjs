@@ -18,6 +18,8 @@ const app = `addEventListener('DOMContentLoaded', () => {
   main.innerHTML = '<button id=ping>ping</button><span id=box><button id=del disabled>del</button></span>' +
     '<button id=edit style="display:none">edit</button><button id=off class=off>off</button>' +
     '<button id=sheet class=hid>sheet</button><a id=link href="javascript:enable()">link</a>' +
+    '<a id=blank href="javascript:;">blank</a><button id=grey class="l-btn-disabled">grey</button>' +
+    '<button id=cursor style="cursor:not-allowed" onclick="sendSoon()">cursor</button>' +
     '<div class=menu><span id=menu>menu</span><div class=pop><button id=hover>hover</button></div></div>';
   const el = id => document.getElementById(id);
   const style = document.head.appendChild(document.createElement('style'));
@@ -34,7 +36,40 @@ const app = `addEventListener('DOMContentLoaded', () => {
     '<select id=pick><option>a</option><option id=off2 disabled>b</option></select>' +
     '<div id=editor contenteditable=true>text</div>');
   el('box').insertAdjacentHTML('afterend',
+    '<textarea id=note2 name=n1></textarea><ol><li id=li1 value=1></li></ol>');
+  el('box').insertAdjacentHTML('afterend',
     '<button id=zero style="width:0;height:0;padding:0;border:0;overflow:hidden">zero</button>');
+  // Rows that name their record in an attribute and in the first cell.
+  el('box').insertAdjacentHTML('afterend', '<table><tbody><tr id=r1 data-id="501"><td>x</td>' +
+    '<td><button>edit</button></td></tr><tr><td id=c2>502</td><td><button>edit</button></td></tr></tbody></table>');
+  // Controls that say what they do, and a row that only says its number.
+  el('box').insertAdjacentHTML('afterend', '<table><tbody><tr data-id="505"><td>' +
+    '<button id=op class=act data-op=print title="打印">打印</button></td></tr>' +
+    '<tr id=other data-id="506"><td><button class="act discharge">x</button></td></tr>' +
+    '<tr id=bare data-id="507"><td>507</td></tr>' +
+    '<tr id=picked data-id="508"><td><input type=checkbox id=tick value=508>' +
+    '<select id=which><option value=508>a</option><option value=509>b</option></select></td></tr></tbody></table>');
+  // A row's own form, and a row whose button submits a shared form by form=.
+  el('box').insertAdjacentHTML('afterend', '<table><tbody><tr data-id="520"><td>' +
+    '<form id=f1 action="/patient/edit.do" method=post><button id=save>保存</button></form></td></tr>' +
+    '<tr data-id="521"><td><button id=save2 form=f2>保存</button></td></tr></tbody></table>' +
+    '<form id=f2 action="/patient/view.do" method=post></form>');
+  // A dialog turns the pointer off for its own frame and back on for its
+  // content (Ant Design Vue, Bootstrap): the control's own resolved value
+  // already accounts for that, so the frame's own style must not grey it.
+  el('box').insertAdjacentHTML('afterend',
+    '<div id=mask style="pointer-events:none"><div style="pointer-events:auto">' +
+    '<button id=indialog onclick="sendSoon()">确定</button></div></div>');
+  // A class on the body that locks page scroll while a dialog is open, not a
+  // word about any button.
+  document.body.classList.add('scroll-disabled');
+  el('box').insertAdjacentHTML('afterend',
+    '<button id=besidebody onclick="sendSoon()">besidebody</button>');
+  // Bootstrap 3 greys a disabled page-link by its li, which has no control of
+  // its own besides the one link.
+  el('box').insertAdjacentHTML('afterend',
+    '<ul><li class=disabled><a href="#" id=page2 onclick="sendSoon()">2</a></li></ul>');
+  fetch('/api/rows').then(response => response.json());
   const sheet = () => Object.assign(document.createElement('link'), {rel:'stylesheet', href:'/reveal.css'});
   window.addSheet = () => document.head.appendChild(sheet());
   const made = () => Object.assign(document.createElement('button'), {textContent:'new'});
@@ -80,8 +115,55 @@ const app = `addEventListener('DOMContentLoaded', () => {
     () => style.disabled = true,
     () => style.sheet.disabled = true,
     () => text.disabled = true,
+    () => el('r1').setAttribute('data-id', '503'),
+    () => el('r1').dataset.id = '503',
+    () => el('c2').textContent = '503',
+    () => el('c2').firstChild.nodeValue = '503',
+    () => el('c2').closest('tbody').innerHTML = '<tr><td>503</td><td><button>edit</button></td></tr>',
+    () => el('r1').id = 'row-503',
+    () => { el('r1').cells[0].appendChild(document.createElement('input')).id = 'field-9'; },
+    () => el('op').setAttribute('data-op', 'discharge'),
+    () => el('op').dataset.op = 'discharge',
+    () => el('op').title = '删除',
+    () => el('op').classList.add('discharge'),
+    () => el('other').cells[0].appendChild(el('op')),
+    () => el('bare').dataset.id = '509',
+    () => {
+      const gone = () => sendSoon();
+      document.addEventListener('click', gone);
+      document.removeEventListener('click', gone);
+      el('del').addEventListener('click', {handleEvent() { this.seen = true; }});
+      el('del').click();
+    },
+    () => setTimeout(() => sendSoon(), 0),
+    () => sendLater(),
+    () => el('tick').checked = true,
+    () => el('picked').classList.add('on'),
+    () => el('picked').setAttribute('aria-selected', 'true'),
+    () => el('which').value = '509',
+    () => el('bare').closest('table').insertRow().insertCell().textContent = '510',
+    () => history.pushState({}, '', '/patients/508'),
+    () => location.hash = '#/patient/508',
+    () => el('bare').cells[0].textContent = '507',
+    // Old pages renumber a dynamic form's rows by rewriting a shared
+    // control's own name or value rather than recreating it.
+    () => el('which').name = 'row_509',
+    () => el('note2').name = 'row_509',
+    () => el('f2').name = 'row_509',
+    () => el('off2').value = '510',
+    () => el('li1').value = 2,
   ];
   window.touch = () => { el('edit').style.color = 'red'; };
+  // As a client library sends: from a promise, with no caller left on the stack.
+  window.sendSoon = () => Promise.resolve().then(() => {}).then(() => fetch('/api/x'));
+  // As axios sends: the request is opened at once and sent in a later task.
+  window.sendLater = () => {
+    const request = new XMLHttpRequest();
+    request.open('POST', '/api/x');
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => request.send();
+    channel.port2.postMessage(0);
+  };
   el('ping').onclick = () => {
     const send = () => fetch('/api/ping');
     if (!window.way) return send();
@@ -91,7 +173,7 @@ const app = `addEventListener('DOMContentLoaded', () => {
   };
 });`;
 const html = `<!doctype html><html><head><meta charset=utf-8>
-<script src="/_xshield/visitor-v1.js" data-page="${page_}" data-business="1"></script>
+<script src="/_xshield/visitor-v1.js" data-page="${page_}" data-business="1" data-xhr="self"></script>
 <style>.off{display:none}.menu .pop{display:none}.menu:hover .pop{display:block}</style>
 <script src="/app.js"></script></head><body><main></main></body></html>`;
 
@@ -109,8 +191,9 @@ async function open(browser) {
     const [type, body] = url.pathname === '/' ? ['text/html', html]
       : url.pathname === '/_xshield/visitor-v1.js' ? ['text/javascript', hook]
       : url.pathname === '/reveal.css' ? ['text/css', '#off{display:inline}']
-      : url.pathname === '/app.js' ? ['text/javascript', app] : ['application/json', '{}'];
-    return route.fulfill({contentType:type, body});
+      : url.pathname === '/app.js' ? ['text/javascript', app]
+      : ['application/json', url.pathname === '/api/rows' ? '[{"id":502},{"id":503}]' : '{}'];
+    return route.fulfill({contentType:type, body, headers:{'X-Xshield-Request-Id':'req_' + '2'.padStart(32, '0')}});
   });
   await page.goto(origin + '/');
   await ping(page);
@@ -141,6 +224,8 @@ async function marks(tab, act) {
   await act(tab);
   await tab.page.waitForTimeout(50);
   await ping(tab.page);
+  // A request opened in the click's own task may still send in a later one.
+  await tab.page.waitForTimeout(50);
   const found = new Set();
   for (const report of tab.reports.slice(from)) {
     if (report.scripted) found.add('scripted');
@@ -153,20 +238,38 @@ async function marks(tab, act) {
 async function main() {
   const browser = await chromium.launch();
   let checks = 0;
-  async function expect(name, expected, act) {
+  // `untouched` is what the last button's report claims about the page.
+  async function expect(name, expected, act, untouched) {
     const tab = await open(browser);
     assert.deepEqual(await marks(tab, act), expected, name);
+    if (untouched !== undefined) assert.equal(tab.reports.at(-1).button.untouched === true, untouched, name);
     assert.deepEqual(tab.errors, [], name);
     await tab.context.close();
     checks++;
   }
   try {
     // The page enabling its own controls, in the ways applications do.
-    for (let way = 0; way < 36; way++) {
+    const tab0 = await open(browser);
+    const ways = await tab0.page.evaluate(() => window.ways.length);
+    await tab0.context.close();
+    for (let way = 0; way < ways; way++) {
       await expect('page way ' + way, [], tab => tab.page.evaluate(n => { window.way = window.ways[n]; }, way)
-        .then(() => ping(tab.page)).then(() => tab.page.waitForTimeout(50)));
+        .then(() => ping(tab.page)).then(() => tab.page.waitForTimeout(50)), true);
     }
     await expect('javascript link', [], tab => tab.page.click('#link'));
+    // The window a scripted link opens for its own code must not linger long
+    // enough for an unrelated console request to borrow it.
+    await expect('console request well after a scripted link stays scripted', ['scripted'], async tab => {
+      await tab.page.click('#link');
+      await tab.page.waitForTimeout(80);
+      await tab.run("fetch('/api/x')");
+    });
+    // A link with no real code (bare, `#`, `void(0)`) runs nothing, so it
+    // must not open that window at all.
+    await expect('a link with no real code opens no window', ['scripted'], async tab => {
+      await tab.page.click('#blank');
+      await tab.run("fetch('/api/x')");
+    });
     await expect('hover menu', [], tab => tab.page.hover('#menu'));
     await expect('nothing changed', [], async () => {});
 
@@ -179,11 +282,12 @@ async function main() {
       tab.run("document.getElementById('edit').style.transform; document.getElementById('edit').style.cssText = ''"));
     // A page's own string timer must not excuse what comes after it.
     await expect('console after a string timer', ['script'], async tab => {
+      const kept = tab.reports.length;
       await tab.page.evaluate(() => { window.way = window.ways[7]; });
       await ping(tab.page);
       await tab.page.evaluate(() => document.getElementById('del').setAttribute('disabled', ''));
       await tab.page.waitForTimeout(50);
-      tab.reports.length = 0;
+      tab.reports.length = kept;
       await ping(tab.page);
       await tab.run(id + '.disabled = false');
     });
@@ -224,9 +328,68 @@ async function main() {
       await tab.page.waitForTimeout(50);
       await show('visible');
     });
+    // The number of a row, changed so that its usable button means another.
+    await expect('console renames a row', ['script'], tab => tab.run("document.getElementById('r1').dataset.id = '503'"));
+    await expect('elements panel renames a row', ['dom_edit'], async tab => tab.cdp.send('DOM.setAttributeValue',
+      {nodeId:await tab.node('#r1'), name:'data-id', value:'503'}));
+    await expect('elements panel replaces a number cell', ['dom_edit'], async tab =>
+      tab.cdp.send('DOM.setOuterHTML', {nodeId:await tab.node('#c2'), outerHTML:'<td id="c2">503</td>'}));
+    await expect('elements panel edits a number cell', ['dom_edit'], async tab => {
+      const {node} = await tab.cdp.send('DOM.describeNode', {nodeId:await tab.node('#c2'), depth:1});
+      const {nodeIds} = await tab.cdp.send('DOM.pushNodesByBackendIdsToFrontend',
+        {backendNodeIds:[node.children[0].backendNodeId]});
+      await tab.cdp.send('DOM.setNodeValue', {nodeId:nodeIds[0], value:'503'});
+    });
+    // What a control is told to do, rewritten or carried to another record.
+    const set = (selector, name, value) => async tab =>
+      tab.cdp.send('DOM.setAttributeValue', {nodeId:await tab.node(selector), name, value});
+    await expect('console rewrites an order', ['script'], tab => tab.run("document.getElementById('op').dataset.op = 'discharge'"));
+    await expect('elements panel rewrites an order', ['dom_edit'], set('#op', 'data-op', 'discharge'));
+    await expect('elements panel renames an operation', ['dom_edit'], set('#op', 'title', '删除'));
+    await expect('a translator rewrites words', [], set('#op', 'title', 'Print'));
+    await expect('an attribute of its own', [], async tab => {
+      await set('#op', 'data-extension', 'a')(tab);
+      await set('#op', 'data-extension', 'b')(tab);
+    });
+    await expect('a class of its own', [], set('#op', 'class', 'act translated'));
+    await expect('elements panel borrows a class', ['dom_edit'], set('#op', 'class', 'act discharge'));
+    await expect('elements panel moves a button to another row', ['dom_edit'], async tab => {
+      const {root} = await tab.cdp.send('DOM.getDocument', {depth:-1});
+      const [nodeId, targetNodeId] = await Promise.all(['#op', '#other td'].map(async selector =>
+        (await tab.cdp.send('DOM.querySelector', {nodeId:root.nodeId, selector})).nodeId));
+      await tab.cdp.send('DOM.moveTo', {nodeId, targetNodeId});
+    });
+    await expect('console moves a button to another row', ['script'], tab =>
+      tab.run("document.querySelector('#other td').append(document.getElementById('op'))"));
+    await expect('elements panel renumbers a row with no control', ['dom_edit'], set('#bare', 'data-id', '509'));
+    // What a button acts on, changed where no control of a record shows it.
+    const claim = (name, expected, expression) =>
+      expect(name, expected, tab => tab.run(expression), false);
+    await claim('console ticks a box', [], "document.getElementById('tick').checked = true");
+    await claim('console clicks a box', [], "document.getElementById('tick').click()");
+    await claim('console chooses an option', [], "document.getElementById('which').value = '509'");
+    await claim('console marks a row as picked', [], "document.getElementById('picked').classList.add('on')");
+    await claim('console marks a row as selected', [], "document.getElementById('picked').setAttribute('aria-selected', 'true')");
+    await claim('console moves the address', [], "history.pushState({}, '', '/patients/508')");
+    await claim('console moves the fragment', [], "location.hash = '#/patient/508'");
+    await claim('console rewrites a number with no control', ['script'],
+      "document.getElementById('bare').dataset.id = '509'");
+    await expect('elements panel gives a box another value', ['dom_edit'], set('#tick', 'value', '509'), false);
+    await expect('elements panel picks a row', [], set('#picked', 'class', 'on'), false);
+    await expect('a translator leaves the claim', [], set('#op', 'title', 'Print'), true);
+    await expect('an extension attribute leaves the claim', [], set('#picked', 'data-extension', 'a'), true);
     await expect('console fetch', ['scripted'], tab => tab.run("fetch('/api/x')"));
     await expect('console await fetch', ['scripted'], tab => tab.run("await fetch('/api/x')", true));
     await expect('console click', ['scripted'], tab => tab.run("document.getElementById('ping').click()"));
+    // What the console leaves behind stays the console's, however it sends.
+    await expect('console listener sends from a promise', ['scripted'], tab =>
+      tab.run("document.addEventListener('click', () => sendSoon(), {once:true})"));
+    await expect('console listener sends from a later task', ['scripted'], tab =>
+      tab.run("document.addEventListener('click', () => sendLater(), {once:true})"));
+    await expect('console timer sends from a promise', ['scripted'], tab =>
+      tab.run("setTimeout(() => sendSoon(), 0)"));
+    await expect('console listener does not taint the page after it', [], tab =>
+      tab.run("window.addEventListener('click', () => Promise.resolve().then(() => {}), true)"));
     // A content script of an extension writes from its own JavaScript world.
     await expect('isolated world', ['dom_edit'], async tab => {
       const {frameTree} = await tab.cdp.send('Page.getFrameTree');
@@ -235,10 +398,76 @@ async function main() {
     });
     await expect('elements panel attribute', ['dom_edit'], async tab =>
       tab.cdp.send('DOM.removeAttribute', {nodeId:await tab.node('#del'), name:'disabled'}));
+    // A shared form's destination is what a later request actually reaches;
+    // changing it from outside the page must taint its button, whether the
+    // button is nested in the form or reaches it only through `form=`.
+    await expect('elements panel changes a form action', ['dom_edit'], async tab =>
+      tab.cdp.send('DOM.setAttributeValue',
+        {nodeId:await tab.node('#f1'), name:'action', value:'/patient/delete.do'}));
+    await expect('elements panel changes a form method', ['dom_edit'], async tab =>
+      tab.cdp.send('DOM.setAttributeValue', {nodeId:await tab.node('#f1'), name:'method', value:'delete'}));
+    await expect('elements panel changes the action of a form=-linked form', ['dom_edit'], async tab =>
+      tab.cdp.send('DOM.setAttributeValue',
+        {nodeId:await tab.node('#f2'), name:'action', value:'/patient/delete.do'}));
+    await expect('console changes a form action', ['script'], tab =>
+      tab.run("document.getElementById('f1').action = '/patient/delete.do'"));
+    // Old pages rewrite a shared form's action from their own code before
+    // submitting it (one form reused for several rows' operations).
+    await expect('page changes its own form action before submitting', [], tab =>
+      tab.page.evaluate(() => { window.way = () => { document.getElementById('f1').action = '/patient/view.do'; }; })
+        .then(() => ping(tab.page)).then(() => tab.page.waitForTimeout(50)), true);
     await expect('elements panel html', ['dom_edit'], async tab =>
       tab.cdp.send('DOM.setOuterHTML', {nodeId:await tab.node('#del'), outerHTML:'<button id="del">del</button>'}));
     await expect('elements panel lifts a choice', ['dom_edit'], async tab =>
       tab.cdp.send('DOM.removeAttribute', {nodeId:await tab.node('#off2'), name:'disabled'}));
+    // A class-only "disabled" look (EasyUI, LayUI, a home-grown admin panel).
+    await expect('elements panel lifts a class-only disabled look', ['dom_edit'], async tab =>
+      tab.cdp.send('DOM.removeAttribute', {nodeId:await tab.node('#grey'), name:'class'}));
+    // A home-grown panel that only greys text out with a cursor style, no
+    // class or attribute of its own.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#cursor');
+      await sent;
+      assert.equal(tab.reports.at(-1).button.state, 'disabled', 'a cursor-only grey button reports disabled');
+      await tab.context.close();
+      checks++;
+    }
+    await expect('elements panel lifts a cursor-only disabled look', ['dom_edit'], async tab =>
+      tab.cdp.send('DOM.removeAttribute', {nodeId:await tab.node('#cursor'), name:'style'}));
+    // pointer-events is inherited: a dialog frame that turns it off and its
+    // own content that turns it back on (Ant Design Vue, Bootstrap) must not
+    // grey a button whose own resolved value is back to auto.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#indialog');
+      await sent;
+      assert.equal(tab.reports.at(-1).button.state, 'enabled', 'a dialog reopening the pointer for its content stays enabled');
+      await tab.context.close();
+      checks++;
+    }
+    // A class that locks page scroll while a dialog is open names no button.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#besidebody');
+      await sent;
+      assert.equal(tab.reports.at(-1).button.state, 'enabled', 'a scroll-lock class on the body does not grey an unrelated button');
+      await tab.context.close();
+      checks++;
+    }
+    // Bootstrap 3 greys a page-link by its li, which has no other control.
+    {
+      const tab = await open(browser);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#page2');
+      await sent;
+      assert.equal(tab.reports.at(-1).button.state, 'disabled', 'a disabled class on a link\'s sole-control li still greys it');
+      await tab.context.close();
+      checks++;
+    }
     // The first style element of the document holds the .off rule.
     await expect('elements panel removes a style', ['dom_edit'], async tab =>
       tab.cdp.send('DOM.removeNode', {nodeId:await tab.node('style')}));

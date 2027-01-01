@@ -165,6 +165,7 @@
 | `request.sent_by` | `page`、`script`、`unobserved`：这次请求由页面脚本发出，还是由页面以外的代码（如控制台）发出。请求没带页面上报时为 `unobserved` |
 | `request.click`、`request.body` | `click`：`real`、`none`、`unobserved`，是否来自真实点击。`body`：`as_sent`、`changed`、`unobserved`，内容与页面发出时是否一致。预留，目前总是 `unobserved`。`sent_by`、`click`、`body` 三个字段缺失时按 `unobserved` 处理 |
 | `targets[].tamper` | `none`、`dom_edit`、`script`、`response`、`unobserved`。`dom_edit`：这个对象、这个操作的控件被人改动页面元素后变成可用。`script`：被页面自身以外的代码改成可用。`response`：给出这个对象的响应离开网关后，权限字段或对象编号被改过，预留；只改了其他内容的只记录。页面脚本上报过这个控件且没有发现改动时为 `none` |
+| `request.page`、`request.tamper` | 请求没有操作对象时（改密码、导出、打开空表单），点击控件的状态和篡改记录，取值同 `targets[].page` 和 `targets[].tamper`。来自浏览器，可以伪造。状态是真实点击那一刻的。控件动作与请求动作不一致、或没有点击可对应时，两项都是 `unobserved`，不记为 `disabled`。“没有操作对象”按 `targets` 为空判断 |
 | `session.tamper` | `none`、`other`、`unobserved`：本次登录是否在别的对象或操作上发生过篡改。页面脚本在本次登录上报过才会是 `none` |
 | `session.report` | `consistent`、`partial`、`conflict`、`missing`、`unobserved`：多条上报通道是否一致。`missing` 是该到的没到，`unobserved` 是没有启用多通道。预留，目前总是 `unobserved` |
 | `owner` | 预留，目前总是 `undeclared` |

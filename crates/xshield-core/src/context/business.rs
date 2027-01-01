@@ -25,6 +25,28 @@ pub struct PageReport {
     /// The request was started from outside the page's scripts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scripted: bool,
+    /// The control just clicked, when it names no object: saving a profile,
+    /// changing a password, exporting a table or opening an empty form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button: Option<PageButton>,
+}
+
+/// A clicked control tied to no object. Untrusted, and carries no page text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageButton {
+    /// Canonical action of the control.
+    pub action: String,
+    /// Availability when it was clicked.
+    pub state: String,
+    /// The control was made usable by something other than the page's code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tamper: Option<Tamper>,
+    /// Since the page loaded, only its own code and the person have changed
+    /// what the control acts on: the picked records, their numbers, the
+    /// control itself and the address.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untouched: bool,
 }
 
 /// An individual control. The object value is transient and must not be logged.
@@ -35,7 +57,7 @@ pub struct PageItem {
     pub source: String,
     /// Candidate identifier, matched against an object the origin returned.
     pub object: String,
-    /// Action observed on this object.
+    /// Action observed on this object; `unknown` only for a clicked control.
     pub action: String,
     /// Availability at observation time.
     pub state: String,
@@ -45,6 +67,9 @@ pub struct PageItem {
     /// This control was made usable by something other than the page's code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tamper: Option<Tamper>,
+    /// The request was made by clicking this control.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clicked: bool,
 }
 
 /// What the page script reported about the rest of this login.
@@ -212,6 +237,10 @@ pub struct BusinessInput {
     /// The application encrypted the body itself.
     #[serde(skip)]
     pub sealed: bool,
+    /// The clicked control of a request that operates no object, when its
+    /// action is the request's. Not part of the version 1 wire.
+    #[serde(skip)]
+    pub button: Option<PageButton>,
 }
 
 impl Default for BusinessInput {
@@ -229,6 +258,7 @@ impl Default for BusinessInput {
             session_tamper: SessionTamper::Unobserved,
             sent_by: SentBy::Unobserved,
             sealed: false,
+            button: None,
         }
     }
 }
