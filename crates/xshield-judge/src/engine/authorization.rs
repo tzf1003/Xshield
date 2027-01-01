@@ -150,7 +150,7 @@ pub(super) fn preflight(turn: &Turn<'_>, trace: &mut Trace) -> Option<Verdict> {
         || path.len() > xshield_core::context::trace::TRACE_PATH_BYTES_MAX
         || !path
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"/-._~,".contains(&b))
     {
         return Some(deny(trace, "path_ambiguous"));
     }

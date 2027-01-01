@@ -170,3 +170,80 @@ fn registered_open_with_no_target_starts_a_session_but_keeps_object_checks() {
     let other = lab.request(4, "POST", "/desk/open", "", None);
     assert_ne!(other.action, "entry");
 }
+
+#[test]
+fn common_request_styles_name_their_operation_and_object() {
+    let mut lab = Lab::new();
+    lab.site = SiteSpec::from_json(
+        r#"{"name":"h5","hosts":["local.test"],"origin":"http://local.test",
+            "session":{"cookie":"SID"},"entries":["GET /h5/home"],
+            "business_ai":{"evidence_ttl_minutes":1}}"#,
+    )
+    .unwrap();
+    lab.fetch(1, "/api/patient", r#"[{"id":101},{"id":102}]"#);
+    for (id, method, path, body, action, targets, incomplete) in [
+        (2, "GET", "/h5/home", "", "list", &[][..], false),
+        (3, "GET", "/h5/other", "", "view", &["absent"], false),
+        (
+            4,
+            "POST",
+            "/api/patient/list",
+            r#"{"pageNo":1,"page_size":10}"#,
+            "list",
+            &[],
+            false,
+        ),
+        (
+            5,
+            "DELETE",
+            "/api/patient/101,102",
+            "",
+            "delete",
+            &["unknown", "unknown"],
+            false,
+        ),
+        (
+            6,
+            "DELETE",
+            "/api/patient/101,999",
+            "",
+            "delete",
+            &["unknown", "absent"],
+            false,
+        ),
+        (
+            7,
+            "PUT",
+            "/api/patient/changeStatus",
+            r#"{"id":101,"status":"1"}"#,
+            "edit",
+            &["unknown"],
+            false,
+        ),
+        // Ciphertext shows neither the operation nor the object.
+        (
+            8,
+            "POST",
+            "/api/gateway",
+            r#"{"data":"IXg1Knhgeng+PzY/Lj94dnp4M3k=","timestamp":1798728000}"#,
+            "unknown",
+            &[],
+            true,
+        ),
+        (
+            9,
+            "POST",
+            "/api/patient",
+            r#"{"name":"new","token":"IXg1Knhgeng+PzY/Lj94dnp4M3k="}"#,
+            "create",
+            &[],
+            false,
+        ),
+    ] {
+        let input = lab.request(id, method, path, body, None);
+        let origins: Vec<_> = input.targets.iter().map(|t| t.origin.as_str()).collect();
+        assert_eq!(input.action, action, "{method} {path}");
+        assert_eq!(origins, targets, "{method} {path}");
+        assert_eq!(input.incomplete, incomplete, "{method} {path}");
+    }
+}

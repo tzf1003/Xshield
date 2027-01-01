@@ -141,6 +141,9 @@ pub struct BusinessInput {
     /// may have been shown. Not part of the version 1 wire.
     #[serde(skip)]
     pub gap: bool,
+    /// The application encrypted the body itself.
+    #[serde(skip)]
+    pub sealed: bool,
 }
 
 impl Default for BusinessInput {
@@ -155,6 +158,7 @@ impl Default for BusinessInput {
             hook: "missing".into(),
             incomplete: false,
             gap: false,
+            sealed: false,
         }
     }
 }

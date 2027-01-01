@@ -33,6 +33,7 @@ fn menu(key: &ContextKey, site: &SiteSpec, html: &str) -> Option<Box<Menu>> {
     let obs = Observation {
         request_id: &crate::context::request_text(9).unwrap(),
         credential: None,
+        location: None,
         issued_credential: None,
         client: "",
         method: "GET",

@@ -61,6 +61,7 @@ impl Evidence {
                 interval: source.request,
                 permission,
                 ui,
+                place: row.latest_place,
             }),
             // The narrow adapter cannot infer a safe mapping from other
             // explicitly restricted actions or writable-field policies.

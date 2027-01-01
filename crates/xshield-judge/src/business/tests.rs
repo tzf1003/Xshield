@@ -26,7 +26,9 @@ use xshield_core::context::business::PageItem;
 
 mod entries;
 mod forms;
+mod offers;
 mod options;
+mod parents;
 mod session_order;
 mod typed;
 mod workflow;
@@ -133,6 +135,7 @@ impl Lab {
         let obs = Observation {
             request_id: &rid(id),
             credential: None,
+            location: None,
             issued_credential: None,
             client: "",
             method: "GET",
