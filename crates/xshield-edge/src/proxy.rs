@@ -430,6 +430,27 @@ fn observable_type(content_type: &str) -> bool {
     is_json_media(&kind) || kind.starts_with("text/html")
 }
 
+/// Why a response's body will not be read, if any.
+fn skip_reason(
+    bypass: bool,
+    method: &http::Method,
+    headers: &http::HeaderMap,
+    sized: Option<usize>,
+    limit: usize,
+) -> Option<Skip> {
+    if bypass {
+        Some(Skip::Bypass)
+    } else if *method == http::Method::HEAD {
+        Some(Skip::Head)
+    } else if headers.contains_key("content-encoding") {
+        Some(Skip::Compressed)
+    } else if sized.is_some_and(|length| length > limit) {
+        Some(Skip::TooLarge)
+    } else {
+        None
+    }
+}
+
 /// Visitor pages, dependencies and flow documents need a single media type
 /// and a complete, unencoded representation within their own size limit.
 fn visitor_document(headers: &http::HeaderMap, sized: Option<usize>, limit: usize) -> bool {
@@ -1534,17 +1555,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         } else {
             RESPONSE_PARSE_MAX
         };
-        let unread = if ctx.bypass {
-            Some(Skip::Bypass)
-        } else if request.method == http::Method::HEAD {
-            Some(Skip::Head)
-        } else if response.headers.contains_key("content-encoding") {
-            Some(Skip::Compressed)
-        } else if sized.is_some_and(|length| length > limit) {
-            Some(Skip::TooLarge)
-        } else {
-            None
-        };
+        let unread = skip_reason(ctx.bypass, &request.method, &response.headers, sized, limit);
         self.note_redirect(&site, ctx.hook, request, response);
         let readable = unread.is_none()
             && content_type.as_deref().is_some_and(observable_type)
