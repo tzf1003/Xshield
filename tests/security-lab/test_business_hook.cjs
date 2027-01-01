@@ -444,6 +444,34 @@ async function standalone(browser) {
   assert.deepEqual(added.button, {action:'create', state:'enabled'});
   assert.ok(added.items.every(item => !item.clicked));
   checks += 1;
+  // A drag that moves a card, a row picked and then a shortcut key, and an
+  // icon with no real words of its own: none of them is a recognized
+  // control by itself, but the click or drag still names it.
+  await library.page.evaluate(() => {
+    document.querySelector('main').innerHTML =
+      '<table><tbody><tr data-id="114"><td><i class="icon-edit">x</i></td></tr>' +
+      '<tr data-id="115"><td>115</td></tr></tbody></table>' +
+      '<div class="card" draggable="true" data-id="114">114</div>' +
+      '<div id="dropzone" style="height:40px">zone</div>';
+    document.querySelector('.icon-edit').onclick = () => write('POST', '/icon');
+    for (const line of document.querySelectorAll('tr')) line.onclick = () => {};
+    document.onkeydown = event => { if (event.key === 'F2') write('POST', '/key'); };
+    const card = document.querySelector('.card'), zone = document.querySelector('#dropzone');
+    card.ondragstart = () => {};
+    zone.ondragover = event => event.preventDefault();
+    zone.ondrop = () => write('POST', '/drop');
+  });
+  const icon = await after(() => library.page.click('.icon-edit'), '/icon');
+  assert.deepEqual(icon.items[0], row('unknown', 'enabled', true));
+  const picked = await after(async () => {
+    await library.page.click('tr[data-id="115"]');
+    await library.page.keyboard.press('F2');
+  }, '/key');
+  assert.deepEqual(picked.items[0],
+    {source:accounts.id, object:'115', action:'unknown', state:'enabled', clicked:true});
+  const dropped = await after(() => library.page.dragAndDrop('.card', '#dropzone'), '/drop');
+  assert.deepEqual(dropped.items[0], row('unknown', 'enabled', true));
+  checks += 3;
   // Links that go nowhere are row actions; "account" and "author" are
   // ordinary record names.
   const links = await open({xhr:true});

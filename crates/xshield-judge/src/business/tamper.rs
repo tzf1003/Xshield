@@ -113,6 +113,7 @@ mod tests {
             page: 7,
             seq: 1,
             items: Vec::new(),
+            unresolved: Vec::new(),
             selections: Vec::new(),
             forced: vec![(id, Tamper::DomEdit)],
         });

@@ -173,12 +173,22 @@ pub(super) struct Item {
     pub tamper: Option<Tamper>,
 }
 
+/// A clicked control whose words name no action. The request it was sent
+/// with names the action once the site's own route classifies it.
+pub(super) struct UnresolvedClick {
+    pub source: u128,
+    pub id: Digest16,
+    pub state: Control,
+    pub tamper: Option<Tamper>,
+}
+
 pub(super) struct Report {
     pub tamper: Option<Tamper>,
     pub scripted: bool,
     pub page: u128,
     pub seq: u32,
     pub items: Vec<Item>,
+    pub unresolved: Vec<UnresolvedClick>,
     // Only keyed comparisons survive extraction. A report never supplies an
     // option grant, and the page cache stores no captions or field values.
     pub selections: Vec<(Digest16, Digest16)>,
@@ -197,6 +207,7 @@ impl Report {
         let mut items = Vec::with_capacity(report.items.len());
         let mut selections = Vec::new();
         let mut forced = Vec::new();
+        let mut unresolved = Vec::new();
         for item in &report.items {
             let source = request_number(&item.source);
             // A selected form option is scoped to the current submission.
@@ -219,8 +230,26 @@ impl Report {
                 forced.extend(item.tamper.map(|cause| (id, cause)));
                 continue;
             }
-            // A clicked control whose words name no action is not yet used.
+            // A clicked control whose words name no action is resolved once
+            // the request it was sent with names the action by its route.
             if item.clicked && item.action == "unknown" {
+                let id = key.mac("value", item.object.as_bytes());
+                let state = match item.state.as_str() {
+                    "enabled" => Control::Enabled,
+                    "disabled" => Control::Disabled,
+                    "hidden" => Control::Hidden,
+                    "unknown" => Control::Unknown,
+                    _ => return None,
+                };
+                if source == 0 || !identifier(&item.object) {
+                    return None;
+                }
+                unresolved.push(UnresolvedClick {
+                    source,
+                    id,
+                    state,
+                    tamper: item.tamper,
+                });
                 continue;
             }
             let action = Action::parse(&item.action)?;
@@ -248,6 +277,7 @@ impl Report {
             page,
             seq: report.seq,
             items,
+            unresolved,
             selections,
             forced,
             button: report.button.clone(),

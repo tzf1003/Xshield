@@ -427,7 +427,7 @@
     // Ignore arbitrary text, long opaque tokens, contact details and unsafe numbers.
     if (/^(?:[0-9]{1,19}|[a-z][a-z0-9_-]{0,14}[-_]?[0-9]{1,16}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/i.test(value)) return value;
   };
-  let seq = 0, dirty = true, snapshot = new Map(), interaction, opened;
+  let seq = 0, dirty = true, snapshot = new Map(), interaction, opened, picked;
   let scanCost = 0, interval = 0;
   const sent = new Map();
 
@@ -904,15 +904,21 @@
   // number of the page it sits on.
   const bare = el => el.matches('a') &&
     /^\s*(?:#|javascript:\s*(?:void\s*\(?\s*0\s*\)?)?;?)?\s*$/i.test(el.getAttribute('href') || '');
+  // An icon library draws a row's actions as a bare glyph with no label of
+  // its own: only its class names the action.
+  const iconLike = el => el.matches('i,em,span,svg,use') &&
+    [...el.classList].some(token => /(?:^|[-_])icon(?:$|[-_])/i.test(token) || /^fa-/i.test(token));
   // What a person presses, as opposed to a field or a way to another page.
-  const pressable = el => bare(el) || el.matches('button,[role=button],[role=menuitem],[role=switch],' +
+  const pressable = el => bare(el) || iconLike(el) || el.matches('button,[role=button],[role=menuitem],[role=switch],' +
     'input[type=button],input[type=submit],[data-action],[data-operation]');
-  // A clicked control counts even when its words name no action.
-  function itemFor(el, menus, clicked) {
+  // A clicked control counts even when its words name no action. `forced`
+  // is the row or dragged element a prior click or drag picked out, with no
+  // control of its own, offered again for a key or a drop that followed it.
+  function itemFor(el, menus, clicked, forced) {
     if (localContext && el.matches('form[data-order-id] select[name=option]')) return;
     const target = bare(el) ? undefined : link(el);
     if (el.matches('a[href]') && !target && !bare(el)) return;
-    const verb = controlAction(el, target) || (clicked && pressable(el) ? 'unknown' : undefined);
+    const verb = controlAction(el, target) || (clicked && (pressable(el) || forced) ? 'unknown' : undefined);
     if (!verb) return;
     const row = objectIn(el);
     if (row === null) return;
@@ -1149,23 +1155,39 @@
   // The control itself, or the switch that a library draws around.
   const controlOf = node => node instanceof Element &&
     (node.matches(controls) ? node : node.querySelector(':scope > [role=switch]'));
-  for (const name of ['click','keydown','submit']) {
+  for (const name of ['click','keydown','submit','dragstart','drop']) {
     addEventListener(name, event => {
-      if (!event.isTrusted || (name === 'keydown' && !['Enter',' '].includes(event.key))) return;
+      if (!event.isTrusted || (name === 'keydown' && !['Enter',' ','F2','Delete'].includes(event.key))) return;
       let el = event.submitter;
       for (const node of event.composedPath()) {
         if (el) break;
         el = controlOf(node);
       }
+      // An icon library draws a row's whole control as a bare glyph: the
+      // click lands on it directly, with no ancestor a selector would find.
+      if (!el && event.target instanceof Element && iconLike(event.target)) el = event.target;
       const prior = interaction || opened;
       interaction = undefined;
       // Whatever the user just did may be what a forced-open control is for.
       acted = true;
+      // A row dragged, or merely clicked with no control of its own, may be
+      // what a key pressed afterward, or what is dropped, acts on: a desktop
+      // list's way of picking a record before a shortcut or a move.
+      let forced = false;
+      if (el) {
+        picked = undefined;
+      } else if ((name === 'click' || name === 'dragstart') && event.target instanceof Element) {
+        picked = {row: event.target, at: performance.now()};
+      } else if ((name === 'keydown' || name === 'drop') && picked && performance.now() - picked.at < 5000) {
+        el = picked.row;
+        forced = true;
+        picked = undefined;
+      }
       if (!el) return;
       // A menu may unmount before its handler starts the request. Capture
       // only the associated control while the original row is still present.
       try {
-        const item = itemFor(el, el.closest('[role=menu]') ? scan() : new Map(), true);
+        const item = itemFor(el, el.closest('[role=menu]') ? scan() : new Map(), true, forced);
         const at = performance.now();
         const within = el.closest(overlays);
         if (item) interaction = {item:{...item, clicked:true}, at, until:at + 2000};
