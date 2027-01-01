@@ -15,6 +15,7 @@ import { orderedAuthorization } from "./authorization.ts";
 import { businessDefaults } from "./business-ai.ts";
 import { orderedActions } from "./visitor-actions.ts";
 import { shapeIssues } from "./site-validate.ts";
+import { orderTakeover } from "./takeover.ts";
 
 const TOP_KEYS = [
   "name",
@@ -32,6 +33,7 @@ const TOP_KEYS = [
   "on_body_over_limit",
   "advanced",
   "objects",
+  "takeover",
 ] as const;
 
 const ADVANCED_KEYS = [
@@ -73,6 +75,7 @@ export function orderSpec(spec: SiteSpec): SiteSpec {
   }
   const objects = orderObjects(spec.objects);
   if (objects) out.objects = objects;
+  if (spec.takeover) out.takeover = orderTakeover(spec.takeover);
   return out as unknown as SiteSpec;
 }
 

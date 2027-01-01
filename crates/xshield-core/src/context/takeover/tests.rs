@@ -475,3 +475,99 @@ fn a_piece_is_taken_from_a_position_not_from_a_built_text() {
         );
     }
 }
+
+/// A site section with one recipe that uses `secret:k` and `secret:origin`.
+fn site_section(secrets: &str) -> String {
+    format!(
+        r#"{{"recipes":[{{"name":"r","when":{{"path":["/api/*"]}},
+            "request":{{"let":{{"key":"header:k | base64 | rsa-pkcs1 secret:origin"}},"data":"body | base64 | aes-ecb key"}},
+            "response":{{"data":"body | base64 | aes-ecb secret:k"}}}}]{secrets}}}"#
+    )
+}
+
+#[test]
+fn a_site_section_lists_the_stored_secret_of_each_name_it_uses() {
+    let (first, second) = ("0".repeat(32), "f".repeat(32));
+    let unlisted = SiteTakeover::from_json(&site_section("")).expect("valid");
+    assert!(unlisted.secrets().is_empty());
+    assert_eq!(
+        unlisted
+            .takeover()
+            .secret_names()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        ["k", "origin"]
+    );
+    assert!(
+        !serde_json::to_string(&unlisted)
+            .expect("json")
+            .contains("secrets")
+    );
+
+    let section =
+        SiteTakeover::from_json(&site_section(&format!(r#","secrets":{{"k":"{first}"}}"#)))
+            .expect("valid");
+    let section = section
+        .with_secrets(BTreeMap::from([
+            ("k".to_owned(), second.clone()),
+            ("origin".to_owned(), first.clone()),
+        ]))
+        .expect("both are used");
+    assert_eq!(section.secrets()["k"], second);
+    assert_eq!(section.secrets()["origin"], first);
+    let written = serde_json::to_string(&section).expect("json");
+    assert_eq!(
+        SiteTakeover::from_json(&written).expect("read back"),
+        section
+    );
+}
+
+#[test]
+fn a_secret_entry_that_is_not_valid_is_named_without_its_text() {
+    let id = "0".repeat(32);
+    let many: Vec<String> = (0..65).map(|n| format!(r#""s{n}":"{id}""#)).collect();
+    for (secrets, at, reason) in [
+        (
+            format!(r#"{{"other":"{id}"}}"#),
+            "secrets.other",
+            TakeoverReason::SecretUnused,
+        ),
+        (
+            r#"{"k":"0123"}"#.to_owned(),
+            "secrets.k",
+            TakeoverReason::Syntax,
+        ),
+        (
+            format!(r#"{{"k":"{}"}}"#, "A".repeat(32)),
+            "secrets.k",
+            TakeoverReason::Syntax,
+        ),
+        (r#"{"k":7}"#.to_owned(), "secrets.k", TakeoverReason::Shape),
+        (
+            r#"{"a pasted key":"x"}"#.to_owned(),
+            "secrets",
+            TakeoverReason::Name,
+        ),
+        (
+            format!(r#"{{"k":"{id}","k":"{id}"}}"#),
+            "secrets",
+            TakeoverReason::Shape,
+        ),
+        ("null".to_owned(), "secrets", TakeoverReason::Shape),
+        ("[]".to_owned(), "secrets", TakeoverReason::Shape),
+        (
+            format!("{{{}}}", many.join(",")),
+            "secrets",
+            TakeoverReason::Limit,
+        ),
+    ] {
+        let text = site_section(&format!(r#","secrets":{secrets}"#));
+        let error = SiteTakeover::from_json(&text).expect_err("rejected");
+        assert_eq!((error.at.as_str(), error.reason), (at, reason), "{secrets}");
+        assert_eq!(error.field(), format!("takeover.{at}"));
+        assert!(!error.to_string().contains("pasted"), "{error}");
+    }
+    let error = SiteTakeover::from_json("[]").expect_err("rejected");
+    assert_eq!(error.field(), "takeover");
+    assert_eq!(error.reason.code(), "shape");
+}

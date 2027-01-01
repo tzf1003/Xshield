@@ -32,6 +32,8 @@ const SHORT_LOAD_ERRORS: Record<string, string> = {
   SITE_CONFIG_NAME_INVALID: "站点名格式不正确",
   SITE_CONFIG_VISITOR_ACTIONS_INVALID: "访客功能配置有误",
   SITE_CONFIG_ADVANCED_INVALID: "高级判定参数有误",
+  SITE_CONFIG_TAKEOVER_INVALID: "加密接管配置有误",
+  SITE_SECRET_UNREADABLE: "加密接管钥匙读不出来",
   SITE_HOST_TAKEN: "Host 已属于其他站点",
 };
 

@@ -18,6 +18,7 @@ use super::advanced::{Advanced, AdvancedDto};
 use super::authorization::{Authorization, literal_path, parse_key, paths_overlap};
 use super::objects::{IdentityRole, ObjectMap, ObjectMapDto, ObjectsIssue, ObjectsPlace};
 use super::route::{self, Body, ROUTES_MAX, RequestView, Resolved, Route, Source, overlaps};
+use super::takeover::{SiteTakeover, TakeoverError, TakeoverReason};
 
 const NAME_MAX: usize = 64;
 const HOSTS_MAX: usize = 16;
@@ -27,7 +28,7 @@ const PATTERN_MAX: usize = 256;
 const CREDENTIAL_NAME_MAX: usize = 64;
 
 /// Why a site configuration was rejected. Messages never echo configured values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
     /// The document is not valid JSON for the site schema (unknown field, wrong type).
     Malformed,
@@ -55,6 +56,9 @@ pub enum ConfigError {
     /// `objects` names an undeclared or malformed kind, repeats a position, or
     /// holds more entries than the object map allows. The issue says which part.
     Objects(ObjectsIssue),
+    /// `takeover` holds a recipe that cannot be read or a secret entry that is not valid.
+    /// The error names the item.
+    Takeover(TakeoverError),
 }
 
 impl std::fmt::Display for ConfigError {
@@ -72,6 +76,7 @@ impl std::fmt::Display for ConfigError {
             Self::VisitorActions(_) => "SITE_CONFIG_VISITOR_ACTIONS_INVALID",
             Self::Advanced => "SITE_CONFIG_ADVANCED_INVALID",
             Self::Objects(_) => "SITE_CONFIG_OBJECTS_INVALID",
+            Self::Takeover(_) => "SITE_CONFIG_TAKEOVER_INVALID",
         })
     }
 }
@@ -438,6 +443,8 @@ pub struct SiteSpec {
     advanced: Advanced,
     #[serde(skip_serializing_if = "ObjectMap::is_empty")]
     objects: ObjectMap,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    takeover: Option<SiteTakeover>,
     #[serde(skip)]
     compiled: CompiledPolicy,
 }
@@ -481,6 +488,8 @@ struct SiteSpecDto {
     // reported as `SITE_CONFIG_OBJECTS_INVALID` and not as a malformed site.
     #[serde(default)]
     objects: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "read_takeover")]
+    takeover: Option<Result<SiteTakeover, ConfigError>>,
 }
 
 // Keep duplicate fields visible to the typed reader. Only omission disables
@@ -495,6 +504,17 @@ fn read_authorization<'de, D: Deserializer<'de>>(
         Err(ConfigError::Authorization)
     };
     Ok(Some(section))
+}
+
+// Read from the text, as authorization is, so that a repeated member is seen and only omission
+// means there is no takeover.
+fn read_takeover<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Result<SiteTakeover, ConfigError>>, D::Error> {
+    let raw = Box::<RawValue>::deserialize(d)?;
+    Ok(Some(
+        SiteTakeover::from_json(raw.get()).map_err(ConfigError::Takeover),
+    ))
 }
 
 impl TryFrom<SiteSpecDto> for SiteSpec {
@@ -577,6 +597,7 @@ impl TryFrom<SiteSpecDto> for SiteSpec {
             on_body_over_limit: dto.on_body_over_limit,
             advanced,
             objects,
+            takeover: dto.takeover.transpose()?,
             compiled: CompiledPolicy::default(),
         };
         site.validate_business_ai()?;
@@ -796,6 +817,36 @@ impl SiteSpec {
             }
         }
         Ok(())
+    }
+
+    /// The site's takeover recipes and the stored secrets they name, when it has any.
+    #[must_use]
+    pub fn takeover(&self) -> Option<&SiteTakeover> {
+        self.takeover.as_ref()
+    }
+
+    /// The same site with these takeover secret names standing for these stored secrets.
+    ///
+    /// # Errors
+    /// [`ConfigError::Takeover`] when the site has no takeover section, or a name or id does not
+    /// fit it.
+    pub fn with_takeover_secrets(
+        mut self,
+        stored: BTreeMap<String, String>,
+    ) -> Result<Self, ConfigError> {
+        let takeover = self.takeover.take().ok_or_else(|| {
+            ConfigError::Takeover(TakeoverError {
+                at: "section".to_owned(),
+                reason: TakeoverReason::Parts,
+            })
+        })?;
+        self.takeover = Some(
+            takeover
+                .with_secrets(stored)
+                .map_err(ConfigError::Takeover)?,
+        );
+        self.compile_policy();
+        Ok(self)
     }
 
     /// The same site with its object map replaced. The learning task writes its automatic
@@ -1384,5 +1435,68 @@ mod tests {
             SiteSpec::from_json(&unknown_field).unwrap_err(),
             ConfigError::Malformed
         );
+    }
+
+    const TAKEOVER: &str = r#"{"recipes":[{"name":"login","when":{"path":["/login"]},
+        "request":{"data":"json:d | base64 | aes-ecb secret:k"}}],
+        "secrets":{"k":"00000000000000000000000000000000"}}"#;
+
+    fn with_section(section: &str) -> String {
+        format!(
+            r#"{},"takeover":{section}}}"#,
+            MINIMAL.trim_end().trim_end_matches('}')
+        )
+    }
+
+    #[test]
+    fn the_takeover_section_is_kept_and_its_digest_follows_its_secrets() {
+        let plain = SiteSpec::from_json(MINIMAL).unwrap();
+        assert!(plain.takeover().is_none());
+        assert!(!serde_json::to_string(&plain).unwrap().contains("takeover"));
+
+        let site = SiteSpec::from_json(&with_section(TAKEOVER)).unwrap();
+        assert_ne!(site.policy_digest(), plain.policy_digest());
+        // A stored document comes back with its members in another order.
+        let stored = serde_json::to_value(&site).unwrap();
+        let reread = SiteSpec::from_value(&stored).unwrap();
+        assert_eq!(reread, site);
+        assert_eq!(reread.policy_digest(), site.policy_digest());
+
+        let rekeyed = site
+            .clone()
+            .with_takeover_secrets(BTreeMap::from([("k".to_owned(), "1".repeat(32))]))
+            .unwrap();
+        assert_ne!(rekeyed.policy_digest(), site.policy_digest());
+
+        let relearned = site.clone().with_objects(ObjectMap::default());
+        assert_eq!(relearned.takeover(), site.takeover());
+    }
+
+    #[test]
+    fn an_invalid_takeover_section_is_reported_as_its_own() {
+        for (section, field) in [
+            ("null", "takeover"),
+            ("[]", "takeover"),
+            ("{}", "takeover.recipes"),
+            (
+                r#"{"recipes":[{"name":"r","when":{"path":["/a"]},
+                   "request":{"let":{"key":"header:k | rot13"},"data":"body | aes-ecb key"}}]}"#,
+                "takeover.recipes[0].request.let.key",
+            ),
+        ] {
+            let error = SiteSpec::from_json(&with_section(section)).expect_err("rejected");
+            assert_eq!(error.to_string(), "SITE_CONFIG_TAKEOVER_INVALID");
+            let ConfigError::Takeover(issue) = error else {
+                panic!("{section}: {error:?}");
+            };
+            assert_eq!(issue.field(), field, "{section}");
+        }
+        let twice = with_section(&format!(r#"{TAKEOVER},"takeover":{TAKEOVER}"#));
+        assert_eq!(SiteSpec::from_json(&twice), Err(ConfigError::Malformed));
+        let plain = SiteSpec::from_json(MINIMAL).unwrap();
+        assert!(matches!(
+            plain.with_takeover_secrets(BTreeMap::new()),
+            Err(ConfigError::Takeover(_))
+        ));
     }
 }

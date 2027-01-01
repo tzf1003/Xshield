@@ -20,6 +20,7 @@ use axum::{
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tower::ServiceExt;
+use xshield_postgres::key_seal::KeySealer;
 
 use crate::{
     BODY_LIMIT_BYTES, ControlState, TrustedProxies, auth::SESSION_COOKIE, hash_password, router,
@@ -932,4 +933,336 @@ async fn the_body_learning_clear_needs_learning_off_and_drops_the_list_and_talli
     )
     .await;
     assert_eq!(deleted.status(), StatusCode::OK);
+}
+
+/// A live state that can store takeover secrets, sealed under a context secret of `byte`.
+async fn sealing_state(byte: u8) -> Arc<ControlState> {
+    let url = std::env::var("XSHIELD_DATABASE_URL").expect("XSHIELD_DATABASE_URL");
+    let pool = PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect to XSHIELD_DATABASE_URL");
+    let hash = hash_password(TEST_PASSWORD).expect("hash_password");
+    let sealer = KeySealer::from_context_secret(&[byte; 32]).expect("a 32-byte secret");
+    ControlState::new(
+        pool,
+        hash,
+        None,
+        false,
+        Some(sealer),
+        TrustedProxies::default(),
+    )
+    .expect("valid admin password hash")
+}
+
+fn takeover_site(name: &str, data: &str) -> Value {
+    json!({
+        "name": name,
+        "hosts": [format!("{name}.example.com")],
+        "origin": "http://10.0.0.9:8080",
+        "session": {"cookie": "SESSIONID"},
+        "entries": ["/login"],
+        "takeover": {"recipes": [{
+            "name": "login",
+            "when": {"path": ["/login"]},
+            "request": {"data": data}
+        }]}
+    })
+}
+
+async fn stored_secrets(pool: &PgPool, site: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM site_secrets WHERE site = $1")
+        .bind(site)
+        .fetch_one(pool)
+        .await
+        .expect("count")
+}
+
+/// The status and body of a request, whose text must nowhere hold `secret`.
+async fn exchange(app: &Router, request: Request<Body>, secret: &str) -> (StatusCode, Value) {
+    let response = send(app, request).await;
+    let status = response.status();
+    let text = body_text(response).await;
+    assert!(
+        !text.contains(secret),
+        "the answer holds the secret: {text}"
+    );
+    (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+/// Under another context secret the stored text does not open: saving and restoring are refused.
+async fn assert_unreadable_under_another_secret(uri: &str, spec: &Value, id: &str, secret: &str) {
+    let other = sealing_state(8).await;
+    let elsewhere = router(Arc::clone(&other));
+    let session = session_cookie(&other);
+    let mut current = spec.clone();
+    current["takeover"]["secrets"] = json!({"k": id});
+    for request in [
+        json_request(
+            "PUT",
+            uri,
+            Some(&session),
+            &json!({"spec": current, "expected_version": 5}),
+        ),
+        json_request(
+            "POST",
+            &format!("{uri}/rollback"),
+            Some(&session),
+            &json!({"to_version": 2, "expected_version": 5}),
+        ),
+    ] {
+        let (status, refusal) = exchange(&elsewhere, request, secret).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
+        assert_eq!(refusal["error"], "SITE_CONFIG_TAKEOVER_INVALID");
+        assert_eq!(refusal["field"], "takeover.secrets.k");
+        assert_eq!(refusal["reason"], "secret_unreadable");
+    }
+}
+
+/// The history and its summaries name the secret by id alone, and no table holds its text.
+async fn assert_stored_by_id_alone(
+    state: &Arc<ControlState>,
+    site: &str,
+    id: &str,
+    texts: [&str; 2],
+) {
+    let app = router(Arc::clone(state));
+    let cookie = session_cookie(state);
+    let versions = format!("/api/sites/{site}/versions");
+    let (_, history) = exchange(&app, get(&versions, Some(&cookie)), texts[0]).await;
+    assert!(history.to_string().contains(id));
+    assert!(!history.to_string().contains(texts[1]));
+    let everything: String = sqlx::query_scalar(
+        "SELECT coalesce(string_agg(row, ''), '') FROM (
+             SELECT spec::text AS row FROM site_configs WHERE name = $1
+             UNION ALL SELECT coalesce(spec::text, '') FROM site_config_history WHERE site = $1
+             UNION ALL SELECT encode(sealed, 'escape') FROM site_secrets WHERE site = $1
+         ) rows",
+    )
+    .bind(site)
+    .fetch_one(&state.pool)
+    .await
+    .expect("rows");
+    assert!(everything.contains(id));
+    assert!(texts.iter().all(|text| !everything.contains(text)));
+}
+
+#[tokio::test]
+#[ignore = "requires a reachable PostgreSQL database (XSHIELD_DATABASE_URL)"]
+async fn takeover_secrets_are_stored_sealed_and_named_by_id() {
+    const DATA: &str = "json:d | base64 | aes-ecb secret:k";
+    // 16 bytes, so that it fits the cipher.
+    const SECRET: &str = "zebra-quartz-987";
+    const NEXT: &str = "other-quartz-654";
+    let state = sealing_state(7).await;
+    let app = router(Arc::clone(&state));
+    let cookie = session_cookie(&state);
+    let name = format!("takeover-{}", std::process::id());
+    let uri = format!("/api/sites/{name}");
+    let spec = takeover_site(&name, DATA);
+    let post = |uri: &str, body: Value| json_request("POST", uri, Some(&cookie), &body);
+    let put = |body: Value| json_request("PUT", &uri, Some(&cookie), &body);
+
+    // Checking stores nothing.
+    let body = json!({"spec": spec, "takeover_secrets": {"k": SECRET}});
+    let (status, report) = exchange(&app, post("/api/sites/validate", body.clone()), SECRET).await;
+    assert_eq!(
+        (status, &report["valid"]),
+        (StatusCode::OK, &json!(true)),
+        "{report}"
+    );
+    assert_eq!(stored_secrets(&state.pool, &name).await, 0);
+
+    // Surrounding space is not part of a secret.
+    let created = json!({"spec": spec, "takeover_secrets": {"k": format!("  {SECRET}\n")}});
+    let (status, site) = exchange(&app, post("/api/sites", created), SECRET).await;
+    assert_eq!(status, StatusCode::CREATED, "{site}");
+    let first = site["spec"]["takeover"]["secrets"]["k"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+    assert_eq!(first.len(), 32);
+    assert_eq!(stored_secrets(&state.pool, &name).await, 1);
+    let mut kept = spec.clone();
+    kept["takeover"]["secrets"] = json!({"k": first});
+
+    // A stale version writes neither the configuration nor the secret.
+    let outdated = json!({"spec": kept, "takeover_secrets": {"k": NEXT}, "expected_version": 0});
+    let (status, answer) = exchange(&app, put(outdated), NEXT).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(stored_secrets(&state.pool, &name).await, 1);
+
+    // A kept id stays; a typed text replaces it under a new id.
+    let (status, site) = exchange(
+        &app,
+        put(json!({"spec": kept, "expected_version": 1})),
+        SECRET,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{site}");
+    assert_eq!(site["spec"]["takeover"]["secrets"]["k"], first.as_str());
+    let replaced = json!({"spec": kept, "takeover_secrets": {"k": NEXT}, "expected_version": 2});
+    let (status, site) = exchange(&app, put(replaced), NEXT).await;
+    assert_eq!(status, StatusCode::OK, "{site}");
+    assert_ne!(site["spec"]["takeover"]["secrets"]["k"], first.as_str());
+    assert_eq!(stored_secrets(&state.pool, &name).await, 2);
+
+    // Removing the section keeps the rows, and an earlier version comes back.
+    let mut without = spec.clone();
+    without.as_object_mut().expect("object").remove("takeover");
+    let (status, _) = exchange(
+        &app,
+        put(json!({"spec": without, "expected_version": 3})),
+        SECRET,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rollback = json!({"to_version": 1, "expected_version": 4});
+    let (status, site) = exchange(&app, post(&format!("{uri}/rollback"), rollback), SECRET).await;
+    assert_eq!(status, StatusCode::OK, "{site}");
+    assert_eq!(site["spec"]["takeover"]["secrets"]["k"], first.as_str());
+
+    assert_unreadable_under_another_secret(&uri, &spec, &first, SECRET).await;
+    assert_stored_by_id_alone(&state, &name, &first, [SECRET, NEXT]).await;
+
+    let deleted = json_request(
+        "DELETE",
+        &uri,
+        Some(&cookie),
+        &json!({"expected_version": 5}),
+    );
+    assert_eq!(send(&app, deleted).await.status(), StatusCode::OK);
+    assert_eq!(stored_secrets(&state.pool, &name).await, 2);
+}
+
+/// Writes that would not load, each with the item and the reason the answer must name.
+fn refused_takeovers(
+    name: &str,
+    spec: &Value,
+    secret: &str,
+) -> Vec<(Value, &'static str, &'static str)> {
+    let with_id = |id: &str| {
+        let mut spec = spec.clone();
+        spec["takeover"]["secrets"] = json!({"k": id});
+        spec
+    };
+    let long = "x".repeat(16 * 1024 + 1);
+    vec![
+        (
+            json!({"spec": spec}),
+            "takeover.secrets.k",
+            "secret_missing",
+        ),
+        (
+            json!({"spec": spec, "takeover_secrets": {"k": "   "}}),
+            "takeover.secrets.k",
+            "secret_invalid",
+        ),
+        (
+            json!({"spec": spec, "takeover_secrets": {"k": long}}),
+            "takeover.secrets.k",
+            "secret_invalid",
+        ),
+        (
+            json!({"spec": spec, "takeover_secrets": {"k": "a\u{0}b"}}),
+            "takeover.secrets.k",
+            "secret_invalid",
+        ),
+        // A key of a size the cipher does not take.
+        (
+            json!({"spec": spec, "takeover_secrets": {"k": "short"}}),
+            "takeover.secrets.k",
+            "secret_invalid",
+        ),
+        (
+            json!({"spec": spec, "takeover_secrets": {"k": secret, "unused": secret}}),
+            "takeover.secrets.unused",
+            "secret_unused",
+        ),
+        (
+            json!({"spec": spec, "takeover_secrets": {"not a name": secret}}),
+            "takeover.secrets",
+            "name",
+        ),
+        (
+            json!({"spec": spec, "takeover_secrets": [secret]}),
+            "takeover_secrets",
+            "shape",
+        ),
+        (
+            json!({"spec": with_id("0123456789abcdef0123456789abcdef")}),
+            "takeover.secrets.k",
+            "secret_unknown",
+        ),
+        (
+            json!({"spec": with_id("nonsense")}),
+            "takeover.secrets.k",
+            "syntax",
+        ),
+        (
+            json!({"spec": takeover_site(name, "json:d | rot13"), "takeover_secrets": {"k": secret}}),
+            "takeover.recipes[0].request.data",
+            "syntax",
+        ),
+        (
+            json!({"spec": takeover_site(name, "json:d | base64 | rsa-pkcs1 swap")}),
+            "takeover.recipes[0].request",
+            "not_supported",
+        ),
+    ]
+}
+
+#[tokio::test]
+#[ignore = "requires a reachable PostgreSQL database (XSHIELD_DATABASE_URL)"]
+async fn a_takeover_that_would_not_load_is_refused_naming_the_item_and_stores_nothing() {
+    const DATA: &str = "json:d | base64 | aes-ecb secret:k";
+    const SECRET: &str = "zebra-quartz-987";
+    let state = sealing_state(7).await;
+    let app = router(Arc::clone(&state));
+    let cookie = session_cookie(&state);
+    let name = format!("takeover-refused-{}", std::process::id());
+    let spec = takeover_site(&name, DATA);
+    for (body, field, reason) in refused_takeovers(&name, &spec, SECRET) {
+        let request = json_request("POST", "/api/sites/validate", Some(&cookie), &body);
+        let (status, report) = exchange(&app, request, SECRET).await;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        assert_eq!(report["valid"], false, "{field} {reason}: {report}");
+        assert_eq!(report["error"], "SITE_CONFIG_TAKEOVER_INVALID", "{report}");
+        assert_eq!(report["field"], field, "{report}");
+        assert_eq!(report["reason"], reason, "{report}");
+        let request = json_request("POST", "/api/sites", Some(&cookie), &body);
+        let (status, refusal) = exchange(&app, request, SECRET).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
+        assert_eq!(refusal["field"], field, "{refusal}");
+    }
+    assert_eq!(stored_secrets(&state.pool, &name).await, 0);
+
+    // Typed secrets on a site without the section.
+    let mut plain = spec.clone();
+    plain.as_object_mut().expect("object").remove("takeover");
+    let body = json!({"spec": plain, "takeover_secrets": {"k": SECRET}});
+    let request = json_request("POST", "/api/sites", Some(&cookie), &body);
+    let (status, refusal) = exchange(&app, request, SECRET).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refusal["field"], "takeover");
+    assert_eq!(refusal["reason"], "parts");
+
+    // Without a context secret there is nowhere to keep one, and other sites are unaffected.
+    let bare = connect_live_state().await;
+    let app = router(Arc::clone(&bare));
+    let cookie = session_cookie(&bare);
+    let body = json!({"spec": spec, "takeover_secrets": {"k": SECRET}});
+    let request = json_request("POST", "/api/sites", Some(&cookie), &body);
+    let (status, refusal) = exchange(&app, request, SECRET).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refusal["error"], "SITE_SECRET_UNAVAILABLE");
+    let request = json_request("POST", "/api/sites", Some(&cookie), &json!({"spec": plain}));
+    assert_eq!(send(&app, request).await.status(), StatusCode::CREATED);
+    let request = json_request(
+        "DELETE",
+        &format!("/api/sites/{name}"),
+        Some(&cookie),
+        &json!({"expected_version": 1}),
+    );
+    assert_eq!(send(&app, request).await.status(), StatusCode::OK);
 }

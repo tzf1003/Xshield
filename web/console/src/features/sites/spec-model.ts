@@ -25,6 +25,7 @@ import {
   parseObjects,
 } from "../../lib/objects-validate.ts";
 import { isRecord } from "../../lib/storage.ts";
+import { orderTakeover, parseTakeover, takeoverText } from "../../lib/takeover.ts";
 import { orderedActions, parseVisitorActions } from "../../lib/visitor-actions.ts";
 import { parseSiteText } from "../../lib/yaml.ts";
 import { PARAM_INFO } from "../../lib/vocab.ts";
@@ -304,6 +305,8 @@ export function normalizeSpec(raw: unknown): Check<SiteSpec> {
   if (!actions.ok) return actions;
   const objects = parseObjects(raw.objects);
   if (!objects.ok) return fail(objects.message);
+  const takeover = parseTakeover(raw.takeover);
+  if (!takeover.ok) return takeover;
   const spec: SiteSpec = {
     name: name.value,
     hosts: hosts.value,
@@ -321,6 +324,7 @@ export function normalizeSpec(raw: unknown): Check<SiteSpec> {
   if (advanced.value !== undefined) spec.advanced = advanced.value;
   if (routes.value !== undefined && routes.value.length > 0) spec.routes = routes.value;
   if (objects.value !== undefined) spec.objects = objects.value;
+  if (takeover.value !== undefined) spec.takeover = takeover.value;
   return { ok: true, value: spec };
 }
 
@@ -369,6 +373,7 @@ const CONFLICT_LABELS: Record<string, string> = {
   "advanced.allow_cache_minutes": "放行缓存时长",
   "objects.learning": "学习设置",
   "objects.ask_unknown_functions": "功能表未知功能判定",
+  takeover: "加密接管",
 };
 
 /**
@@ -592,6 +597,14 @@ export function rebaseSpec(
     JSON.stringify(rule),
   );
   if (routes.length > 0) spec.routes = routes;
+  // Recipes and the secrets they name belong together, so the section is chosen as one value.
+  const takeover = pick(
+    "takeover",
+    base.takeover && orderTakeover(base.takeover),
+    mine.takeover && orderTakeover(mine.takeover),
+    latest.takeover && orderTakeover(latest.takeover),
+  );
+  if (takeover) spec.takeover = takeover;
   return { spec, conflicts };
 }
 
@@ -610,6 +623,7 @@ export function valueText(field: string, value: unknown): string {
     return parsed.value ? businessSummary(parsed.value) : "常规判定";
   }
   if (field === "authorization") return value ? JSON.stringify(value) : "未配置";
+  if (field === "takeover") return takeoverText(value);
   if (value === undefined || value === null) return "默认";
   if (field === "objects.learning") {
     const learning = parseLearning(value);

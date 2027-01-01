@@ -43,14 +43,14 @@ pub struct JevReport {
 pub struct JevLoader {
     slot: Arc<JevSlot>,
     env: EnvSettings,
-    sealer: KeySealer,
+    sealer: Arc<KeySealer>,
 }
 
 impl JevLoader {
     /// A loader that fills `slot`. `env` is the environment as read at start-up, and
     /// `sealer` opens the keys the console stores.
     #[must_use]
-    pub fn new(slot: Arc<JevSlot>, env: EnvSettings, sealer: KeySealer) -> Self {
+    pub fn new(slot: Arc<JevSlot>, env: EnvSettings, sealer: Arc<KeySealer>) -> Self {
         Self { slot, env, sealer }
     }
 
@@ -181,7 +181,7 @@ mod tests {
     fn loader(env: EnvSettings) -> (Arc<JevSlot>, JevLoader) {
         let slot = Arc::new(JevSlot::new());
         let sealer = KeySealer::from_context_secret(&[7_u8; 32]).expect("a 32-byte secret");
-        let loader = JevLoader::new(Arc::clone(&slot), env, sealer);
+        let loader = JevLoader::new(Arc::clone(&slot), env, Arc::new(sealer));
         (slot, loader)
     }
 

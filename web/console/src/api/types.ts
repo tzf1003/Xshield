@@ -1030,7 +1030,21 @@ export interface BusinessAi {
   on_unknown?: OnJevUnavailable;
 }
 
+/** One recipe of the takeover section. The console keeps it as it is; only its name is read. */
+export interface TakeoverRecipe {
+  name: string;
+  [member: string]: unknown;
+}
+
+/** Recipes for traffic the application encrypts itself, and the stored secrets they name (docs/03 3.2). */
+export interface TakeoverSpec {
+  recipes: TakeoverRecipe[];
+  /** Name in a recipe → id of the stored secret. The text of a secret never reaches the console. */
+  secrets?: Record<string, string>;
+}
+
 export interface SiteSpec {
+  takeover?: TakeoverSpec;
   business_ai?: BusinessAi;
   visitor_actions?: VisitorActions;
   authorization?: { rules: AuthorizationRule[] };

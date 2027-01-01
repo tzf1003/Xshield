@@ -340,6 +340,10 @@ export const ERROR_TEXT: Record<string, string> = {
     "访客功能配置有误，请核对精确入口、版本摘要、请求结构及功能和对象限制",
   SITE_CONFIG_ADVANCED_INVALID: "高级判定参数有误，请检查各项的取值范围",
   SITE_CONFIG_OBJECTS_INVALID: "对象表的配置有误，请检查对象表的各项",
+  SITE_CONFIG_TAKEOVER_INVALID: "加密接管的配方或钥匙有误",
+  SITE_SECRET_UNAVAILABLE: "控制台没有配置密钥加密，暂时不能保存带钥匙的接管配置",
+  SITE_SECRET_UNREADABLE:
+    "网关读不出加密接管的钥匙，请检查网关和控制面的 XSHIELD_CONTEXT_KEY_HEX 是否相同",
   FUNCTION_CHANGED: "功能表已经变了，列表已刷新，请再确认一次",
   FUNCTION_ON_ENTRY: "这个功能在入口上，不能确认为管理档",
   JUDGEMENT_CHANGED: "这条提议已经变了，请看最新的提议后再确认",
@@ -375,6 +379,25 @@ export const ERROR_TEXT: Record<string, string> = {
   JEV_CONFIG_TIMEOUT_INVALID: "超时不在允许的范围内",
   JEV_CONFIG_KEY_INVALID: "密钥格式不正确",
   INTERNAL: "控制面出错，请稍后重试；问题持续时查看控制面日志",
+};
+
+/** Why the takeover section was refused; `field` says which item. */
+export const TAKEOVER_REASON_TEXT: Record<string, string> = {
+  shape: "结构不对",
+  name: "名称不对或重复",
+  limit: "超过数量上限",
+  syntax: "写法不对",
+  undefined: "用了没有定义的名字",
+  cycle: "取值互相引用",
+  literal_key: "钥匙不能直接写在配方里",
+  misplaced: "这个位置不能这样写",
+  parts: "缺少或多了必需的部分",
+  not_supported: "这一版还不支持需要网关钥匙的步骤（swap、page）",
+  secret_unused: "没有配方用到这个钥匙",
+  secret_missing: "缺少这个钥匙",
+  secret_invalid: "钥匙的内容或长度不对",
+  secret_unknown: "这个钥匙编号不属于本站点",
+  secret_unreadable: "已保存的钥匙读不出来，请重新填写",
 };
 
 /** The message for an API error code, falling back to a generic line that never echoes data. */

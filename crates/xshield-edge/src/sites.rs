@@ -8,6 +8,7 @@ use http::Uri;
 use serde::Serialize;
 use tokio::sync::Notify;
 use xshield_core::context::SiteSpec;
+use xshield_judge::takeover::Engine;
 
 static NEXT_POLICY: AtomicI64 = AtomicI64::new(1);
 
@@ -16,6 +17,12 @@ pub const ORIGIN_INVALID: &str = "SITE_CONFIG_ORIGIN_INVALID";
 
 /// The stable code for a site that lost its host to an earlier site.
 pub const HOST_TAKEN: &str = "SITE_HOST_TAKEN";
+
+/// The stable code for a site whose stored takeover secrets cannot be read or opened.
+pub const SECRET_UNREADABLE: &str = "SITE_SECRET_UNREADABLE";
+
+/// The stable code for a site whose takeover recipes cannot be loaded with its secrets.
+pub const TAKEOVER_INVALID: &str = "SITE_CONFIG_TAKEOVER_INVALID";
 
 /// A site together with the parsed origin address, the version it was loaded at and
 /// when this process loaded that version.
@@ -28,6 +35,7 @@ pub struct EdgeSite {
     loaded_at_millis: i64,
     address: (String, u16),
     tls: bool,
+    takeover: Option<Arc<Engine>>,
 }
 
 /// Why a site cannot be served.
@@ -74,6 +82,7 @@ impl EdgeSite {
             loaded_at_millis,
             address: (host, port),
             tls,
+            takeover: None,
         })
     }
 
@@ -81,6 +90,19 @@ impl EdgeSite {
     #[must_use]
     pub fn spec(&self) -> &SiteSpec {
         &self.spec
+    }
+
+    /// The same site with the takeover recipes of its configuration loaded.
+    #[must_use]
+    pub fn with_takeover(mut self, engine: Arc<Engine>) -> Self {
+        self.takeover = Some(engine);
+        self
+    }
+
+    /// The loaded takeover recipes, absent on a site without them. No request is opened yet.
+    #[must_use]
+    pub fn takeover(&self) -> Option<&Arc<Engine>> {
+        self.takeover.as_ref()
     }
 
     /// The configuration version this site was loaded at.
