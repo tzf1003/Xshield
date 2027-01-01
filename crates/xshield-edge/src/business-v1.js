@@ -431,7 +431,7 @@
     // Ignore arbitrary text, long opaque tokens, contact details and unsafe numbers.
     if (/^(?:[0-9]{1,19}|[a-z][a-z0-9_-]{0,14}[-_]?[0-9]{1,16}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/i.test(value)) return value;
   };
-  let seq = 0, dirty = true, snapshot = new Map(), interaction, opened, picked;
+  let seq = 0, objSeq = 0, dirty = true, snapshot = new Map(), interaction, opened, picked;
   let scanCost = 0, interval = 0;
   const sent = new Map();
 
@@ -459,6 +459,9 @@
     // Cached pages may return. On overflow keep an ambiguity marker so
     // dropping a candidate cannot make a different one appear unique.
     if (candidates.has(null)) return;
+    // How stale a binding is counts only requests that could have replaced
+    // it, not a list's own background refreshes in between (exp59).
+    const touched = ++objSeq;
     if (candidates.size >= 4 && !previous) {
       candidates.clear();
       candidates.set(null, null);
@@ -468,7 +471,7 @@
       if (source && previous?.source && previous.offer && !Object.hasOwn(hints, 'offer')) {
         hints.offer = previous.offer;
       }
-      candidates.set(slot, {...hints, source, seq:stamp.seq, shown:false});
+      candidates.set(slot, {...hints, source, seq:stamp.seq, touched, shown:false});
     }
     sources.delete(id);
     if (sources.size >= 512) sources.delete(sources.keys().next().value);
@@ -489,7 +492,7 @@
       if (!data) return;
       const soleUntyped = candidates.size === 1 && !data.kind && !data.type;
       if (kind && !soleUntyped && data.kind !== kind && data.type !== kind) continue;
-      if (match || !data.source || seq - data.seq >= sourceWindow) return;
+      if (match || !data.source || objSeq - data.touched >= sourceWindow) return;
       match = data;
     }
     return match;
@@ -1329,8 +1332,8 @@
       // The clicked control was bound when it was clicked. The form a dialog
       // loaded may have mixed the number since; the gateway checks the source.
       if (key !== preferred && item.source !== page && (!bindings || ![...bindings.values()].some(binding => {
-        const ref = item.selection ? binding?.offer : binding;
-        return ref?.source === item.source && seq - ref.seq < sourceWindow;
+        if (item.selection) return binding?.offer?.source === item.source && seq - binding.offer.seq < sourceWindow;
+        return binding?.source === item.source && objSeq - binding.touched < sourceWindow;
       }))) continue;
       const signature = item.source + ':' + item.state + ':' + (item.tamper || '');
       if (!item.selection && sent.get(key) === signature && !beside(item)) continue;
