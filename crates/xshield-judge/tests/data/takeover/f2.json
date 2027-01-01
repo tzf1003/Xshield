@@ -1,0 +1,147 @@
+{
+ "protocol": "f2",
+ "about": "Everything in the address",
+ "takeover": {
+  "recipes": [
+   {
+    "name": "f2",
+    "when": {
+     "path": [
+      "/f2/*"
+     ]
+    },
+    "request": {
+     "let": {
+      "key": "query:k | base64 | rsa-pkcs1 swap"
+     },
+     "data": "query:d | base64 | aes-cbc key iv=key",
+     "beside": [
+      "query:_t"
+     ]
+    },
+    "response": {
+     "data": "body | base64 | aes-cbc request.key iv=request.key"
+    }
+   }
+  ]
+ },
+ "keys": {
+  "secrets": {},
+  "swap": [
+   {
+    "kind": "rsa",
+    "gateway": "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC6D0zA8sg2PN4ej6dFE+GfXs8JMxodrgbFDZt+S6kLyGdk15yWPevNR8X3BE3GtHrGpb5hj+Sn78m73hnT1kOArtHBTBe012lqzVI5SdVtPbGfYK/fJ367nCAJIbkn/8165L17yHDxAAZ4Rv1ree6YIuZjqnpFEYuVARCFp/OPHsegFPio0G20YhcIkn2Ii8kw2yWJE7TwD4vMVTeymEtkwr45bIafUvWV9watKnqrJkkpKP8AsXa0O0HSOAxCgQmmf12PeYAZgKK+O0RUItib4AJ5oL78+R2DUTe1qu7j2yB9st1Xz0onjde/dGb0JSoknZ8xjgp6U9eX5gSqub/NAgMBAAECggEAGZaxlma9eNIhtT/KADLWCKJUJH6B9LuCpFa1ACddMijnaWPK3hHZjIO2uvx9Str2+LuCRa4xwxP0IXGQCUWSRpAkemph50Xp8l2XFZhtMSc3NsVoIq9um1RDRqY77f+dDa4ITk4YlFiNyzxuLXoZQZSpLWNcigO59+3rzQn2cgQMEy3Sy3g0+Fyt7ByUC1yc32sYtmyriA5mpChTXcjp8aMxCmZjO3REajEe0PxGgwyNcsdjDLosIGvwurm4EaCEtmz7Not/LKeBzgvKT1DuuyQx4C4HCF4l2CbtMAtlQYAR/3lCcLjewDfi8rrtUtv79tsnk7CA22uprwIj0fdRuQKBgQDyFpPS0cHvjNSb0g2r1mkJpYWOxylXPBPLm7tFqrvfAgJoSb6HXiw7ixKIiAFx39paEDskElrdgaKlZVW3jRA8CpQPvKJJlPdJgmxSJ9Cj6LxcmOkeZx+vpocpT9fyhrmLcZA+lwkzMTuo+QWkcM/bVznSNIeL0hEqVb9cgX8wNQKBgQDEwHk7OAtgl66XN3+qre9N7P9lu+PvIAzbk077rWenV07tEGT6Lpjm5DbaYTNqY/rv1WKfjyXMvRexvm/GVKufWZCq0fYaCF6IYzivm8mWfrlr8KPEj2zapKL+M7SSfvaxvWrJW4RGQ6Z/kCbUIPO1CsdcZ6ARAtX76/YM91B0OQKBgQCI5nWf4ZifY++TUn0CsNRjbSQS8tORDltPZ/jGU9+8JAHCgflpybqPzXykkuzmPaXYCpe3NV4HJ1kX2S9ZBj+pBH5oS88md0REYKnq57MYDfP/FUW3OK/1f+GtXgaLkt54WbctffHo7i2Dx5cGP/l7W19KXQRN8HRekXEO2fhYBQKBgQCzxlJ/Y6QxrCbhENrcL3WbNFPgtx973UMiVqUyna06YDJDtlktp+oZ/qiIPYxnR9d/0O/+byPQwW6nACTNiYwPXB0tmA9Qlhkacd7XxncZxczS7dwVvB9wYEJ2FvSFbvEmUrcCKVbhhOrbX/G6nilQYPrsWdsN8BNpzp7SFiAzMQKBgBsjgsIoo19m3MuYIC+sMtgf2YaVbv9d28GwLE6CPy54SxymAKrbmkVbBFjIJcFmazbr17BvM1/Rdv6GE/p34a0hJax6unh0srqUu/ZIZmjJrRdXCF8dVW4//F5971p31jxkKTiZdIigLr4lR81PiyUGlOftGJObxwceXgvBubB8",
+    "origin": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3R7Gvjbn2hckO398ndjorNY3kJF74R4eKf2RYiemdJykXCAABjBttyzyxVThI3SaDY70AJYhpi9S0R8L3edt4pGjg5QtTXeAzhwj8ybofTqPweF2/0G6ff9F0XDrtF8mIkTh9/vR47te7eEj/P9sQzHdG+F2IfHE9ZytINSZOt0jpV4eVM8AI5afx1uNcbaJd8U+C2pCkN73c43Ud2bacTKhiFJICRC2+2Wd8EOhtz3IXpYCqCjYBbNktEQL3TvPJvLvxJodS6bVppBO3NwjTi1YfjpovH+UrAEFbQQg7ywV5dW3tI9tjPkE3UYNCM6VnYbEAtL0wQTQMI2S0/VoWQIDAQAB",
+    "originPrivate": "MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQDdHsa+NufaFyQ7f3yd2Ois1jeQkXvhHh4p/ZFiJ6Z0nKRcIAAGMG23LPLFVOEjdJoNjvQAliGmL1LRHwvd523ikaODlC1Nd4DOHCPzJuh9Oo/B4Xb/Qbp9/0XRcOu0XyYiROH3+9Hju17t4SP8/2xDMd0b4XYh8cT1nK0g1Jk63SOlXh5UzwAjlp/HW41xtol3xT4LakKQ3vdzjdR3ZtpxMqGIUkgJELb7ZZ3wQ6G3PchelgKoKNgFs2S0RAvdO88m8u/Emh1LptWmkE7c3CNOLVh+Omi8f5SsAQVtBCDvLBXl1be0j22M+QTdRg0IzpWdhsQC0vTBBNAwjZLT9WhZAgMBAAECggEAJE7TO9TrLCnu8UrFN8Far1VQyWRszscHFUZa0smyRjqZrbuJatAVQTsttTjzQO2lWsLq45UYpbTmkzUBr1MQKDWu1O0F+qQ777Fk4R5glX4ssHK+UI/xOJLWhYYBBgc2TUaPQ4zDZvKo1e7z3a1D5c1bF6K6puc6kUlD5PypGSYmnFhvgVG8Z5h3ZiMOsGRDIa31g/OjKyKBIEDAqhMViIYYxPTpid0hNUiAoCgahbXB8m5TxxCokbVgOXQ8ZuRAVAlzekIXEgZvNdlXA4BpRLPDYiUYlzJjVR/fe7qlwIToibkiaon5GlkBN1knmvxb3fg6laRVBF50oHOACjSiCwKBgQD/0JJQNTmrp7wdM0XxCf/C9S7xyNOjKYFwkIM1ELXfZ0Rth0+JVQtLB22srFmqnnST+65wzfcD9bXAyRvkc5krEPZ2VKG2Ip1duhRZRsuKvum1hTVAKxlhc4EZ1GE0BzQJMeb2h4aQ/md+sS/XcDZUxxeZfw0rOSbdvlMX2M1IWwKBgQDdR8W7BsT1bApt/ozc1eYioqUZHISaehVXFY6PTMhsH1JkeitCFKYp9K5gWnHfdGpbbpERLMbMIMFtZ9ZTi+yCXqLJ4C/AskDTCq3zo6V0ZLBKvJWFl8FjNAvUh7cXWaBMNIJnNng9ScmHyA9d+ZeeUUynjts9yLKBCICHLRUQWwKBgQCnLlnQjVhJNG+d7bpR0qURdkbdwM9/HEr5k5gMAAW8ILL5maqDJ88fk5U7ec+Hz9KEO8E++3vpXJURjtzpqhp5qLZJkvm0HF8Xt9pAliHDZQ07kfjBHOmTZHcEuGVmKSb6s2Ar0VpCO+DLTWTkuPLo6MwlhoDGtK0P0ahgN1HBbQKBgQCBOOi/z7Q1nmJ42a5pSICcuV6wy3akv6a2tGAMT0q72Y7EHpQkguqGld0/Z5IYbGOwAWG2Je/yRS6wNXN0VsJHX/yw57r7TR2OIS50mZyF3EcXXgnzeiv1Qu+lrZu+hxiVaBS/MZAGOpD2Ol6/AoMIcXHSaBqgehPERrLIPguPAQKBgQDjQanV1Fpl0vVCjTZ3KgaYDx6ldJt7ZA272mIqCSJzg83EWLFrlVKS3M7bm3426Ik5Z7eO5e7JYScAaQYUxbudyHPoavOpe/IXNJAoMD90Xq9q9v/iv/5j2i9P7eKPMTfU0r6a/xB1ofdc4FbB03hduYxHz0AY1O/F36ofAF1Rqg=="
+   }
+  ]
+ },
+ "exchanges": [
+  {
+   "name": "list",
+   "request": {
+    "method": "GET",
+    "path": "/f2/list",
+    "query": "k=GOzCFiVUe37LKTmwvoVm0Nltgo1pAyvSHdDutKAR8BErx8ifGPXlugh5PfD6t27uu2zx%2FGkx1JBG22otfmIvns8onK95Eyay7uvVwgxWu7miPwo8ivHXkAMr9eMQQJGCTiXHH20DzFU2BY4lM6gUwU4O9OmSMy9iVSKPY41BzcbKKPyf7kITzcxGVHI%2Buld1N1hLLv8MlASUdBDW3uUP0MT0cHW29ucslTR7zBMDdua2sgTPYolN3NzTNMU0PXk%2B8KpHGQQLrIihV4MhqViPaMfbrs9zUdysu56NvZaLXn9uEU1pqB%2B0iY5WEVwfEzTDCaShzhkw26SnUhJYe5bgoA%3D%3D&d=zL%2F01%2BDhK%2BAXM1gA7MLCPaKsHTpS5Wwj4w6teABFWQ4%3D&_t=1798772230018",
+    "headers": [
+     [
+      "x-token",
+      "tok-f2"
+     ]
+    ],
+    "body": ""
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "text/plain"
+     ]
+    ],
+    "body": "tSv8rhDI0Y0/qoRhGd5j9nSY1qygqO9/4PE7aX0wbM26+zHRpVKRddLo7jXh+y7S1yOqu/HRfH1N/m96BW4p5DKwZd/BvI1LRexavuGPzHmMUDwmMqQ8LnNX85YEiomn"
+   },
+   "recipe": "f2",
+   "opens": {
+    "query": [
+     [
+      "_t",
+      "1798772230018"
+     ],
+     [
+      "page",
+      "1"
+     ],
+     [
+      "kw",
+      "王"
+     ]
+    ]
+   },
+   "answerOpens": "{\"code\":200,\"rows\":[{\"userId\":7,\"name\":\"王护士\"},{\"userId\":8,\"name\":\"李护士\"}],\"page\":1}"
+  },
+  {
+   "name": "reset",
+   "request": {
+    "method": "POST",
+    "path": "/f2/reset",
+    "query": "k=Znp6jzXVrOdGPFlGVK%2FmTvGCMZQ%2FQE%2BkZRwcjX0yTRoLSztQsNtNXmj7AjGFerYgDR5P1XKgYHtr6nBy%2BSrKeulSsRXlfA13O9QgkNWhmHBeytdRtC9WpdzobpbVAXxhF%2BbsWuk%2FYwMpVJCE6REfh3HGWxez4i3IVkjyEFe6cVQhp4rusYDQMR5zzqg4FP8tuvejd7uozV8dC34Bi4EDIt9jeq2svsfm1QzYEKTDvReqfqbu3yEwdDZDMAJuqpETAolTSoMKW5m6dFR4AqlwLFfNt21aLIVO6eTudmWr%2FruXG0URRlkzoxmgMMUnv%2FS%2FN%2BPoJguvNe2KEgOwny%2F12Q%3D%3D&d=Dc0COfFZu2AGf8bRcc%2BG7IEOiqYx0HOVOgb7GzA7r9SNMiHnUwHjl6jfmVoLWJ4roxy7DCOE%2Fe9uukiCab%2BfZdk%2F4RLUVNRxB4sQNCTIGU0YwjoihlSPI9YR%2F4SmdjiLkQmjdcplm6ztiEFuZAR8pWKDAcqajC%2FJd48DpDbuUhDze7cytg%2B8k%2FRrgboXAs55&_t=1798772230100",
+    "headers": [
+     [
+      "x-token",
+      "tok-f2"
+     ]
+    ],
+    "body": ""
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "text/plain"
+     ]
+    ],
+    "body": "++AkN93QCviuThtokQqjMwlFcjMHxoFl3B/oPxKIjzg="
+   },
+   "recipe": "f2",
+   "opens": {
+    "query": [
+     [
+      "_t",
+      "1798772230100"
+     ],
+     [
+      "userId",
+      "7"
+     ],
+     [
+      "password",
+      "New#\"\\f2"
+     ],
+     [
+      "remark",
+      "备注 é 😀 <b>&amp;</b> 1+1=2, 50%\n第二行"
+     ],
+     [
+      "tags[]",
+      "a"
+     ],
+     [
+      "tags[]",
+      "b"
+     ],
+     [
+      "keep",
+      ""
+     ],
+     [
+      "n",
+      "12.5"
+     ]
+    ]
+   },
+   "answerOpens": "{\"code\":200,\"reset\":7}"
+  }
+ ]
+}

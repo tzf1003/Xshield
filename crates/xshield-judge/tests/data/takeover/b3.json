@@ -1,0 +1,125 @@
+{
+ "protocol": "b3",
+ "about": "SM2 wraps the key, SM4-CBC the content, SM3 signs over the wrapped key",
+ "takeover": {
+  "recipes": [
+   {
+    "name": "b3",
+    "when": {
+     "path": [
+      "/b3/*"
+     ]
+    },
+    "request": {
+     "let": {
+      "key": "json:key | drop '04' | hex | sm2 swap | hex",
+      "iv": "json:iv | hex"
+     },
+     "data": "json:data | hex | sm4-cbc key iv=iv",
+     "sign": {
+      "at": "json:sign",
+      "is": "= {json:key}{json:data}{json:iv}{json:ts}{secret:b3salt} | sm3"
+     }
+    },
+    "response": {
+     "data": "json:data | hex | sm4-cbc request.key iv=request.iv"
+    }
+   }
+  ]
+ },
+ "keys": {
+  "secrets": {
+   "b3salt": "gm-salt-2f61"
+  },
+  "swap": [
+   {
+    "kind": "sm2",
+    "gateway": "009ec216d14a6fffe906eaf6bacd34d226a567779f23097876a8d972ed39085a",
+    "origin": "55966cf13dc067965a4344fab5550aa681e0265b8b434a03b79657ca814e26e379fd7fadf59103221a3d5ca37eea0939772071d558600750cff3b9e432ff633f",
+    "originPrivate": "4a6467301edc31e1a669ffa9e3357aa1ece4c32a5a589839d4ba13d4bb040e23"
+   }
+  ]
+ },
+ "exchanges": [
+  {
+   "name": "list",
+   "request": {
+    "method": "POST",
+    "path": "/b3/list",
+    "query": "",
+    "headers": [
+     [
+      "x-token",
+      "tok-b3"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"key\":\"041113ae850ed67d00fd0786a28af79e8eac375b10f5efab4f6949cc07bf139abcd07adb85ae319ee2fefce05b6f6347ea9dfbb11f6637b00f7d54733655393cfd3c5c6689e9c08d783641b799b1e0d4d748e547857b54a4374ca5b08b162a5095747edbc029922a36c17402830b01306d0e4e76ce71929a1f77b8c66c95b7fdb6\",\"iv\":\"7c4e2c57cfe79f8bebac8b7f43748265\",\"data\":\"aba91039a01c3c7794b6b192b1a96f957a4d02e7efcbda9c5f17fb08cac75e6c\",\"ts\":\"1798772229069\",\"sign\":\"b13e993731a22462449798b88c719f917fc75f055b9d06b076708de1e5fb23a9\"}"
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"data\":\"f33fcfd1c8e9f00f26e987923c9f89dcb46a88ec2d140c8d07effd755ad7e63a2c6da5d14b6de4620f23222e3e0ed9901b3cb1bd505d168d7d001235deaad7fe32746baca6b3cda09f1a7a92e697b97f6d6a43f06d8e57bfb5bb014e1a9c5809\"}"
+   },
+   "recipe": "b3",
+   "opens": {
+    "body": "{\"page\":1,\"kw\":\"王\"}",
+    "query": [
+     [
+      "ts",
+      "1798772229069"
+     ]
+    ]
+   },
+   "answerOpens": "{\"code\":200,\"rows\":[{\"userId\":7,\"name\":\"王护士\"},{\"userId\":8,\"name\":\"李护士\"}],\"page\":1}"
+  },
+  {
+   "name": "reset",
+   "request": {
+    "method": "POST",
+    "path": "/b3/reset",
+    "query": "",
+    "headers": [
+     [
+      "x-token",
+      "tok-b3"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"key\":\"04c25607eb7ff5208ac04930c57ac7f5a75cc7b2a6f28bccc9b1863bb07727d52ea590bd13c3b8ac84b44dbd391376dc67cf1d9c1d2741230941b6bf3759286dcad2589f4b335c0ff4be595fc7b87480df49b5d84789c2777d58219d68c41e940a9a6e86827c4c10c35734ed898dc9830e0fbfdec6969d07bf1c4a65218c21f0bb\",\"iv\":\"d2973a34fc54ba620ad273ab8e7cc474\",\"data\":\"8408c0308b954b72c696ba92dbb3538d740638167e5cb538c4f653092d0aa043806bbd672175e77f484acac6e201107cf7e02d3fb55bb2040adf95f5492e1d47de64aed7c021ab5b931348b3cd376f39e32f0b31a2e155c42438b2a5a277dfc3e0e91f4730c489a6f89f3573631e41ac4276f181dbb83af011236fb07c8a94f07d7ab5ca3f78ac640ce995a6a09fff03\",\"ts\":\"1798772229136\",\"sign\":\"69d41b34c33880e0583786af8a2b09f17c6938609526a7543180f8b330845b1e\"}"
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"data\":\"3bd2344ac7125bf31178073dd07b7f50c2c4b689fe45af488b6dd26b4a0d74d5\"}"
+   },
+   "recipe": "b3",
+   "opens": {
+    "body": "{\"userId\":7,\"password\":\"New#\\\"\\\\b3\",\"remark\":\"备注 é 😀 <b>&amp;</b> 1+1=2, 50%\\n第二行\",\"tags\":[\"a\",\"b\"],\"keep\":null,\"n\":12.5}",
+    "query": [
+     [
+      "ts",
+      "1798772229136"
+     ]
+    ]
+   },
+   "answerOpens": "{\"code\":200,\"reset\":7}"
+  }
+ ]
+}

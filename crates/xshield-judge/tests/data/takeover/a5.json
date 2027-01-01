@@ -1,0 +1,103 @@
+{
+ "protocol": "a5",
+ "about": "SM4-ECB in hex with a binary key",
+ "takeover": {
+  "recipes": [
+   {
+    "name": "a5",
+    "when": {
+     "path": [
+      "/a5/*"
+     ]
+    },
+    "request": {
+     "let": {
+      "key": "= {secret:a5} | hex"
+     },
+     "data": "json:encryption | hex | sm4-ecb key"
+    },
+    "response": {
+     "let": {
+      "key": "= {secret:a5} | hex"
+     },
+     "data": "json:encryption | hex | sm4-ecb key"
+    }
+   }
+  ]
+ },
+ "keys": {
+  "secrets": {
+   "a5": "2a5b9c0d1e3f48576a7b8c9d0e1f2a3b"
+  }
+ },
+ "exchanges": [
+  {
+   "name": "list",
+   "request": {
+    "method": "POST",
+    "path": "/a5/list",
+    "query": "",
+    "headers": [
+     [
+      "x-token",
+      "tok-a5"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"encryption\":\"d76c62c226be6e3fef876716442857b87d3627b5f63341a357bd805d6883c11d\"}"
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"encryption\":\"2dbc0d86d723e93327ddbb9cc4831061b83414440a42d730007cf612872b8a8cb32b60020429babe7fb1f477113be4c7acaca0cd96f675d8a9e394dc5c6f40df2ce18395b389495139983ba759e631c32c6922ffb2aa1cfa3f1d963686ef9ae4\"}"
+   },
+   "recipe": "a5",
+   "opens": {
+    "body": "{\"page\":1,\"kw\":\"王\"}"
+   },
+   "answerOpens": "{\"code\":200,\"rows\":[{\"userId\":7,\"name\":\"王护士\"},{\"userId\":8,\"name\":\"李护士\"}],\"page\":1}"
+  },
+  {
+   "name": "reset",
+   "request": {
+    "method": "POST",
+    "path": "/a5/reset",
+    "query": "",
+    "headers": [
+     [
+      "x-token",
+      "tok-a5"
+     ],
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"encryption\":\"65006c6ce9eab3331cc96d5724ea5386686422062569a0272739b290cb28a432043bdee3fc62ee683187aaf93705905b0ffa64646f56eed124db28cb1acb91bb12913f2f5f32a4eb384a2c765191ee5cecf64946cb6eb1b2de9519bec571b5487066c4bc93f5e53264c4d513d2f630412c3889a30b1bbfdab05494d290b94426e1d1515a741fea097ca0977f5ac95c0f\"}"
+   },
+   "answer": {
+    "status": 200,
+    "headers": [
+     [
+      "content-type",
+      "application/json"
+     ]
+    ],
+    "body": "{\"encryption\":\"cd7a9bdce64f6a1691cb49a54d79830f461e2cf182cfdb2e4de82913cf9ab444\"}"
+   },
+   "recipe": "a5",
+   "opens": {
+    "body": "{\"userId\":7,\"password\":\"New#\\\"\\\\a5\",\"remark\":\"备注 é 😀 <b>&amp;</b> 1+1=2, 50%\\n第二行\",\"tags\":[\"a\",\"b\"],\"keep\":null,\"n\":12.5}"
+   },
+   "answerOpens": "{\"code\":200,\"reset\":7}"
+  }
+ ]
+}
