@@ -106,6 +106,59 @@ const app = `addEventListener('DOMContentLoaded', () => {
   el('box').insertAdjacentHTML('afterend',
     '<table><tbody><tr data-id="536"><td><input type=checkbox role=switch id=switch536 onclick="sendSoon()"></td>' +
     '<td><button id=edit536 disabled>编辑</button></td></tr></tbody></table>');
+  // A greyed edit link, a plain word beside a greyed edit button, and a row
+  // whose greyed edit button the outside cases take away.
+  el('box').insertAdjacentHTML('afterend',
+    '<table><tbody><tr data-id="540"><td><input id=box540 value=1></td>' +
+    '<td><a id=link540 href="/orders/540/edit" class=disabled>编辑</a></td></tr>' +
+    '<tr data-id="541"><td><span id=word541>编辑</span></td><td><button disabled>编辑</button></td></tr>' +
+    '<tr data-id="542"><td><input id=box542 value=1></td>' +
+    '<td><button id=edit542 disabled>编辑</button><button id=drop542 disabled>删除</button></td></tr>' +
+    '<tr data-id="543"><td id=spare543></td></tr></tbody></table>' +
+    '<button id=hide542>hide</button><button id=remove542>remove</button><button id=mk>mk</button>' +
+    '<button id=redraw542>redraw</button><button id=refresh542>refresh</button>' +
+    '<button id=mkcells>mkcells</button>');
+  const redraw = (grey) => {
+    const cells = '<td><input id=box542 value=1></td><td><button id=edit542' + (grey ? ' disabled' : '') +
+      '>编辑</button></td>';
+    const row = el('box542').closest('tr');
+    if (grey) row.innerHTML = cells;
+    else row.outerHTML = '<tr data-id="542">' + cells + '</tr>';
+    el('box542').addEventListener('input', () => sendSoon());
+  };
+  el('redraw542').onclick = () => redraw(true);
+  el('refresh542').onclick = () => redraw(false);
+  for (const id of ['box540', 'box542']) el(id).addEventListener('input', () => sendSoon());
+  window.edit541 = () => sendSoon();
+  el('hide542').onclick = () => { el('edit542').style.display = 'none'; };
+  el('remove542').onclick = () => el('edit542').remove();
+  // Built by the page itself, only for the cases that want them.
+  el('mk').onclick = () => {
+    const row = (id, cells, grey) => '<tr data-id="' + id + '">' + cells +
+      '<td><button id=e' + id + (grey ? ' disabled' : '') + '>编辑</button>' +
+      '<input id=n' + id + ' value=1></td></tr>';
+    const big = document.createElement('div');
+    const cells = Array.from({length:6}, () => '<td onclick="void 0">a</td>').join('');
+    const buttons = '<td><button>查看</button><button>删除</button></td>';
+    big.innerHTML = '<div id=bar><button id=save0 disabled>保存</button><input id=free value=1></div>' +
+      '<span id=tab>tab</span><button id=lock>lock</button><table><tbody>' +
+      Array.from({length:60}, (_, i) => row(600 + i, cells, i === 55)).join('') +
+      Array.from({length:100}, (_, i) => row(700 + i, buttons, i === 90)).join('') +
+      '</tbody></table>';
+    m.append(big);
+    for (const id of ['free', 'n655', 'n790', 'n601']) el(id).addEventListener('input', () => sendSoon());
+    el('tab').addEventListener('click', () => { el('tab').className = 'c' + Math.random(); });
+    el('lock').onclick = () => { el('e601').disabled = true; };
+  };
+  // Fewer buttons than the scan reads, among more onclick cells than it does.
+  el('mkcells').onclick = () => {
+    const table = document.createElement('table');
+    table.innerHTML = '<tbody>' + Array.from({length:60}, () =>
+      '<tr>' + Array.from({length:6}, () => '<td onclick="void 0">a</td>').join('') + '</tr>').join('') +
+      '<tr><td><button id=late style="display:none">late</button></td></tr></tbody>';
+    main.append(table);
+  };
+  const m = main;
   fetch('/api/rows').then(response => response.json());
   const sheet = () => Object.assign(document.createElement('link'), {rel:'stylesheet', href:'/reveal.css'});
   window.addSheet = () => document.head.appendChild(sheet());
@@ -189,6 +242,12 @@ const app = `addEventListener('DOMContentLoaded', () => {
     () => el('f2').name = 'row_509',
     () => el('off2').value = '510',
     () => el('li1').value = 2,
+    // A page giving a word something to do, and taking a grey button away.
+    () => el('word541').setAttribute('onclick', 'edit541()'),
+    () => el('word541').dataset.action = 'edit',
+    () => el('edit542').remove(),
+    () => el('edit542').style.display = 'none',
+    () => el('edit542').textContent = 'x',
   ];
   window.touch = () => { el('edit').style.color = 'red'; };
   // As a client library sends: from a promise, with no caller left on the stack.
@@ -214,6 +273,10 @@ const html = `<!doctype html><html><head><meta charset=utf-8>
 <style>.off{display:none}.menu .pop{display:none}.menu:hover .pop{display:block}</style>
 <script src="/app.js"></script></head><body><main></main></body></html>`;
 
+const frame = `<!doctype html><html><head><meta charset=utf-8>
+<script src="/_xshield/visitor-v1.js" data-page="${page_}" data-business="1" data-xhr="self"></script>
+</head><body><button id=inner>审批</button></body></html>`;
+
 async function open(browser) {
   const context = await browser.newContext({serviceWorkers:'block'});
   const page = await context.newPage();
@@ -227,6 +290,7 @@ async function open(browser) {
     if (line) reports.push(JSON.parse(decodeURIComponent(line)));
     const [type, body] = url.pathname === '/' ? ['text/html', html]
       : url.pathname === '/_xshield/visitor-v1.js' ? ['text/javascript', hook]
+      : url.pathname === '/frame' ? ['text/html', frame]
       : url.pathname === '/reveal.css' ? ['text/css', '#off{display:inline}']
       : url.pathname === '/app.js' ? ['text/javascript', app]
       : ['application/json', url.pathname === '/api/rows' ? '[{"id":502},{"id":503}]' : '{}'];
@@ -685,6 +749,148 @@ async function main() {
       await sent;
       const item = tab.reports.at(-1).items.find(i => i.object === '533' && i.action === 'approve');
       assert.equal(item?.clicked, true, 'typing a character with AltGr in a dialog is not mistaken for a shortcut');
+      await tab.context.close();
+      checks++;
+    }
+    // The box of a record answers no better than the record's own grey button,
+    // and says so when something outside the page got that button out of the way.
+    const report = async (name, act, box, pick, expected) => {
+      const tab = await open(browser);
+      await act(tab);
+      await tab.page.waitForTimeout(50);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click(box);
+      await tab.page.keyboard.type('3');
+      await sent;
+      const found = pick(tab.reports.at(-1));
+      assert.deepEqual(found && [found.state, found.tamper || 'none'], expected, name);
+      assert.deepEqual(tab.errors, [], name);
+      await tab.context.close();
+      checks++;
+    };
+    const item = (object, action = 'edit') => sent =>
+      sent.items.find(i => i.object === object && i.action === action);
+    const nothing = async () => {};
+    const button = sent => sent.button;
+    const made = act => async tab => {
+      await tab.page.click('#mk');
+      await act(tab);
+    };
+    const console_ = expression => tab => tab.run(expression);
+    const panel = (selector, method, extra) => async tab =>
+      tab.cdp.send(method, {nodeId:await tab.node(selector), ...extra});
+    const words = async tab => {
+      const {node} = await tab.cdp.send('DOM.describeNode', {nodeId:await tab.node('#edit542'), depth:1});
+      const {nodeIds} = await tab.cdp.send('DOM.pushNodesByBackendIdsToFrontend',
+        {backendNodeIds:[node.children[0].backendNodeId]});
+      await tab.cdp.send('DOM.setNodeValue', {nodeId:nodeIds[0], value:'x'});
+    };
+    await report('a greyed link outranks the box beside it', nothing, '#box540', item('540'), ['disabled', 'none']);
+    await report('a greyed button outranks the box beside it', nothing, '#box542', item('542'), ['disabled', 'none']);
+    for (const [name, act, cause] of [
+      ['elements panel hides a grey button', panel('#edit542', 'DOM.setAttributeValue',
+        {name:'style', value:'display:none'}), 'dom_edit'],
+      ['elements panel deletes a grey button', panel('#edit542', 'DOM.removeNode'), 'dom_edit'],
+      ['elements panel hides the cell of a grey button',
+        panel('[data-id="542"] td+td', 'DOM.setAttributeValue', {name:'hidden', value:''}), 'dom_edit'],
+      ['console deletes a grey button', console_("document.getElementById('edit542').remove()"), 'script'],
+      ['console moves a grey button away', console_(
+        "document.getElementById('spare543').append(document.getElementById('edit542'))"), 'script'],
+      ['console hides a grey button with a rule of its own', console_(
+        "document.getElementById('edit542').className = 'x';" +
+        "document.head.insertAdjacentHTML('beforeend', '<style>.x{display:none}</style>')"), 'script'],
+    ]) await report(name, act, '#box542', item('542'), ['enabled', cause]);
+    await report('the page hiding its own grey button leaves the box to speak',
+      tab => tab.page.click('#hide542'), '#box542', item('542'), ['enabled', 'none']);
+    await report('the page removing its own grey button leaves the box to speak',
+      tab => tab.page.click('#remove542'), '#box542', item('542'), ['enabled', 'none']);
+    // Chrome's "edit as HTML" patches the button where it stands.
+    await report('elements panel editing a grey button as HTML changes nothing', panel('#edit542',
+      'DOM.setOuterHTML', {outerHTML:'<button id=edit542 disabled>x</button>'}), '#box542', item('542'),
+      ['disabled', 'none']);
+    // A grey button reworded where it stands is still that button: a
+    // translator must not cost a person anything.
+    await report('elements panel rewording a grey button changes nothing', words, '#box542', item('542'),
+      ['disabled', 'none']);
+    await report('a translator rewriting the whole page changes nothing', console_(
+      "for (const el of document.querySelectorAll('button, td')) for (const child of [...el.childNodes]) " +
+      "if (child.nodeType === 3) { const font = document.createElement('font'); font.textContent = 'zz'; " +
+      "child.replaceWith(font); }"), '#box542', item('542'), ['disabled', 'none']);
+    await report('the page drawing its row again leaves no mark', tab => tab.page.click('#redraw542'),
+      '#box542', item('542'), ['disabled', 'none']);
+    await report('the page replacing a whole row leaves no mark', tab => tab.page.click('#refresh542'),
+      '#box542', item('542'), ['enabled', 'none']);
+    // A grey toolbar button taken away, answered for by a shortcut.
+    await report('a shortcut says so when the grey toolbar button is hidden',
+      made(panel('#save0', 'DOM.setAttributeValue', {name:'style', value:'display:none'})), '#free', button,
+      ['enabled', 'dom_edit']);
+    {
+      const tab = await open(browser);
+      await tab.page.click('#mk');
+      await tab.cdp.send('DOM.removeNode', {nodeId:await tab.node('#save0')});
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.locator('#bar').click({position:{x:1, y:1}});
+      await tab.page.keyboard.press('Control+s');
+      await tab.page.evaluate(() => sendSoon());
+      await sent;
+      const found = button(tab.reports.at(-1));
+      assert.deepEqual([found?.action, found?.state, found?.tamper, found?.untouched],
+        ['edit', 'enabled', 'dom_edit', undefined], 'Ctrl+S after a grey save button was deleted');
+      await tab.context.close();
+      checks++;
+    }
+    // A handler added from outside turns a plain word into a control.
+    for (const [name, act, cause] of [
+      ['elements panel adds a handler to a word', panel('#word541', 'DOM.setAttributeValue',
+        {name:'onclick', value:'edit541()'}), 'dom_edit'],
+      ['console adds a handler to a word', console_(
+        "document.getElementById('word541').setAttribute('onclick', 'edit541()')"), 'script'],
+    ]) {
+      const tab = await open(browser);
+      await act(tab);
+      const sent = tab.page.waitForResponse(origin + '/api/x');
+      await tab.page.click('#word541');
+      await sent;
+      const found = item('541')(tab.reports.at(-1));
+      assert.deepEqual([found?.clicked, found?.tamper], [true, cause], name);
+      await tab.context.close();
+      checks++;
+    }
+    await report('a grey toolbar button outranks a free box', made(nothing), '#free', button, ['disabled', 'none']);
+    await report('a free box says so when the grey toolbar button is deleted',
+      made(panel('#save0', 'DOM.removeNode')), '#free', button, ['enabled', 'dom_edit']);
+    await report('a grey button is heard past a table of cells with onclick', made(nothing), '#n655',
+      item('655'), ['disabled', 'none']);
+    await report('a grey button is heard past the scan limit', made(nothing), '#n790', item('790'),
+      ['disabled', 'none']);
+    await report('a grey button is heard after many clicks that sent nothing', made(async tab => {
+      for (let i = 0; i < 12; i++) await tab.page.click('#tab');
+      await tab.page.click('#lock');
+    }), '#n601', item('601'), ['disabled', 'none']);
+    await expect('a button after many onclick cells is still measured', ['script'], async tab => {
+      await tab.page.click('#mkcells');
+      await tab.run("document.getElementById('late').style.display = ''");
+    });
+    // A click borrowed from a frame ends by that frame's clock: a document
+    // opened later counts from a later start.
+    {
+      const tab = await open(browser);
+      await tab.page.waitForTimeout(3000);
+      await tab.page.evaluate(() => {
+        const frame = document.createElement('iframe');
+        frame.id = 'child';
+        frame.src = '/frame';
+        document.body.append(frame);
+      });
+      const inner = tab.page.frameLocator('#child').locator('#inner');
+      await inner.click();
+      await tab.page.evaluate(() => sendSoon());
+      await tab.page.waitForTimeout(100);
+      assert.equal(tab.reports.at(-1).button?.action, 'approve', 'the click of a frame is borrowed');
+      await tab.page.waitForTimeout(2500);
+      await tab.page.evaluate(() => sendSoon());
+      await tab.page.waitForTimeout(100);
+      assert.equal(tab.reports.at(-1).button, undefined, 'a borrowed click expires as it would at home');
       await tab.context.close();
       checks++;
     }

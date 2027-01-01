@@ -709,10 +709,19 @@
   function reword({target, attributeName:name, oldValue}) {
     const value = target.getAttribute(name);
     if (oldValue === value) return;
+    if (greyed.has(target) && (told.includes(name) || name.startsWith('data-')) && !foreign(target, name)) {
+      relabel(target);
+    }
     const data = name.startsWith('data-');
     if (!data && name !== 'class' && !told.includes(name)) return;
     if (oldValue === null) {
-      if (foreign(target, name)) foreignOwn.set(target, (foreignOwn.get(target) || new Set()).add(name));
+      let cause = foreign(target, name);
+      if (cause && data && writes.get(target)?.has('dataset')) cause = foreign(target, 'dataset');
+      if (!cause) return;
+      foreignOwn.set(target, (foreignOwn.get(target) || new Set()).add(name));
+      // Added from outside, these give an element something to do that the
+      // page never gave it, and may make a plain word into a control.
+      if (/^(?:onclick|data-action|data-operation)$/.test(name) && target.matches(controls)) taint(target, cause);
       return;
     }
     if (foreignOwn.get(target)?.has(name)) return;
@@ -944,8 +953,16 @@
   // A link without an address is how several libraries draw a row's actions.
   // Old pages write the press straight into the tag instead of using one of
   // these elements, on a word, a picture or a cell.
-  const controls = 'button,a,input,textarea,select,[contenteditable=true],[role=button],[role=link],[role=menuitem],[role=textbox],[role=switch],[data-action],[data-operation],' +
+  const plain = 'button,a,input,textarea,select,[contenteditable=true],[role=button],[role=link],[role=menuitem],' +
+    '[role=textbox],[role=switch],[data-action],[data-operation]';
+  const controls = plain + ',' +
     ['span', 'img', 'i', 'em', 'b', 'strong', 'u', 'font', 'svg', 'td', 'div', 'p', 'area'].map(tag => tag + '[onclick]').join();
+  // Old pages put onclick on every cell of a table. Those must not push the
+  // real buttons out of the bounded set that is measured.
+  function listed(root) {
+    const found = [...root.querySelectorAll(controls)];
+    return [...found.filter(el => el.matches(plain)), ...found.filter(el => !el.matches(plain))].slice(0, maxControls);
+  }
   // A box drawn around other controls is not a control of its own.
   const lone = el => !el.matches('[onclick]:not(button,a,input)') || !el.querySelector(controls);
   // What a person picks a value with, as opposed to types one into.
@@ -995,7 +1012,8 @@
     if (localContext && el.matches('form[data-order-id] select[name=option]')) return;
     const target = bare(el) ? undefined : link(el);
     if ((el.matches('a[href]') && !target && !bare(el)) || !lone(el)) return;
-    const verb = controlAction(el, target) || (clicked && (pressable(el) || el.matches(choosing) || forced) ? 'unknown' : undefined);
+    const verb = greyed.get(el)?.verb || controlAction(el, target) ||
+      (clicked && (pressable(el) || el.matches(choosing) || forced) ? 'unknown' : undefined);
     if (!verb) return;
     const row = objectIn(el);
     if (row === null) return;
@@ -1009,12 +1027,44 @@
     if (!data) return;
     const state = availability(el, clicked);
     if (state === 'enabled' || state === 'disabled') data.shown = true;
-    const cause = state === 'enabled' && (ref?.moved || tampered.get(el));
+    const cause = state === 'enabled' && (ref?.moved || tampered.get(el) || (fills(el) && veiledFor(el, verb)));
     return {source: data.source, object, action: verb, state, ...(cause && {tamper: cause})};
   }
 
   // Which controls became usable through a change the page did not make.
   const tampered = new Map(), usable = new WeakMap(), home = new WeakMap();
+  // A record's own grey button says no to its boxes for as long as it is
+  // there: what each grey button was read to name, and what a record lost
+  // when something outside the page hid, removed or moved its button.
+  const greyed = new WeakMap(), veiled = new WeakMap(), unplaced = new Map();
+  const recordOf = el => el.closest(rows) || holderOf(el);
+  const verbOf = el => controlAction(el, bare(el) ? undefined : link(el));
+  function read(el, now, cause) {
+    // Words rewritten from outside (a translator, an edit in place) do not
+    // change which button a grey one is, so the first reading stands.
+    if (now === 'disabled' && !greyed.has(el) && !fills(el)) {
+      const verb = verbOf(el);
+      // `alone`: it named no record, so it may be stood in for anywhere. Asked
+      // now, while the page is as its own code left it.
+      if (verb) greyed.set(el, {verb, alone: objectIn(el) === undefined});
+    } else if (now !== 'disabled' && !cause) greyed.delete(el);
+    usable.set(el, now);
+  }
+  // The page itself gave a grey button other words.
+  function relabel(el) {
+    if (greyed.delete(el) && usable.get(el) === 'disabled') read(el, 'disabled');
+  }
+  // `near` is where the button was.
+  function veil(button, near, cause) {
+    const held = greyed.get(button);
+    if (!held) return;
+    touched = dirty = true;
+    if (held.alone) unplaced.set(location.pathname + ' ' + held.verb, cause);
+    const record = recordOf(near);
+    if (record) veiled.set(record, (veiled.get(record) || new Map()).set(held.verb, cause));
+  }
+  const veiledFor = (el, verb) => veiled.get(recordOf(el))?.get(verb);
+
   // The row or numbered box a control sits in.
   function holderOf(el) {
     for (let n = el, i = 0; n && i < 12; n = n.parentElement, i++) {
@@ -1052,9 +1102,12 @@
       pendingStyles ||= cause;
       return;
     }
-    for (const el of [...document.querySelectorAll(controls)].slice(0, maxControls)) {
+    for (const el of listed(document)) {
       const before = usable.get(el);
-      if (before !== undefined && before !== 'enabled' && availability(el) === 'enabled') taint(el, cause);
+      if (before === undefined || before === 'enabled') continue;
+      const now = availability(el);
+      if (now === 'enabled') taint(el, cause);
+      else if (now === 'hidden' && before === 'disabled') veil(el, el, cause);
     }
   }
   function inspect(records) {
@@ -1064,11 +1117,7 @@
     // ancestor (a translator marking <html>) cannot override the page's own.
     function blame(root, cause, added, lifted) {
       if (root.nodeType !== 1) return;
-      const found = root.matches(controls) ? [root] : [];
-      for (const el of root.querySelectorAll(controls)) {
-        if (found.length >= maxControls) break;
-        found.push(el);
-      }
+      const found = root.matches(controls) ? [root, ...listed(root)] : listed(root);
       for (const el of found) {
         if (causes.size >= maxControls && !causes.has(el)) continue;
         let distance = 0;
@@ -1083,6 +1132,8 @@
       const target = record.target;
       if (record.type === 'characterData') {
         if (target.parentNode?.nodeName === 'STYLE') styles ||= foreign(target.parentNode, 'text');
+        const held = target.parentElement?.closest(controls);
+        if (held && greyed.has(held) && !foreign(target, 'text')) relabel(held);
         continue;
       }
       if (record.type === 'attributes') {
@@ -1112,8 +1163,20 @@
         blame(node, cause, true, false);
       }
       for (const node of record.removedNodes) {
-        if (cause && (sheetNode(node) || target.nodeName === 'STYLE')) styles ||= cause;
+        if (!cause) continue;
+        if (sheetNode(node) || target.nodeName === 'STYLE') styles ||= cause;
+        if (node.nodeType !== 1) continue;
+        for (const el of [node, ...[...node.querySelectorAll(controls)].slice(0, maxControls)]) {
+          // A button that left with its whole row leaves no box behind.
+          const row = el.closest(rows);
+          if (target.contains(el) || (row && node.contains(row))) continue;
+          // A move is judged by who put it where it went.
+          const by = el.isConnected ? foreign(el.parentNode, 'children') : cause;
+          if (by) veil(el, target, by);
+        }
       }
+      const held = !cause && target.closest?.(controls);
+      if (held && greyed.has(held)) relabel(held);
     }
     if (document.visibilityState === 'hidden') {
       for (const [el, found] of causes) {
@@ -1121,6 +1184,7 @@
           // The page's own change: forget the old state, not blame it later.
           pending.delete(el);
           usable.delete(el);
+          greyed.delete(el);
         } else if (pending.size < maxControls || pending.has(el)) pending.set(el, found);
         else overflowed ||= found.cause;
       }
@@ -1133,7 +1197,8 @@
     pendingStyles = undefined;
     for (const [el, {cause, added, lifted}] of causes) {
       const before = usable.get(el), now = availability(el);
-      usable.set(el, now);
+      if (cause && now === 'hidden' && before === 'disabled') veil(el, el, cause);
+      read(el, now, cause);
       if (added) {
         const holder = holderOf(el);
         // Moved by something else, it now speaks for another record.
@@ -1152,17 +1217,23 @@
   // Controls that became usable with no element change may have had their
   // style rules edited.
   function measure(check) {
-    const risen = [];
-    for (const el of [...document.querySelectorAll(controls)].slice(0, maxControls)) {
+    const risen = [], gone = [];
+    for (const el of listed(document)) {
       const before = usable.get(el), now = availability(el);
-      usable.set(el, now);
       if (!home.has(el)) home.set(el, holderOf(el));
       if (check && before !== undefined && before !== 'enabled' && now === 'enabled') risen.push(el);
+      if (check && now === 'hidden' && before === 'disabled') gone.push(el);
+      else read(el, now);
     }
-    if (check && !risen.length) return;
+    if (check && !risen.length && !gone.length) return;
     const cause = outside ? 'script' : 'dom_edit';
     outside = false;
-    if (learnRules() && check) for (const el of risen) taint(el, cause);
+    const rewritten = learnRules() && check;
+    if (rewritten) for (const el of risen) taint(el, cause);
+    for (const el of gone) {
+      if (rewritten) veil(el, el, cause);
+      read(el, 'hidden', rewritten && cause);
+    }
   }
   let loaded = false;
   const canary = new MutationObserver(inspect);
@@ -1376,7 +1447,8 @@
   function filled(el) {
     let act;
     if (!el.closest(overlays)) try {
-      const item = itemFor(el, new Map(), true), state = availability(el, true), tamper = tampered.get(el);
+      const item = itemFor(el, new Map(), true), state = availability(el, true);
+      const tamper = tampered.get(el);
       if (item) act = {item:{...item, clicked:true}};
       else if (objectIn(el) === undefined && controlAction(el) === 'edit') {
         act = {button:{action:'edit', state, ...(tamper ? {tamper} : clean() && {untouched:true})}};
@@ -1384,12 +1456,21 @@
       if (act) act = done(act, el, 5000);
     } catch { act = undefined; }
     interaction = act;
+    // Measure before the next report: a button may have gone from beside it.
+    acted = true;
   }
   addEventListener('input', event => {
     if (event.isTrusted && event.target instanceof Element && textual(event.target)) filled(event.target);
   }, true);
-  function scan() {
-    const found = new Map(), menus = new Map(), nodes = [];
+  // The row of the last act a scan was made for, and when a scan last ran.
+  let pinned, scannedAt = 0;
+  // `focus` is the control just used. The controls of its row are read even on
+  // a page too large to read whole: its own grey button must be heard.
+  function scan(focus) {
+    const found = new Map(), menus = new Map();
+    pinned = focus instanceof Element ? focus.closest(rows) : null;
+    const nodes = pinned ? [...pinned.querySelectorAll(controls)].slice(0, 32) : [];
+    const first = new Set(nodes), marked = [];
     const walker = document.createTreeWalker(document, NodeFilter.SHOW_ELEMENT);
     for (let i = 0; i < 4096 && nodes.length < maxControls; i++) {
       const el = walker.nextNode();
@@ -1399,8 +1480,11 @@
         const key = el.getAttribute('aria-controls');
         if (key.length < 64) menus.set(key, menus.has(key) ? null : objectIn(el));
       }
-      if (el.matches(controls)) nodes.push(el);
+      if (first.has(el) || !el.matches(controls)) continue;
+      if (el.matches(plain)) nodes.push(el);
+      else if (marked.length < maxControls) marked.push(el);
     }
+    nodes.push(...marked.slice(0, Math.max(0, maxControls - nodes.length)));
     // A key whose only entries so far are fillable fields, switches or other
     // choices, not pushbuttons (a date picker's input beside a row's "edit"):
     // a box speaks for the record only until a real, visible button for the
@@ -1411,17 +1495,20 @@
     for (const el of nodes) {
       scanCost += 16;
       const item = itemFor(el, menus);
+      // A grey button stays one, whatever has since been written on it.
+      const field = fills(el) && !greyed.has(el);
       if (!item) {
         // A toolbar or a form's own "save" names no record of its own; what
         // it currently says is still worth keeping, by its verb, for the
         // object-less button evidence a click on it (or on a field beside it)
         // produces later.
-        const verb = !fills(el) && pressable(el) && objectIn(el) === undefined && controlAction(el);
+        const verb = !field && (pressable(el) || greyed.has(el)) && objectIn(el) === undefined &&
+          (greyed.get(el)?.verb || controlAction(el));
         if (verb && spoken.get(verb) !== 'enabled') spoken.set(verb, availability(el));
         continue;
       }
       const key = item.object + ':' + item.action;
-      const other = found.get(key), box = fills(el) || !pressable(el);
+      const other = found.get(key), box = field;
       // The edge accepts one entry per (object, action). Only an explicitly
       // selected control can break a tie between distinct response IDs.
       if (other === null || (other && other.source !== item.source)) {
@@ -1451,6 +1538,7 @@
     for (const key of sent.keys()) if (!found.has(key)) sent.delete(key);
     snapshot = found;
     dirty = false;
+    scannedAt = performance.now();
     return menus;
   }
   // What a record's own button for this, or a page-level one with no record,
@@ -1478,7 +1566,10 @@
   // answers from a scan older than the act it judges; `said` keeps that
   // answer for `overruled` to compare against what a later report asks for.
   function done(part, el, lasts) {
-    if (dirty && scanCost < 16384 && interaction?.el !== el) scan();
+    // A person acts a few times a second at most, so this is not held to the
+    // budget of passive scans. Typing in one box scans once a second.
+    const row = el.closest(rows);
+    if ((dirty || (row && row !== pinned)) && !(interaction?.el === el && performance.now() - scannedAt < 1000)) scan(el);
     const act = {...part, el, at: performance.now()};
     return {...act, said: buttonSays(act), until: act.at + lasts};
   }
@@ -1505,12 +1596,25 @@
     const unseen = observer.takeRecords();
     rename(unseen);
     if (unseen.length) dirty = true;
-    if (dirty && ((clicked && now - clicked.at < 1000) || scanCost < 16384)) scan();
+    if (dirty && ((clicked && now - clicked.at < 1000) || scanCost < 16384)) scan(clicked?.el);
+    // A box or a shortcut stands in for a button. One that something outside
+    // the page got out of the way, perhaps since the act, is still missed.
+    let lost;
+    if (clicked?.el instanceof Element && (clicked.key || fills(clicked.el))) {
+      lost = clicked.item ? veiledFor(clicked.el, clicked.item.action) : veiledFor(clicked.el, clicked.button.action) ||
+        unplaced.get(location.pathname + ' ' + clicked.button.action);
+    }
     const stamp = {v:1, page, seq:++seq, prefetch, items:[]};
     if (scripted) stamp.scripted = true;
     // The state at the click, as for a record's control - unless its record's
     // own button has since said otherwise, and this act may no longer use it.
-    if (clicked?.button) stamp.button = {...clicked.button, ...(overruled(clicked, scripted) && {state: buttonSays(clicked)})};
+    if (clicked?.button) {
+      stamp.button = {...clicked.button, ...(overruled(clicked, scripted) && {state: buttonSays(clicked)})};
+      if (lost && stamp.button.state === 'enabled') {
+        stamp.button.tamper ||= lost;
+        delete stamp.button.untouched;
+      }
+    }
     if (overflowed) stamp.tamper = overflowed;
     // A toolbar acts on rows that carry no control of their own.
     for (const row of shifted) {
@@ -1536,7 +1640,7 @@
       // scan reads a combobox or date picker without knowing it was just
       // pressed (see availability()'s pressed argument), so it alone must
       // never downgrade a click's own reading to unknown.
-      const known = snapshot.get(preferred), tamper = known?.tamper || current.tamper;
+      const known = snapshot.get(preferred), tamper = known?.tamper || current.tamper || lost;
       // A later answer may have listed the record again.
       entries.unshift([preferred, {...current, ...(known && {source:known.source}),
         ...(overruled(clicked, scripted) && {state: buttonSays(clicked)}), ...(tamper && {tamper})}]);
@@ -1565,8 +1669,9 @@
   // recent click itself, not a whole report: the asking frame keeps its own
   // items and bindings. Only reachable through the frame tree, never across tabs.
   try { window.__xshieldClick = () => {
-    const now = performance.now();
-    return interaction && now < interaction.until ? interaction : undefined;
+    if (!interaction || performance.now() >= interaction.until) return;
+    interaction.clock ||= () => performance.now();
+    return interaction;
   }; } catch {}
   // The nearest click held by a sibling frame, when this document has none.
   // The top frame is its own starting point everywhere but here: queued as
@@ -1591,7 +1696,8 @@
   }
   // A click lasts while what it set off is still being answered.
   function answered(click) {
-    if (click) click.until = Math.min(click.at + 10000, Math.max(click.until, performance.now() + 1000));
+    const now = click && (click.clock?.() ?? performance.now());
+    if (click) click.until = Math.min(click.at + 10000, Math.max(click.until, now + 1000));
   }
 
   function local(url) {
