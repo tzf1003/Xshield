@@ -76,7 +76,7 @@
   function attribute(node, name) {
     name = String(name).toLowerCase();
     if (gates.includes(name) || told.includes(name) || picks.includes(name) || name === 'id' ||
-        name.startsWith('data-')) wrote(node, name);
+        name === 'contenteditable' || name.startsWith('data-')) wrote(node, name);
   }
   function method(type, name, note) {
     const original = type?.prototype[name];
@@ -108,6 +108,7 @@
   setter(window.HTMLTextAreaElement, 'readOnly', el => wrote(el, 'readonly'));
   setter(HTMLElement, 'hidden', el => wrote(el, 'hidden'));
   setter(HTMLElement, 'inert', el => wrote(el, 'inert'));
+  setter(HTMLElement, 'contentEditable', el => wrote(el, 'contenteditable'));
   setter(Element, 'ariaDisabled', el => wrote(el, 'aria-disabled'));
   setter(Element, 'ariaHidden', el => wrote(el, 'aria-hidden'));
   setter(Element, 'ariaReadOnly', el => wrote(el, 'aria-readonly'));
@@ -365,7 +366,7 @@
   let outside = false;
   // A media list does not say which sheet it belongs to.
   function restyle(sheet) {
-    sightOf = undefined;
+    sightOf = sightSeen = undefined;
     if (writtenAll || (sheet && written.has(sheet))) return;
     if (!fromPage(capture().stack)) {
       outside = true;
@@ -411,49 +412,145 @@
   setter(window.CSSStyleRule, 'selectorText', rule => restyle(rule.parentStyleSheet));
   // Whether a control is in sight is for the page to say: by an element's own
   // style and the rules of its sheets, read again once a sheet has come, gone
-  // or changed. Nothing is certain while a sheet cannot be read.
+  // or changed. Where nobody can tell, the page is not doubted.
   const sight = {display: 'none', visibility: 'hidden', opacity: '0', 'content-visibility': 'hidden'};
   const declared = /(?:^|;)\s*(display|visibility|opacity|content-visibility)\s*:([^;]*)/gi;
-  // Each of these an element's own style sets, and whether that hides it. Read
-  // from the text: asking the object would redefine a dozen properties on it.
-  function inlineSight(box) {
-    const found = new Map();
+  const saying = (property, value, strong) => ({property, strong, hides: property === 'opacity' ?
+    parseFloat(value) <= 0 : value.toLowerCase() === sight[property], vague: /^(?:inherit|revert|revert-layer)$|var\(/i.test(value)});
+  // Each of these that an element's own style sets. Read from the text: asking
+  // the object would redefine a dozen properties on it.
+  function inlineSight(box, property) {
+    let last;
     for (const [, name, text] of (box.getAttribute('style') || '').matchAll(declared)) {
-      const property = name.toLowerCase(), value = text.replace(/!\s*important/i, '').trim().toLowerCase();
-      found.set(property, property === 'opacity' ? value !== '' && Number(value) === 0 : value === sight[property]);
+      const strong = /!\s*important/i.test(text);
+      if (name.toLowerCase() === property && (strong || !last?.strong)) last = saying(property, text.replace(/!.*/, '').trim(), strong);
     }
-    return found;
+    return last;
+  }
+  // The end of a string, a bracket or an escape that starts here.
+  function past(text, i) {
+    const open = text[i];
+    if (open === '\\') return i + 2;
+    if (open === '"' || open === "'") {
+      for (i++; i < text.length && text[i] !== open; i++) if (text[i] === '\\') i++;
+    } else if (open === '(' || open === '[') {
+      for (i++; i < text.length && text[i] !== ')' && text[i] !== ']';) i = past(text, i);
+    }
+    return i + 1;
+  }
+  function split(text, at) {
+    const parts = [];
+    let from = 0;
+    for (let i = 0; i < text.length; i = past(text, i)) if (at.test(text[i])) { parts.push(text.slice(from, i)); from = i + 1; }
+    return [...parts, text.slice(from)].map(part => part.trim()).filter(Boolean);
+  }
+  // How much a selector weighs. `:is`, `:not` and `:has` weigh as much as the
+  // heaviest they hold, and `:where` weighs nothing.
+  const heaviest = text => Math.max(0, ...split(text, /,/).map(weight));
+  function weight(text) {
+    const word = /(?:\\[^]|[\w-]|[^\x00-\x7f])+/y;
+    let sum = 0;
+    for (let i = 0; i < text.length;) {
+      const mark = text[i], twice = mark === ':' && text[i + 1] === ':';
+      if (mark === '[') { sum += 1e3; i = past(text, i); continue; }
+      word.lastIndex = i + (twice ? 2 : /[#.:]/.test(mark) ? 1 : 0);
+      const name = word.exec(text)?.[0];
+      if (!name) { i++; continue; }
+      i = word.lastIndex;
+      const end = text[i] === '(' ? past(text, i) : i, held = text.slice(i + 1, end - 1);
+      i = end;
+      if (mark === '#') sum += 1e6;
+      else if (mark === '.') sum += 1e3;
+      else if (mark !== ':' || twice) sum += 1;
+      else if (/^(?:is|not|has)$/i.test(name)) sum += heaviest(held);
+      else if (!/^where$/i.test(name)) sum += 1e3 + (/^nth-/i.test(name) ? heaviest(held.split(/\sof\s/i)[1] || '') : 0);
+    }
+    return sum;
+  }
+  // What an element needs to have for a selector to meet it.
+  function keyOf(selector) {
+    const last = (split(selector, /[\s>+~]/).pop() || '').replace(/[[(][^]*[\])]/, '');
+    const [, mark = '', name] = /([#.])((?:[\w-]|[^\x00-\x7f])+)(?!\\)/.exec(last) || [];
+    return last.includes('\\') ? '*' : name ? mark + name.toLowerCase() : /^[\w-]+/.exec(last)?.[0].toLowerCase() || '*';
   }
   const styleOf = window.CSSStyleRule && Object.getOwnPropertyDescriptor(CSSStyleRule.prototype, 'style')?.get;
-  function pageRule(box, property, hides) {
+  // Nobody works on paper: what a rule does to the print view is no word on
+  // what the page shows.
+  const printed = matchMedia('print');
+  // There the two words trade places, so the rest of a query still counts.
+  const applies = media => !media || matchMedia(!printed.matches ? media :
+    media.replace(/\b(?:print|screen)\b/gi, word => /^p/i.test(word) ? 'screen' : 'print')).matches;
+  const kindOf = (rule, name) => !!window[name] && rule instanceof window[name];
+  // Whether the page's sheets can be read, as they are now. Looked at once in
+  // a turn: nobody else's code runs in between.
+  let sightSeen;
+  function readSight() {
+    if (sightSeen !== undefined) return sightSeen;
+    queueMicrotask(() => { sightSeen = undefined; });
     try {
-      const own = [...document.styleSheets].filter(sheet => !strange.has(sheet) && !strange.has(sheet.ownerNode));
-      const now = own.flatMap(sheet => [sheet, sheet.cssRules.length]);
-      if (now.length !== sightOf?.length || now.some((part, i) => part !== sightOf[i])) {
-        sightRules = [];
-        const read = (rules, around) => {
-          for (const rule of rules) {
-            const selector = rule instanceof CSSStyleRule ?
-              rule.selectorText.replaceAll('&', ':is(' + around + ')') : undefined;
-            if (selector) {
-              const style = styleOf.call(rule);
-              for (const property in sight) {
-                const value = style.getPropertyValue(property);
-                if (value) sightRules.push({selector, property, hides: value === sight[property], strong: !!style.getPropertyPriority(property)});
+      const own = sheets().filter(sheet => !sheet.disabled && !strange.has(sheet) && !strange.has(sheet.ownerNode));
+      const now = own.flatMap(sheet => [sheet, sheet.media?.mediaText, sheet.cssRules.length]);
+      if (now.length === sightOf?.length && now.every((part, i) => part === sightOf[i])) return sightSeen = true;
+      const found = new Map();
+      let order = 0;
+      const read = (rules, around, media, layer, doubt) => {
+        for (const rule of rules) {
+          const ruled = kindOf(rule, 'CSSStyleRule'), bare = kindOf(rule, 'CSSNestedDeclarations');
+          const medium = rule.media?.mediaText, layered = kindOf(rule, 'CSSLayerBlockRule') ? rule.name : rule.layerName;
+          const selector = ruled ? rule.selectorText.replaceAll('&', ':is(' + around + ')') : around;
+          if (ruled || bare) {
+            const style = ruled ? styleOf.call(rule) : rule.style;
+            for (const property in sight) {
+              const value = style.getPropertyValue(property);
+              for (const part of value ? split(selector, /,/) : []) {
+                const key = keyOf(part), said = {...saying(property, value, !!style.getPropertyPriority(property)),
+                  selector: part, weight: weight(part), order: order++, media, layer, doubt};
+                if (found.has(key)) found.get(key).push(said); else found.set(key, [said]);
               }
             }
-            read(rule.styleSheet?.cssRules || rule.cssRules || [], selector || around);
-          }
-        };
-        for (const sheet of own) read(sheet.cssRules, ':root');
-        sightOf = now;
+          } else if (kindOf(rule, 'CSSStartingStyleRule') || (kindOf(rule, 'CSSSupportsRule') && !CSS.supports(rule.conditionText))) continue;
+          read(rule.styleSheet?.cssRules || rule.cssRules || [], selector, medium ? [...media, medium] : media,
+            layered === undefined || layered === null ? layer : layer + '/' + (layered || order),
+            doubt || kindOf(rule, 'CSSContainerRule') || kindOf(rule, 'CSSScopeRule'));
+        }
+      };
+      for (const sheet of own) read(sheet.cssRules, ':root', [sheet.media?.mediaText || ''], '', false);
+      [sightRules, sightOf] = [found, now];
+      return sightSeen = true;
+    } catch { return sightSeen = false; }
+  }
+  // Which of the rules that meet an element decides, and what it says: that it
+  // is hidden or shown, nothing, or nothing that can be told here.
+  function decide(rules, own) {
+    let top = rules.filter(rule => rule.strong);
+    if (!top.length && own) top = [own];
+    // A layer gives way to what is in none, unless it insists.
+    else if (top.some(rule => rule.layer)) top = top.filter(rule => rule.layer);
+    if (!top.length) top = rules.filter(rule => !rule.layer);
+    if (!top.length) top = [...rules];
+    if (!top.length) return '';
+    const [first] = top.sort((a, b) => b.weight - a.weight || b.order - a.order);
+    // Which of two layers comes later is not worked out.
+    if (first.vague || top.some(rule => rule.layer !== first.layer && (rule.vague || rule.hides !== first.hides))) return 'unsure';
+    return first.hides ? 'hidden' : 'shown';
+  }
+  // What the page itself says about a box. `pointed`: once the pointer is on it.
+  function said(box, property, pointed) {
+    const own = inlineSight(box, property);
+    if (own?.strong) return decide([], own);
+    if (!readSight()) return 'unsure';
+    const met = [];
+    // Old pages match their classes in any case. A form's field named `id`
+    // stands in front of its `id` property.
+    for (const key of ['*', box.localName, '#' + box.getAttribute('id'), ...[...box.classList].map(name => '.' + name)]) {
+      for (const rule of sightRules.get(key.toLowerCase()) || []) {
+        if (rule.property !== property || !rule.media.every(applies)) continue;
+        try { if (box.matches(pointed ? rule.selector.replaceAll(':hover', ':is(*)') : rule.selector)) met.push(rule); } catch {}
       }
-    } catch { return true; }
-    return sightRules.some(rule => {
-      // Only a strong rule brings out what an element's own style hides.
-      if (rule.property !== property || rule.hides !== hides || (!hides && !rule.strong)) return false;
-      try { return box.matches(rule.selector); } catch { return false; }
-    });
+    }
+    // What may not apply at all must not change the answer.
+    const sure = decide(met.filter(rule => !rule.doubt), own);
+    return met.every(rule => !rule.doubt || decide([rule]) === sure) ? sure : 'unsure';
   }
   // Whether the page itself keeps this out of sight.
   function putAway(el) {
@@ -461,16 +558,34 @@
     for (let box = el; box; box = box.parentElement) {
       const now = getComputedStyle(box);
       for (const property in sight) {
-        if (now.getPropertyValue(property) === sight[property] && (inlineSight(box).get(property) ||
-            box.getAnimations().length || pageRule(box, property, true))) return true;
+        if (now.getPropertyValue(property) === sight[property] &&
+            (['hidden', 'unsure'].includes(said(box, property)) || box.getAnimations().length)) return true;
       }
     }
     return false;
   }
-  // Whether the page hides this by its own style and a rule from elsewhere shows it.
-  const broughtOut = (box, now) => [...inlineSight(box)].some(([property, hides]) =>
-    hides && now.getPropertyValue(property) !== sight[property] && !box.getAnimations().length &&
-    !pageRule(box, property, false));
+  // What only waits for the pointer is not hidden from anybody: the page shows
+  // it as soon as somebody points at its row.
+  function waits(el) {
+    let found = false, owed = false;
+    for (let box = el; box; box = box.parentElement) {
+      const now = getComputedStyle(box);
+      for (const property in sight) {
+        if (now.getPropertyValue(property) !== sight[property]) continue;
+        const own = said(box, property);
+        if (own === 'hidden' && ['shown', ''].includes(said(box, property, true))) {
+          found = true;
+          if (property === 'visibility') owed = false;
+        } else if (own || property !== 'visibility') return false;
+        // Only this one may come from a box further up.
+        else owed = true;
+      }
+    }
+    return found && !owed;
+  }
+  // Whether the page hides this and something from elsewhere shows it.
+  const broughtOut = (box, now) => Object.keys(sight).some(property => now.getPropertyValue(property) !== sight[property] &&
+    said(box, property) === 'hidden' && !box.getAnimations().length);
   // The controls that were found so; the grey ones that are out of sight
   // though the page did not put them away; and those of which it is known what
   // got them out of the way, which the box beside them then tells.
@@ -739,7 +854,7 @@
   }
   function controlAction(el, target) {
     if (el.matches('[role=switch]')) return 'edit';
-    if (el.matches('input:not([type=button],[type=submit]),textarea,select,[contenteditable=true],[role=textbox]')) {
+    if (editor(el, true) || el.matches('input:not([type=button],[type=submit]),textarea,select,[role=textbox]')) {
       if (el.matches('input') && !['text','number','date','time','datetime-local','month','week'].includes(el.type)) return;
       if (sensitive.test([el.name, el.id, el.autocomplete].join(' '))) return;
       return 'edit';
@@ -835,10 +950,26 @@
     const found = root.matches(rows) ? [root] : [...root.querySelectorAll(rows)].slice(0, maxControls);
     for (const row of found) named.set(row, identityOf(row));
   }
+  // What a person types or pastes into an editor of the page is theirs, not a
+  // change of the page. A page that was made editable from elsewhere, as a whole
+  // or a part of it, has no editor there. `self`: whether this is one, as
+  // opposed to a part of one.
+  const editors = '[contenteditable]:not([contenteditable=false i])', lent = new WeakSet();
+  function editor(el, self) {
+    if (self ? !el.matches('[contenteditable=true]') : !el?.isContentEditable || document.designMode === 'on') return false;
+    const host = el.closest(editors);
+    return !!host && !lent.has(host) && host !== document.body && host !== document.documentElement;
+  }
+  function borrow(records) {
+    for (const {attributeName, target} of records) {
+      if (attributeName !== 'contenteditable') continue;
+      if (foreign(target, 'contenteditable')) lent.add(target); else lent.delete(target);
+    }
+  }
   // Whether one change alters what a button would act on.
   function weigh(record) {
     const node = record.target, el = node.nodeType === 1 ? node : node.parentElement;
-    if (touched || !el || el.isContentEditable) return;
+    if (touched || !el || editor(el)) return;
     let cause;
     if (record.type === 'attributes') {
       const name = record.attributeName, data = name.startsWith('data-');
@@ -944,8 +1075,9 @@
     // A greyed button that is out of sight, though the page did not put it
     // away, still says no.
     const gone = () => {
-      if (!(disabled || control.closest('[disabled],[inert],[aria-disabled=true]') || own.pointerEvents === 'none' || own.cursor === 'not-allowed' || disabledClass(control)) ||
-          document.visibilityState === 'hidden' || fills(control) || taken.has(control) || putAway(control)) return 'hidden';
+      if (document.visibilityState === 'hidden') return 'hidden';
+      if (!(disabled || control.closest('[disabled],[inert],[aria-disabled=true]') || own.pointerEvents === 'none' || own.cursor === 'not-allowed' || disabledClass(control))) return waits(control) ? 'enabled' : 'hidden';
+      if (fills(control) || taken.has(control) || putAway(control)) return 'hidden';
       concealed.add(control);
       return 'disabled';
     };
@@ -1048,24 +1180,26 @@
   // A link without an address is how several libraries draw a row's actions.
   // Old pages write the press straight into the tag instead of using one of
   // these elements, on a word, a picture or a cell.
-  const plain = 'button,a,input,textarea,select,[contenteditable=true],[role=button],[role=link],[role=menuitem],' +
+  const typical = 'button,a,input,textarea,select,[role=button],[role=link],[role=menuitem],' +
     '[role=textbox],[role=switch],[data-action],[data-operation]';
-  const controls = plain + ',' +
-    ['span', 'img', 'i', 'em', 'b', 'strong', 'u', 'font', 'svg', 'td', 'div', 'p', 'area'].map(tag => tag + '[onclick]').join();
+  const drawn = ['span', 'img', 'i', 'em', 'b', 'strong', 'u', 'font', 'svg', 'td', 'div', 'p', 'area'].map(tag => tag + '[onclick]').join();
+  const plain = typical + ',[contenteditable=true]', controls = plain + ',' + drawn;
   // Old pages put onclick on every cell of a table. Those must not push the
   // real buttons out of the bounded set that is measured.
   function listed(root) {
     const found = [...root.querySelectorAll(controls)];
     return [...found.filter(el => el.matches(plain)), ...found.filter(el => !el.matches(plain))].slice(0, maxControls);
   }
-  // A box drawn around other controls is not a control of its own.
-  const lone = el => !el.matches('[onclick]:not(button,a,input)') || !el.querySelector(controls);
+  // A box drawn around other controls is not a control of its own, and neither
+  // is a part of the page that only something else made editable.
+  const lone = el => !(el.matches('[onclick]:not(button,a,input)') && el.querySelector(controls)) &&
+    (!el.matches('[contenteditable=true]') || editor(el, true) || el.matches(typical + ',' + drawn));
   // What a person picks a value with, as opposed to types one into.
   const choosing = 'select,input[type=checkbox],input[type=radio],input[type=file],input[type=range],input[type=color],' +
     '[role=combobox],[role=checkbox],[role=radio],[role=option],[role=tab],[role=slider]';
   // What a person types characters into; leaving one filled in counts the
   // same as typing.
-  const textual = el => el.matches('textarea,[contenteditable=true],input:not([type=checkbox],[type=radio],' +
+  const textual = el => editor(el, true) || el.matches('textarea,input:not([type=checkbox],[type=radio],' +
     '[type=range],[type=file],[type=color],[type=button],[type=submit],[type=reset],[type=image])');
   // A field, a choice or a switch: these only stand in for a record's own
   // named button, never outrank it, whatever is done with them.
@@ -1230,6 +1364,9 @@
     }
   }
   function inspect(records) {
+    // A sheet that came or went is read again even within the same turn.
+    if (records.length) sightSeen = undefined;
+    borrow(records);
     const causes = new Map();
     let styles;
     // The write nearest to a control explains it, so an unrelated write on an
@@ -1256,6 +1393,7 @@
         continue;
       }
       if (record.type === 'attributes') {
+        if (record.attributeName === 'contenteditable') continue;
         if (record.attributeName === 'disabled' && sheetNode(target)) {
           styles ||= foreign(target, 'disabled');
           continue;
@@ -1271,12 +1409,12 @@
         blame(target, cause, false, lifted);
         continue;
       }
-      // What a person types or pastes into an editor is theirs, not a change.
-      const cause = target.isContentEditable ? undefined :
+      const cause = editor(target) ? undefined :
         target.nodeName === 'STYLE' ? restated(target, 'children') : foreign(target, 'children');
       for (const node of record.addedNodes) {
         if (cause && node.nodeType === 1) {
           for (const sheet of [node, ...node.querySelectorAll('style,link')]) if (sheetNode(sheet)) strange.add(sheet);
+          for (const host of [node, ...node.querySelectorAll(editors)]) if (host.matches(editors)) lent.add(host);
         }
         if (cause && node.nodeName === 'LINK' && node.rel === 'stylesheet') {
           node.addEventListener('load', () => revealed(cause), {once:true});
@@ -1361,7 +1499,7 @@
   }
   let loaded = false;
   const canary = new MutationObserver(inspect);
-  const watched = {subtree:true, attributes:true, attributeFilter:gates, attributeOldValue:true, characterData:true};
+  const watched = {subtree:true, attributes:true, attributeFilter:[...gates, 'contenteditable'], attributeOldValue:true, characterData:true};
   let measured = 0, acted = false;
   function examine() {
     if (!loaded || document.visibilityState === 'hidden') return;

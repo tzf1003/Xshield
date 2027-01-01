@@ -682,7 +682,9 @@ async function standalone(browser) {
       xhr.send();
     });
   });
-  for (const item of next.traffic.slice(-4)) assert.equal(item.report, undefined, item.path);
+  // A request that the application signs carries the report too; the others
+  // cannot take a header of ours.
+  for (const item of next.traffic.slice(-4)) assert.equal(Boolean(item.report), item.path === '/signed', item.path);
   for (const legacy of [true, false]) {
     const chat = await open({visitor:true, legacy});
     await chat.page.evaluate(() => {

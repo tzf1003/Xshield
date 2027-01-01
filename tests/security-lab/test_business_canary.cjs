@@ -117,7 +117,31 @@ const app = `addEventListener('DOMContentLoaded', () => {
     '<tr data-id="543"><td id=spare543></td></tr></tbody></table>' +
     '<button id=hide542>hide</button><button id=remove542>remove</button><button id=mk>mk</button>' +
     '<button id=redraw542>redraw</button><button id=refresh542>refresh</button><button id=renew542>renew</button>' +
-    '<button id=mkcells>mkcells</button><button id=mk2>mk2</button>');
+    '<button id=mkcells>mkcells</button><button id=mk2>mk2</button><button id=mk3>mk3</button>');
+  // Buttons the page hides or shows by its rules, and editors. Built only for
+  // the cases that want them.
+  el('mk3').onclick = () => {
+    const row = (id, cells, kind = '') => '<tr data-id="' + id + '" class="' + kind + '"><td>' + cells + '</td></tr>';
+    const boxed = (id, button) => row(id, '<input id=box' + id + ' value=1></td><td><button id=e' + id + ' ' + button +
+      '>编辑</button>', button.includes('hov') ? 'hov' : '');
+    const bed = document.createElement('div');
+    bed.innerHTML = '<table><tbody>' + boxed(560, 'class=noprint disabled') + boxed(561, 'class=slimonly disabled') +
+      row(562, '<button id=e562 class=shut>编辑</button>') +
+      row(563, '<button id=e563 class="shut reopened">编辑</button>') +
+      row(564, '<button id=e564 class="shut insists">编辑</button>') +
+      row(565, '<button id=e565 class="shut heavier">编辑</button>') +
+      row(566, '<button id=e566 class=unlayered>编辑</button>') +
+      boxed(567, 'class=hov') + boxed(568, 'class=hov disabled') +
+      boxed(569, 'class=hov style="display:none" disabled') +
+      row(570, '<span id=ed570 contenteditable=true>x</span></td><td><button>编辑</button>') +
+      row(571, '<span id=cell571>1</span></td><td><button>编辑</button>') +
+      row(572, '<span id=cell572>1</span></td><td><button>编辑</button>') + '</tbody></table>';
+    m.append(bed);
+    el('e562').onclick = () => sendSoon();
+    for (const id of [560, 561]) el('box' + id).addEventListener('input', () => sendSoon());
+    el('cell572').onclick = () => { el('cell572').contentEditable = 'true'; el('cell572').focus(); };
+    el('cell572').addEventListener('blur', () => setTimeout(() => sendSoon(), 60));
+  };
   // Grey buttons the page puts out of sight in its own ways, and controls that
   // act on the press. Built only for the cases that want them.
   el('mk2').onclick = () => {
@@ -321,7 +345,11 @@ const html = `<!doctype html><html><head><meta charset=utf-8>
 <script src="/_xshield/visitor-v1.js" data-page="${page_}" data-business="1" data-xhr="self"></script>
 <style>.off{display:none}.menu .pop{display:none}.menu:hover .pop{display:block}
 .away{display:none}.faded{opacity:0}.folded{visibility:hidden}@media (max-width:5000px){.narrow{display:none}}
-@page :first{margin:1cm}</style>
+@page :first{margin:1cm}
+@media print{.noprint{display:none}}@media (max-width:600px){.slimonly{display:none}}
+.shut{display:none}.reopened{display:inline-block}.insists{display:inline-block !important}tbody tr .heavier{display:inline-block}
+@layer low{#e566{display:none}}.unlayered{display:inline-block}
+tr.hov button{visibility:hidden}tr.hov:hover button{visibility:visible}</style>
 <script src="/app.js"></script></head><body><main></main></body></html>`;
 
 const frame = `<!doctype html><html><head><meta charset=utf-8>
@@ -1080,6 +1108,86 @@ async function main() {
       await tab.page.mouse.click(600, 5);
       await tab.page.waitForTimeout(200);
     }, later, clicked, []);
+    // What the page's rules say, worked out as the browser works it out.
+    const ruled = act => async tab => {
+      await tab.page.click('#mk3');
+      await act(tab);
+    };
+    const paper = tab => tab.page.emulateMedia({media:'print'});
+    await report('the page\'s rules are read as they are for the screen', ruled(paper), '#box560',
+      item('560'), ['disabled', 'none']);
+    await report('a conditional rule of the page counts only while it applies',
+      ruled(inspector('#e561{display:none}')), '#box561', item('561'), ['disabled', 'none']);
+    await report('and counts while it applies', ruled(tab => tab.page.setViewportSize({width:500, height:700})),
+      '#box561', item('561'), ['enabled', 'none']);
+    // What is said of each row's button while the pointer is nowhere near it.
+    {
+      const tab = await open(browser);
+      await ruled(nothing)(tab);
+      await tab.page.waitForTimeout(100);
+      await ping(tab.page);
+      for (const [name, id, state] of [
+        ['hidden by a class of the page', '562', 'hidden'], ['shown again by a later rule', '563', 'enabled'],
+        ['shown again by an !important rule', '564', 'enabled'], ['shown again by a heavier rule', '565', 'enabled'],
+        ['shown by a rule outside the layers', '566', 'enabled'], ['only waiting for the pointer', '567', 'enabled'],
+        ['grey and waiting for the pointer', '568', 'hidden'], ['hidden outright by its own style', '569', 'hidden'],
+      ]) {
+        assert.equal(item(id)(tab.reports.at(-1))?.state, state, name);
+      }
+      assert.deepEqual(tab.errors, [], 'rules of the page');
+      await tab.context.close();
+      checks++;
+    }
+    await sends('a button hidden by a class of the page is reported so',
+      ruled(inspector('#e562{display:inline !important}')), click('#e562'), clicked, ['562:hidden']);
+    // What a person types into an editor of the page is theirs. A place that
+    // something else made editable is no editor.
+    const write = async tab => {
+      await tab.page.click('#ed570');
+      await tab.page.keyboard.type('abc');
+      await tab.page.keyboard.insertText('<a href=/x>x</a>');
+      await tab.run("document.getElementById('ed570').setAttribute('data-gramm', 'false')");
+      await tab.page.keyboard.type('d');
+    };
+    await expect('an editor of the page is typed in', [], ruled(write));
+    const edits = (id, make) => async tab => {
+      if (make) await tab.run(make);
+      await tab.page.click('#cell' + id);
+      await tab.page.keyboard.type('2');
+    };
+    await sends('a cell the page makes editable is a box of its row', nothing, async tab => {
+      await tab.page.click('#mk3');
+      await edits('572')(tab);
+      await tab.page.keyboard.press('Tab');
+    }, clicked, ['572:enabled']);
+    await sends('a cell something else makes editable is not', nothing, async tab => {
+      await tab.page.click('#mk3');
+      await edits('571', "document.getElementById('cell571').closest('tr').contentEditable = 'true'")(tab);
+      await tab.page.keyboard.press('Tab');
+      await later(tab);
+    }, clicked, []);
+    // What is changed in a page that something else made editable is a change
+    // of the page, not the editing of a text.
+    const erase = (on, off) => bed(async tab => {
+      await on(tab);
+      await tab.run("{ const range = document.createRange(); range.selectNode(document.getElementById('e550'));" +
+        ' getSelection().removeAllRanges(); getSelection().addRange(range); }');
+      await tab.page.keyboard.press('Delete');
+      await off(tab);
+      assert.equal(await tab.page.locator('#e550').count(), 0, 'the button is gone');
+    });
+    const cell = value => console_("document.getElementById('box550').closest('tr').cells[1].contentEditable = '" +
+      value + "'");
+    for (const [at, [on, off]] of [
+      [console_("document.designMode = 'on'"), console_("document.designMode = 'off'")],
+      [console_("document.body.contentEditable = 'true'"),
+        console_("document.body.contentEditable = 'false'")],
+      [async tab => { await cell('true')(tab); await tab.page.focus('[contenteditable=true]'); },
+        cell('false')],
+    ].entries()) {
+      await report('a grey button taken out of the page by hand is marked ' + at, erase(on, off), '#box550',
+        item('550'), ['enabled', 'dom_edit']);
+    }
     // A signature is no reason to leave a request unreported; a credential in
     // the address, or a header of a pre-signed upload, still is.
     {
