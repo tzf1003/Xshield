@@ -47,6 +47,11 @@ const app = `addEventListener('DOMContentLoaded', () => {
     '<tr id=bare data-id="507"><td>507</td></tr>' +
     '<tr id=picked data-id="508"><td><input type=checkbox id=tick value=508>' +
     '<select id=which><option value=508>a</option><option value=509>b</option></select></td></tr></tbody></table>');
+  // A row's own form, and a row whose button submits a shared form by form=.
+  el('box').insertAdjacentHTML('afterend', '<table><tbody><tr data-id="520"><td>' +
+    '<form id=f1 action="/patient/edit.do" method=post><button id=save>保存</button></form></td></tr>' +
+    '<tr data-id="521"><td><button id=save2 form=f2>保存</button></td></tr></tbody></table>' +
+    '<form id=f2 action="/patient/view.do" method=post></form>');
   fetch('/api/rows').then(response => response.json());
   const sheet = () => Object.assign(document.createElement('link'), {rel:'stylesheet', href:'/reveal.css'});
   window.addSheet = () => document.head.appendChild(sheet());
@@ -366,6 +371,24 @@ async function main() {
     });
     await expect('elements panel attribute', ['dom_edit'], async tab =>
       tab.cdp.send('DOM.removeAttribute', {nodeId:await tab.node('#del'), name:'disabled'}));
+    // A shared form's destination is what a later request actually reaches;
+    // changing it from outside the page must taint its button, whether the
+    // button is nested in the form or reaches it only through `form=`.
+    await expect('elements panel changes a form action', ['dom_edit'], async tab =>
+      tab.cdp.send('DOM.setAttributeValue',
+        {nodeId:await tab.node('#f1'), name:'action', value:'/patient/delete.do'}));
+    await expect('elements panel changes a form method', ['dom_edit'], async tab =>
+      tab.cdp.send('DOM.setAttributeValue', {nodeId:await tab.node('#f1'), name:'method', value:'delete'}));
+    await expect('elements panel changes the action of a form=-linked form', ['dom_edit'], async tab =>
+      tab.cdp.send('DOM.setAttributeValue',
+        {nodeId:await tab.node('#f2'), name:'action', value:'/patient/delete.do'}));
+    await expect('console changes a form action', ['script'], tab =>
+      tab.run("document.getElementById('f1').action = '/patient/delete.do'"));
+    // Old pages rewrite a shared form's action from their own code before
+    // submitting it (one form reused for several rows' operations).
+    await expect('page changes its own form action before submitting', [], tab =>
+      tab.page.evaluate(() => { window.way = () => { document.getElementById('f1').action = '/patient/view.do'; }; })
+        .then(() => ping(tab.page)).then(() => tab.page.waitForTimeout(50)), true);
     await expect('elements panel html', ['dom_edit'], async tab =>
       tab.cdp.send('DOM.setOuterHTML', {nodeId:await tab.node('#del'), outerHTML:'<button id="del">del</button>'}));
     await expect('elements panel lifts a choice', ['dom_edit'], async tab =>

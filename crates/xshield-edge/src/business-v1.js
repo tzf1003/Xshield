@@ -63,7 +63,7 @@
   const gates = ['disabled', 'hidden', 'readonly', 'aria-disabled', 'aria-hidden', 'aria-readonly', 'aria-busy',
     'inert', 'class', 'style'];
   // What a control is told to do, and the words it is known by.
-  const told = ['onclick', 'name', 'value', 'type', 'formaction', 'href', 'title', 'aria-label'];
+  const told = ['onclick', 'name', 'value', 'type', 'formaction', 'href', 'title', 'aria-label', 'action', 'method'];
   // Attributes that say which records are picked and whether they can be acted on.
   const picks = ['class', 'aria-selected', 'aria-checked', 'checked', 'selected', 'value', 'disabled',
     'aria-disabled', 'hidden', 'readonly'];
@@ -126,6 +126,10 @@
     setter(window.HTMLButtonElement, property, el => wrote(el, name));
     setter(window.HTMLInputElement, property, el => wrote(el, name));
   }
+  // A shared form's own action or method, as old pages rewrite before
+  // submitting a row's delete or edit through the one form on the page.
+  setter(window.HTMLFormElement, 'action', el => wrote(el, 'action'));
+  setter(window.HTMLFormElement, 'method', el => wrote(el, 'method'));
   setter(window.HTMLButtonElement, 'value', el => wrote(el, 'value'));
   // Elsewhere an input's value is what it holds now, not an attribute.
   setter(window.HTMLInputElement, 'value', el => {
@@ -713,7 +717,10 @@
     let cause = foreign(target, name);
     if (cause && data && writes.get(target)?.has('dataset')) cause = foreign(target, 'dataset');
     if (!cause) return;
-    const held = control ? [control] : [...target.querySelectorAll(controls)].slice(0, maxControls);
+    // A button outside the form still submits it through its own `form=`.
+    const linked = (name === 'action' || name === 'method') ?
+      [...document.querySelectorAll('[form]')].slice(0, maxControls).filter(other => other.form === target) : [];
+    const held = control ? [control] : [...target.querySelectorAll(controls), ...linked].slice(0, maxControls);
     for (const el of held) taint(el, cause);
   }
   const identityName = name => name === 'id' || (name.startsWith('data-') && idKey(name.slice(5)));
