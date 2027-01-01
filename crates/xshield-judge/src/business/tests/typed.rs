@@ -591,3 +591,37 @@ fn positive_action_collections_bind_per_row_and_respect_a_disabled_control() {
         assert_eq!(input.targets[0].origin, expected);
     }
 }
+
+#[test]
+fn a_number_written_into_a_document_or_json_text_selects_its_record() {
+    let mut lab = Lab::new();
+    lab.fetch(1, "/api/patients", r#"[{"id":101,"canDelete":true}]"#);
+    for (id, body, origin) in [
+        (
+            2,
+            r#"{"query":"mutation { deletePatient(id: 999) { ok } }"}"#,
+            "absent",
+        ),
+        (
+            3,
+            r#"[{"query":"{ patient(id: \"999\") { name } }"}]"#,
+            "absent",
+        ),
+        (4, r#"{"data":"{\"op\":\"delete\",\"id\":999}"}"#, "absent"),
+        (5, r#"{"data":"{\"op\":\"delete\",\"id\":101}"}"#, "allow"),
+    ] {
+        let input = lab.request(id, "POST", "/api/patients", body, None);
+        assert_eq!(input.targets.len(), 1, "{body}");
+        assert_eq!(input.targets[0].origin, origin, "{body}");
+        assert_ne!(input.action, "create", "{body}");
+    }
+    // A note that shows JSON or a query to its reader selects nothing.
+    let note = lab.request(
+        6,
+        "POST",
+        "/api/notes",
+        r#"{"text":"Send {\"id\":999} or { patient(id: 999) }"}"#,
+        None,
+    );
+    assert!(note.targets.is_empty() && !note.incomplete);
+}

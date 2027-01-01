@@ -252,74 +252,6 @@ async fn native_edits_bind_each_destination_without_publishing_form_values() {
 }
 
 #[tokio::test]
-async fn only_a_current_link_and_full_check_disambiguate_an_edit_script() {
-    let site = policy("allow", "allow");
-    let judge = open_editor("ok", &site).await;
-    let headers: Vec<_> = [
-        ("host", "desk.test"),
-        ("referer", "https://desk.test/orders"),
-        ("sec-fetch-site", "same-origin"),
-        ("sec-fetch-dest", "script"),
-        ("sec-fetch-mode", "no-cors"),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-    .collect();
-    let inspection = Some(SafetyVerdict::Benign);
-    let mut n = 0x40;
-    for (markup, expected) in [
-        (
-            br#"<script src="/ui/edit.js?v=2026"></script>"#.as_slice(),
-            true,
-        ),
-        (b"<section>No scripts</section>".as_slice(), false),
-    ] {
-        let id = format!("req_{n:032x}");
-        let opened = judge.judge(&site, &read(&id, "/orders", 160)).await;
-        assert!(opened.forward);
-        judge.observe_bound(
-            &site,
-            &Observation {
-                path: "/orders",
-                request_id: &id,
-                content_type: Some("text/html"),
-                body: markup,
-                sent: &opened.sent,
-                typed: &opened.typed,
-                echo: &opened.echo,
-                ..list_response("desk-session", 161)
-            },
-            None,
-            false,
-            opened.bound,
-        );
-        for (query, local, permitted) in [
-            ("v=2026", inspection, expected),
-            ("v=2026", None, false),
-            ("v=2026", Some(SafetyVerdict::Unknown), false),
-            ("v=2027", inspection, false),
-        ] {
-            n += 1;
-            let next = format!("req_{n:032x}");
-            let req = RequestFacts {
-                headers: &headers,
-                query: Some(query),
-                ..read(&next, "/ui/edit.js", 170)
-            };
-            let decision = judge
-                .judge_with_inspection(&site, &req, None, None, "missing", local)
-                .await;
-            let audit = decision.record.trace.business_ai.unwrap();
-            assert_eq!(audit.mode, "sync");
-            assert_eq!(audit.attempts, 1);
-            assert_eq!(audit.action, if permitted { "list" } else { "edit" });
-            assert_eq!(decision.forward, permitted);
-        }
-        n += 1;
-    }
-}
-
-#[tokio::test]
 async fn a_site_revision_requires_a_new_login_and_fresh_editor_evidence() {
     let site = policy("allow", "allow").with_policy_version(1);
     let judge = open_editor("ok", &site).await;
@@ -585,6 +517,11 @@ async fn sign_off_needs_both_a_prior_approval_and_a_matching_origin_receipt() {
             ..save(B, br#"{"order_id":1001,"action":"approve"}"#)
         };
         let decision = judge.judge(&site, &request).await;
+        // `approve` beside `/sign-out` does not say which of them happens.
+        if path == "/desk/sign-out" {
+            assert!(!decision.forward, "{path}");
+            continue;
+        }
         assert!(decision.forward, "{}", path);
         judge.observe_bound(
             &site,
@@ -1001,6 +938,8 @@ async fn a_redirect_proves_its_page_and_an_exception_proves_nothing() {
                 sent: &made.sent,
                 typed: &made.typed,
                 echo: &made.echo,
+                // Laravel sets its cookie again on every answer.
+                issued_credential: (unknown == "deny").then_some("desk-session"),
                 ..list_response("desk-session", 151)
             },
             None,
@@ -1010,6 +949,56 @@ async fn a_redirect_proves_its_page_and_an_exception_proves_nothing() {
         judge.jev.fake.answer(answer, "BENIGN");
         let next = judge.judge(&site, &read(D, path, 160)).await;
         assert_eq!(next.forward, allowed, "{unknown} {answer} {path}");
+    }
+}
+
+#[tokio::test]
+async fn a_form_may_name_its_method_where_no_rule_depends_on_it() {
+    let page = br#"<html><tr data-id="1001"><a href="/orders/1001/edit">Edit</a></tr></html>"#;
+    for (path, body, allowed) in [
+        ("/orders/1001", "_method=PATCH&title=x", true),
+        // Nothing gave the right to delete.
+        ("/orders/1001", "_method=DELETE&title=x", false),
+        ("/orders/1002", "_method=PATCH&title=x", false),
+        ("/orders/1001", "_method=PATCH&_method=DELETE", false),
+        ("/orders/1001", "_method=GET&title=x", false),
+        ("/orders/1001?_method=PATCH", "title=x", false),
+    ] {
+        let site = policy("deny", "deny");
+        let judge = open_editor("ordinary", &site).await;
+        let shown = judge.judge(&site, &read(C, "/orders", 150)).await;
+        judge.observe_bound(
+            &site,
+            &Observation {
+                request_id: C,
+                path: "/orders",
+                body: page,
+                content_type: Some("text/html"),
+                sent: &shown.sent,
+                typed: &shown.typed,
+                echo: &shown.echo,
+                ..list_response("desk-session", 151)
+            },
+            None,
+            false,
+            shown.bound,
+        );
+        let (path, query) = path
+            .split_once('?')
+            .map_or((path, None), |(p, q)| (p, Some(q)));
+        let request = RequestFacts {
+            method: "POST",
+            query,
+            body: body.as_bytes(),
+            content_type: Some("application/x-www-form-urlencoded"),
+            ..read(D, path, 160)
+        };
+        let next = judge.judge(&site, &request).await;
+        assert_eq!(
+            next.forward, allowed,
+            "{path} {body} {:?}",
+            next.record.trace
+        );
     }
 }
 
@@ -1028,5 +1017,76 @@ async fn an_exception_does_not_cover_a_request_that_was_not_read() {
     ] {
         let result = judge.judge(&site, &save(C, body)).await;
         assert_eq!(result.forward, allowed, "{:?}", result.record.trace);
+    }
+}
+
+#[tokio::test]
+async fn a_file_needs_a_page_that_names_it_independently() {
+    for (page, earlier, allowed) in [
+        (r#"<img src="/photos/77.png">"#, None, true),
+        (
+            r#"<img srcset="/photos/7.png 1x, /photos/77.png 2x">"#,
+            None,
+            true,
+        ),
+        (r#"<base href="/photos/"><img src="77.png">"#, None, true),
+        (
+            r#"<base href="https://cdn.test/photos/"><img src="77.png">"#,
+            None,
+            false,
+        ),
+        // A link opens a page. It does not load a file.
+        (r#"<a href="/photos/77.png">x</a>"#, None, false),
+        // This login wrote the address itself.
+        (
+            r#"<img src="/photos/77.png">"#,
+            Some(r#"{"id":1001,"title":"/photos/77.png"}"#),
+            false,
+        ),
+    ] {
+        let page = format!(r#"{page}<script src="/ui/edit.js?v=2026"></script>"#);
+        let site = policy("deny", "deny");
+        let model = FakeJev::new();
+        let judge = judge(&model);
+        source(&judge, &site, br#"[{"id":1001,"canEdit":true}]"#).await;
+        if let Some(body) = earlier {
+            judge.judge(&site, &save(B, body.as_bytes())).await;
+        }
+        let read_page = read(C, "/orders", 120);
+        let decision = judge.judge(&site, &read_page).await;
+        assert!(decision.forward);
+        judge.observe_bound(
+            &site,
+            &Observation {
+                request_id: C,
+                path: "/orders",
+                content_type: Some("text/html"),
+                body: page.as_bytes(),
+                sent: &decision.sent,
+                typed: &decision.typed,
+                echo: &decision.echo,
+                ..list_response("desk-session", 121)
+            },
+            None,
+            false,
+            decision.bound,
+        );
+        let calls = model.calls();
+        let photo = judge.judge(&site, &read(D, "/photos/77.png", 130)).await;
+        assert_eq!(photo.file.is_some(), allowed, "{page} {earlier:?}");
+        if allowed {
+            assert!(photo.forward);
+            assert_eq!(model.calls(), calls);
+        }
+        // An operation word in a file name changes nothing, the version does.
+        for (version, named) in [("v=2026", true), ("v=2027", false)] {
+            let mut script = read(D, "/ui/edit.js", 131);
+            script.query = Some(version);
+            let script = judge.judge(&site, &script).await;
+            assert_eq!(script.file.is_some(), named && !page.contains("https:"));
+        }
+        let mut write = read(D, "/photos/77.png", 131);
+        write.method = "DELETE";
+        assert!(judge.judge(&site, &write).await.file.is_none());
     }
 }

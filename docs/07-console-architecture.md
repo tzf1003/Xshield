@@ -186,7 +186,7 @@ GET /api/patients ──响应里出现 id=7──┐
 
 控制台分别读取授权原因、判定路径和最终结论。`matched` 后仍可能由 Jev 拒绝，`user_missing` 也可随 `no_session` 出现。观察模式下请求已被判为本应拦截时，后续响应检查保留首次拒绝原因，另写 `authorization.response`。响应阶段拒绝意味着请求已到达源站，详情保留源站耗时。遇到未知原因时显示原码，旧记录缺少授权字段时沿用原有解释。
 
-访客关联使用两个可选字段。`trace.visitor` 为访客键的脱敏标签，`trace.asset_source` 为向此访客声明当前静态依赖的请求 ID。原有 `session` 保留给业务凭证，匿名入口的 `context` 仍为 `address`，表示 Jev 按地址限流。旧记录没有这两个字段。常规判定的静态依赖按 `fast_allow` 或站点已有的 `bypass` 记录。
+访客关联使用两个可选字段。`trace.visitor` 为访客键的脱敏标签，`trace.asset_source` 为向此访客或本次登录声明当前静态文件的请求 ID。原有 `session` 保留给业务凭证，匿名入口的 `context` 仍为 `address`，表示 Jev 按地址限流。旧记录没有这两个字段。常规判定的静态依赖按 `fast_allow` 或站点已有的 `bypass` 记录。
 
 配置访客功能时增加可选 `trace.action`。`key`、`mode`、`reason` 为必填，`page_source`、`script_sources` 可追溯到同一来源链。浏览器按配置顺序给规则编号，第一条沿用 `v1`，其余使用 `v2`。网关剥离诊断请求头，`report` 只记录关联结果。来源过期时保留原判定。字段枚举见 [Schema](../schemas/decision-record.schema.json)。
 

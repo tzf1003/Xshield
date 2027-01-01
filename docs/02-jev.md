@@ -29,6 +29,8 @@
 }
 ```
 
+用户点击的控件可用，而请求的动作认不出、或没有操作对象时，业务输入另有 `clicked: true`，此时 `action` 可以是 `unknown`，网关接受允许的结论。其他情况省略这个字段。
+
 业务模式在送判和记录时使用路由模板、字段位置、顺序代号和必要状态，省略查询原文。自由表单内容不会作为编辑权限依据。模型只能判断提供给它的结构和上下文，不能推断已脱敏文本里是否藏有其他风险。站点仍须避免在固定路由名、字段名和自定义接口名里放入隐私信息。
 
 **识别站点自行命名的操作**
@@ -132,7 +134,7 @@
     },
     "session": { "role": "ordinary", "evidence": "complete", "tamper": "unobserved", "report": "unobserved" },
     "targets": [{
-      "at": "path[1]", "kind": "order", "shown": "same_kind",
+      "at": "path[1]", "kind": "order", "part": "operated", "shown": "same_kind",
       "shown_in": [{ "method": "GET", "route": "/orders", "field": "id", "kind": "order", "scope": "own" }],
       "grant": "undeclared", "fields_grant": "undeclared",
       "page": "enabled", "page_from": "browser", "tamper": "unobserved", "owner": "undeclared"
@@ -151,12 +153,14 @@
 | 字段 | 取值和含义 |
 |---|---|
 | `path` | 每个路径段是否在源站响应中出现过。编号可能只在上级对象内唯一，例如 `/lin/ops-notes/issues/1` 里 `1` 出现过而 `ops-notes` 没有，说明 `1` 属于另一个仓库。网关能比较上级时，这个对象的 `shown` 已是 `never` |
+| `request.complete` | `false` 只表示请求里有内容没读到。动作认不出时 `action` 为 `unknown`，对象分不清时 `shown` 为 `ambiguous`，会话有缺口时 `evidence` 为 `gap`，都不影响它。两个互相矛盾的动作仍为 `false` |
 | `action_from` | `graphql`、`declared`、`selector`、`route`，说明动作从哪里读出 |
 | `operation`、`operation_type` | GraphQL 的操作名和类型，类型为 `query`、`mutation`、`subscription`，取所选操作自己的类型，确定不了时为 `null`。只读协议的顶层字段，变量里的同名字段和批量请求不算 |
 | `at` | 请求在哪个位置选中这个对象。同一个值出现在两个字段里时各算各的 |
 | `evidence` | `complete`，或 `gap`：本会话有响应没有完整读取，没见过的对象可能只是没读到 |
 | `role` | `admin`、`ordinary`、`undeclared`，来自站点声明的角色身份位置 |
-| `shown` | `same_kind`、`other_kind`、`never`、`ambiguous`、`expired`、`prefetched`，源站是否向本会话返回过这个对象 |
+| `part` | `operated` 是被操作的对象，`mentioned` 是请求只提到的对象，如订单所属的客户，只看展示过没有，不要求按钮或权限。路径里最后一个编号之前的编号，修改请求正文里和路由类型不同的 `<类型>Id`，以及新建请求带的编号，算 `mentioned`。分不清时算 `operated` |
+| `shown` | `same_kind`、`other_kind`、`public_only`、`never`、`ambiguous`、`expired`、`prefetched`，源站是否向本会话返回过这个对象。`public_only`：只在公共来源里出现过，而这个位置不接受公共来源 |
 | `scope` | 来源位置在对象表里的档位，没有标注时为 `undeclared` |
 | `grant` | `allow`、`deny`、`revoked`、`undeclared`，只取源站响应 |
 | `fields_grant` | `inside`、`outside`、`undeclared`，提交的字段是否都在源站给出的可写范围内 |
@@ -165,13 +169,13 @@
 | `request.sent_by` | `page`、`script`、`unobserved`：这次请求由页面脚本发出，还是由页面以外的代码（如控制台）发出。请求没带页面上报时为 `unobserved` |
 | `request.click`、`request.body` | `click`：`real`、`none`、`unobserved`，是否来自真实点击。`body`：`as_sent`、`changed`、`unobserved`，内容与页面发出时是否一致。预留，目前总是 `unobserved`。`sent_by`、`click`、`body` 三个字段缺失时按 `unobserved` 处理 |
 | `targets[].tamper` | `none`、`dom_edit`、`script`、`response`、`unobserved`。`dom_edit`：这个对象、这个操作的控件被人改动页面元素后变成可用。`script`：被页面自身以外的代码改成可用。`response`：给出这个对象的响应离开网关后，权限字段或对象编号被改过，预留；只改了其他内容的只记录。页面脚本上报过这个控件且没有发现改动时为 `none` |
-| `request.page`、`request.tamper` | 请求没有操作对象时（改密码、导出、打开空表单），点击控件的状态和篡改记录，取值同 `targets[].page` 和 `targets[].tamper`。来自浏览器，可以伪造。状态是真实点击那一刻的。控件动作与请求动作不一致、或没有点击可对应时，两项都是 `unobserved`，不记为 `disabled`。“没有操作对象”按 `targets` 为空判断 |
+| `request.page`、`request.tamper` | 请求没有操作对象时（改密码、导出、打开空表单），点击控件的状态和篡改记录，取值同 `targets[].page` 和 `targets[].tamper`。来自浏览器，可以伪造。状态是真实点击那一刻的。控件动作与请求动作都认得却不一致、请求里有可能选中对象的值、或没有点击可对应时，两项都是 `unobserved`，不记为 `disabled`。“没有操作对象”按 `targets` 为空判断 |
 | `session.tamper` | `none`、`other`、`unobserved`：本次登录是否在别的对象或操作上发生过篡改。页面脚本在本次登录上报过才会是 `none` |
 | `session.report` | `consistent`、`partial`、`conflict`、`missing`、`unobserved`：多条上报通道是否一致。`missing` 是该到的没到，`unobserved` 是没有启用多通道。预留，目前总是 `unobserved` |
 | `owner` | 预留，目前总是 `undeclared` |
 | `function` | `admin_only`、`known`、`unknown`、`undeclared`，来自功能表。`admin_only` 表示非管理员调用管理功能 |
 
-`access` 不含请求原文和对象编号。`attack` 含脱敏后的请求原文，长值按 [2.2](#22-调用内容) 的规则分片，合计最多 64 KiB，放不下或请求体没有完整解析时 `complete` 为 `false`。`template` 标出 GraphQL 文档，用户填写的内容在变量里。凭证和口令类字段两份里都只有 `<redacted>`。一个值里面出现敏感名称并带着赋值时，整个值换成 `<redacted>`，并把 `complete` 置为 `false`。能识别的写法包括 JSON（含超过提取深度的、写成字符串的和有重复键的）、GraphQL 写死的字面量、查询串（含 `password[]=`、`password[current]=`）、`名称=值` 和 `名称: 值` 的文本、XML 元素和属性、命令行参数，以及它们的百分号和 `\u` 编码。自由文本无法穷举：没有名称的口令（“口令是 abc”）、名称和值分开写的（`{"name":"password","value":"abc"}`）、Base64 或加密后的内容认不出来，仍会发出，所以 `input` 只能发给本机模型。识别宁可多遮：正文里写 `session: 3` 也会整段隐藏，用户可以借此让一段文字不送模型。因此 `complete` 为 `false` 时模型不得答 `BENIGN`，训练集必须覆盖这种情况。`input` 不写入判定日志。
+`access` 不含请求原文和对象编号。`attack` 含脱敏后的请求原文，长值按 [2.2](#22-调用内容) 的规则分片，每次调用最多 64 KiB。放不下时用同一份 `access` 分成多次调用，最多 32 次：任何一次判为攻击即拒绝，全部判为正常才放行。超过 32 次仍放不下，或请求体没有完整解析时，`complete` 为 `false`。`template` 标出 GraphQL 文档，用户填写的内容在变量里。凭证和口令类字段两份里都只有 `<redacted>`。一个值里面出现敏感名称并带着赋值时，整个值换成 `<redacted>`，并把 `complete` 置为 `false`。能识别的写法包括 JSON（含超过提取深度的、写成字符串的和有重复键的）、GraphQL 写死的字面量、查询串（含 `password[]=`、`password[current]=`）、`名称=值` 和 `名称: 值` 的文本、XML 元素和属性、命令行参数，以及它们的百分号和 `\u` 编码。自由文本无法穷举：没有名称的口令（“口令是 abc”）、名称和值分开写的（`{"name":"password","value":"abc"}`）、Base64 或加密后的内容认不出来，仍会发出，所以 `input` 只能发给本机模型。识别宁可多遮：正文里写 `session: 3` 也会整段隐藏，用户可以借此让一段文字不送模型。因此 `complete` 为 `false` 时模型不得答 `BENIGN`，训练集必须覆盖这种情况。`input` 不写入判定日志。
 
 篡改记录只供模型判断，网关不因它直接拦截，源站明确禁止等现有规则不变。`grant` 为 `allow` 时篡改不改变结论。`grant` 为 `undeclared` 且 `targets[].tamper` 为 `dom_edit`、`script` 或 `response` 时，按钮不能当授权，应判越权。`request.sent_by` 为 `script` 只记录，不改变结论：按钮本来就可用时，控制台或扩展直接发出的请求不算越权。`report` 为 `conflict` 且只能靠 `page` 作依据时，证据不足。`partial` 或 `session.tamper` 为 `other` 单独出现时不改变结论。这些记录来自浏览器，`none` 不能证明页面没有被改过。
 

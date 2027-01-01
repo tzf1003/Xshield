@@ -41,7 +41,7 @@ const FIELD_MAX: usize = 32;
 const PART_NAMES_MAX: usize = 4;
 
 /// One scalar found in a request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RequestValue {
     /// Location, for example `path[2]`, `query.doctor`, `body.patient.id`.
     pub at: String,
@@ -366,6 +366,18 @@ fn push(out: &mut ExtractedRequest, at: &str, key: Option<&str>, value: String) 
     });
 }
 
+/// [`push`] of a value that sits at `at` followed by `suffix` and has no key. The position is only
+/// written once the value is known to fit: a long one would otherwise be copied again for every
+/// name or file name under it, only to be left out.
+fn push_suffixed(out: &mut ExtractedRequest, at: &str, suffix: &str, value: &str) {
+    let weight = (at.len() + suffix.len()).saturating_sub(AT_MAX) + value.len();
+    if !value.is_empty() && !out.affords(weight) {
+        out.truncated = true;
+        return;
+    }
+    push(out, &format!("{at}{suffix}"), None, value.to_owned());
+}
+
 /// The longest header or cookie name kept in a position, in characters. A longer name is cut, so a
 /// payload cannot hide behind a name that is never read.
 const HEADER_NAME_CHARS_MAX: usize = 64;
@@ -539,11 +551,70 @@ pub fn is_json_media(kind: &str) -> bool {
     kind == "application/json" || (kind.starts_with("application/") && kind.ends_with("+json"))
 }
 
+/// Whether a response of another type may still carry the rows of a list: older
+/// applications label JSON, JSONP and XML as they like, or not at all.
+#[must_use]
+pub fn is_data_media(kind: &str) -> bool {
+    matches!(
+        kind,
+        "" | "text/plain" | "text/json" | "text/x-json" | "application/x-json"
+    ) || is_script_media(kind)
+        || kind == "text/xml"
+        || kind == "application/xml"
+        || kind != "application/xhtml+xml"
+            && kind.starts_with("application/")
+            && kind.ends_with("+xml")
+}
+
+/// Whether the parameter of a path is the session that Java servers put there
+/// for a browser whose cookies they have not seen yet.
+#[must_use]
+pub fn is_path_session(parameter: &str) -> bool {
+    parameter
+        .strip_prefix("jsessionid=")
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(session_byte))
+}
+
+fn session_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"._!-".contains(&byte)
+}
+
+/// The same text with such sessions taken out of its addresses.
+pub(crate) fn without_path_sessions(text: &str) -> std::borrow::Cow<'_, str> {
+    const NAME: &str = ";jsessionid=";
+    if !text.contains(NAME) {
+        return text.into();
+    }
+    let mut parts = text.split(NAME);
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        out.push_str(part.trim_start_matches(|c: char| u8::try_from(c).is_ok_and(session_byte)));
+    }
+    out.into()
+}
+
+/// Whether a media type is a script.
+#[must_use]
+pub fn is_script_media(kind: &str) -> bool {
+    matches!(
+        kind,
+        "text/javascript" | "application/javascript" | "application/x-javascript"
+    )
+}
+
 /// A row-level observation needs an unambiguous tree. Check duplicate keys,
 /// field boundaries, nesting and size before a map can collapse any members.
 /// The ordinary value stream keeps its separate, loss-tolerant semantics.
 pub(crate) fn business_document(body: &[u8]) -> Option<Value> {
     if !xshield_core::context::authorization::Rule::valid_document(body) {
+        return None;
+    }
+    serde_json::from_slice(body).ok()
+}
+
+/// The same for a tree whose members are only read by name.
+pub(crate) fn readable_document(body: &[u8]) -> Option<Value> {
+    if !xshield_core::context::authorization::Rule::readable_document(body) {
         return None;
     }
     serde_json::from_slice(body).ok()
@@ -726,7 +797,7 @@ fn walk_json(out: &mut ExtractedRequest, bytes: &[u8], at: &str, key: Option<&st
 /// lower case and quotes are taken off the values; a quoted value may hold `;` and a backslash
 /// escapes the next character. The plain parameters that RFC 2231 restores come after the written
 /// ones (docs/01 section 1.3).
-fn parameters(value: &str) -> Vec<(String, String)> {
+pub(crate) fn parameters(value: &str) -> Vec<(String, String)> {
     let mut pieces = Vec::new();
     let mut piece = String::new();
     let mut quoted = false;
@@ -1065,12 +1136,7 @@ fn multipart_part(out: &mut ExtractedRequest, block: &[u8]) -> bool {
         out.truncated = true;
         for (at, _) in &places {
             for file_name in &file_names {
-                push(
-                    out,
-                    &format!("{at}#filename"),
-                    None,
-                    (*file_name).to_owned(),
-                );
+                push_suffixed(out, at, "#filename", file_name);
             }
         }
         return false;
@@ -1280,7 +1346,7 @@ fn push_unusual_key(out: &mut ExtractedRequest, at: &str, name: &str) {
             )
         });
     if unusual {
-        push(out, &format!("{at}#name"), None, name.to_owned());
+        push_suffixed(out, at, "#name", name);
     }
 }
 
@@ -2209,6 +2275,29 @@ mod tests {
             .sum();
         let cap = (body.len() * READINGS_PER_BODY_MAX).max(READINGS_MIN_BYTES);
         assert!(stored <= cap, "{stored} > {cap}");
+    }
+
+    #[test]
+    fn names_and_file_names_under_a_long_position_stay_within_the_body_budget() {
+        let long = "k".repeat(100_000);
+        let members = vec!["\"(\":1"; 100].join(",");
+        let files = (0..100).fold(String::new(), |files, i| format!("{files}; filename=f{i}"));
+        let part = format!(
+            "--b\r\nContent-Disposition: form-data; name={long}{files}\r\n\r\nx\r\n--b--\r\n"
+        );
+        for (content_type, body) in [
+            ("application/json", format!("{{\"{long}\":{{{members}}}}}")),
+            ("multipart/form-data; boundary=b", part),
+        ] {
+            let request = extract_request("/", None, Some(content_type), body.as_bytes());
+            assert!(request.truncated, "{content_type}");
+            let stored: usize = request
+                .values
+                .iter()
+                .map(|value| value.at.len().saturating_sub(AT_MAX) + value.value.len())
+                .sum();
+            assert!(stored <= READINGS_MIN_BYTES, "{content_type}: {stored}");
+        }
     }
 
     #[test]
@@ -3579,5 +3668,17 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn the_session_of_a_java_server_is_no_part_of_an_address() {
+        assert!(is_path_session("jsessionid=0A1B.node-1!7"));
+        for other in ["jsessionid=", "jsessionid=a/b", "v=1", "jsessionid=a;v=1"] {
+            assert!(!is_path_session(other), "{other}");
+        }
+        assert_eq!(
+            without_path_sessions("<a href='/x.do;jsessionid=0A?id=1'>, <b c='/y;jsessionid=0B'>"),
+            "<a href='/x.do?id=1'>, <b c='/y'>"
+        );
     }
 }

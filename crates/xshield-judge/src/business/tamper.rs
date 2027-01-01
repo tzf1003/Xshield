@@ -38,6 +38,17 @@ impl Tampering {
         }
     }
 
+    /// What was done to this control, in the newest report of the page or before.
+    pub(super) fn on(&self, page: u128, id: Digest16, action: Option<Action>) -> Option<Tamper> {
+        self.controls.get(&(page, id, action)).copied()
+    }
+
+    /// Whether anything changed on this page that its own code did not do. A
+    /// change without a page counts for every page.
+    pub(super) fn altered(&self, page: u128) -> bool {
+        self.other || self.controls.keys().any(|(seen, ..)| *seen == page)
+    }
+
     fn keep(&mut self, key: (u128, Digest16, Option<Action>), cause: Tamper) {
         if self.controls.len() >= CONTROLS && !self.controls.contains_key(&key) {
             self.other = true;
@@ -68,7 +79,7 @@ impl Tampering {
             Some(_) if scripted => SentBy::Script,
             Some(_) => SentBy::Page,
         };
-        let write = action.is_some_and(|action| action != Action::View);
+        let write = action.map_or(input.action == "unknown", |action| action != Action::View);
         let applies = |changed: Option<Action>| match changed {
             Some(changed) => Some(changed) == action,
             None => write,
@@ -108,6 +119,7 @@ mod tests {
         let mut tampering = Tampering::default();
         tampering.record(&Report {
             button: None,
+            click: None,
             tamper: None,
             scripted: false,
             page: 7,

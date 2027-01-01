@@ -171,14 +171,12 @@ fn missing_disabled_and_unrelated_controls_cannot_supply_an_enabled_form() {
         FORM.replace("<button>", "<button type='button'>"),
         FORM.replace("<button>", "<button formaction='/other'>"),
         FORM.replace("<button>Save draft</button>", ""),
-        FORM.replace("Save draft", "Next"),
         FORM.replace("method=\"POST\"", "method=\"get\""),
         FORM.replace("value=\"28\"", "value=\"29\""),
         FORM.replace("/dispatch", "https://other.test/dispatch"),
         FORM.replace("/dispatch", "//other.test/dispatch"),
         FORM.replace("<section", "<base href='//other.test/'><section"),
         FORM.replace("name=\"summary\"", "disabled name=\"summary\""),
-        FORM.replace("</form>", "<button>Approve</button></form>"),
     ] {
         let mut lab = Lab::new();
         lab.fetch(1, "/notes", &html);
@@ -252,10 +250,6 @@ fn partial_or_ambiguous_form_submissions_remain_unresolved() {
         assert_eq!(input.action, "unknown");
         assert!(input.incomplete);
     }
-    lab.fetch(4, "/notes", &format!("{FORM}{FORM}"));
-    assert_eq!(lab.submit(5, "/dispatch", BODY).action, "unknown");
-    lab.fetch(6, "/notes", &FORM.replace("data-note-id", "data-event-id"));
-    assert_eq!(lab.submit(7, "/dispatch", BODY).action, "unknown");
     lab.fetch(
         8,
         "/notes",

@@ -283,6 +283,14 @@ impl Rule {
         FieldPolicy::Document.check(body)
     }
 
+    /// Check that no object of a document repeats a key, within the same size
+    /// and depth. Keys may use any character, as in `{"@type": ".."}`, so the
+    /// paths of such a document are not unique.
+    #[must_use]
+    pub fn readable_document(body: &[u8]) -> bool {
+        FieldPolicy::Read.check(body)
+    }
+
     /// Check every leaf of a complete JSON request when a write list is set.
     /// Empty containers can clear stored data and have no permitted leaf.
     #[must_use]
@@ -424,6 +432,7 @@ fn valid_flow(steps: &[&FlowStep]) -> bool {
 
 #[derive(Clone, Copy)]
 enum FieldPolicy<'a> {
+    Read,
     Document,
     Write(&'a [String]),
     Response(&'a [String]),
@@ -504,11 +513,13 @@ impl<'de> Visitor<'de> for Document<'_> {
         }
         let prefix = path.len();
         while let Some(key) = map.next_key::<String>()? {
-            if !field_name(&key) {
-                return Err(de::Error::custom("ambiguous JSON key"));
+            if !matches!(self.policy, FieldPolicy::Read) {
+                if !field_name(&key) {
+                    return Err(de::Error::custom("ambiguous JSON key"));
+                }
+                path.truncate(prefix);
+                path.push_str(&key);
             }
-            path.truncate(prefix);
-            path.push_str(&key);
             if !keys.insert(key) {
                 return Err(de::Error::custom("duplicate JSON key"));
             }

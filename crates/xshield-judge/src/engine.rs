@@ -5,6 +5,7 @@ mod assessment;
 pub use assessment::evidence_digest;
 pub(crate) mod authorization;
 mod business_ai;
+pub mod files;
 use crate::business;
 pub use business_ai::DeferredAnalysis;
 use business_ai::{CallScope, ReplyInfo};
@@ -217,6 +218,8 @@ pub struct Judgement {
     pub bound: Option<Digest16>,
     /// Forward to the origin.
     pub forward: bool,
+    /// Set for a file that a page of the origin loads.
+    pub file: Option<files::FileRead>,
     /// Status to answer with when not forwarding: 401, 403, or 429 when the call budget is spent.
     pub refuse_status: u16,
     /// The row that describes the request (docs/07 section 7.4.1). Every
@@ -294,6 +297,17 @@ pub struct Observation<'a> {
     pub skip_learning: bool,
     /// Whether the request carried a password field (see [`Judgement::password`]).
     pub password: bool,
+    /// What the headers say about the body.
+    pub delivery: Delivery,
+}
+
+/// What the origin sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// An answer that it wrote for this request.
+    Answer,
+    /// A stored file, which a user may have uploaded.
+    File,
 }
 
 #[derive(Default)]
@@ -353,6 +367,8 @@ struct SiteState {
     store: ContextStore,
     /// The last structure reported per route: route digest to structure digest.
     shapes: HashMap<Digest16, Digest16>,
+    files: files::Files,
+    business: business::Shared,
 }
 
 struct SiteEntry {
@@ -535,6 +551,8 @@ struct Turn<'a> {
     session_id: Option<Digest16>,
     /// Visitor evidence for this exact request, independent of the business credential.
     visitor: Option<Visitor>,
+    /// A file that a page named, for this exact request.
+    file: Option<files::Named>,
     style: bool,
     /// Anonymous context of this visitor, falling back to the client address.
     address: Digest16,
@@ -569,7 +587,9 @@ impl Turn<'_> {
     fn public_asset(&self) -> bool {
         // Only an exact dependency of this visitor can pass outside entries.
         // Requests with additional input or business policy stay protected.
-        self.visitor.is_some_and(Visitor::asset) && !self.entry && self.unconstrained_file()
+        (self.visitor.is_some_and(Visitor::asset) || self.file.is_some())
+            && !self.entry
+            && self.unconstrained_file()
     }
 
     fn unconstrained_file(&self) -> bool {
@@ -1229,6 +1249,7 @@ impl<J: JevPort> Judge<J> {
                 analysis: None,
                 bound: None,
                 forward: true,
+                file: None,
                 refuse_status: 0,
                 record,
                 sent: Vec::new(),
@@ -1344,10 +1365,12 @@ impl<J: JevPort> Judge<J> {
                 }
             })
             .collect();
+        let file = files::named(&self.key, site, request, &mut site_entry.lock(), session_id);
         let mut capture = None;
         let mut style = false;
+        let mut writes = business::Writes::default();
         let business = site.business_ai().map(|_| {
-            let (mut candidate, frame) = business::RequestEvidence::extract_for(
+            let (candidate, frame) = business::RequestEvidence::extract_for(
                 &self.key,
                 site,
                 request,
@@ -1364,22 +1387,24 @@ impl<J: JevPort> Judge<J> {
                 && prepared_values
                     .iter()
                     .all(|p| p.request_object.is_none() && p.access.is_none());
-            if may_read_file && session_id.is_some() {
-                candidate.check_dependency(request);
-            }
             let reference = if may_read_file && session_id.is_none() {
                 styles::Reference::read(&self.key, request, visitor)
             } else {
                 None
             };
             let mut guard = site_entry.lock();
-            let session = session_id.and_then(|id| guard.store.existing(id, request.now_ms));
+            let SiteState {
+                store, business, ..
+            } = &mut *guard;
+            let session = session_id.and_then(|id| store.existing(id, request.now_ms));
             let mut form = business::FormAudit::default();
-            let mut input = candidate.apply_for(session, capture.as_mut(), &mut form);
+            let mut input =
+                candidate.apply_for(session, Some(&*business), capture.as_mut(), &mut form);
             if let (Some(reference), Some(v)) = (reference, visitor) {
                 style = reference.issued(&mut guard, v, request.now_ms) && styles::is_read(&input);
             }
             drop(guard);
+            writes = std::mem::take(&mut form.writes);
             if style {
                 // Only a verified dependency can disambiguate a verb in a filename.
                 input.action = "list".into();
@@ -1388,6 +1413,8 @@ impl<J: JevPort> Judge<J> {
                 hook.clone_into(&mut input.hook);
             }
             input.incomplete |= extracted.truncated || request.body_over_limit;
+            input.reading.unread |=
+                extracted.truncated || extracted.method_field_unread || request.body_over_limit;
             let mut audit = TraceBusinessAi::from_input(&input, "sync");
             if input.hook == "missing" {
                 audit.form_choice = form.choice;
@@ -1439,6 +1466,7 @@ impl<J: JevPort> Judge<J> {
             resolved,
             entry: entry.is_some(),
             visitor,
+            file,
             style,
             session_id,
             address,
@@ -1540,6 +1568,13 @@ impl<J: JevPort> Judge<J> {
         if !forward || outcome == Outcome::WouldBlock {
             authorization::cancel(&turn);
             self.cancel_business(site, session_id, request.request_id, turn.current_ms());
+        } else if site.business_ai().is_some() {
+            let mut guard = site_entry.lock();
+            let SiteState {
+                store, business, ..
+            } = &mut *guard;
+            let session = session_id.and_then(|id| store.existing(id, turn.current_ms()));
+            business::store_written(business, session, writes);
         }
         let mut skip_learning = record.trace.action.is_some()
             || styles::checked(&record.trace)
@@ -1609,6 +1644,7 @@ impl<J: JevPort> Judge<J> {
             bound: session_id
                 .filter(|_| forward && (site.authorization().is_some() || business.is_some())),
             forward,
+            file: turn.file.map(|file| file.read).filter(|_| forward),
             refuse_status,
             record,
             sent: if forward { sent } else { Vec::new() },
@@ -1636,7 +1672,10 @@ impl<J: JevPort> Judge<J> {
             return Plan::Done(verdict);
         }
         if turn.public_asset() {
-            record.trace.asset_source = turn.visitor.and_then(|v| v.source).and_then(request_text);
+            let source = turn.visitor.and_then(|v| v.source);
+            record.trace.asset_source = source
+                .or(turn.file.map(|file| file.source))
+                .and_then(request_text);
             let path = if let Some(audit) = record.trace.business_ai.as_mut() {
                 audit.mode = "static".into();
                 audit.policy = "static".into();
@@ -2176,7 +2215,7 @@ impl<J: JevPort> Judge<J> {
             generation,
         );
         scope.local = turn.local;
-        scope.typed = typed.as_ref();
+        scope.typed = typed.as_deref();
         scope.inspection = turn.inspection;
         let (verdict, mut row) = self
             .call_batches(&scope, batched, trace.business_ai.as_mut())
@@ -2205,7 +2244,7 @@ impl<J: JevPort> Judge<J> {
         shown: &[TraceValue],
         logical: &str,
         generation: u64,
-    ) -> Option<typed::Frame> {
+    ) -> Option<Vec<typed::Frame>> {
         let business = turn.business?;
         if typed::generation(&self.jev) != Some(generation) {
             return None;
@@ -2244,11 +2283,18 @@ impl<J: JevPort> Judge<J> {
             Some(_) => "known",
             None => "undeclared",
         };
+        // `/his3/` is where the application lives, and no record of it.
+        let below = turn.spec.below_home(logical);
+        let segments = |path: &str| path.split('/').filter(|part| !part.is_empty()).count();
+        let home = segments(logical).saturating_sub(segments(below));
+        let record = |at: &str| {
+            let index = at.strip_prefix("path[").and_then(|at| at.strip_suffix(']'));
+            index
+                .and_then(|at| at.parse::<usize>().ok())
+                .is_some_and(|at| at >= home)
+        };
         let facts = typed::Facts {
-            path: shown
-                .iter()
-                .filter(|value| value.at.starts_with("path["))
-                .collect(),
+            path: shown.iter().filter(|value| record(&value.at)).collect(),
             role: snapshot.role,
             function,
         };
@@ -2265,7 +2311,14 @@ impl<J: JevPort> Judge<J> {
         batched: Batched,
         audit: Option<&mut TraceBusinessAi>,
     ) -> (Verdict, JevRecord) {
-        let Batched { states, left_out } = batched;
+        let Batched {
+            mut states,
+            left_out,
+        } = batched;
+        if let Some(frames) = scope.typed {
+            // The typed input holds every value, so each call only repeats a state.
+            states = states.into_iter().cycle().take(frames.len()).collect();
+        }
         let started = Instant::now();
         let total = states.len();
         let mut calls = stream::iter(states.into_iter().enumerate())
@@ -2393,7 +2446,7 @@ impl<J: JevPort> Judge<J> {
 
     /// One call for one batch: its state goes to Jev, and the reply is read into the batch's
     /// record, which fills the same fields a single call always filled.
-    fn batch_body(&self, state: &str, scope: &CallScope<'_>) -> Option<Vec<u8>> {
+    fn batch_body(&self, index: usize, state: &str, scope: &CallScope<'_>) -> Option<Vec<u8>> {
         let template = scope.template;
         if template.model == assessment::MODEL && !assessment::available(&self.jev, scope) {
             return None;
@@ -2414,7 +2467,9 @@ impl<J: JevPort> Judge<J> {
         if let Some(typed) = scope.typed
             && (template.model != typed::MODEL
                 || typed::generation(&self.jev) != Some(scope.generation)
-                || !typed.attach(&mut body))
+                || !typed
+                    .get(index)
+                    .is_some_and(|frame| frame.attach(&mut body)))
         {
             return None;
         }
@@ -2428,7 +2483,7 @@ impl<J: JevPort> Judge<J> {
         trim: u8,
         scope: &CallScope<'_>,
     ) -> BatchAnswer {
-        let Some(body) = self.batch_body(&state, scope) else {
+        let Some(body) = self.batch_body(index, &state, scope) else {
             return BatchAnswer {
                 index,
                 kind: Kind::Failed,
@@ -2845,6 +2900,9 @@ impl<J: JevPort> Judge<J> {
                 HashSet::new()
             };
             let source = request_number(observation.request_id);
+            if collect {
+                self.publish_files(site, observation, &paths, bundle);
+            }
             let evidence = crate::actions::Evidence::prepare(
                 site,
                 &self.key,
@@ -2987,6 +3045,27 @@ impl<J: JevPort> Judge<J> {
             summary.skip = Some(Skip::Status);
             return summary;
         }
+        // Somebody signed in again on the session that the browser already had.
+        // What it was shown before may have been for another person.
+        let signed_in = site.business_ai().is_some()
+            && entry
+            && issued.is_none()
+            && !observation.would_block
+            && (success || (300..400).contains(&observation.status) && !renewal_only)
+            && (observation.method == "POST" && observation.password
+                || business::signs_in(observation.method, observation.path));
+        let bound = bound.filter(|_| {
+            if signed_in {
+                self.revoke_response(
+                    site,
+                    observation.credential,
+                    bound,
+                    observation.request_id,
+                    observation.now_ms,
+                );
+            }
+            !signed_in
+        });
         if !success {
             summary.skip = Some(Skip::Status);
         }
@@ -3294,6 +3373,11 @@ impl<J: JevPort> Judge<J> {
             && site.business_ai().is_some()
             && let Some(session) = bound.and_then(|id| guard.store.existing(id, observation.now_ms))
         {
+            // Laravel and others set the cookie again on every answer, so the
+            // address that the login was sent to is learned here as well.
+            if let Some(evidence) = origin_evidence.as_ref().filter(|e| e.is_redirect()) {
+                evidence.publish(session);
+            }
             finish_request(session);
         }
         let mut fresh = None;
@@ -3376,6 +3460,12 @@ impl<J: JevPort> Judge<J> {
             .or(credential_id.and(known));
         if let Some((route, signature, shape)) = shape_keys {
             summary.shape = insert_shape_if_new(&mut guard.shapes, route, signature, shape);
+        }
+        if let Some(evidence) = &mut origin_evidence {
+            evidence.distrust(&guard.business);
+            guard.business.names.learn(evidence.names());
+            guard.business.kinds.learn(evidence.kinds());
+            guard.business.columns.learn(evidence.numbers());
         }
         // A JSON login answered to a client with no credential is held until the credential it
         // issues starts a session (docs/01 section 1.7). Values the request sent are left out, as
@@ -3762,6 +3852,17 @@ fn carries_password(extracted: &ExtractedRequest) -> bool {
                     .as_deref()
                     .is_some_and(|key| crate::state::pass_field(key) || named(key))
         })
+}
+
+/// Whether `path` ends in a word for renewing a token, as in `/auth/refresh` or `/oauth/token`.
+#[must_use]
+pub fn renews_token(path: &str) -> bool {
+    let word = path.trim_end_matches('/').rsplit('/').next();
+    let word = word.unwrap_or_default().to_ascii_lowercase();
+    matches!(
+        word.replace(['-', '_'], "").as_str(),
+        "token" | "refresh" | "refreshtoken" | "renew" | "renewtoken" | "tokenrefresh"
+    )
 }
 
 /// Whether `path` ends in a logout: its last non-empty segment, cut at the first dot and without
@@ -4495,6 +4596,7 @@ mod tests {
             echo: &[],
             skip_learning: false,
             password: false,
+            delivery: Delivery::Answer,
         }
     }
 
@@ -4802,6 +4904,7 @@ mod tests {
             echo: &[],
             skip_learning: false,
             password: false,
+            delivery: Delivery::Answer,
         }
     }
 
@@ -4820,6 +4923,7 @@ mod tests {
             echo: &verdict.echo,
             skip_learning: verdict.skip_learning,
             password: verdict.password,
+            delivery: Delivery::Answer,
             ..shown(path, body, credential)
         }
     }
@@ -5084,6 +5188,7 @@ mod tests {
                 echo: &judged.echo,
                 skip_learning: judged.skip_learning,
                 password: judged.password,
+                delivery: Delivery::Answer,
             },
         );
         fake.answer("DENY", "BENIGN");
@@ -5159,6 +5264,7 @@ mod tests {
                 echo: &renew.echo,
                 skip_learning: renew.skip_learning,
                 password: renew.password,
+                delivery: Delivery::Answer,
             },
         );
         let allowed = judge
@@ -5647,6 +5753,7 @@ mod tests {
             echo: &[],
             skip_learning: false,
             password: false,
+            delivery: Delivery::Answer,
         };
         judge.observe(&site, &redeem);
         let verdict = judge
@@ -5875,6 +5982,7 @@ mod tests {
                 echo: &refused.echo,
                 skip_learning: refused.skip_learning,
                 password: refused.password,
+                delivery: Delivery::Answer,
                 ..list_response("alice", 1_000)
             },
         );
@@ -5904,6 +6012,7 @@ mod tests {
                 echo: &refused.echo,
                 skip_learning: refused.skip_learning,
                 password: refused.password,
+                delivery: Delivery::Answer,
                 ..list_response("alice", 1_000)
             },
         );
@@ -5955,6 +6064,7 @@ mod tests {
                 echo: &judged.echo,
                 skip_learning: judged.skip_learning,
                 password: judged.password,
+                delivery: Delivery::Answer,
             },
         );
         assert_eq!(observed.skip, Some(Skip::WouldBlock));
@@ -7518,6 +7628,7 @@ mod tests {
                 echo: &[],
                 skip_learning: false,
                 password: false,
+                delivery: Delivery::Answer,
             },
         );
         assert_eq!(judge.session_count(), 1);
@@ -7543,6 +7654,7 @@ mod tests {
                 echo: &[],
                 skip_learning: false,
                 password: false,
+                delivery: Delivery::Answer,
             },
         );
         assert_eq!(judge.session_count(), 1, "a plain redirect teaches nothing");
@@ -7575,6 +7687,7 @@ mod tests {
                 echo: &[],
                 skip_learning: false,
                 password: false,
+                delivery: Delivery::Answer,
             },
         );
         let verdict = judge
@@ -7609,6 +7722,7 @@ mod tests {
             echo: &[],
             skip_learning: false,
             password: false,
+            delivery: Delivery::Answer,
         }
     }
 
@@ -8446,6 +8560,7 @@ mod tests {
                 echo: &forged.echo,
                 skip_learning: forged.skip_learning,
                 password: forged.password,
+                delivery: Delivery::Answer,
                 ..list_response("forged-credential-2", 0)
             },
         );
@@ -8652,6 +8767,7 @@ mod tests {
                 echo: &[],
                 skip_learning: false,
                 password: false,
+                delivery: Delivery::Answer,
             },
         );
         let request = get(
@@ -12230,6 +12346,7 @@ mod tests {
                 echo: &[],
                 skip_learning: false,
                 password: false,
+                delivery: Delivery::Answer,
             },
         );
         assert!(observed.issued_session.is_some());
@@ -12567,6 +12684,7 @@ mod tests {
                 echo: &verdict.echo,
                 skip_learning: verdict.skip_learning,
                 password: verdict.password,
+                delivery: Delivery::Answer,
                 path: "/login",
                 body: br#"{"items":[{"id":"P-0000066"}]}"#,
                 ..list_response("", 1_500)
@@ -13538,6 +13656,7 @@ mod tests {
                 echo: &login.echo,
                 skip_learning: login.skip_learning,
                 password: login.password,
+                delivery: Delivery::Answer,
                 ..json_login(login_body.as_bytes(), "10.0.0.1", 3_001)
             },
         );
@@ -13879,6 +13998,7 @@ mod tests {
                 &site,
                 &Observation {
                     password: login.password,
+                    delivery: Delivery::Answer,
                     ..reissue(OLD, NEW, "/api/profile", 200)
                 },
             );
@@ -13902,6 +14022,7 @@ mod tests {
                 // The edge hands the judge `password: true` when the request's values were not
                 // all read.
                 password: true,
+                delivery: Delivery::Answer,
                 ..reissue(OLD, NEW, "/api/ping", 200)
             },
         );

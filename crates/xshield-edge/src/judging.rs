@@ -24,6 +24,7 @@ use xshield_core::context::log::BusinessAiEvent;
 use xshield_core::context::{DecisionRecord, ObservationSummary, Outcome, Resolved, Skip};
 use xshield_judge::context::Digest16;
 use xshield_judge::engine::DeferredAnalysis;
+use xshield_judge::engine::files::FileRead;
 use xshield_judge::engine::{Judge, Judgement, Observation, RequestFacts, Visitor};
 use xshield_judge::jev::JevPort;
 
@@ -210,6 +211,9 @@ pub struct OwnedObservation {
     pub location: Option<String>,
     pub method: String,
     pub path: String,
+    /// Set for a file whose content names further files.
+    pub file: Option<FileRead>,
+    pub query: Option<String>,
     pub status: u16,
     pub route: Option<Resolved>,
     pub content_type: Option<String>,
@@ -222,6 +226,7 @@ pub struct OwnedObservation {
     pub echo: Vec<Digest16>,
     pub skip_learning: bool,
     pub password: bool,
+    pub delivery: xshield_judge::engine::Delivery,
 }
 
 impl OwnedObservation {
@@ -247,6 +252,7 @@ impl OwnedObservation {
             echo: &self.echo,
             skip_learning: self.skip_learning,
             password: self.password,
+            delivery: self.delivery,
         }
     }
 }
@@ -401,6 +407,13 @@ impl<J: JevPort + 'static> Judging<J> {
     ) -> oneshot::Receiver<ObservationSummary> {
         let (summary, learned) = oneshot::channel();
         self.learner(site.spec().name()).submit(move |judge| {
+            if observation.file == Some(FileRead::Unread) {
+                judge.observe_file(
+                    site.spec(),
+                    &observation.view(),
+                    observation.query.as_deref(),
+                );
+            }
             let _ = summary.send(judge.observe_bound(
                 site.spec(),
                 &observation.view(),

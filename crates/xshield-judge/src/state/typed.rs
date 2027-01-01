@@ -18,8 +18,10 @@ use crate::trace::{carries_credential, scrubbed};
 
 /// The model name that asks for this input.
 pub(crate) const MODEL: &str = "xshield-universal-jev-v2";
-/// Attack text of one request. Text past it is left out and reported as such.
+/// Attack text of one call. A longer request takes several calls.
 const ATTACK_BYTES_MAX: usize = 64 * 1024;
+/// Calls of one request. Text past them is left out and reported as such.
+const FRAMES_MAX: usize = 32;
 const OPERATION_BYTES_MAX: usize = 64;
 
 /// The configuration revision when the port is this model on a loopback address.
@@ -49,7 +51,7 @@ pub(crate) struct Facts<'a> {
     pub(crate) function: &'a str,
 }
 
-/// The serialized input of one request.
+/// The serialized input of one call.
 pub(crate) struct Frame(Vec<u8>);
 
 impl Frame {
@@ -58,14 +60,18 @@ impl Frame {
         business: &BusinessInput,
         references: &[Reference<'_>],
         facts: &Facts<'_>,
-    ) -> Option<Self> {
-        let value = json!({
-            "v": 2,
-            "access": access(input, business, references, facts)?,
-            "attack": attack(input, business.sealed, references),
-        });
-        let text = scrubbed(&value.to_string(), input.credential).into_owned();
-        Some(Self(text.into_bytes()))
+    ) -> Option<Vec<Self>> {
+        let access = access(input, business, references, facts)?;
+        let frame = |attack: Value| {
+            let value = json!({"v": 2, "access": access, "attack": attack});
+            Self(
+                scrubbed(&value.to_string(), input.credential)
+                    .into_owned()
+                    .into_bytes(),
+            )
+        };
+        let attack = attack(input, business.reading.sealed, references);
+        Some(attack.into_iter().map(frame).collect())
     }
 
     /// Adds the input to a request body, which is one JSON object.
@@ -88,7 +94,12 @@ fn access(
     facts: &Facts<'_>,
 ) -> Option<Value> {
     // The version 1 filter decides which names may leave the gateway.
-    let safe = business_context(input, business).ok()?;
+    // What is unclear has a field of its own here: the action, `shown`, `evidence`.
+    let read = BusinessInput {
+        incomplete: business.reading.unread,
+        ..business.clone()
+    };
+    let safe = business_context(input, &read).ok()?;
     let operation = operation(input, references);
     let action_from = if operation.is_some() {
         "graphql"
@@ -150,7 +161,7 @@ fn access(
         },
         "session": {
             "role": facts.role,
-            "evidence": if business.gap { "gap" } else { "complete" },
+            "evidence": if business.reading.gap { "gap" } else { "complete" },
             "tamper": business.session_tamper,
             // Reserved until the page script reports over several channels.
             "report": "unobserved",
@@ -163,15 +174,18 @@ fn access(
 
 fn target(item: &TargetEvidence, references: &[Reference<'_>]) -> Value {
     let detail = &item.detail;
-    let reference = references
-        .iter()
-        .find(|r| {
-            // Two selectors can share a value: `orderId` and `userId`.
-            r.link == detail.link
-                && detail.at.as_ref() == Some(&r.shown.at)
-                && r.shown.value != REDACTED
-        })
-        .map(|r| r.shown);
+    let find = |link: &Digest16, at: &Option<String>| {
+        references
+            .iter()
+            .find(|r| {
+                // Two selectors can share a value: `orderId` and `userId`.
+                r.link == *link && at.as_ref() == Some(&r.shown.at) && r.shown.value != REDACTED
+            })
+            .map(|r| r.shown)
+    };
+    let reference = find(&detail.link, &detail.at);
+    // The value is a part of another one, as in `?s=/patient/delete/id/901`.
+    let within = detail.at.as_ref().filter(|at| at.starts_with("query."));
     // The value alone may have been returned below another parent.
     let known = reference.filter(|_| detail.shown != Shown::Never);
     let shown_in: Vec<Value> = known.map_or_else(Vec::new, |value| {
@@ -187,10 +201,16 @@ fn target(item: &TargetEvidence, references: &[Reference<'_>]) -> Value {
         state @ ("enabled" | "disabled" | "hidden") => (state, detail.page_from),
         _ => ("unobserved", PageFrom::None),
     };
+    // The value was shown, but only by public responses the position refuses.
+    let refused = |value: &StateValue| value.attempt.is_some();
+    let public_only = matches!(detail.shown, Shown::SameKind | Shown::OtherKind)
+        && (known.is_some_and(refused)
+            || (detail.alike.iter()).any(|(link, at)| find(link, at).is_some_and(refused)));
     json!({
-        "at": reference.map(|value| &value.at),
+        "at": reference.map(|value| &value.at).or(within),
         "kind": reference.and_then(|value| value.object.as_ref()),
-        "shown": detail.shown,
+        "part": detail.part,
+        "shown": if public_only { json!("public_only") } else { json!(detail.shown) },
         "shown_in": shown_in,
         "grant": detail.grant,
         "fields_grant": detail.fields,
@@ -272,11 +292,13 @@ fn is_template(reference: &Reference<'_>) -> bool {
             .any(|start| text.starts_with(start))
 }
 
-fn attack(input: &StateInput<'_>, sealed: bool, references: &[Reference<'_>]) -> Value {
+/// Every call carries a part of the values. The answers count together: one
+/// `ATTACK` refuses the request, and only all of them together allow it.
+fn attack(input: &StateInput<'_>, sealed: bool, references: &[Reference<'_>]) -> Vec<Value> {
     let mut seen = HashSet::new();
     let mut complete = !input.truncated && !sealed;
     let mut left = ATTACK_BYTES_MAX;
-    let mut values = Vec::new();
+    let mut frames = vec![Vec::new()];
     for reference in references {
         if !seen.insert((reference.shown.at.as_str(), reference.text)) {
             continue;
@@ -311,12 +333,23 @@ fn attack(input: &StateInput<'_>, sealed: bool, references: &[Reference<'_>]) ->
             });
             let size = item.to_string().len();
             if size > left {
-                complete = false;
-                continue;
+                if frames.len() == FRAMES_MAX || size > ATTACK_BYTES_MAX {
+                    complete = false;
+                    continue;
+                }
+                frames.push(Vec::new());
+                left = ATTACK_BYTES_MAX;
             }
             left -= size;
-            values.push(item);
+            if let Some(values) = frames.last_mut() {
+                values.push(item);
+            }
         }
     }
-    json!({"method": input.method, "route": input.path, "values": values, "complete": complete})
+    frames
+        .into_iter()
+        .map(|values| {
+            json!({"method": input.method, "route": input.path, "values": values, "complete": complete})
+        })
+        .collect()
 }

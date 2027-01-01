@@ -205,7 +205,10 @@ impl TraceBusinessAi {
                 .take(BUSINESS_TARGETS_MAX)
                 .cloned()
                 .collect(),
-            targets_omitted: input.targets.len().saturating_sub(BUSINESS_TARGETS_MAX),
+            targets_omitted: input.targets.len().saturating_sub(BUSINESS_TARGETS_MAX)
+                + (input.targets.iter())
+                    .map(|target| target.detail.alike.len())
+                    .sum::<usize>(),
             hook: input.hook.clone(),
             partial: input.incomplete,
             ..Self::default()
@@ -1280,8 +1283,7 @@ pub enum Skip {
     ContentType,
     /// The response is compressed, so it cannot be read.
     Compressed,
-    /// The body is larger than the observation limit, or an unsized body
-    /// kept the gateway waiting past its time budget.
+    /// The body is larger than the observation limit.
     TooLarge,
     /// The request was a HEAD, which has no body.
     Head,

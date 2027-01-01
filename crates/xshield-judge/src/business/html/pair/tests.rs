@@ -50,6 +50,7 @@ fn menu(key: &ContextKey, site: &SiteSpec, html: &str) -> Option<Box<Menu>> {
         echo: &[],
         skip_learning: false,
         password: false,
+        delivery: crate::engine::Delivery::Answer,
     };
     OriginEvidence::extract(key, site, &obs).navigation.menu
 }

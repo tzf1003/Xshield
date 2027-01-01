@@ -133,6 +133,7 @@ async fn live_business_traffic_and_evasions() {
             echo: &[],
             skip_learning: false,
             password: false,
+            delivery: xshield_judge::engine::Delivery::Answer,
         },
     );
     let cases = [
@@ -298,6 +299,7 @@ async fn live_acceptance_scenarios() {
                 echo: &[],
                 skip_learning: false,
                 password: false,
+                delivery: xshield_judge::engine::Delivery::Answer,
             },
         );
     }
@@ -324,6 +326,7 @@ async fn live_acceptance_scenarios() {
             echo: &[],
             skip_learning: false,
             password: false,
+            delivery: xshield_judge::engine::Delivery::Answer,
         },
     );
 
@@ -533,6 +536,7 @@ async fn live_juice_shop_checkout_flow() {
                 echo: &[],
                 skip_learning: false,
                 password: false,
+                delivery: xshield_judge::engine::Delivery::Answer,
             },
         );
     };
@@ -740,6 +744,7 @@ issued_credential: None,
                 echo: &[],
                 skip_learning: false,
                 password: false,
+                delivery: xshield_judge::engine::Delivery::Answer,
             },
         );
     }
@@ -1514,6 +1519,7 @@ fn see<J: JevPort>(
             echo: &[],
             skip_learning: false,
             password: false,
+            delivery: xshield_judge::engine::Delivery::Answer,
         },
     );
 }

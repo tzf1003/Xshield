@@ -1,19 +1,27 @@
 //! Session-local observations for the opt-in business model. Extraction hashes
 //! untrusted values before entering the session lock. Only the owned model input
 //! leaves the lock. Dispatch checks the same targets again by gateway request ID.
+mod authored;
+mod files;
+mod formats;
 mod html;
 mod kinds;
 pub(crate) mod local;
+mod names;
+mod numbers;
 mod origin;
 mod place;
 mod planted;
 mod sealed;
 pub(crate) use sealed::sealed_body;
+mod reads;
 mod request;
+mod served;
 mod session;
 mod tamper;
 #[cfg(test)]
 mod tests;
+mod written;
 
 use std::collections::BTreeMap;
 
@@ -21,20 +29,53 @@ use crate::context::{ContextKey, Digest16, SessionContext};
 use crate::engine::{Observation, RequestFacts};
 use crate::values::{ExtractedRequest, VALUE_MAX_CHARS};
 use xshield_core::context::SiteSpec;
-use xshield_core::context::business::{BusinessInput, PageReport};
-use xshield_core::kind::{kind_of, kind_words};
+use xshield_core::context::business::{BusinessInput, PageReport, Part};
+use xshield_core::kind::{kind_of, kind_words, singular};
 
+pub(crate) use files::{FileAddress, Files};
 pub(crate) use html::{navigation::document_template, style_digest, workflow::incomplete_editor};
+pub(crate) use names::{Kinds, Names};
+pub(crate) use numbers::Columns;
 pub use origin::OriginEvidence;
 pub use request::RequestEvidence;
+pub(crate) use request::login::signs_in;
 pub(crate) use request::selector;
 pub(crate) use session::Evidence;
+pub(crate) use written::{Writes, Written};
+
+/// The address of a request for a file, if it plainly is one.
+pub(crate) fn file_address(
+    key: &ContextKey,
+    site: &SiteSpec,
+    path: &str,
+    query: Option<&str>,
+) -> Option<FileAddress> {
+    Some(FileAddress {
+        file: crate::assets::address(key, path, query)?,
+        marks: planted::marks(key, site, "/", path).unwrap_or_default(),
+    })
+}
+
+/// What the business checks remember for a whole site.
+#[derive(Debug, Default)]
+pub(crate) struct Shared {
+    /// Records that the origin named to any login.
+    pub names: Names,
+    /// The kinds of object that the origin returned to any login.
+    pub kinds: Kinds,
+    /// What logins submitted without having seen it.
+    pub written: Written,
+    /// The columns that number the records of the origin.
+    pub columns: Columns,
+}
 
 /// Native choices are audit output only. Never expose them to the model.
 #[derive(Default)]
 pub(crate) struct FormAudit {
     pub choice: Option<xshield_core::context::trace::TraceFormChoice>,
     pub pair: Option<xshield_core::context::trace::TraceFormPair>,
+    /// Stored for the site if the request is let through.
+    pub writes: Writes,
 }
 
 /// Convenience wrapper. Use [`RequestEvidence::extract`] before locking for large requests.
@@ -57,7 +98,9 @@ pub fn confirmed_denial(input: &BusinessInput) -> bool {
     (Action::parse(&input.action).is_some()
         || matches!(input.action.as_str(), "declared" | "option"))
         && input.targets.iter().any(|target| {
-            target.source.is_some() && matches!(target.origin.as_str(), "deny" | "revoked")
+            target.detail.part == Part::Operated
+                && target.source.is_some()
+                && matches!(target.origin.as_str(), "deny" | "revoked")
         })
 }
 
@@ -69,6 +112,18 @@ pub fn recheck(session: &SessionContext, request_id: &str, now_ms: u64) -> bool 
         .business
         .as_ref()
         .is_some_and(|state| state.current(crate::context::request_number(request_id), now_ms))
+}
+
+/// The request goes to the origin, which may show others what it says.
+pub(crate) fn store_written(
+    shared: &mut Shared,
+    session: Option<&mut SessionContext>,
+    writes: Writes,
+) {
+    let count = writes.store(shared);
+    if let Some(state) = session.and_then(|session| session.business.as_mut()) {
+        state.count_written(count);
+    }
 }
 
 /// Retire a request on refusal, cancellation or a failed exchange.
@@ -186,6 +241,12 @@ struct Target {
     kind: Option<Digest16>,
 }
 
+impl Target {
+    const fn untyped(id: Digest16) -> Self {
+        Self { id, kind: None }
+    }
+}
+
 fn identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= VALUE_MAX_CHARS
@@ -197,8 +258,13 @@ fn identifier(value: &str) -> bool {
 // Only coarse structural hints. Unqualified IDs can match a unique row, never
 // disambiguate two different collections sharing a short ID.
 fn kind(key: &ContextKey, hint: &str) -> Option<Digest16> {
-    let words = kind_words(hint);
-    let word = words.iter().rev().map(|s| kind_of(s)).find(|w| {
+    let mut words = kind_words(hint);
+    // Usually a verb, but `postId` and `/posts/9` name an article or a job.
+    let name = hint.to_ascii_lowercase().replace(['-', '_'], "");
+    if matches!(name.trim_end_matches('s'), "post" | "postid" | "postcode") {
+        words = vec!["post".into()];
+    }
+    let named = |w: &&str| {
         Action::parse(w).is_none()
             && !matches!(
                 *w,
@@ -236,20 +302,89 @@ fn kind(key: &ContextKey, hint: &str) -> Option<Digest16> {
                     | "index"
                     | "all"
                     | "byid"
+                    | "tree"
+                    | "treeselect"
+                    | "children"
             )
+    };
+    let mut found = words.iter().rev().map(|s| kind_of(s)).filter(named);
+    // `getPatientInfo` names a patient. `GetPagedListJson` names nothing.
+    let word = found.clone().find(|word| !shape(word)).or_else(|| {
+        let listed = name.contains("list") || name.ends_with('s');
+        found.find(|word| kind_of(&singular(&name)) == *word || listed && shown_in_lists(word))
     })?;
     Some(key.mac("business.kind", word.as_bytes()))
 }
 
+/// Words that say how rows are asked for, sent or shown, not what they are.
+fn shape(word: &str) -> bool {
+    shown_in_lists(word)
+        || matches!(
+            word,
+            "json"
+                | "xml"
+                | "html"
+                | "paged"
+                | "paging"
+                | "pager"
+                | "grid"
+                | "datagrid"
+                | "jqgrid"
+                | "treegrid"
+                | "select"
+                | "combo"
+                | "combobox"
+                | "combotree"
+                | "information"
+                | "base"
+                | "basic"
+                | "manage"
+                | "management"
+        )
+}
+
+/// `/api/forms` and `getInfoList` are about forms and infos themselves.
+fn shown_in_lists(word: &str) -> bool {
+    matches!(word, "form" | "info" | "table" | "option")
+}
+
+/// The kind of object that an address is about.
 fn route_kind(key: &ContextKey, path: &str) -> Option<Digest16> {
-    path.rsplit('/')
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 64
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphabetic() || matches!(b, b'-' | b'_'))
-        })
-        .find_map(|s| kind(key, s).filter(|_| !sets_state(s)))
+    let (own, above) = route_kinds(key, path);
+    above.or(own)
+}
+
+/// The kind that the last telling word of an address names. Then the one before
+/// it, if that word alone may only say how it is shown: `/patient/info` and
+/// `/Patient/Form`.
+fn route_kinds(key: &ContextKey, path: &str) -> (Option<Digest16>, Option<Digest16>) {
+    let mut words = path.rsplit('/').filter(|s| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_alphabetic() || matches!(b, b'-' | b'_'))
+    });
+    let named = |s: &str| kind(key, s).filter(|_| !sets_state(s));
+    let Some(last) = words.next() else {
+        return (None, None);
+    };
+    match named(last) {
+        None => (words.find_map(named), None),
+        own if shape(&last.to_ascii_lowercase()) => (own, words.find_map(named)),
+        own => (own, None),
+    }
+}
+
+/// Words with a digit that no address uses for a record.
+fn fixed(word: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    matches!(
+        word.as_str(),
+        "oauth2" | "saml2" | "2fa" | "i18n" | "l10n" | "h5" | "icd9" | "icd10" | "icd11"
+    ) || word.strip_prefix('v').is_some_and(|rest| {
+        rest.split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// `changeStatus` updates the collection before it, not a status.
@@ -261,8 +396,37 @@ fn sets_state(segment: &str) -> bool {
         .any(|noun| matches!(noun, "status" | "state"))
 }
 
+/// Words that end in these two letters without naming a record.
+const WORDS: &str = "\
+    acid amid android arid asteroid avid avoid braid candid carotid celluloid \
+    colloid covid cricoid cuboid deltoid fibroid fluid gravid grid haploid hybrid \
+    humid hyoid hyperthyroid hypothyroid invalid keloid lipid liquid lucid lymphoid \
+    mastoid morbid mucoid myeloid opioid overpaid ovoid paid paranoid parathyroid \
+    paratyphoid placid prepaid pyramid rabid raid rapid rheumatoid rigid scaphoid \
+    sigmoid solid sphenoid splendid squid steroid stupid tabloid thyroid torrid \
+    trapezoid typhoid unpaid valid vivid void xiphoid";
+
+/// The last word of `uricAcid`, `is_paid` and `thyroid`. `macId` and `MACID`
+/// have none, and neither has `clipid`.
+fn plain_word(name: &str) -> bool {
+    // These words are short, and a name can be as long as a request.
+    let name = name.get(name.len().saturating_sub(24)..).unwrap_or(name);
+    let name = name.trim_end_matches('s');
+    let tail = name.rsplit(['-', '_', '.']).next().unwrap_or(name);
+    let bytes = tail.as_bytes();
+    let start = (1..bytes.len())
+        .rev()
+        .find(|&i| bytes[i].is_ascii_uppercase() && !bytes[i - 1].is_ascii_uppercase())
+        .unwrap_or(0);
+    let word = tail[start..].to_ascii_lowercase();
+    WORDS.split(' ').any(|own| own == word)
+}
+
 fn id_field(name: &str) -> bool {
     let name = name.trim_end_matches("[]");
+    if name.is_ascii() && plain_word(name) {
+        return false;
+    }
     let lower = name.to_ascii_lowercase();
     let single = lower.strip_suffix('s').unwrap_or(&lower);
     !matches!(
@@ -274,6 +438,8 @@ fn id_field(name: &str) -> bool {
         || matches!(
             single,
             "object" | "target" | "identifier" | "serial" | "number" | "record"
+                // The record that a form is about, in frameworks for .NET.
+                | "keyvalue" | "pkvalue" | "idvalue"
         ))
 }
 

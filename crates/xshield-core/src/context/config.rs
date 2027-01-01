@@ -969,6 +969,37 @@ impl SiteSpec {
         }
     }
 
+    /// The part of `path` below the directory that the application lives in, if
+    /// that name holds a digit: `/patients/101` of `/his3/patients/101`, once an
+    /// entry such as `GET /his3/login` spells `his3` out.
+    #[must_use]
+    pub fn below_home<'a>(&self, path: &'a str) -> &'a str {
+        let full = path.split(['?', '#']).next().unwrap_or_default();
+        let spelled = |entry: &str| {
+            let (mut at, mut end) = (0, 0);
+            for (own, sent) in entry.split('/').zip(full.split('/')) {
+                if own != sent {
+                    break;
+                }
+                at += sent.len();
+                if sent.bytes().any(|b| b.is_ascii_digit()) {
+                    end = at;
+                }
+                at += 1;
+            }
+            end
+        };
+        let end = match &self.entries {
+            Entries::Paths(paths) => paths.iter().map(|p| spelled(p.stem())).max(),
+            Entries::Methods(keys) => keys
+                .iter()
+                .filter_map(|key| key.split_once(' '))
+                .map(|(_, entry)| spelled(entry))
+                .max(),
+        };
+        path.get(end.unwrap_or_default()..).unwrap_or(path)
+    }
+
     /// The configured entry, including the method and template on strict sites.
     /// Path-only sites retain their original method-independent matching.
     #[must_use]

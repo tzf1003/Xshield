@@ -2243,6 +2243,7 @@ mod tests {
                     echo: &[],
                     skip_learning: false,
                     password: false,
+                    delivery: crate::engine::Delivery::Answer,
                 };
                 let evidence = crate::business::OriginEvidence::extract(&key, &site, &response);
                 store.hold_login_with_evidence(

@@ -7,7 +7,6 @@ pub(super) use sheet::Document;
 pub(in crate::business) enum Link {
     Exact(Digest16),
     ReturnToPage(Digest16),
-    Dependency(Digest16),
 }
 
 #[derive(Default)]

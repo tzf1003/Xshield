@@ -51,6 +51,7 @@ fn select(
         RequestEvidence::extract_for(&lab.key, &lab.site, &req, &values, page, Some(7));
     let input = candidate.apply_for(
         Some(lab.store.session([4; 16], [7; 16], lab.now)),
+        None,
         extra.as_mut(),
         &mut crate::business::FormAudit::default(),
     );

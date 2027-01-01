@@ -1,7 +1,9 @@
 //! All mutable state lives inside a single `SessionContext`, under its existing
 //! site lock. Request IDs are gateway-assigned UUIDs (docs/07 §7.3.1).
 mod forms;
+mod lists;
 mod local;
+mod numbers;
 mod offers;
 mod pairs;
 
@@ -9,19 +11,23 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::context::{Digest16, SessionContext, label, request_text};
 use xshield_core::context::business::{
-    BusinessInput, FieldsGrant, Grant, PageFrom, Shown, TargetDetail, TargetEvidence,
+    BusinessInput, FieldsGrant, Grant, PageButton, PageFrom, Part, Shown, TargetDetail,
+    TargetEvidence,
 };
 
+use super::files::Files;
 use super::kinds::Scope;
-use super::origin::{Body, Identity, PLACES, Row};
+use super::origin::{Body, Identity, Linked, PLACES, Row};
 use super::place::Place;
-use super::planted::Planted;
+use super::planted::{Echo, Planted};
 use super::request::{Item, Report, Submitted};
 use super::tamper::Tampering;
 use super::{Action, Actions, Control, OriginEvidence, Permission, RequestEvidence, Target};
 
-const OBJECTS: usize = 1024;
-const KINDS: usize = 4;
+const OBJECTS: usize = 4096;
+const KINDS: usize = 32;
+/// Objects of one request that the model may see one by one.
+const DISTINCT: usize = 32;
 const DOCUMENTS: usize = 32;
 const IN_FLIGHT: usize = 256;
 const LEASE_MS: u64 = 120_000;
@@ -94,6 +100,8 @@ struct Seen {
 #[derive(Debug)]
 struct Object {
     kind: Option<Digest16>,
+    // Known only by a name or from a reference in another row.
+    aside: bool,
     scope: Option<Scope>,
     first_observed: u128,
     editor: u128,
@@ -167,6 +175,7 @@ impl Proof {
         TargetDetail {
             link,
             at,
+            part: Part::Operated,
             shown,
             grant: match declared {
                 Some(Permission::Allow) => Grant::Allow,
@@ -175,6 +184,7 @@ impl Proof {
                 None => Grant::Undeclared,
             },
             fields: self.fields,
+            alike: Vec::new(),
             page_from: match self.right.and_then(|right| right.ui) {
                 _ if self.expired => PageFrom::None,
                 Some(ui) if ui.verified => PageFrom::Gateway,
@@ -220,6 +230,14 @@ impl Proof {
 impl Object {
     fn matches(&self, hint: Digest16) -> bool {
         self.kind == Some(hint) || self.scope.is_some_and(|scope| scope.matches(hint))
+    }
+
+    /// Whether the origin took something back or limited it.
+    fn prohibits(&self) -> bool {
+        self.write_fields.is_some()
+            || !self.withdrawn.is_empty()
+            || !self.barred.is_empty()
+            || self.rights.values().any(|right| right.prohibited())
     }
 
     fn update_fields(
@@ -621,6 +639,8 @@ impl Object {
 #[derive(Debug)]
 struct Document {
     seq: u32,
+    /// The last report that arrived after one sent later.
+    overtaken: u32,
     expires: u64,
     // A replaced form can still be open in a second tab. Keep only a
     // keyed path/revision mark after discarding the old controls.
@@ -638,14 +658,16 @@ struct Document {
 struct Lease {
     navigation: Option<pairs::Reading>,
     editor_link: Option<u128>,
-    dependency: Option<(super::html::Dependency, u128)>,
     until: u64,
     action: Option<Action>,
     fields: Submitted,
     checks: Vec<(Target, Proof)>,
+    // Targets that the operation does not change.
+    mentioned: Vec<Target>,
     document: Option<u128>,
     query: Option<Digest16>,
     sent: HashSet<Digest16>,
+    echo: Echo,
     prefetch: bool,
     background: bool,
     suppress: bool,
@@ -689,8 +711,11 @@ impl Lease {
 
 #[derive(Debug, Default)]
 pub(crate) struct Evidence {
-    tampering: Tampering,
     planted: Planted,
+    // Addresses that a page led to, so that a reload stays what it was.
+    visited: BTreeMap<(Digest16, Option<Digest16>), u64>,
+    files: Files,
+    tampering: Tampering,
     policy: Vec<u8>,
     generation: u128,
     identity: Identity,
@@ -698,6 +723,10 @@ pub(crate) struct Evidence {
     // an actual identity transition advances the session generation.
     claim_at: [u128; 3],
     objects: HashMap<Digest16, Vec<Object>>,
+    lists: lists::Lists,
+    numbers: numbers::Numbers,
+    /// Numbers that a response showed without saying what they are.
+    mentioned: HashSet<Digest16>,
     order: VecDeque<Digest16>,
     offered: HashMap<Digest16, offers::Offered>,
     documents: BTreeMap<u128, Document>,
@@ -713,6 +742,22 @@ pub(crate) struct Evidence {
 
 // Only expose a structural verb after every row advertised its permission.
 // A missing selector stays private, while an explicit denial stays decisive.
+/// Whether a click may say what neither the origin nor the page did.
+fn answerable(evidence: &TargetEvidence) -> bool {
+    evidence.detail.part == Part::Operated
+        && evidence.detail.shown == Shown::SameKind
+        && matches!(evidence.detail.grant, Grant::Allow | Grant::Undeclared)
+        && evidence.detail.fields != FieldsGrant::Outside
+        && matches!(evidence.page.as_str(), "missing" | "unknown")
+}
+
+/// The action to look up. `None` if it has no name here.
+fn asked(key: &crate::context::ContextKey, candidate: Option<&str>, name: &str) -> Option<Action> {
+    candidate
+        .map(|name| Action::declared(key, name))
+        .or_else(|| Action::parse(name))
+}
+
 fn bind_declared_operation(input: &mut BusinessInput, name: String) {
     if !input.incomplete
         && !input.targets.is_empty()
@@ -733,7 +778,24 @@ impl Evidence {
             rows.iter().any(|row| {
                 row.kind.is_none() || reference.kind.is_none_or(|hint| row.matches(hint))
             })
+        }) || self.lists.contains(reference)
+    }
+
+    /// Whether exactly this row is known and current.
+    fn shows(&self, target: Target, now: u64) -> bool {
+        self.objects.get(&target.id).is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row.kind == target.kind
+                    && !row.aside
+                    && !row.latest.prefetch
+                    && row.latest.live(now)
+            })
         })
+    }
+
+    /// Whether this login was shown the object or the address of a request.
+    pub(super) fn names(&self, req: &RequestEvidence<'_>) -> bool {
+        req.targets.iter().any(|target| self.knows(*target)) || self.leads_to(req)
     }
 
     pub(super) fn accepts(&self, policy: &[u8]) -> bool {
@@ -827,12 +889,15 @@ impl Evidence {
                         .navigation
                         .as_ref()
                         .is_none_or(|reading| self.reading_current(reading, now))
-                    && lease.dependency.is_none_or(|(file, source)| {
-                        self.dependency_source(file, now) == Some(source)
-                    })
                     && lease.checks.iter().all(|(target, expected)| {
                         expected.current(
-                            self.lookup(*target, lease.action, &lease.fields, lease.document, now),
+                            self.lookup(
+                                *target,
+                                lease.action.filter(|_| !lease.mentioned.contains(target)),
+                                &lease.fields,
+                                lease.document,
+                                now,
+                            ),
                             now,
                         )
                     })
@@ -847,7 +912,18 @@ impl Evidence {
         document: Option<u128>,
         now: u64,
     ) -> Proof {
-        let proof = self.known(target, action, fields, document, now);
+        let mut proof = self.known(target, action, fields, document, now);
+        // A known record whose form does not explain this stays unexplained.
+        if proof.right.is_none() && proof.absent != Shown::SameKind {
+            if let Some(right) = self.number_right(target, fields, now) {
+                proof = Proof {
+                    right: Some(right),
+                    ..Proof::default()
+                };
+            } else if fields.unsure.contains(&target) {
+                proof.ambiguous = true;
+            }
+        }
         self.offered_proof(&proof, target, action, fields, now)
     }
 
@@ -860,15 +936,46 @@ impl Evidence {
         now: u64,
     ) -> Proof {
         let Some(rows) = self.objects.get(&target.id) else {
-            return Proof::default();
+            return Proof {
+                ambiguous: self.mentioned.contains(&target.id),
+                ..Proof::default()
+            };
         };
-        let mut matching = rows.iter().filter(|row| {
+        let words = fields.words(target);
+        let named = |row: &&Object| {
+            words.is_none_or(|kinds| row.kind.is_none() || kinds.iter().any(|k| row.matches(*k)))
+        };
+        // The document reads something else, or does not say what.
+        if !rows.iter().any(|row| named(&row)) {
+            return Proof {
+                ambiguous: true,
+                ..Proof::default()
+            };
+        }
+        let matching = rows.iter().filter(named).filter(|row| {
             target
                 .kind
                 .is_none_or(|hint| row.matches(hint) || (rows.len() == 1 && row.kind.is_none()))
         });
-        let object = matching.next();
-        if matching.next().is_some() {
+        // A row that was returned itself explains more than a reference to it.
+        let own = matching.clone().any(|row| !row.aside);
+        let mut matching = matching.filter(|row| !own || !row.aside);
+        // A list says `"type": "O"` of team 7, and a membership `teamId: 7`.
+        // Both name the same team, unless two types of team have that number.
+        let typed: Vec<_> = matching.clone().take(3).collect();
+        let exact = match typed.as_slice() {
+            // Two kinds of row with one random code are two sides of a record.
+            [one, ..] if words.is_none() && fields.unique.contains(&target.id) => {
+                (!matching.clone().any(Object::prohibits)).then_some(one)
+            }
+            [one, other] => [one, other]
+                .into_iter()
+                .find(|row| row.kind == target.kind)
+                .filter(|_| !typed.iter().any(|row| row.prohibits())),
+            _ => None,
+        };
+        let object = exact.copied().or_else(|| matching.next());
+        if exact.is_none() && matching.next().is_some() {
             return Proof {
                 ambiguous: true,
                 ..Proof::default()
@@ -915,13 +1022,13 @@ impl Evidence {
             req.input.hook = "mismatch".into();
         }
         let display = req.visit.as_ref().and_then(|v| v.display(&req.targets));
-        for target in &req.targets {
+        let parts = req.fields.parts(req.key, &req.targets, &req.input.action);
+        for (target, part) in req.targets.iter().zip(parts) {
             let object = opaque(req.key, req.id, display.unwrap_or(*target));
-            req.input.targets.push(Proof::default().describe(
-                object,
-                target.id,
-                req.fields.spot(*target),
-            ));
+            let mut evidence =
+                Proof::default().describe(object, target.id, req.fields.spot(*target));
+            evidence.detail.part = part;
+            req.input.targets.push(evidence);
         }
         req.input
     }
@@ -950,9 +1057,29 @@ impl Evidence {
     }
 
     fn resolve_hints(&self, req: &mut RequestEvidence<'_>) {
-        if req.targets.is_empty() {
+        // `?back_url=/issues/27` opens nothing that was not shown before.
+        for target in std::mem::take(&mut req.fields.afterwards) {
+            if self.knows(target) {
+                req.targets.retain(|own| *own != target);
+                req.list_unless_vague();
+            }
+        }
+        // `GET /?p=31` of a registered page stays a visit of that page.
+        let visit = req.input.action == "entry" && req.fields.sent.reads;
+        if req.targets.is_empty() && !visit {
             for &hint in &req.hints {
-                if self.objects.contains_key(&hint.id) && !req.targets.contains(&hint) {
+                let known = self.objects.get(&hint.id).is_some_and(|rows| {
+                    // A search text that equals the number of some other kind
+                    // of object does not select that object.
+                    let mut rows = rows
+                        .iter()
+                        .filter(|row| {
+                            row.kind.is_none() || hint.kind.is_none_or(|kind| row.matches(kind))
+                        })
+                        .peekable();
+                    rows.peek().is_some() && req.fields.in_path(hint) || rows.any(|row| !row.aside)
+                });
+                if known && !req.targets.contains(&hint) {
                     req.targets.push(hint);
                 }
             }
@@ -969,23 +1096,246 @@ impl Evidence {
         }
     }
 
+    fn clicked(
+        &self,
+        report: Option<&Report>,
+        action: Option<Action>,
+        (fields, now): (&Submitted, u64),
+        input: &mut BusinessInput,
+        checks: &[(Target, Proof)],
+    ) {
+        if let Some(report) = report.filter(|report| self.newest(report, input)) {
+            self.clicked_row(report, action, (fields, now), input, checks);
+            self.clicked_beside(report, (fields, now), input, checks);
+            Self::clicked_button(report, input);
+        }
+    }
+
+    /// The row that a clicked control belongs to answers for the request, also
+    /// if one of the two has no known action. A request from the console is no
+    /// part of what the control does and must have the same action. What the origin refused, and a
+    /// control for this very action that cannot be used, still count.
+    fn clicked_row(
+        &self,
+        report: &Report,
+        action: Option<Action>,
+        (fields, now): (&Submitted, u64),
+        input: &mut BusinessInput,
+        checks: &[(Target, Proof)],
+    ) {
+        let Some(click) = &report.click else {
+            return;
+        };
+        let clear = action.filter(|action| !matches!(action, Action::Declared(_)));
+        if matches!(input.action.as_str(), "view" | "list" | "entry")
+            || clear.is_some_and(|asked| click.action.is_some_and(|clicked| clicked != asked))
+            || report.scripted && (clear.is_none() || click.action != clear)
+        {
+            return;
+        }
+        // `inpNo` is a number of the row that was clicked.
+        let clicked =
+            |row: &Target| row.id == click.id && self.returned(click, *row, report.page, now);
+        for (evidence, (target, proof)) in input.targets.iter_mut().zip(checks) {
+            if !answerable(evidence)
+                || !(clicked(target) || self.row_has(clicked, *target, fields, now))
+            {
+                continue;
+            }
+            click.state.name().clone_into(&mut evidence.page);
+            evidence.detail.page_from = PageFrom::Browser;
+            // What was done to the control that answers here counts for its
+            // answer, also if the request names another action or number.
+            let altered = || self.tampering.on(report.page, click.id, click.action);
+            evidence.tamper = click.tamper.or_else(altered).or(evidence.tamper);
+            if proof.right.is_none() {
+                evidence.source = request_text(click.source);
+                evidence.origin = "unknown".into();
+            }
+        }
+        let mut operated = input
+            .targets
+            .iter()
+            .filter(|target| target.detail.part == Part::Operated);
+        let usable = !input.targets.is_empty() && operated.all(|target| target.page == "enabled");
+        Self::explain(input, usable && clear.is_none());
+    }
+
+    /// A button above a table, on a detail page or in a menu works on what was
+    /// selected, and the report names no record. It answers for records that
+    /// this login was shown, unless one has a control of its own for this
+    /// action. The page's own code must have sent the request, and nobody may
+    /// have altered which rows that page has selected.
+    fn clicked_beside(
+        &self,
+        report: &Report,
+        (fields, now): (&Submitted, u64),
+        input: &mut BusinessInput,
+        checks: &[(Target, Proof)],
+    ) {
+        let Some(button) = &report.button else {
+            return;
+        };
+        let unnamed = |action: &str| matches!(action, "unknown" | "declared");
+        if button.state != "enabled"
+            || button.tamper.is_some()
+            || !button.untouched
+            || report.scripted
+            || self.tampering.altered(report.page)
+            || matches!(input.action.as_str(), "view" | "list" | "entry" | "create")
+            || button.action != input.action && !unnamed(&button.action) && !unnamed(&input.action)
+        {
+            return;
+        }
+        let shown = |target: &Target| {
+            let mut rows = self.rows(*target).filter(|row| row.latest.live(now));
+            let number = || self.number_right(*target, fields, now);
+            (rows.next().map(|row| row.latest.request))
+                .or_else(|| number().map(|right| right.source.request))
+        };
+        let mut found = Vec::new();
+        for (index, (evidence, (target, _))) in input.targets.iter().zip(checks).enumerate() {
+            if evidence.detail.part != Part::Operated || evidence.page == "enabled" {
+                continue;
+            }
+            // One record that the button cannot answer for refuses them all.
+            let Some(source) = shown(target).filter(|_| answerable(evidence)) else {
+                return;
+            };
+            found.push((index, source));
+        }
+        for (index, source) in found {
+            let (evidence, (_, proof)) = (&mut input.targets[index], &checks[index]);
+            "enabled".clone_into(&mut evidence.page);
+            evidence.detail.page_from = PageFrom::Browser;
+            if proof.right.is_none() {
+                evidence.source = request_text(source);
+                evidence.origin = "unknown".into();
+            }
+        }
+        let usable = !input.targets.is_empty()
+            && (input.targets.iter())
+                .all(|t| t.detail.part != Part::Operated || t.page == "enabled");
+        Self::explain(input, usable && unnamed(&input.action));
+    }
+
+    /// A usable control that says it creates something names a POST that does
+    /// not. `POST /posts {"channel_id": 3}` then only refers to channel 3. The
+    /// address must end in a list, not in a record or in what is done to it.
+    fn click_creation(&self, req: &mut RequestEvidence<'_>) {
+        if req.word.is_some()
+            && req.candidate.is_none()
+            && req.input.action == "unknown"
+            && !req.input.reading.unread
+            && (req.last.is_some() || self.shown_list(req).is_some_and(|offer| offer.list))
+            && let Some(report) = &req.report
+            && !report.scripted
+            && self.newest(report, &req.input)
+            && report
+                .button
+                .as_ref()
+                .is_some_and(|button| button.action == "create" && button.state == "enabled")
+        {
+            req.input.action = "create".into();
+            req.input.incomplete = false;
+        }
+    }
+
+    /// The only thing missing was what the control does.
+    fn explain(input: &mut BusinessInput, usable: bool) {
+        if usable && !input.reading.unread {
+            input.clicked = true;
+            input.incomplete = false;
+        }
+    }
+
+    /// Whether the response that the control was made from had this row.
+    fn returned(
+        &self,
+        click: &super::request::Click,
+        target: Target,
+        page: u128,
+        now: u64,
+    ) -> bool {
+        let details = self.documents.get(&page).map(|page| &page.details);
+        self.rows(target).any(|row| {
+            let own = Target {
+                id: target.id,
+                kind: row.kind,
+            };
+            row.latest.live(now)
+                && (row.latest.request == click.source && !row.latest.mixed
+                    || details
+                        .and_then(|details| details.get(&own))
+                        .is_some_and(|detail| detail.0 == click.source))
+        })
+    }
+
+    /// The records a target may mean. A row whose kind the origin never gave
+    /// counts while no other has the number.
+    fn rows(&self, target: Target) -> impl Iterator<Item = &Object> {
+        let rows = self.objects.get(&target.id).map_or(&[][..], Vec::as_slice);
+        rows.iter().filter(move |row| {
+            target
+                .kind
+                .is_none_or(|kind| row.matches(kind) || (rows.len() == 1 && row.kind.is_none()))
+        })
+    }
+
+    /// Whether this is the first request with this report.
+    fn newest(&self, report: &Report, input: &BusinessInput) -> bool {
+        !matches!(input.hook.as_str(), "duplicate" | "late")
+            && (self.documents.get(&report.page))
+                .is_some_and(|document| [document.seq, document.overtaken].contains(&report.seq))
+    }
+
     /// A request that operates no object is answered by the control that was
     /// clicked for it. A click for another action says nothing here. The
     /// report must be the newest of a known page. A list control it also names
     /// may be stale; that says nothing about the click.
-    fn clicked_button(&self, report: Option<&Report>, input: &mut BusinessInput) {
+    fn clicked_button(report: &Report, input: &mut BusinessInput) {
+        // `POST /track/click` names no record, whichever row was clicked.
+        let row = report.click.as_ref().map(|click| PageButton {
+            action: click.action.map_or("unknown", Action::name).into(),
+            state: click.state.name().into(),
+            tamper: click.tamper,
+            untouched: false,
+        });
         if input.targets.is_empty()
-            && input.hook != "duplicate"
-            && let Some(report) = report
-            && self
-                .documents
-                .get(&report.page)
-                .is_some_and(|document| document.seq == report.seq)
-            && let Some(button) = report.button.as_ref()
-            && button.action == input.action
+            && let Some(button) = report.button.clone().or(row)
+            && (button.action == input.action && input.action != "unknown"
+                || !report.scripted && (button.action == "unknown" || input.action == "unknown"))
         {
-            input.button = Some(button.clone());
+            let read = matches!(input.action.as_str(), "view" | "list" | "entry" | "create");
+            Self::explain(input, button.state == "enabled" && !read);
+            input.button = Some(PageButton {
+                untouched: false,
+                ..button
+            });
         }
+    }
+
+    /// The button of a known form names what its submission does.
+    fn name_form(&self, req: &mut RequestEvidence<'_>, document: Option<u128>) {
+        let Some(signature) = req.fields.form.take() else {
+            return;
+        };
+        if self.binds(signature) {
+            // The words of its button say more about that form.
+            req.fields.sent = super::served::Sent::default();
+        }
+        if (req.report.is_none() || document.is_some())
+            && let Some(bound) = self.form(signature, document, req.now)
+            && (req.input.action == "unknown" || req.input.action == bound.action().name())
+        {
+            req.input.action = bound.action().name().into();
+            req.fields.form = Some(signature);
+        }
+    }
+
+    fn name_creations(&mut self, req: &mut RequestEvidence<'_>) {
+        self.click_creation(req);
+        self.name_creation(req);
     }
 
     pub(super) fn prepare(
@@ -1001,41 +1351,38 @@ impl Evidence {
         self.bootstrap = false;
         let now = req.now;
         self.pending.retain(|_, lease| lease.until > now);
-        self.record_written(&req);
+        self.record_written(&mut req, audit);
         let document = self.observe_document(&mut req);
         let matched = self.take_radio(&req);
         let editor_link = self.prepare_editor(&mut req);
         self.resolve_hints(&mut req);
+        self.explain_words(&mut req);
         let navigation = self.navigate(&mut req, audit);
-        let dependency = req
-            .dependency
-            .filter(|_| req.targets.is_empty() && !req.input.incomplete)
-            .and_then(|file| Some((file, self.dependency_source(file, now)?)))
-            .filter(|(_, source)| *source < req.id);
-        if dependency.is_some() {
-            req.input.action = "list".into();
-            req.suppress = true;
-        }
         self.name_offered(&mut req);
-        let mut fields = req.fields;
-        if let Some(signature) = fields.form.take()
-            && (req.report.is_none() || document.is_some())
-            && let Some(bound) = self.form(signature, document, now)
-            && (req.input.action == "unknown" || req.input.action == bound.action().name())
-        {
-            req.input.action = bound.action().name().into();
-            fields.form = Some(signature);
+        self.name_creations(&mut req);
+        self.resolve_numbers(&mut req);
+        self.name_form(&mut req, document);
+        self.name_served(&mut req);
+        self.doubt_edit(&mut req);
+        // A nested document has stricter rules of its own.
+        if navigation.is_none() || req.fields.sent.address.is_some() {
+            self.doubt_read(&mut req);
         }
-        let action = req
-            .candidate
-            .as_deref()
-            .map(|name| Action::declared(req.key, name))
-            .or_else(|| Action::parse(&req.input.action));
+        let fields = req.fields;
+        let action = asked(req.key, req.candidate.as_deref(), &req.input.action);
         let mut checks = Vec::with_capacity(req.targets.len());
-        req.input.gap = self.gap;
+        let mut mentioned = Vec::new();
+        req.input.reading.gap = self.gap;
         let display = req.visit.as_ref().and_then(|v| v.display(&req.targets));
-        for target in req.targets {
-            let proof = self.lookup(target, action, &fields, document, now);
+        let parts = fields.parts(req.key, &req.targets, &req.input.action);
+        for (target, part) in req.targets.into_iter().zip(parts) {
+            // No permission is asked for an object that is only named.
+            let named = part == Part::Mentioned;
+            if named {
+                mentioned.push(target);
+            }
+            let asked = action.filter(|_| !named);
+            let proof = self.lookup(target, asked, &fields, document, now);
             req.input.incomplete |= proof.ambiguous || (self.gap && proof.right.is_none());
             let object = opaque(
                 req.key,
@@ -1045,7 +1392,8 @@ impl Evidence {
                     ..target
                 }),
             );
-            let evidence = proof.describe(object, target.id, fields.spot(target));
+            let mut evidence = proof.describe(object, target.id, fields.spot(target));
+            evidence.detail.part = part;
             if evidence.conflict {
                 req.input.hook = "conflict".into();
             }
@@ -1057,15 +1405,18 @@ impl Evidence {
         let page = req.report.as_ref().map(|report| report.page);
         self.tampering
             .apply(&mut req.input, &ids, action, page, scripted);
-        self.clicked_button(req.report.as_ref(), &mut req.input);
         if let (Some(capture), Some(selected)) = (capture, fields.selection.as_deref()) {
             capture.input = Some(self.snapshot(req.key, selected, &checks, &req.input));
         }
         if let Some(name) = req.candidate {
             bind_declared_operation(&mut req.input, name);
         }
+        let report = req.report.as_ref();
+        self.clicked(report, action, (&fields, now), &mut req.input, &checks);
+        req.input.condense(DISTINCT);
         if req.id == 0 || self.pending.len() >= IN_FLIGHT || self.pending.contains_key(&req.id) {
             req.input.incomplete = true;
+            req.input.reading.unread = true;
             audit.pair = None;
             self.pending.remove(&req.id);
         } else {
@@ -1079,14 +1430,15 @@ impl Evidence {
                 Lease {
                     navigation,
                     editor_link,
-                    dependency,
                     until: now.saturating_add(LEASE_MS),
                     checks,
+                    mentioned,
                     action,
                     fields,
                     document,
                     query: req.query,
                     sent: req.sent,
+                    echo: req.written.echo,
                     background: req.background,
                     prefetch: req.prefetch,
                     suppress: req.suppress,
@@ -1110,8 +1462,16 @@ impl Evidence {
         let Some(page) = self.documents.get_mut(&report.page) else {
             return "mismatch";
         };
-        if now >= page.expires || report.seq < page.seq {
+        // Which option a form showed is known from its newest report only.
+        if now >= page.expires || report.seq < page.seq && !report.selections.is_empty() {
             return "late";
+        }
+        if report.seq < page.seq {
+            // A page asks for several things at once, and they overtake each
+            // other. This still says what its own request was sent by, and
+            // changes nothing that is stored. The edge passes it on once.
+            page.overtaken = report.seq;
+            return "valid";
         }
         if report.seq == page.seq {
             return "duplicate";
@@ -1188,6 +1548,7 @@ impl Evidence {
     fn document(&mut self, id: u128, expires: u64) {
         self.documents.entry(id).or_insert(Document {
             seq: 0,
+            overtaken: 0,
             expires,
             radio_revision: None,
             history: None,
@@ -1232,11 +1593,32 @@ impl Evidence {
         for (i, value) in values.into_iter().enumerate() {
             if value.is_some() && obs.id >= self.claim_at[i] {
                 self.claim_at[i] = obs.id;
-                changed |= self.identity.0[i] != value;
+                changed |= self.identity.0[i].is_some_and(|known| Some(known) != value);
                 self.identity.0[i] = value;
             }
         }
         Some(changed)
+    }
+
+    fn open_page(&mut self, obs: &OriginEvidence, expires: u64) {
+        if obs.body != Body::Html {
+            return;
+        }
+        self.document(obs.id, expires);
+        if obs.navigation.menu.is_some() {
+            if let Some(doc) = self.documents.get_mut(&obs.id) {
+                doc.history = obs.document;
+            } else {
+                self.comparison.lost(expires);
+            }
+        }
+        if let Some(menu) = &obs.radio {
+            if let Some(doc) = self.documents.get_mut(&obs.id) {
+                doc.radio_revision = Some(menu.revision);
+            } else {
+                self.radio_gap_until = self.radio_gap_until.max(expires);
+            }
+        }
     }
 
     pub(super) fn learn(&mut self, obs: &OriginEvidence) {
@@ -1274,23 +1656,7 @@ impl Evidence {
             };
         }
         let expires = obs.now.saturating_add(obs.ttl);
-        if obs.body == Body::Html {
-            self.document(obs.id, expires);
-            if obs.navigation.menu.is_some() {
-                if let Some(doc) = self.documents.get_mut(&obs.id) {
-                    doc.history = obs.document;
-                } else {
-                    self.comparison.lost(expires);
-                }
-            }
-            if let Some(menu) = &obs.radio {
-                if let Some(doc) = self.documents.get_mut(&obs.id) {
-                    doc.radio_revision = Some(menu.revision);
-                } else {
-                    self.radio_gap_until = self.radio_gap_until.max(expires);
-                }
-            }
-        }
+        self.open_page(obs, expires);
         let source = Source {
             request: obs.id,
             mixed: false,
@@ -1302,15 +1668,25 @@ impl Evidence {
         };
         let restrict = obs.background || lease.as_ref().is_some_and(|r| r.suppress || r.background);
         let planted = std::mem::take(&mut self.planted);
-        for row in obs.rows.iter().filter_map(|row| row.settle(&planted)) {
+        let wrote = |link: &Linked| planted.wrote(link, lease.as_ref().map(|r| &r.echo));
+        let mut long = lists::Collected::default();
+        for row in obs.rows.iter().filter_map(|row| row.settle(wrote)) {
             let row = row.as_ref();
+            if row.named == super::origin::Named::Doubted && !self.knows(row.target) {
+                continue;
+            }
+            // A reference adds nothing to a row that was returned itself.
+            if row.aside() && row.actions.is_empty() && self.shows(row.target, obs.now) {
+                continue;
+            }
             let echo = row.echoed
                 || lease
                     .as_ref()
                     .is_some_and(|r| r.sent.contains(&row.target.id));
             let source = Source {
                 position: row.position,
-                mixed: obs.mixed_ids.contains(&row.target.id),
+                mixed: obs.mixed_ids.contains(&row.target.id)
+                    || row.aside() && obs.row_ids.contains(&row.target.id),
                 ..source
             };
             let mut target = row.target;
@@ -1324,11 +1700,27 @@ impl Evidence {
                 }
             }
             let scope = target.kind.and_then(|hint| obs.scopes.get(&hint).copied());
-            self.store(target, scope, row, source, restrict || echo);
+            if restrict || echo || !long.take(row, scope, source) {
+                self.store(target, scope, row, source, restrict || echo);
+            }
         }
         self.planted = planted;
+        self.gap |= self.lists.add(long, source);
+        self.mention(obs, lease.as_ref(), restrict);
+        if !restrict && !source.prefetch {
+            self.learn_numbers(obs, lease.as_ref(), source);
+        }
         self.bind_forms(obs, lease.as_ref(), source, restrict);
         self.learn_offers(obs, lease.as_ref(), source, restrict);
+        self.learn_files(obs, lease.as_ref(), source, restrict);
+    }
+
+    /// Keep the numbers that nothing explains, unless the request brought them.
+    fn mention(&mut self, obs: &OriginEvidence, lease: Option<&Lease>, restrict: bool) {
+        let room = (super::origin::MENTIONED * 4).saturating_sub(self.mentioned.len());
+        let shown = obs.mentioned.iter().copied();
+        let own = |id: &Digest16| !restrict && !lease.is_some_and(|r| r.sent.contains(id));
+        self.mentioned.extend(shown.filter(own).take(room));
     }
 
     /// A view of a proven object lets this document explain its controls.
@@ -1394,10 +1786,12 @@ impl Evidence {
             if !restrict && object.locate(row, source) {
                 self.gap = true;
             }
+            object.aside &= row.aside() || restrict;
             object.learn(row, source, restrict);
         } else if !restrict && rows.len() < KINDS {
             let mut object = Object {
                 kind: target.kind,
+                aside: row.aside(),
                 scope,
                 first_observed: source.request,
                 editor: 0,
@@ -1417,6 +1811,8 @@ impl Evidence {
             };
             object.locate(row, source);
             object.learn(row, source, false);
+            // Nearly all have one kind, and a login keeps thousands.
+            rows.reserve_exact(1);
             rows.push(object);
         } else if !restrict {
             self.gap = true;

@@ -8,6 +8,7 @@ use super::{
     build_states_with_business, business, elapsed_millis, millis_u32, redacted_path,
 };
 use std::sync::atomic::{AtomicU32, AtomicU64};
+use xshield_core::context::business::{Part, Shown};
 use xshield_core::context::log::BusinessAiEvent;
 use xshield_core::context::trace::{SafetyScope, SafetyVerdict, TraceAssessment};
 
@@ -38,7 +39,7 @@ pub(super) struct CallScope<'a> {
     pub(super) inspection: Option<xshield_core::context::trace::SafetyVerdict>,
     pub(super) template: &'a JevRecord,
     pub(super) local: Option<&'a business::local::Frame>,
-    pub(super) typed: Option<&'a crate::state::typed::Frame>,
+    pub(super) typed: Option<&'a [crate::state::typed::Frame]>,
     pub(super) timeout: Duration,
     pub(super) request_id: Option<&'a str>,
     pub(super) sent: AtomicU64,
@@ -568,6 +569,11 @@ impl<J: JevPort> Judge<J> {
 /// operation in this session, even with a choice-only model.
 fn unsupported(input: &BusinessInput, local: bool) -> bool {
     input.targets.iter().any(|target| {
+        if target.detail.part == Part::Mentioned {
+            // The operation does not change this object, so it needs no
+            // permission. It must have been shown.
+            return target.detail.shown != Shown::SameKind;
+        }
         target.source.is_none()
             || matches!(
                 target.origin.as_str(),

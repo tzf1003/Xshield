@@ -201,6 +201,19 @@ impl SelectedState {
     }
 }
 
+/// What the gateway could not read of a request or of its session.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Reading {
+    /// Something in the request was not read. `incomplete` also covers an
+    /// action or an object that is not clear.
+    pub unread: bool,
+    /// A response of this session was not read in full, so an absent object
+    /// may have been shown.
+    pub gap: bool,
+    /// The application encrypted the body itself.
+    pub sealed: bool,
+}
+
 /// Minimal request-specific context passed to the decision model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -224,19 +237,19 @@ pub struct BusinessInput {
     pub hook: String,
     /// True when the request cannot be covered in its entirety.
     pub incomplete: bool,
-    /// A response of this session was not read in full, so an absent object
-    /// may have been shown. Not part of the version 1 wire.
+    /// The request, on a record or without one, came from a control that could
+    /// be used when it was clicked, although its action has no name here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clicked: bool,
+    /// What could not be read. Not part of the version 1 wire.
     #[serde(skip)]
-    pub gap: bool,
+    pub reading: Reading,
     /// Tampering in this login that none of this request's targets account for.
     #[serde(default, skip_serializing_if = "SessionTamper::unremarkable")]
     pub session_tamper: SessionTamper,
     /// Which code sent this request.
     #[serde(default, skip_serializing_if = "SentBy::unremarkable")]
     pub sent_by: SentBy,
-    /// The application encrypted the body itself.
-    #[serde(skip)]
-    pub sealed: bool,
     /// The clicked control of a request that operates no object, when its
     /// action is the request's. Not part of the version 1 wire.
     #[serde(skip)]
@@ -254,10 +267,10 @@ impl Default for BusinessInput {
             targets: Vec::new(),
             hook: "missing".into(),
             incomplete: false,
-            gap: false,
+            clicked: false,
+            reading: Reading::default(),
             session_tamper: SessionTamper::Unobserved,
             sent_by: SentBy::Unobserved,
-            sealed: false,
             button: None,
         }
     }
@@ -323,6 +336,58 @@ pub enum PageFrom {
     None,
 }
 
+/// What the request does to an object.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Part {
+    /// The operation applies to it, or the gateway cannot tell.
+    #[default]
+    Operated,
+    /// The request only names it, as an appointment names its doctor.
+    Mentioned,
+}
+
+impl BusinessInput {
+    /// Name one object for all of a large batch that have the same evidence.
+    /// Each was looked up before, and one that differs keeps its own entry.
+    pub fn condense(&mut self, most: usize) {
+        if self.targets.len() <= most {
+            return;
+        }
+        let mut kept: Vec<TargetEvidence> = Vec::new();
+        for target in std::mem::take(&mut self.targets) {
+            if let Some(first) = kept.iter_mut().find(|first| first.alike(&target)) {
+                let TargetDetail { link, at, .. } = target.detail;
+                first.detail.alike.push((link, at));
+            } else {
+                kept.push(target);
+            }
+        }
+        self.targets = kept;
+    }
+}
+
+impl TargetEvidence {
+    /// Whether nothing but the number and its place tells the two apart.
+    fn alike(&self, other: &Self) -> bool {
+        let same = |detail: &TargetDetail| {
+            (
+                detail.part,
+                detail.shown,
+                detail.grant,
+                detail.fields,
+                detail.page_from,
+            )
+        };
+        self.source == other.source
+            && self.origin == other.origin
+            && self.page == other.page
+            && self.conflict == other.conflict
+            && self.tamper == other.tamper
+            && same(&self.detail) == same(&other.detail)
+    }
+}
+
 /// Unmerged evidence behind one [`TargetEvidence`], for the typed model input.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TargetDetail {
@@ -330,6 +395,8 @@ pub struct TargetDetail {
     pub link: [u8; 16],
     /// Where the request selects the object.
     pub at: Option<String>,
+    /// Whether the operation applies to the object.
+    pub part: Part,
     /// Whether and how the origin showed the object.
     pub shown: Shown,
     /// Operation permission declared by the origin.
@@ -338,6 +405,9 @@ pub struct TargetDetail {
     pub fields: FieldsGrant,
     /// Source of the control state.
     pub page_from: PageFrom,
+    /// Digest and place of further objects of a large batch about which
+    /// everything else here is the same.
+    pub alike: Vec<([u8; 16], Option<String>)>,
 }
 
 /// Separate origin and page evidence about a single object and operation.

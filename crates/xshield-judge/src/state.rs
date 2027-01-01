@@ -24,6 +24,8 @@ pub const VALUE_PART_CHARS: usize = 512;
 pub const VALUE_PART_OVERLAP: usize = 64;
 /// Most batches one request is judged in (docs/02 section 2.4). The values after them are left out.
 pub const JEV_BATCHES_MAX: usize = 16;
+/// The fewest bytes that one value takes in a `state`: its four keys around empty texts.
+const VALUE_BYTES_MIN: usize = r#"{"at":"","kind":"input","seen_as":[],"value":""}"#.len();
 /// Longest location or source text sent; a longer one is cut and marked with `...`.
 const TEXT_CHARS_MAX: usize = 256;
 /// Largest Jev response read.
@@ -189,6 +191,24 @@ fn is_secret_value(input: &StateInput<'_>, value: &StateValue) -> bool {
     secret_name || secret_value
 }
 
+fn known_action(name: &str) -> bool {
+    matches!(
+        name,
+        "view"
+            | "edit"
+            | "delete"
+            | "approve"
+            | "export"
+            | "create"
+            | "list"
+            | "entry"
+            | "unknown"
+            | "grant"
+            | "option"
+            | "declared"
+    )
+}
+
 /// Only canonical evidence crosses this boundary. A field name is a location,
 /// never a free-form field value. The page report itself stays in the gateway.
 fn business_context(input: &StateInput<'_>, business: &BusinessInput) -> Result<Value, JudgeError> {
@@ -202,21 +222,7 @@ fn business_context(input: &StateInput<'_>, business: &BusinessInput) -> Result<
         incomplete: input.truncated || business.incomplete || business.version != 1,
         ..BusinessInput::default()
     };
-    if matches!(
-        business.action.as_str(),
-        "view"
-            | "edit"
-            | "delete"
-            | "approve"
-            | "export"
-            | "create"
-            | "list"
-            | "entry"
-            | "unknown"
-            | "grant"
-            | "option"
-            | "declared"
-    ) {
+    if known_action(&business.action) {
         safe.action.clone_from(&business.action);
     } else {
         safe.incomplete = true;
@@ -243,7 +249,7 @@ fn business_context(input: &StateInput<'_>, business: &BusinessInput) -> Result<
             || field.len() > TEXT_CHARS_MAX
             || !field
                 .chars()
-                .all(|c| c.is_alphanumeric() || "_-.[]".contains(c))
+                .all(|c| c.is_alphanumeric() || "_-.[]@$".contains(c))
             || carries_credential(field, input.credential)
         {
             safe.incomplete = true;
@@ -260,6 +266,7 @@ fn business_context(input: &StateInput<'_>, business: &BusinessInput) -> Result<
         safe.targets.push(target.clone());
     }
     safe.session_tamper.clone_from(&business.session_tamper);
+    safe.clicked = business.clicked;
     if let Some(selected) = business.selected_state {
         // Bind the destination only after the form reader has matched the
         // issuing document. Redacting a field cannot shrink the write set.
@@ -658,9 +665,10 @@ fn render(
     let mut request = json!({
         "method": document.text(input.method),
         "path": path,
-        "values": rendered,
         "truncated": input.truncated,
     });
+    // Moved in, since the macro would copy them.
+    request["values"] = Value::Array(rendered);
     if let Some(business) = &document.business {
         request["business_ai"] = business.clone();
         // The local option classifier consumes the typed rows directly.
@@ -690,13 +698,13 @@ fn render(
             "verified": verified, "response_check_pending": !rule.deny_response_fields.is_empty(),
         });
     }
-    let state = json!({
+    let mut state = json!({
         "entry": { "matched": input.entry_matched },
         "session": { "age_seconds": input.session_age_seconds, "entries_passed": entries },
         "recent": recent,
-        "request": request,
-    })
-    .to_string();
+    });
+    state["request"] = request;
+    let state = state.to_string();
     crate::trace::scrubbed(&state, input.credential).into_owned()
 }
 
@@ -717,6 +725,9 @@ fn pack<'a>(
         let cost = render_value(input, value, trim.seen).to_string().len() + 1;
         if index > start && size + cost > STATE_BYTES_MAX {
             runs.push(&values[start..index]);
+            if runs.len() == JEV_BATCHES_MAX {
+                return runs;
+            }
             start = index;
             size = base;
         }
@@ -905,7 +916,9 @@ fn build_document(input: &Document<'_>) -> Result<Batched, JudgeError> {
     {
         return option_state(input, values);
     }
-    for (level, trim) in WHOLE_TRIMS.into_iter().enumerate() {
+    // No single text holds more values than this, so a larger request is not written out to see.
+    let whole = values.len() <= STATE_BYTES_MAX / VALUE_BYTES_MIN;
+    for (level, trim) in WHOLE_TRIMS.into_iter().enumerate().filter(|_| whole) {
         let text = render(input, &[], &values, trim);
         if text.len() <= STATE_BYTES_MAX {
             let level = u8::try_from(level).unwrap_or(u8::MAX);
@@ -1341,10 +1354,11 @@ pub fn parse_business_response(body: &[u8], state_json: &str) -> Result<Business
     let complete = !sent.request.truncated
         && !input.incomplete
         && input.version == 1
-        && input.action != "unknown"
+        && (input.action != "unknown" || input.clicked)
         && (input.selected_state.is_none() || bound_state_edit(&input, &sent.request.method))
         && (input.action != "declared" || input.declared_operation.is_some())
         && (!input.targets.is_empty()
+            || input.clicked
             || matches!(input.action.as_str(), "entry" | "list" | "create"))
         && input.targets.iter().all(|target| {
             target.source.is_some()
@@ -2220,6 +2234,42 @@ mod tests {
             .map(|(state, _)| shown_values(state).len() - 4)
             .sum();
         assert_eq!(usize::try_from(batched.left_out).unwrap(), pieces - sent);
+    }
+
+    #[test]
+    fn ten_thousand_values_stop_at_the_batch_limit_with_the_same_cut_as_before() {
+        // `pack` now returns as soon as it has built `JEV_BATCHES_MAX` runs, instead of building
+        // every run and leaving `build_document`'s own `.take(JEV_BATCHES_MAX)` to drop the rest.
+        // The values sent and `left_out` must come out the same either way: each of the 16 batches
+        // in order, in full, with nothing skipped or repeated, and the rest left out.
+        let values: Vec<StateValue> = (0..10_000)
+            .map(|index| {
+                let mut v = value(&format!("query.f{index}"), "abcdefgh", Some("f"), &[]);
+                v.verified = true;
+                v
+            })
+            .collect();
+        let batched = build_states(&input(values, None, vec![])).unwrap();
+        assert_eq!(batched.states.len(), JEV_BATCHES_MAX);
+        assert!(
+            batched
+                .states
+                .iter()
+                .all(|(text, _)| text.len() <= STATE_BYTES_MAX)
+        );
+        let mut next = 0;
+        for (state, _) in &batched.states {
+            for item in shown_values(state) {
+                assert_eq!(
+                    item["at"],
+                    format!("query.f{next}"),
+                    "out of order at {next}"
+                );
+                next += 1;
+            }
+        }
+        assert_eq!(usize::try_from(batched.left_out).unwrap(), 10_000 - next);
+        assert!(batched.left_out > 0, "10,000 short values must not all fit");
     }
 
     #[test]

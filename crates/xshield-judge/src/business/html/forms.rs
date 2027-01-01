@@ -8,7 +8,7 @@ use crate::values::{RequestValue, media_kind};
 
 pub(super) const MEDIA: &str = "application/x-www-form-urlencoded";
 const MAX_FORMS: usize = 128;
-pub(super) const MAX_FIELDS: usize = 32;
+pub(super) const MAX_FIELDS: usize = 128;
 
 pub(crate) fn is_form(req: &RequestFacts<'_>) -> bool {
     req.content_type.is_some_and(|ty| media_kind(ty) == MEDIA)

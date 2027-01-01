@@ -2,6 +2,7 @@
 //! rows in one collection, but cannot join unrelated collections by itself.
 use super::{ContextKey, Digest16, kind};
 use serde_json::{Map, Value};
+use xshield_core::kind::singular;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Scope {
@@ -64,8 +65,7 @@ impl Labels {
         }
         // Preserve compound labels in full. Distinct compound types may
         // share their last word, unlike a field name such as invoiceId.
-        let lower = value.to_ascii_lowercase();
-        let singular = lower.strip_suffix('s').unwrap_or(&lower);
+        let singular = singular(&value.to_ascii_lowercase());
         let digest = key.mac("business.kind", singular.as_bytes());
         self.ambiguous |= slot.replace(digest).is_some_and(|old| old != digest);
     }

@@ -446,6 +446,7 @@ mod tests {
             echo: &[],
             skip_learning: false,
             password: false,
+            delivery: xshield_judge::engine::Delivery::Answer,
         };
         table.replace(vec![Arc::clone(&legacy)]);
         judge.observe(legacy.spec(), &login);
