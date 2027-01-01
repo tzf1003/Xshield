@@ -28,7 +28,7 @@ fn run(case: &Value, secrets: BTreeMap<String, Zeroizing<String>>) {
     let recipe = engine
         .recipe_for(&request)
         .unwrap_or_else(|| panic!("{name}: no recipe"));
-    let opened = engine.open_request(recipe, &request, &Keys::default());
+    let opened = engine.open_request(recipe, &Keys::default());
     check_opened(&opened.outcome, &case["opens"], name);
     assert!(opened.forward().is_unchanged(), "{name}: forwarded changed");
 }

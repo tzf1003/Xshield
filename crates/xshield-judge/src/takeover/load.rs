@@ -4,14 +4,15 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use xshield_core::context::takeover::{
-    Cipher, CipherMode, Content, Half, Iv, Piece, Pipeline, PrivateKey, Source, Step, Takeover,
-    Value,
+    Cipher, CipherMode, Content, Half, Iv, Location, Piece, Pipeline, PrivateKey, Source, Step,
+    Takeover, Value,
 };
 use xshield_core::hex::decode_hex;
 use zeroize::Zeroizing;
 
 use super::crypto::{self, Bytes, block_size, key_sizes};
 use super::message::Message;
+use super::message::Wanted;
 use super::run::Run;
 use super::{Engine, Keys, REQUEST, RESPONSE};
 
@@ -120,9 +121,13 @@ impl Engine {
             rsa: BTreeMap::new(),
             sm2: BTreeMap::new(),
             fixed: Vec::new(),
+            wanted: Wanted::default(),
         };
         let recipes = engine.takeover.recipes().to_vec();
         for (index, recipe) in recipes.iter().enumerate() {
+            for name in recipe.when.has.iter().filter_map(Location::first_name) {
+                engine.wanted.add(name);
+            }
             let mut fixed = [BTreeMap::new(), BTreeMap::new()];
             for (side, half) in [(REQUEST, &recipe.request), (RESPONSE, &recipe.response)] {
                 let Some(half) = half else {

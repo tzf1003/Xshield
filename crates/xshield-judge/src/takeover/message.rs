@@ -2,7 +2,7 @@
 //! touching any other byte. Anything two readers could take two ways does not open.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::ops::Range;
 
@@ -16,9 +16,6 @@ use crate::values::{ExtractedRequest, extract_request, media_kind};
 
 /// Deeper than this, a document does not open.
 const DEPTH_MAX: usize = 32;
-
-/// Longer than any name a recipe can write.
-const LEADING_MAX: usize = 1024;
 
 /// A message as the gateway holds it, owned so that it can be rewritten.
 #[derive(Clone, Default)]
@@ -278,77 +275,140 @@ pub(super) fn fold(name: &str) -> String {
     }
 }
 
-/// The names the judge reads in the query and body of a request.
+/// The first names that recipes are chosen by, as origins might compare them.
 #[derive(Default)]
-pub(super) struct Written {
-    /// How often each whole name is written, folded.
-    pub counts: HashMap<String, usize>,
-    /// The folded names and their leading parts (`meta` of `meta.app`).
-    pub leading: HashSet<String>,
+pub(super) struct Wanted {
+    names: HashSet<String>,
+    longest: usize,
+}
+
+impl Wanted {
+    pub fn add(&mut self, name: &str) {
+        let name = fold(name);
+        self.longest = self.longest.max(name.len());
+        self.names.insert(name);
+    }
+}
+
+/// The query and body of a request as the judge reads them, kept from the choice of a recipe to
+/// its opening.
+pub(super) struct Names {
+    /// One for each content type an origin might take.
+    readings: Vec<ExtractedRequest>,
+    /// The wanted names that are there, whole or as the leading part of one.
+    found: HashSet<String>,
     /// The body was not read into all its fields.
     pub unread: bool,
 }
 
-impl Written {
-    /// Notes a name and its leading parts, in one pass over it. A position is at most
-    /// [`LEADING_MAX`] long, so nothing longer is kept: a name from the message may be long and
-    /// have very many parts.
-    fn lead(&mut self, name: &str) {
-        let mut folded = String::new();
-        let mut noted = None;
-        for (at, c) in name.char_indices() {
-            if matches!(c, '.' | '[') && noted != Some(folded.len()) {
-                if folded.is_empty() && at <= LEADING_MAX {
-                    self.leading.insert(name[..at].to_owned());
-                } else if !folded.is_empty() {
-                    self.leading.insert(folded.clone());
-                    noted = Some(folded.len());
-                }
-            }
-            if c.is_alphanumeric() {
-                folded.extend(c.to_lowercase());
-                if folded.len() > LEADING_MAX {
-                    return;
-                }
-            }
+impl Names {
+    fn new(readings: Vec<ExtractedRequest>, unread: bool, wanted: &Wanted) -> Self {
+        let mut found = HashSet::new();
+        for reading in &readings {
+            each_name(reading, |name, _| seek(name, wanted, &mut found));
         }
-        if !folded.is_empty() {
-            self.leading.insert(folded);
-        } else if name.len() <= LEADING_MAX {
-            self.leading.insert(name.to_owned());
+        Self {
+            readings,
+            found,
+            unread,
         }
     }
 
-    /// Adds one reading of the request. A name counts as often as the reading that finds it most.
-    fn add(&mut self, extracted: &ExtractedRequest) {
-        let mut counts: HashMap<String, usize> = HashMap::new();
-        for value in &extracted.values {
-            let Some(mut name) = value
-                .at
-                .strip_prefix("query.")
-                .or_else(|| value.at.strip_prefix("body"))
-            else {
-                continue;
-            };
-            // `body.a`, and `body[].a` for a document that is a list.
-            while let Some(rest) = name.strip_prefix("[]").or_else(|| name.strip_prefix('.')) {
-                name = rest;
-            }
-            // `#name` repeats a name that carries syntax, as a value of its own.
-            if name.ends_with("#name") {
-                continue;
-            }
-            let name = name.strip_suffix("#filename").unwrap_or(name);
-            if name.is_empty() {
-                continue;
-            }
-            self.lead(name);
-            *counts.entry(fold(name)).or_insert(0) += 1;
+    /// Whether a wanted name is there.
+    pub fn has(&self, name: &str) -> bool {
+        self.found.contains(&fold(name))
+    }
+
+    /// Whether a reading writes one of `expected`, folded names, more often than it says. Gives
+    /// how often that name was expected.
+    pub fn more_than(&self, expected: &BTreeMap<String, usize>) -> Option<usize> {
+        self.readings.iter().find_map(|reading| {
+            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut over = None;
+            each_name(reading, |name, times| {
+                if let Some((name, &most)) = expected.get_key_value(&fold(name)) {
+                    let count = counts.entry(name).or_insert(0);
+                    *count += times;
+                    if *count > most {
+                        over = Some(most);
+                    }
+                }
+            });
+            over
+        })
+    }
+}
+
+/// Every field name of a reading, a name repeated in a row given once with how often.
+fn each_name(extracted: &ExtractedRequest, mut visit: impl FnMut(&str, usize)) {
+    let mut run: Option<(&str, usize)> = None;
+    for value in &extracted.values {
+        let Some(mut name) = value
+            .at
+            .strip_prefix("query.")
+            .or_else(|| value.at.strip_prefix("body"))
+        else {
+            continue;
+        };
+        // `body.a`, and `body[].a` for a document that is a list.
+        while let Some(rest) = name.strip_prefix("[]").or_else(|| name.strip_prefix('.')) {
+            name = rest;
         }
-        for (name, count) in counts {
-            let most = self.counts.entry(name).or_insert(0);
-            *most = count.max(*most);
+        // `#name` repeats a name that carries syntax, as a value of its own.
+        if name.ends_with("#name") {
+            continue;
         }
+        let name = name.strip_suffix("#filename").unwrap_or(name);
+        if name.is_empty() {
+            continue;
+        }
+        match &mut run {
+            Some((last, times)) if *last == name => *times += 1,
+            _ => {
+                if let Some((last, times)) = run.replace((name, 1)) {
+                    visit(last, times);
+                }
+            }
+        }
+    }
+    if let Some((last, times)) = run {
+        visit(last, times);
+    }
+}
+
+/// Notes which wanted names `name` is or starts with, in one pass over it. Nothing else of the
+/// name is kept: a name from the message may be long, have very many parts and come very often.
+fn seek(name: &str, wanted: &Wanted, found: &mut HashSet<String>) {
+    let mut note = |candidate: &str| {
+        if wanted.names.contains(candidate) && !found.contains(candidate) {
+            found.insert(candidate.to_owned());
+        }
+    };
+    let mut folded = String::new();
+    let mut noted = 0;
+    for (at, c) in name.char_indices() {
+        if matches!(c, '.' | '[') {
+            if folded.is_empty() {
+                // A name with no letter or digit is compared as it is.
+                if at <= wanted.longest {
+                    note(&name[..at]);
+                }
+            } else if noted != folded.len() {
+                note(&folded);
+                noted = folded.len();
+            }
+        }
+        if c.is_alphanumeric() {
+            folded.extend(c.to_lowercase());
+            if folded.len() > wanted.longest {
+                return;
+            }
+        }
+    }
+    if !folded.is_empty() {
+        note(&folded);
+    } else if name.len() <= wanted.longest {
+        note(name);
     }
 }
 
@@ -359,7 +419,7 @@ pub(super) struct Reading<'a> {
     body_text: OnceCell<Option<String>>,
     form: OnceCell<Result<Vec<Pair>, Reason>>,
     query: OnceCell<Result<Vec<Pair>, Reason>>,
-    written: OnceCell<Written>,
+    names: OnceCell<Names>,
 }
 
 impl<'a> Reading<'a> {
@@ -370,7 +430,7 @@ impl<'a> Reading<'a> {
             body_text: OnceCell::new(),
             form: OnceCell::new(),
             query: OnceCell::new(),
-            written: OnceCell::new(),
+            names: OnceCell::new(),
         }
     }
 
@@ -447,9 +507,22 @@ impl<'a> Reading<'a> {
         }
     }
 
+    /// A reading that has the names already, from the choice of the recipe.
+    pub fn with_names(message: &'a Message, names: Option<Names>) -> Self {
+        let mut reading = Self::new(message);
+        if let Some(names) = names {
+            reading.names = OnceCell::from(names);
+        }
+        reading
+    }
+
+    pub fn into_names(self) -> Option<Names> {
+        self.names.into_inner()
+    }
+
     /// The names written in the message, read as the judge reads them.
-    pub fn written(&self) -> &Written {
-        self.written.get_or_init(|| {
+    pub fn names(&self, wanted: &Wanted) -> &Names {
+        self.names.get_or_init(|| {
             let query = Some(self.message.query.as_str()).filter(|query| !query.is_empty());
             let types: Vec<String> = self
                 .headers("content-type")
@@ -460,19 +533,16 @@ impl<'a> Reading<'a> {
                 extract_request("", query, content_type, &self.message.body)
             };
             let first = read(types.first());
-            let mut out = Written {
-                unread: first.truncated
-                    && !types
-                        .first()
-                        .is_some_and(|value| media_kind(value).starts_with("multipart/")),
-                ..Written::default()
-            };
-            out.add(&first);
+            let unread = first.truncated
+                && !types
+                    .first()
+                    .is_some_and(|value| media_kind(value).starts_with("multipart/"));
+            let mut readings = vec![first];
             // Origins differ on which of two content types they take.
             if types.len() > 1 && types.last() != types.first() {
-                out.add(&read(types.last()));
+                readings.push(read(types.last()));
             }
-            out
+            Names::new(readings, unread, wanted)
         })
     }
 
@@ -611,4 +681,38 @@ pub(super) fn write(
         Location::EveryQuery => return Err(Reason::Missing),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is kept beyond the judge's own reading, in bytes.
+    fn kept(content_type: &str, body: String) -> usize {
+        let mut wanted = Wanted::default();
+        for name in ["data", "0001"] {
+            wanted.add(name);
+        }
+        let message = Message {
+            headers: vec![("content-type".to_owned(), content_type.into())],
+            query: String::new(),
+            body: body.into_bytes(),
+        };
+        let reading = Reading::new(&message);
+        let names = reading.names(&wanted);
+        assert!(names.has("0001") && !names.has("data"));
+        names.found.iter().map(String::len).sum()
+    }
+
+    #[test]
+    fn long_names_with_very_many_parts_keep_only_what_is_sought() {
+        let dots = ".".repeat(1000);
+        let form: Vec<String> = (0..900).map(|i| format!("{i:04}{dots}=1")).collect();
+        assert_eq!(kept("application/x-www-form-urlencoded", form.join("&")), 4);
+
+        let parts = "a.".repeat(1000);
+        let members: Vec<String> = (0..480).map(|i| format!(r#""{i:04}.{parts}":1"#)).collect();
+        let body = format!("{{{}}}", members.join(","));
+        assert_eq!(kept("application/json", body), 4);
+    }
 }

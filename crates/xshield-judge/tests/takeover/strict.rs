@@ -70,7 +70,7 @@ impl Site {
 fn outcome(engine: &Engine, keys: &Keys<'_>, sent: &Sent) -> Outcome {
     sent.with(|request| {
         let recipe = engine.recipe_for(request).expect("a recipe");
-        engine.open_request(recipe, request, keys).outcome
+        engine.open_request(recipe, keys).outcome
     })
 }
 
@@ -318,7 +318,7 @@ fn a_request_that_does_not_open_still_reaches_the_origin_with_its_keys() {
         site.fails(&sent, reason);
         let forwarded = sent.with(|request| {
             let recipe = site.engine.recipe_for(request).expect("recipe");
-            let opened = site.engine.open_request(recipe, request, &site.keys());
+            let opened = site.engine.open_request(recipe, &site.keys());
             sent.forwarded(opened.forward())
         });
         // Read by the origin's own key, the request fails the same way or not at all: never for
@@ -474,7 +474,7 @@ fn a_signature_that_was_wrong_stays_wrong() {
         site.fails(&sent, Reason::Signature);
         let forwarded = sent.with(|request| {
             let recipe = site.engine.recipe_for(request).expect("recipe");
-            let opened = site.engine.open_request(recipe, request, &site.keys());
+            let opened = site.engine.open_request(recipe, &site.keys());
             sent.forwarded(opened.forward())
         });
         let text = String::from_utf8(forwarded.body.clone()).expect("text");
@@ -588,10 +588,7 @@ fn one_message_may_not_keep_the_gateway_decrypting() {
 fn a_recipe_is_chosen_leniently_and_then_read_exactly() {
     let site = Site::new("b4");
     let sent = site.seal(PLAIN);
-    let chosen = |sent: &Sent| {
-        sent.with(|request| site.engine.recipe_for(request))
-            .is_some()
-    };
+    let chosen = |sent: &Sent| sent.with(|request| site.engine.recipe_for(request).is_some());
     assert!(chosen(&sent));
     for path in [
         "/b4//list",
@@ -816,10 +813,7 @@ fn a_name_with_very_many_parts_does_not_slow_the_choice_of_a_recipe() {
     let mut sent = site.seal(PLAIN);
     sent.body = format!(r#"{{"{}":1}}"#, "a.".repeat(300_000)).into();
     let started = std::time::Instant::now();
-    assert!(
-        sent.with(|request| site.engine.recipe_for(request))
-            .is_none()
-    );
+    assert!(sent.with(|request| site.engine.recipe_for(request).is_none()));
     assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
 }
 
@@ -944,7 +938,7 @@ fn a_response_is_encrypted_when_its_condition_says_so() {
             .collect();
         let answer = sent.with(|request| {
             let recipe = site.engine.recipe_for(request).expect("recipe");
-            let opened = site.engine.open_request(recipe, request, &site.keys());
+            let opened = site.engine.open_request(recipe, &site.keys());
             let response = Response {
                 headers: &headers,
                 body: body.as_bytes(),
@@ -1009,7 +1003,7 @@ fn keys_that_cannot_work_are_refused_at_load_and_debug_shows_no_content() {
     let sent = site.seal(r#"{"secretword":1}"#);
     let shown = sent.with(|request| {
         let recipe = site.engine.recipe_for(request).expect("recipe");
-        let opened = site.engine.open_request(recipe, request, &site.keys());
+        let opened = site.engine.open_request(recipe, &site.keys());
         format!(
             "{:?} {opened:?} {:?} {:?} {:?}",
             site.engine,
@@ -1074,7 +1068,7 @@ fn damaged_messages_never_panic() {
                 let Some(recipe) = site.engine.recipe_for(request) else {
                     return;
                 };
-                let opened = site.engine.open_request(recipe, request, &site.keys());
+                let opened = site.engine.open_request(recipe, &site.keys());
                 for exchange in exchanges {
                     let answer = exchange["answer"]["body"].as_str().unwrap_or_default();
                     let mut body = answer.as_bytes().to_vec();

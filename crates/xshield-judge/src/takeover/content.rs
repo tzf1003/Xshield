@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 
 use super::crypto::Bytes;
 use super::message::{
-    Kind, Message, Node, Reading, fold, looks_like_json, parse_json, percent_encode,
+    Kind, Message, Node, Reading, Wanted, fold, looks_like_json, parse_json, percent_encode,
     percent_strict, range_in,
 };
 use super::run::{Run, split_parts};
@@ -234,7 +234,12 @@ fn name_of(path: &[Segment]) -> String {
 /// A field the recipe decrypts is written once in the whole request, where the recipe says it is.
 /// An origin may read the same name from another place, without case or punctuation, and use
 /// that one.
-pub(super) fn unique(reading: &Reading<'_>, half: &Half, reads: &Reads) -> Result<(), Reason> {
+pub(super) fn unique(
+    reading: &Reading<'_>,
+    wanted: &Wanted,
+    half: &Half,
+    reads: &Reads,
+) -> Result<(), Reason> {
     // For each name: how often the recipe's own positions write it.
     let mut expected: BTreeMap<String, usize> = BTreeMap::new();
     let mut expect = |name: &str, there: bool| {
@@ -267,17 +272,11 @@ pub(super) fn unique(reading: &Reading<'_>, half: &Half, reads: &Reads) -> Resul
     if expected.is_empty() {
         return Ok(());
     }
-    let written = &reading.written().counts;
-    for (name, expected) in expected {
-        if written.get(&name).is_some_and(|&found| found > expected) {
-            return Err(if expected == 0 {
-                Reason::Missing
-            } else {
-                Reason::Duplicate
-            });
-        }
+    match reading.names(wanted).more_than(&expected) {
+        None => Ok(()),
+        Some(0) => Err(Reason::Missing),
+        Some(_) => Err(Reason::Duplicate),
     }
-    Ok(())
 }
 
 fn written_once(pairs: &[super::message::Pair], name: &str) -> bool {
@@ -932,7 +931,7 @@ pub(super) fn path_matches(pattern: &PathPattern, path: &str) -> bool {
 
 /// Whether a request seems to have a position. Lenient: any name the judge reads counts, and so
 /// does every position in a body that cannot be read.
-pub(super) fn seems_to_have(reading: &Reading<'_>, location: &Location) -> bool {
+pub(super) fn seems_to_have(reading: &Reading<'_>, wanted: &Wanted, location: &Location) -> bool {
     let message = reading.message;
     match location {
         Location::Body => !message.body.is_empty(),
@@ -942,14 +941,14 @@ pub(super) fn seems_to_have(reading: &Reading<'_>, location: &Location) -> bool 
             let named = || {
                 location
                     .first_name()
-                    .is_some_and(|name| reading.written().leading.contains(&fold(name)))
+                    .is_some_and(|name| reading.names(wanted).has(name))
             };
             if matches!(location, Location::Query(_)) {
                 named()
             } else {
                 (content_encoded(reading) && !message.body.is_empty())
                     || named()
-                    || reading.written().unread
+                    || reading.names(wanted).unread
             }
         }
     }

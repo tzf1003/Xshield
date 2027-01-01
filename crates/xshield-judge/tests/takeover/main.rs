@@ -262,15 +262,17 @@ fn every_protocol_opens_as_the_origin_reads_it() {
         for exchange in data["exchanges"].as_array().expect("exchanges") {
             let at = format!("{name} {}", text(&exchange["name"]));
             let sent = Sent::from(&exchange["request"]);
-            let recipe = sent
-                .with(|request| engine.recipe_for(request))
-                .unwrap_or_else(|| panic!("{at}: no recipe"));
-            assert_eq!(
-                engine.recipe_name(recipe),
-                exchange["recipe"].as_str(),
-                "{at}"
-            );
-            let opened = sent.with(|request| engine.open_request(recipe, request, &keys));
+            let opened = sent.with(|request| {
+                let chosen = engine
+                    .recipe_for(request)
+                    .unwrap_or_else(|| panic!("{at}: no recipe"));
+                assert_eq!(
+                    engine.recipe_name(&chosen),
+                    exchange["recipe"].as_str(),
+                    "{at}"
+                );
+                engine.open_request(chosen, &keys)
+            });
             check_opened(&opened.outcome, &exchange["opens"], &at);
 
             let forward = opened.forward();
@@ -284,7 +286,7 @@ fn every_protocol_opens_as_the_origin_reads_it() {
                     }
                     let again = forwarded.with(|request| {
                         let recipe = origin.recipe_for(request).expect("recipe");
-                        origin.open_request(recipe, request, &Keys::default())
+                        origin.open_request(recipe, &Keys::default())
                     });
                     check_opened(
                         &again.outcome,

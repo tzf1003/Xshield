@@ -24,7 +24,7 @@ pub use crypto::{KeyError, PageKey, SwapKey};
 pub use load::{LoadError, LoadReason};
 
 use crypto::Bytes;
-use message::{Message, Reading};
+use message::{Message, Names, Reading, Wanted};
 use run::{Run, Saved};
 
 /// Why a message did not open. The codes go to the log; the caller never shows them to a client.
@@ -88,6 +88,23 @@ pub struct Request<'a> {
     pub headers: &'a [(&'a str, &'a [u8])],
     /// The whole body.
     pub body: &'a [u8],
+}
+
+/// The recipe chosen for a request, to open that request with. What was read to choose it is
+/// kept.
+pub struct Chosen<'a> {
+    recipe: usize,
+    request: Request<'a>,
+    names: Option<Names>,
+}
+
+impl fmt::Debug for Chosen<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Chosen")
+            .field("recipe", &self.recipe)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A response as the origin sent it.
@@ -218,6 +235,8 @@ pub struct Engine {
     sm2: BTreeMap<String, openssl::pkey::PKey<openssl::pkey::Private>>,
     /// The `let` values of each half that depend on secrets alone, computed once.
     fixed: Vec<[BTreeMap<String, Bytes>; 2]>,
+    /// The names recipes are chosen by.
+    wanted: Wanted,
 }
 
 impl fmt::Debug for Engine {
@@ -239,8 +258,9 @@ impl Engine {
 
     /// The name of a recipe chosen by [`Engine::recipe_for`].
     #[must_use]
-    pub fn recipe_name(&self, index: usize) -> Option<&str> {
-        self.recipe(index).map(|recipe| recipe.name.as_str())
+    pub fn recipe_name(&self, chosen: &Chosen<'_>) -> Option<&str> {
+        self.recipe(chosen.recipe)
+            .map(|recipe| recipe.name.as_str())
     }
 
     fn secret(&self, name: &str) -> Result<Bytes, Reason> {
@@ -269,10 +289,10 @@ impl Engine {
     /// Choosing is lenient on purpose: a request that is broken or has one name twice must still
     /// reach its recipe, which refuses it, rather than pass for a plain request.
     #[must_use]
-    pub fn recipe_for(&self, request: &Request<'_>) -> Option<usize> {
+    pub fn recipe_for<'a>(&self, request: &Request<'a>) -> Option<Chosen<'a>> {
         let message = message(request.query, request.headers, request.body);
         let reading = Reading::new(&message);
-        self.takeover.recipes().iter().position(|recipe| {
+        let recipe = self.takeover.recipes().iter().position(|recipe| {
             recipe
                 .when
                 .paths
@@ -282,13 +302,23 @@ impl Engine {
                     .when
                     .has
                     .iter()
-                    .all(|location| content::seems_to_have(&reading, location))
+                    .all(|location| content::seems_to_have(&reading, &self.wanted, location))
+        })?;
+        Some(Chosen {
+            recipe,
+            request: *request,
+            names: reading.into_names(),
         })
     }
 
-    /// Opens a request by the recipe [`Engine::recipe_for`] chose.
+    /// Opens a request by the recipe [`Engine::recipe_for`] chose for it.
     #[must_use]
-    pub fn open_request(&self, recipe: usize, request: &Request<'_>, keys: &Keys<'_>) -> Opened {
+    pub fn open_request(&self, chosen: Chosen<'_>, keys: &Keys<'_>) -> Opened {
+        let Chosen {
+            recipe,
+            request,
+            names,
+        } = chosen;
         let original = message(request.query, request.headers, request.body);
         let chosen = self.recipe(recipe);
         let Some((chosen, half)) = chosen.and_then(|r| Some((r, r.request.as_ref()?))) else {
@@ -308,7 +338,8 @@ impl Engine {
                 },
             };
         };
-        let (outcome, forward, lets) = self.run_request(recipe, chosen, half, &original, keys);
+        let (outcome, forward, lets) =
+            self.run_request(recipe, chosen, half, &original, names, keys);
         Opened {
             recipe,
             outcome,
@@ -326,9 +357,11 @@ impl Engine {
         recipe: &Recipe,
         half: &Half,
         original: &Message,
+        names: Option<Names>,
         keys: &Keys<'_>,
     ) -> (Outcome, Forward, run::Lets) {
         let mut run = Run::new(self, keys, original, None, &self.fixed[index][REQUEST]);
+        run.reading = Reading::with_names(original, names);
         run.compute(half);
         let read = content::reads(recipe);
         let bare = content::bare(&run.reading, half, &read);
@@ -342,7 +375,7 @@ impl Engine {
                 .filter(|&reason| !(bare && reason == Reason::Missing))
         });
         failed = failed.or(broken);
-        failed = failed.or(content::unique(&run.reading, half, &read).err());
+        failed = failed.or(content::unique(&run.reading, &self.wanted, half, &read).err());
         // The signature is checked either way: only one that was right is made again.
         let signed = run.signature(half);
         if !bare {
