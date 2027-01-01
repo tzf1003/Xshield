@@ -711,15 +711,6 @@ pub(crate) struct Evidence {
     option_gap: u128,
 }
 
-// The request's own action: a site-defined operation if it named one,
-// otherwise whatever its route or body already classified it as.
-fn request_action(req: &RequestEvidence<'_>) -> Option<Action> {
-    req.candidate
-        .as_deref()
-        .map(|name| Action::declared(req.key, name))
-        .or_else(|| Action::parse(&req.input.action))
-}
-
 // Only expose a structural verb after every row advertised its permission.
 // A missing selector stays private, while an explicit denial stays decisive.
 fn bind_declared_operation(input: &mut BusinessInput, name: String) {
@@ -935,15 +926,11 @@ impl Evidence {
         req.input
     }
 
-    fn observe_document(
-        &mut self,
-        req: &mut RequestEvidence<'_>,
-        action: Option<Action>,
-    ) -> Option<u128> {
+    fn observe_document(&mut self, req: &mut RequestEvidence<'_>) -> Option<u128> {
         let report = req.report.as_ref()?;
         // Kept even when the report is late or names a stale response.
         self.tampering.record(report);
-        let status = self.page(report, req.id, req.now, req.ttl, action);
+        let status = self.page(report, req.id, req.now, req.ttl);
         req.input.hook = status.into();
         if status != "valid" {
             return None;
@@ -1015,11 +1002,7 @@ impl Evidence {
         let now = req.now;
         self.pending.retain(|_, lease| lease.until > now);
         self.record_written(&req);
-        // A best-effort guess, ahead of the refinements below: enough to
-        // resolve a clicked control whose words name no action of their own
-        // to the action the request it was sent with already names by route.
-        let early_action = request_action(&req);
-        let document = self.observe_document(&mut req, early_action);
+        let document = self.observe_document(&mut req);
         let matched = self.take_radio(&req);
         let editor_link = self.prepare_editor(&mut req);
         self.resolve_hints(&mut req);
@@ -1034,7 +1017,7 @@ impl Evidence {
             req.suppress = true;
         }
         self.name_offered(&mut req);
-        let mut fields = std::mem::take(&mut req.fields);
+        let mut fields = req.fields;
         if let Some(signature) = fields.form.take()
             && (req.report.is_none() || document.is_some())
             && let Some(bound) = self.form(signature, document, now)
@@ -1043,7 +1026,11 @@ impl Evidence {
             req.input.action = bound.action().name().into();
             fields.form = Some(signature);
         }
-        let action = request_action(&req);
+        let action = req
+            .candidate
+            .as_deref()
+            .map(|name| Action::declared(req.key, name))
+            .or_else(|| Action::parse(&req.input.action));
         let mut checks = Vec::with_capacity(req.targets.len());
         req.input.gap = self.gap;
         let display = req.visit.as_ref().and_then(|v| v.display(&req.targets));
@@ -1109,14 +1096,7 @@ impl Evidence {
         req.input
     }
 
-    fn page(
-        &mut self,
-        report: &Report,
-        request: u128,
-        now: u64,
-        ttl: u64,
-        action: Option<Action>,
-    ) -> &'static str {
+    fn page(&mut self, report: &Report, request: u128, now: u64, ttl: u64) -> &'static str {
         if report.page >= request || report.page <= self.evicted_before {
             return "late";
         }
@@ -1147,25 +1127,8 @@ impl Evidence {
                 *prior = (digest, report.seq);
             }
         }
-        // A clicked control whose words named no action still names the one
-        // the request it was sent with resolved to, by that request's route.
-        let synthesized: Vec<Item> = action
-            .map(|action| {
-                report
-                    .unresolved
-                    .iter()
-                    .map(|click| Item {
-                        source: click.source,
-                        id: click.id,
-                        action,
-                        state: click.state,
-                        tamper: click.tamper,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
         let mut status = "valid";
-        for item in report.items.iter().chain(synthesized.iter()) {
+        for item in &report.items {
             let Some(rows) = self.objects.get_mut(&item.id) else {
                 status = "mismatch";
                 continue;

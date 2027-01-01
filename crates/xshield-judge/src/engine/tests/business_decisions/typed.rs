@@ -302,56 +302,6 @@ async fn a_request_without_objects_carries_the_control_clicked_for_it() {
 }
 
 #[tokio::test]
-async fn a_click_whose_words_name_no_action_is_reported_for_the_action_its_own_request_resolves_to() {
-    let site = policy("deny", "deny");
-    let judge = typed_judge(MODEL, LOCAL);
-    open(&judge, &site, br#"[{"id":1001}]"#).await;
-    let page = PageReport {
-        items: vec![PageItem {
-            tamper: None,
-            clicked: true,
-            source: A.into(),
-            object: "1001".into(),
-            action: "unknown".into(),
-            state: "enabled".into(),
-            selection: None,
-        }],
-        ..report(2, &[])
-    };
-    judge
-        .judge_with_page(
-            &site,
-            &save(B, br#"{"id":1001,"action":"delete"}"#),
-            None,
-            Some(&page),
-            "valid",
-        )
-        .await;
-    let access = last(&judge)["input"]["access"].clone();
-    let target = &access["targets"][0];
-    assert_eq!(access["request"]["action"], "delete", "{access}");
-    assert_eq!(target["page"], "enabled", "{access}");
-    assert_eq!(target["page_from"], "browser", "{access}");
-    // A later request for a different action is not backed by that same
-    // ambiguous click: only the action it was actually sent for is resolved.
-    let mut other = report(3, &[]);
-    other.page = page.page;
-    judge
-        .judge_with_page(
-            &site,
-            &save(C, br#"{"id":1001,"action":"view"}"#),
-            None,
-            Some(&other),
-            "valid",
-        )
-        .await;
-    let access = last(&judge)["input"]["access"].clone();
-    let target = &access["targets"][0];
-    assert_eq!(access["request"]["action"], "view", "{access}");
-    assert_ne!(target["page_from"], "browser", "{access}");
-}
-
-#[tokio::test]
 async fn an_object_never_shown_differs_from_one_that_could_not_be_checked() {
     for (list, evidence) in [
         (br#"[{"id":1001}]"#.as_slice(), "complete"),
