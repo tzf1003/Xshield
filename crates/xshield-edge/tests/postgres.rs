@@ -454,7 +454,7 @@ async fn takeover_secrets_are_loaded_with_the_site_and_a_bad_version_keeps_the_o
         .with_sealer(sealer.clone());
     let engine = |table: &SiteTable| {
         let site = table.find("a.test").expect("served");
-        Arc::clone(site.takeover().expect("recipes recipes"))
+        Arc::clone(site.takeover().expect("recipes loaded"))
     };
 
     let first = store(&sealer, "emr", "0123456789abcdef").await;
@@ -816,7 +816,7 @@ async fn a_site_change_is_reported_without_waiting_for_the_interval() {
         listen: "8080".to_owned(),
         tls: false,
     };
-    // No Jev settings are recipes here: the beat reports that, and nothing is called.
+    // No Jev settings are loaded here: the beat reports that, and nothing is called.
     let jev = Arc::new(JevLoader::new(
         Arc::new(JevSlot::new()),
         environment_settings_from(|_| None),
@@ -892,7 +892,7 @@ async fn the_gateway_follows_the_saved_jev_settings() {
         gateway,
     );
 
-    // Nothing saved and no environment: nothing is recipes, and nothing fails.
+    // Nothing saved and no environment: nothing is loaded, and nothing fails.
     loader.refresh(&pool).await;
     assert_eq!(slot.status().source, None);
     assert_eq!(slot.status().error, None);

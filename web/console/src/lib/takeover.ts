@@ -113,15 +113,15 @@ export function takeoverChanges(
   const now = after.secrets ?? {};
   say(
     "钥匙新增",
-    Object.keys(now).filter((name) => !(name in was)),
+    Object.keys(now).filter((name) => !Object.hasOwn(was, name)),
   );
   say(
     "钥匙删除",
-    Object.keys(was).filter((name) => !(name in now)),
+    Object.keys(was).filter((name) => !Object.hasOwn(now, name)),
   );
   say(
     "钥匙更换",
-    Object.keys(now).filter((name) => name in was && was[name] !== now[name]),
+    Object.keys(now).filter((name) => Object.hasOwn(was, name) && was[name] !== now[name]),
   );
   return parts.length > 0 ? [`加密接管 ${parts.join("；")}`] : [];
 }

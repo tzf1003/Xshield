@@ -87,6 +87,14 @@ test("a change names the recipes and secrets, and no id or key", () => {
   ]);
   assert.deepEqual(semanticChanges(plain, site), ["加密接管 开启：配方 api"]);
   assert.deepEqual(semanticChanges(site, plain), ["加密接管 关闭"]);
+  // A secret may be named like a member every object has.
+  const odd = { ...takeover, secrets: { ...takeover.secrets, constructor: ID } };
+  assert.deepEqual(semanticChanges(site, { ...site, takeover: odd }), [
+    "加密接管 钥匙新增 constructor",
+  ]);
+  assert.deepEqual(semanticChanges({ ...site, takeover: odd }, site), [
+    "加密接管 钥匙删除 constructor",
+  ]);
   assert.equal(valueText("takeover", takeover), "配方 api；钥匙 k（012345…）");
   assert.equal(valueText("takeover", undefined), "未开启");
 });
