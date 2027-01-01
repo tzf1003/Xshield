@@ -58,6 +58,8 @@ export const CONDITION_MENU: ReadonlyArray<{ term: string; label: string }> = [
   { term: "status:4xx", label: "状态码：4xx" },
   { term: "method:POST", label: "方法：POST" },
   { term: "entry:true", label: "命中入口" },
+  { term: "risk:would_ban", label: "风险评分：本应封禁" },
+  { term: "risk:scored", label: "风险评分：记过分" },
 ];
 
 /**

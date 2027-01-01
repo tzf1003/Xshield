@@ -3,7 +3,7 @@
 
 mod protected;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -13,6 +13,7 @@ use pingora::prelude::{HttpPeer, ProxyHttp, Session};
 use pingora::proxy::FailToProxy;
 use pingora::{Error, ErrorSource, ErrorType, Result};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, oneshot};
+use xshield_core::context::risk::{Fetch, RiskLedger};
 use xshield_core::context::trace::{SafetyVerdict, TraceBusinessAi};
 use xshield_core::context::{
     Body, DecisionPath, DecisionRecord, Mode, ObservationSummary, OnBodyOverLimit, Outcome,
@@ -55,6 +56,8 @@ pub struct EdgeProxy<J: JevPort + 'static> {
     edge: String,
     preread: Preread,
     reports: Reports,
+    /// Attacker scores, record only: nothing is refused because of them.
+    risk: Mutex<RiskLedger>,
 }
 
 type Inspector = dyn Fn(&str, &RequestHeader, &[u8]) -> SafetyVerdict + Send + Sync;
@@ -85,6 +88,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             sink,
             edge,
             reports: Reports::default(),
+            risk: Mutex::default(),
             preread: Preread {
                 slots: Arc::new(Semaphore::new(PREREAD_SLOTS)),
                 window: PREREAD_WINDOW,
@@ -626,6 +630,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
                 inspect(&facts.request_id, header, body)
             });
         }
+        let inspected_attack = facts.inspection == Some(SafetyVerdict::Attack);
         let queued = Instant::now();
         let Some((judgement, visitor, permit)) = self.judging.judge(Arc::clone(site), facts).await
         else {
@@ -657,6 +662,8 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         ctx.bypass = bypass;
         ctx.resolved = Some(resolved);
         let mut record = judgement.record;
+        // Before the deferred analysis, which marks its own audit partial.
+        self.score(session, spec, inspected_attack, &mut record);
         if let Some(job) = judgement.analysis {
             ctx.observation_audit = self.judging.analyze(*job, &mut record, &self.sink);
         }
@@ -965,6 +972,37 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         ctx.resolved = Some(resolved);
         ctx.record = Some(record);
         refuse(session, 413, &ctx.request_id, "body_too_large").await
+    }
+
+    /// Adds what a judged request earned to the attacker scores and writes it to the row.
+    fn score(
+        &self,
+        session: &Session,
+        spec: &SiteSpec,
+        inspected_attack: bool,
+        record: &mut DecisionRecord,
+    ) {
+        let header = session.req_header();
+        let tls = session.digest().is_some_and(|d| d.ssl_digest.is_some());
+        let text = |name| header_text(&header.headers, name);
+        let host = request_host(header).unwrap_or_default();
+        self.risk
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .score(
+                record,
+                spec.policy_scope(),
+                Fetch {
+                    site: text("sec-fetch-site"),
+                    dest: text("sec-fetch-dest"),
+                    origin: text("origin"),
+                    accept: text("accept"),
+                    host: &host,
+                    tls,
+                },
+                inspected_attack,
+                now_ms(),
+            );
     }
 
     /// The row of a request refused before judging (docs/07 section 7.4.1): no

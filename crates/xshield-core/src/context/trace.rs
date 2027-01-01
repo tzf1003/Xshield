@@ -5,6 +5,7 @@
 mod pair;
 mod radio;
 
+use super::risk::TraceRisk;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -651,6 +652,9 @@ pub struct Trace {
         serialize_with = "TraceBusinessAi::serialize_sanitized"
     )]
     pub business_ai: Option<TraceBusinessAi>,
+    /// What this refused request added to the attacker scores (docs/01 section 1.9).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub risk: Option<TraceRisk>,
     /// The entry pattern that covers the path, verbatim.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
