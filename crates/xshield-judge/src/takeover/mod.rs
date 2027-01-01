@@ -17,7 +17,7 @@ mod run;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use xshield_core::context::takeover::{Half, Recipe, Takeover};
+use xshield_core::context::takeover::{Half, Location, Recipe, Takeover};
 use zeroize::Zeroizing;
 
 pub use crypto::{KeyError, PageKey, SwapKey};
@@ -318,6 +318,18 @@ impl Engine {
     /// reach its recipe, which refuses it, rather than pass for a plain request.
     #[must_use]
     pub fn recipe_for<'a>(&self, request: &Request<'a>) -> Option<Chosen<'a>> {
+        self.choose(request, false)
+    }
+
+    /// [`Engine::recipe_for`] for a request whose body is only the start of a longer one. A
+    /// position in the body may be in the part that was not read, so every one counts as there.
+    /// Such a request is never opened; the recipe only says that it is one for a recipe.
+    #[must_use]
+    pub fn recipe_for_start<'a>(&self, request: &Request<'a>) -> Option<Chosen<'a>> {
+        self.choose(request, true)
+    }
+
+    fn choose<'a>(&self, request: &Request<'a>, cut: bool) -> Option<Chosen<'a>> {
         let message = message(request.query, request.headers, request.body);
         let reading = Reading::new(&message);
         let fits = |recipe: &Recipe| {
@@ -326,11 +338,10 @@ impl Engine {
                 .paths
                 .iter()
                 .any(|path| content::path_matches(path, request.path))
-                && recipe
-                    .when
-                    .has
-                    .iter()
-                    .all(|location| content::seems_to_have(&reading, &self.wanted, location))
+                && recipe.when.has.iter().all(|location| {
+                    cut && matches!(location, Location::Json(_) | Location::Form(_))
+                        || content::seems_to_have(&reading, &self.wanted, location)
+                })
         };
         // A path with more than one spelling fits every recipe, so the first one may find nothing
         // in a request that another one opens.

@@ -1116,3 +1116,94 @@ fn a_path_written_another_way_is_opened_by_the_recipe_that_has_something_to_open
         );
     }
 }
+
+/// A body larger than the gateway reads may hold what a recipe looks for anywhere in it.
+#[test]
+fn a_value_beyond_the_part_that_is_read_releases_nothing() {
+    let gate = gateway(Model::at(OWN_MODEL), application(), |port| {
+        let config = json!({
+            "name": "forms", "hosts": ["forms.test"], "mode": "enforce",
+            "session": {"cookie": "SID"}, "entries": ["/login"],
+            "routes": [{"path": "/form/call", "name_from": [["query.method"]]}],
+            "bypass": ["/form/call/ping"],
+            "takeover": {"recipes": [
+                {"name": "form", "when": {"path": ["/form/call"], "has": ["form:data"]},
+                 "request": {"data": "form:data | base64 | aes-ecb secret:k"}},
+            ]},
+        });
+        vec![site(config, port, &[("k", KEY)])]
+    });
+    let cookie = login(&gate, "forms.test");
+    let unseen = seal(r#"{"patientId":"patient-99"}"#)
+        .replace('+', "%2B")
+        .replace('/', "%2F")
+        .replace('=', "%3D");
+    let pad = "x".repeat(1100 * 1024);
+    let form = format!("pad={pad}&data={unseen}");
+    let multipart = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"pad\"\r\n\r\n{pad}\r\n\
+         --b\r\nContent-Disposition: form-data; name=\"data\"\r\n\r\n{unseen}\r\n--b--\r\n"
+    );
+    for (kind, body) in [
+        ("application/x-www-form-urlencoded", &form),
+        ("multipart/form-data; boundary=b", &multipart),
+    ] {
+        for target in ["/form/call", "/form/call?method=ping"] {
+            let done = gate.send(
+                "forms.test",
+                "POST",
+                target,
+                &[("cookie", cookie.as_str()), ("content-type", kind)],
+                body.as_bytes(),
+            );
+            let label = format!("{kind} {target}");
+            assert_eq!(done.reply.status(), 403, "{label}");
+            assert!(done.forwarded.is_none(), "{label}");
+            let taken = done.record.trace.takeover.as_ref().expect("a recipe");
+            assert_eq!(taken.request, "too_large", "{label}");
+        }
+    }
+}
+
+/// A header the recipe opens holds ciphertext, so its value is not part of what is judged.
+#[test]
+fn a_header_the_recipe_opens_is_not_judged() {
+    let model = Model::at(OWN_MODEL);
+    let asked = Arc::clone(&model.asked);
+    let gate = gateway(model, application(), |port| {
+        let config = json!({
+            "name": "headed", "hosts": ["headed.test"], "mode": "enforce",
+            "session": {"cookie": "SID"}, "entries": ["/login"],
+            "takeover": {"recipes": [
+                {"name": "headed", "when": {"path": ["/api/open"]},
+                 "request": {
+                     "let": {"key": "header:x-sealed | drop '<k>' | base64 | aes-ecb secret:k"},
+                     "data": "json:data | base64 | aes-ecb key",
+                 }},
+            ]},
+        });
+        vec![site(config, port, &[("k", KEY)])]
+    });
+    let cookie = login(&gate, "headed.test");
+    // A header is judged only when it holds a special character, as the angle brackets do.
+    let sealed = format!("<k>{}", seal(KEY));
+    let done = gate.send(
+        "headed.test",
+        "POST",
+        "/api/open",
+        &[
+            ("cookie", cookie.as_str()),
+            ("content-type", "application/json"),
+            ("x-sealed", sealed.as_str()),
+            ("x-plain", "<shown-as-sent>"),
+        ],
+        wrap(r#"{"note":1}"#).as_bytes(),
+    );
+    assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+    let taken = done.record.trace.takeover.as_ref().expect("a recipe");
+    assert_eq!(taken.request, "opened");
+    let asked = asked.lock().unwrap().join("\n");
+    assert!(asked.contains("header.x-plain"), "{asked}");
+    assert!(!asked.contains("header.x-sealed"), "{asked}");
+    assert!(!asked.contains(sealed.as_str()), "{asked}");
+}

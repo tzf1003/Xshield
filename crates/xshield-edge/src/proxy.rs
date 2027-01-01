@@ -1090,10 +1090,6 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
                 .await?;
             return Ok(Err(true));
         };
-        // No recipe is for it: a bypass stands, and what it did not open is not judged.
-        if matched.is_some() {
-            *bypass = false;
-        }
         if let Some(trace) = matched.as_ref().and_then(takeover::Matched::failure) {
             let read = (body.len(), over_limit);
             let answered = self

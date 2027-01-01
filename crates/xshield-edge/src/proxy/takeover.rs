@@ -78,12 +78,17 @@ impl Sent {
     /// over the limit is never opened in part.
     pub(super) fn open(&self, engine: Arc<Engine>) -> Option<Matched> {
         let headers = borrowed(&self.headers);
-        let chosen = engine.recipe_for(&Request {
+        let request = Request {
             path: &self.path,
             query: &self.query,
             headers: &headers,
             body: &self.body,
-        })?;
+        };
+        let chosen = if self.over_limit {
+            engine.recipe_for_start(&request)
+        } else {
+            engine.recipe_for(&request)
+        }?;
         let recipe = engine.recipe_name(&chosen).unwrap_or_default().to_owned();
         if self.over_limit {
             return Some(Matched::TooLarge(recipe));

@@ -183,7 +183,7 @@ takeover:
 
 **请求怎么处理。** 按地址绕过的请求不读正文也不解开。接口名由请求自己说出的（`routes` 从正文、网址参数或请求头里取）不能先定绕过：先找配方，没有配方对得上才照旧绕过；对上了就解开，按解开的内容重新取接口名，再看是否绕过，打不开按打不开处理。所以写在密文旁边的绕过名字放不走请求，写在密文里的照样绕过；只写在网址参数里、密文里没有的名字还是接口名。其余请求对上配方后，接口名（`routes`）、请求值、可选的检查器和判断都按解开的内容算：`data` 解开的正文按 `application/json`，`fields` 保持原格式。密文旁边的字段（`beside` 和签名里照原样读的）放在网址参数里一起判断，所以接口名写在密文旁边的应用，`routes` 的 `name_from` 要按 `query.<名字>` 配。解开用掉的请求头（钥匙、IV、签名）只记名字、不记值。没有可解内容的请求照常判断。判定记录的 `trace.takeover` 写配方名和结果。
 
-**解不开的请求**（含对上配方而正文超过 1 MiB）：拦截模式回 403，和别的 403 一样不给理由；观察模式原样转发，记“本应拦截”，返回不学。两种都不调用模型、不排事后分析、不记攻击者分数。记录不写网址参数（密文可能就在里面），判定路径是 `body_not_inspectable`，`trace.takeover.request` 是原因代码：`missing`、`duplicate`、`encoding`（含带 `Content-Encoding`）、`key`、`not_gateway_key`、`cipher`、`signature`、`not_json`、`not_text`、`unknown_field`、`conflict`、`too_large`。设了 `on_body_over_limit: reject` 的站点，超限请求照旧回 413。
+**解不开的请求**（含对上配方而正文超过 1 MiB；超过时正文看不全，`has` 里正文的位置一律算有，multipart 上传也一样，要放行的大上传用按地址绕过）：拦截模式回 403，和别的 403 一样不给理由；观察模式原样转发，记“本应拦截”，返回不学。两种都不调用模型、不排事后分析、不记攻击者分数。记录不写网址参数（密文可能就在里面），判定路径是 `body_not_inspectable`，`trace.takeover.request` 是原因代码：`missing`、`duplicate`、`encoding`（含带 `Content-Encoding`）、`key`、`not_gateway_key`、`cipher`、`signature`、`not_json`、`not_text`、`unknown_field`、`conflict`、`too_large`。设了 `on_body_over_limit: reject` 的站点，超限请求照旧回 413。
 
 **返回。** 配方有返回一半时，2xx、没有 `Content-Encoding`、不超过 1 MiB 的返回不论内容类型都抄一份，边转发边在学习线程里打开，下一个请求会等它学完。HTML 走页面那条路；图片、字体、音视频、CSS、JS、wasm 照旧不读。打不开记 `trace.response.skip` 为 `sealed`，这次登录算证据缺口。带 `deny_response_fields` 的规则看不到密文里的字段，配方有返回一半的接口上，它一律按“无法检查”处理（拦截模式不放出去），两者不要一起用。
 
