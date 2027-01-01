@@ -253,7 +253,7 @@ impl Capture {
             return;
         }
         if self.bytes.len().saturating_add(chunk.len()) > self.limit
-            || self.started.elapsed() >= self.window
+            || (self.expected.is_none() && self.started.elapsed() >= self.window)
         {
             self.overflow = true;
             let mut held = std::mem::take(&mut self.bytes);
@@ -1842,6 +1842,24 @@ mod tests {
         capture.push(&mut second);
         assert_eq!(second, Some(Bytes::from_static(b"<html><body>still open")));
         assert!(capture.overflow && capture.bytes.is_empty());
+    }
+
+    /// A slow but sized response (a declared Content-Length) must finish
+    /// however long it takes: the time budget only gives up on a body whose
+    /// length was never declared, where nothing else says when to stop.
+    #[test]
+    fn a_sized_body_is_held_past_its_time_budget() {
+        let mut capture = Capture::new(1024, Some(13), true, None);
+        capture.window = Duration::from_millis(1);
+        let mut first = Some(Bytes::from_static(b"slow "));
+        capture.push(&mut first);
+        assert_eq!(first, None);
+        std::thread::sleep(Duration::from_millis(5));
+        let mut second = Some(Bytes::from_static(b"response"));
+        capture.push(&mut second);
+        assert_eq!(second, None);
+        assert!(!capture.overflow);
+        assert!(capture.complete());
     }
 
     /// A GBK or GB2312 page is not valid UTF-8, but it is still a complete

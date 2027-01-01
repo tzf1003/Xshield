@@ -1295,8 +1295,10 @@
     const now = performance.now();
     if (now - interval >= 250) { scanCost = 0; interval = now; }
     // Every request made while the click is being answered. One the page did
-    // not start says so beside it, for the gateway to weigh.
-    const clicked = interaction && now < interaction.until ? interaction : undefined;
+    // not start says so beside it, for the gateway to weigh. A frame with
+    // none of its own borrows only the click, keeping its own items and
+    // bindings: a list an opened frame fetches on its own still gets bound.
+    const clicked = (interaction && now < interaction.until ? interaction : undefined) || borrowedClick();
     const current = clicked?.item;
     const unseen = observer.takeRecords();
     rename(unseen);
@@ -1354,21 +1356,29 @@
   }
 
   // A same-origin sibling frame of this tab, asking for this document's most
-  // recent click. Only reachable through the frame tree, never across tabs.
+  // recent click itself, not a whole report: the asking frame keeps its own
+  // items and bindings. Only reachable through the frame tree, never across tabs.
   try { window.__xshieldClick = () => {
     const now = performance.now();
-    return interaction && now < interaction.until ? report(false) : undefined;
+    return interaction && now < interaction.until ? interaction : undefined;
   }; } catch {}
   // The nearest click held by a sibling frame, when this document has none.
+  // The top frame is its own starting point everywhere but here: queued as
+  // itself it would only match the seen set and end the search at once,
+  // finding none of its own iframes.
   function borrowedClick() {
-    const seen = new Set([window]), queue = [window.top];
+    const top = window.top;
+    const seen = new Set([window]);
+    const queue = [];
+    if (window === top) { for (let j = 0; j < top.frames.length && j < 8; j++) queue.push(top.frames[j]); }
+    else queue.push(top);
     for (let i = 0; i < 24 && queue.length; i++) {
       const view = queue.shift();
       if (!view || seen.has(view)) continue;
       seen.add(view);
       try {
         const lent = view.__xshieldClick?.();
-        if (lent) return {encoded: lent.encoded};
+        if (lent) return lent;
       } catch {}
       try { for (let j = 0; j < view.frames.length && j < 8; j++) queue.push(view.frames[j]); } catch {}
     }
@@ -1429,7 +1439,6 @@
         const headers = new Headers(init?.headers ?? request?.headers);
         if (![...headers.keys()].some(skip)) {
           event = report(background(url, headers.get('purpose') || headers.get('x-purpose')));
-          if (!event?.click) event = borrowedClick() || event;
           if (event) {
             headers.set(header, event.encoded);
             next = {...init, headers, mode:'same-origin'};
@@ -1478,8 +1487,7 @@
     const state = requests.get(this);
     requests.delete(this);
     try {
-      let event = state && report(state.prefetch, state.outside);
-      if (event && !event.click) event = borrowedClick() || event;
+      const event = state && report(state.prefetch, state.outside);
       if (event) {
         setRequestHeader.call(this, header, event.encoded);
         const ready = () => {
