@@ -22,6 +22,7 @@ xshield-postgres = { path = "../xshield-postgres" }
 zeroize.workspace = true
 
 [dev-dependencies]
+openssl.workspace = true
 # `migrate` lets tests/postgres.rs build its database from migrations/ instead of a copy.
 sqlx = { workspace = true, features = ["migrate"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "io-util", "net"] }

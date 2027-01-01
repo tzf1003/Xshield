@@ -243,13 +243,18 @@ impl SiteLoader {
                         .map_err(|error| format!("{}: {error}", path.display()))?,
                 );
                 // A parse error may quote what it read, so only the fact is reported.
-                let mut stored: BTreeMap<String, String> = serde_json::from_str(&file)
+                let stored: BTreeMap<String, String> = serde_json::from_str(&file)
                     .map_err(|_| format!("{}: not an object of texts", path.display()))?;
+                let stored: BTreeMap<String, Zeroizing<String>> = stored
+                    .into_iter()
+                    .map(|(id, text)| (id, Zeroizing::new(text)))
+                    .collect();
+                // Two names may hold one id.
                 for (name, id) in listed {
                     let text = stored
-                        .remove(id)
+                        .get(id)
                         .ok_or_else(|| format!("{name} is not in {}", path.display()))?;
-                    texts.insert(name.clone(), Zeroizing::new(text));
+                    texts.insert(name.clone(), text.clone());
                 }
             }
         }
@@ -550,6 +555,17 @@ mod tests {
         std::fs::write(&path, format!("{}\n", site(&first))).expect("write");
         loader.refresh().await.expect("with the secrets");
         assert!(table.find("a.test").expect("served").takeover().is_some());
+
+        // Two names may hold one id.
+        let both = site(&first)
+            .replace(
+                &format!(r#""k":"{first}""#),
+                &format!(r#""k":"{first}","l":"{first}""#),
+            )
+            .replace("aes-ecb secret:k", "aes-ecb secret:k | aes-ecb secret:l");
+        std::fs::write(&path, both).expect("write");
+        loader.refresh().await.expect("one id twice");
+        assert_eq!(table.statuses()["a"].error, None);
 
         // A new id is a new version; one that is not in the file keeps the previous version.
         std::fs::write(&path, site(&second)).expect("write");

@@ -1,7 +1,7 @@
 // The encrypted-traffic takeover section of a site (docs/03 3.2). The console only keeps and shows it:
 // the gateway and the control plane are what judge a recipe, and a secret appears as its id alone.
 
-import type { TakeoverRecipe, TakeoverSpec } from "../api/types.ts";
+import type { TakeoverRecipe, TakeoverSpec, TraceTakeover } from "../api/types.ts";
 import { isRecord } from "./storage.ts";
 
 type Check = { ok: true; value: TakeoverSpec | undefined } | { ok: false; message: string };
@@ -24,6 +24,9 @@ export function parseTakeover(value: unknown): Check {
   ) {
     return fail("takeover.secrets 要写成 名字: 钥匙编号");
   }
+  if (value.paused !== undefined && typeof value.paused !== "boolean") {
+    return fail("takeover.paused 要写成 true 或 false");
+  }
   return { ok: true, value: value as unknown as TakeoverSpec };
 }
 
@@ -31,6 +34,7 @@ export function parseTakeover(value: unknown): Check {
 const KEY_ORDER = [
   "recipes",
   "secrets",
+  "paused",
   "name",
   "when",
   "request",
@@ -109,6 +113,9 @@ export function takeoverChanges(
       .filter((name) => other.has(name))
       .join("\n");
   if (order(before.recipes, kept) !== order(after.recipes, old)) parts.push("配方顺序调整");
+  if ((before.paused ?? false) !== (after.paused ?? false)) {
+    parts.push(after.paused ? "暂停" : "恢复");
+  }
   const was = before.secrets ?? {};
   const now = after.secrets ?? {};
   say(
@@ -131,9 +138,39 @@ export function takeoverText(value: unknown): string {
   const parsed = parseTakeover(value ?? undefined);
   if (!parsed.ok) return parsed.message;
   if (!parsed.value) return "未开启";
-  const recipes = `配方 ${parsed.value.recipes.map((item) => item.name).join("、")}`;
+  const names = parsed.value.recipes.map((item) => item.name).join("、");
+  const recipes = `${parsed.value.paused ? "已暂停；" : ""}配方 ${names}`;
   const secrets = Object.entries(parsed.value.secrets ?? {}).map(
     ([name, id]) => `${name}（${id.slice(0, 6)}…）`,
   );
   return secrets.length > 0 ? `${recipes}；钥匙 ${secrets.join("、")}` : recipes;
+}
+
+/** Why a recipe did not open a request, by the gateway's code (docs/03 3.2). */
+const OPEN_FAILURES: Record<string, string> = {
+  missing: "缺少配方要读的字段或请求头",
+  duplicate: "同一个名字写了两次",
+  encoding: "编码、分段数或内容格式和配方不一致",
+  key: "钥匙缺失、长度不对或解不开",
+  not_gateway_key: "请求的钥匙不是用网关的公钥包的",
+  cipher: "密文解不开",
+  signature: "签名对不上",
+  not_json: "解出的内容不是一份没有歧义的 JSON",
+  not_text: "需要文字的地方不是文字",
+  unknown_field: "密文旁边有配方没有列出的字段",
+  conflict: "同一个名字有两个值，或解出的内容和外层报文对不上",
+  too_large: "内容太大（超过 1 MiB，或要解的密文太多）",
+};
+
+/** Whether a recipe matched the request and could not open it. */
+export function sealedFailure(takeover: TraceTakeover | undefined): boolean {
+  return takeover !== undefined && takeover.request !== "opened" && takeover.request !== "none";
+}
+
+/** Which recipe was used and what came of it, in one line. */
+export function takeoverOutcome({ recipe, request }: TraceTakeover): string {
+  if (request === "opened") return `已用配方 ${recipe} 解开`;
+  if (request === "none") return `配方 ${recipe}：请求里没有要解的内容`;
+  const why = OPEN_FAILURES[request] ?? `原因代码 ${request}`;
+  return `加密内容没解开（配方 ${recipe}）：${why}`;
 }

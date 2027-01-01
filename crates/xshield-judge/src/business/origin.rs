@@ -176,7 +176,7 @@ impl OriginEvidence {
         }
         let option_list = local && obs.method == "GET" && obs.path == "/orders";
         let media = obs.content_type.map(media_kind).unwrap_or_default();
-        if !moved && !option_list && page_resource(&media) {
+        if !moved && !option_list && crate::values::page_resource(&media) {
             return data;
         }
         data.body = Body::Gap { option_list };
@@ -299,22 +299,6 @@ fn redirected(obs: &Observation<'_>) -> bool {
 
 fn representation(obs: &Observation<'_>) -> bool {
     taught(obs) && (200..300).contains(&obs.status) && obs.status != 204
-}
-
-/// Styles, scripts and pictures of a page. They return no business rows, so
-/// leaving them unread hides none.
-fn page_resource(media: &str) -> bool {
-    ["image/", "font/", "audio/", "video/"]
-        .iter()
-        .any(|family| media.starts_with(family))
-        || matches!(
-            media,
-            "text/css"
-                | "text/javascript"
-                | "application/javascript"
-                | "application/x-javascript"
-                | "application/wasm"
-        )
 }
 
 pub(super) struct Reader<'a> {

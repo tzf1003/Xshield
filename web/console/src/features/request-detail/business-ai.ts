@@ -1,6 +1,7 @@
 import type { RequestDetail, TraceBusinessAi } from "../../api/types.ts";
 import { responseRefused } from "../../lib/explain.ts";
 import { fmtInt } from "../../lib/format.ts";
+import { sealedFailure } from "../../lib/takeover.ts";
 import { FAILURE_INFO } from "../../lib/vocab.ts";
 
 const MODES = { sync: "同步判定", async: "事后分析", static: "公开静态资源" };
@@ -80,6 +81,7 @@ const FAILURES: Record<string, string> = {
   JEV_CHANGED: "模型配置已变更",
   JEV_NOT_SENT: "未发出调用",
   JEV_NOT_CONFIGURED: "未配置模型",
+  JEV_EXTERNAL_REFUSED: "站点开了加密接管，内容不发给外部模型",
 };
 const ORIGIN = {
   allow: "允许",
@@ -193,7 +195,11 @@ export function deliveryText({ summary, trace }: Pick<RequestDetail, "summary" |
   if (trace.refused === "judging_unavailable") {
     return `${judgingUnavailableText(trace.business_ai)}，网关返回 503，未转发请求`;
   }
-  if (trace.refused === "body_not_inspectable") return "请求体超限，网关返回 413，未转发请求";
+  if (trace.refused === "body_not_inspectable") {
+    return sealedFailure(trace.takeover)
+      ? "加密内容没解开，网关返回 403，未转发请求"
+      : "请求体超限，网关返回 413，未转发请求";
+  }
   if (responseRefused(trace.authorization)) {
     return summary.outcome === "blocked"
       ? "已收到源站响应，网关拦截了响应正文"

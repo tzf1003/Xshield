@@ -792,6 +792,10 @@ pub struct PathGroup {
     pub decision_path: String,
     /// What the gateway did.
     pub outcome: String,
+    /// Whether the body was one that a takeover recipe did not open. The deciding step is
+    /// `body_not_inspectable` for these as for a body over the limit, and unlike that refusal the
+    /// site's mode decides whether they are refused.
+    pub sealed: bool,
     /// Requests in the group.
     pub count: i64,
     /// One request id from the group, as an example.
@@ -813,11 +817,12 @@ pub async fn path_groups(
 ) -> Result<(Vec<PathGroup>, bool), sqlx::Error> {
     let mut query = QueryBuilder::<Postgres>::new(
         "SELECT method, path, (session <> '') AS has_session, decision_path, outcome,
+            (decision_path = 'body_not_inspectable' AND trace -> 'takeover' IS NOT NULL) AS sealed,
             count(*)::bigint AS n, max(request_id) AS sample
          FROM decision_log",
     );
     push_scope(&mut query, scope);
-    query.push(" GROUP BY method, path, (session <> ''), decision_path, outcome");
+    query.push(" GROUP BY method, path, (session <> ''), decision_path, outcome, sealed");
     query
         .push(" ORDER BY n DESC LIMIT ")
         .push_bind(GROUP_LIMIT + 1);
@@ -832,6 +837,7 @@ pub async fn path_groups(
             has_session: row.try_get("has_session")?,
             decision_path: row.try_get("decision_path")?,
             outcome: row.try_get("outcome")?,
+            sealed: row.try_get("sealed")?,
             count: row.try_get("n")?,
             sample: row.try_get("sample")?,
         });
@@ -1265,7 +1271,10 @@ pub struct RefusedGroup {
     pub sample: String,
 }
 
-/// Groups the requests refused for `refused` under `scope`, largest first.
+/// Groups the requests refused for `refused` under `scope`, largest first. Of the refusals as
+/// `body_not_inspectable`, the ones of a body that a takeover recipe did not open are left out:
+/// they are not a large upload, and a bypass would end the authorization check on what the
+/// takeover is there to judge.
 ///
 /// # Errors
 /// Returns [`sqlx::Error`] when the query fails.
@@ -1280,7 +1289,10 @@ pub async fn refused_groups(
     push_scope(&mut query, scope);
     query
         .push(" AND trace ->> 'refused' = ")
-        .push_bind(refused.to_owned());
+        .push_bind(refused.to_owned())
+        .push(
+            " AND (trace ->> 'refused' <> 'body_not_inspectable' OR trace -> 'takeover' IS NULL)",
+        );
     query
         .push(" GROUP BY method, path ORDER BY n DESC LIMIT ")
         .push_bind(GROUP_LIMIT);
@@ -1671,6 +1683,104 @@ mod tests {
         // Slice 9 holds two calls, of 190 ms and 2000 ms: 190 + 0.95 * (2000 - 190).
         let ninth = trend.jev_p95_ms[9].expect("calls in slice 9");
         assert!((ninth - 1909.5).abs() < 1e-6, "{ninth}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_URL)"]
+    async fn a_body_a_takeover_recipe_did_not_open_is_not_a_large_upload() {
+        use serde_json::json;
+
+        let pool = connect_test_pool().await;
+        let day = NaiveDate::from_ymd_opt(2097, 5, 2).expect("date");
+        ensure_partition(&pool, day).await.expect("partition");
+        let (time, _) = day_bounds_millis(day).expect("day");
+        sqlx::query("DELETE FROM decision_log WHERE site = 'sealed-test'")
+            .execute(&pool)
+            .await
+            .expect("clear");
+        let sealed = json!({"recipe": "r", "request": "key"});
+        let opened = json!({"recipe": "r", "request": "opened"});
+        // A body over the limit, a sealed one refused and one only observed, and an opened one that
+        // could not be judged.
+        for (id, path, decision, outcome, trace) in [
+            (
+                "over",
+                "/upload",
+                "body_not_inspectable",
+                "blocked",
+                json!({"refused": "body_not_inspectable"}),
+            ),
+            (
+                "sealed",
+                "/api",
+                "body_not_inspectable",
+                "blocked",
+                json!({"refused": "body_not_inspectable", "takeover": sealed}),
+            ),
+            (
+                "observed",
+                "/api",
+                "body_not_inspectable",
+                "would_block",
+                json!({"takeover": sealed}),
+            ),
+            (
+                "queue",
+                "/api",
+                "jev_unavailable",
+                "blocked",
+                json!({"refused": "judging_unavailable", "takeover": opened}),
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO decision_log (at_millis, request_id, site, edge, host, client, method,
+                    path, decision_path, outcome, trace)
+                 VALUES ($1, $2, 'sealed-test', 'test', 'host', 'client', 'POST', $3, $4, $5, $6)",
+            )
+            .bind(time)
+            .bind(id)
+            .bind(path)
+            .bind(decision)
+            .bind(outcome)
+            .bind(trace)
+            .execute(&pool)
+            .await
+            .expect("insert");
+        }
+        let scope = Scope {
+            site: Some("sealed-test".into()),
+            since_millis: time,
+            until_millis: time,
+        };
+        let samples = |groups: Vec<RefusedGroup>| {
+            groups
+                .into_iter()
+                .map(|group| group.sample)
+                .collect::<Vec<_>>()
+        };
+        let over = refused_groups(&pool, &scope, "body_not_inspectable")
+            .await
+            .expect("refused");
+        assert_eq!(samples(over), ["over"]);
+        let queued = refused_groups(&pool, &scope, "judging_unavailable")
+            .await
+            .expect("refused");
+        assert_eq!(samples(queued), ["queue"]);
+        let (groups, _) = path_groups(&pool, &scope).await.expect("groups");
+        let mut flags: Vec<_> = groups
+            .iter()
+            .map(|group| (group.sample.as_str(), group.sealed))
+            .collect();
+        flags.sort_unstable();
+        assert_eq!(
+            flags,
+            [
+                ("observed", true),
+                ("over", false),
+                ("queue", false),
+                ("sealed", true)
+            ]
+        );
     }
 
     /// Writes one decision row of `traffic-test` with `method`, `path`, the logical path `logical`, and the

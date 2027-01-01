@@ -250,7 +250,7 @@ test("an upload candidate on a body-named route offers no bypass, the other keep
   await named.getByRole("link", { name: "查看请求" }).click();
   await expect(page).toHaveURL(/\/requests\?/);
   expect(new URL(page.url()).searchParams.get("q")).toBe(
-    "decision:body_not_inspectable path:/api/files method:POST",
+    "decision:body_not_inspectable path:/api/files method:POST status:413",
   );
   await expect
     .poll(() =>
@@ -261,6 +261,7 @@ test("an upload candidate on a body-named route offers no bypass, the other keep
           params.get("decision_path") === "body_not_inspectable" &&
           params.get("method") === "POST" &&
           params.get("path") === "/api/files" &&
+          params.get("status") === "413" &&
           params.get("site") === "juice" &&
           !params.has("outcome")
         );

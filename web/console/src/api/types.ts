@@ -40,6 +40,7 @@ export type JevRoute = "gateway" | "direct" | "custom";
 
 export type JevFailure =
   | "JEV_NOT_CONFIGURED"
+  | "JEV_EXTERNAL_REFUSED"
   | "JEV_TIMEOUT"
   | "JEV_RATE_LIMITED"
   | "JEV_TRANSPORT"
@@ -72,6 +73,7 @@ export type ResponseSkip =
   | "content_type"
   | "compressed"
   | "too_large"
+  | "sealed"
   | "head"
   | "not_forwarded"
   | "would_block";
@@ -390,6 +392,14 @@ export interface Trace {
   risk?: TraceRisk;
   /** The trace was cut to its 16 KiB limit. */
   trimmed?: boolean;
+  /** The takeover recipe the request matched, and what came of opening it. */
+  takeover?: TraceTakeover;
+}
+
+export interface TraceTakeover {
+  recipe: string;
+  /** `opened`, `none` (nothing to open), or the code of why it did not open. */
+  request: string;
 }
 
 export interface TraceRisk {
@@ -1041,6 +1051,8 @@ export interface TakeoverSpec {
   recipes: TakeoverRecipe[];
   /** Name in a recipe → id of the stored secret. The text of a secret never reaches the console. */
   secrets?: Record<string, string>;
+  /** Nothing is opened while true; the site's content still stays away from hosted models. */
+  paused?: boolean;
 }
 
 export interface SiteSpec {

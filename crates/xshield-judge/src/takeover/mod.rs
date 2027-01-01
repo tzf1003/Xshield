@@ -263,6 +263,34 @@ impl Engine {
             .map(|recipe| recipe.name.as_str())
     }
 
+    /// Whether the recipe that opened `request` opens the header `name`: its value is
+    /// ciphertext, so it is not judged.
+    #[must_use]
+    pub fn opens_header(&self, request: &Opened, name: &str) -> bool {
+        let name = message::header_name(name);
+        self.recipe(request.recipe).is_some_and(|recipe| {
+            content::reads(recipe)
+                .opened_headers()
+                .any(|opened| message::header_name(opened) == name)
+        })
+    }
+
+    /// Whether the recipe that opened `request` also opens its response.
+    #[must_use]
+    pub fn opens_response(&self, request: &Opened) -> bool {
+        self.recipe(request.recipe)
+            .is_some_and(|recipe| recipe.response.is_some())
+    }
+
+    /// Whether any recipe opens responses.
+    #[must_use]
+    pub fn opens_responses(&self) -> bool {
+        self.takeover
+            .recipes()
+            .iter()
+            .any(|recipe| recipe.response.is_some())
+    }
+
     fn secret(&self, name: &str) -> Result<Bytes, Reason> {
         self.secrets
             .get(name)
@@ -292,7 +320,7 @@ impl Engine {
     pub fn recipe_for<'a>(&self, request: &Request<'a>) -> Option<Chosen<'a>> {
         let message = message(request.query, request.headers, request.body);
         let reading = Reading::new(&message);
-        let recipe = self.takeover.recipes().iter().position(|recipe| {
+        let fits = |recipe: &Recipe| {
             recipe
                 .when
                 .paths
@@ -303,7 +331,24 @@ impl Engine {
                     .has
                     .iter()
                     .all(|location| content::seems_to_have(&reading, &self.wanted, location))
-        })?;
+        };
+        // A path with more than one spelling fits every recipe, so the first one may find nothing
+        // in a request that another one opens.
+        let opens = |recipe: &Recipe| {
+            recipe.request.as_ref().is_some_and(|half| {
+                !matches!(
+                    content::bare(&reading, half, &content::reads(recipe)),
+                    Ok(true)
+                )
+            })
+        };
+        let mut fitting = (self.takeover.recipes().iter().enumerate())
+            .filter(|(_, recipe)| fits(recipe))
+            .peekable();
+        let first = fitting.peek().map(|(index, _)| *index)?;
+        let recipe = fitting
+            .find(|(_, recipe)| opens(recipe))
+            .map_or(first, |(index, _)| index);
         Some(Chosen {
             recipe,
             request: *request,

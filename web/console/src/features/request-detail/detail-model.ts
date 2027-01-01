@@ -45,6 +45,7 @@ import { actionText, reportText, sessionText, unrecognized } from "../../lib/vis
 import { authorizationText, responseRefused, topOf } from "../../lib/explain.ts";
 import { answerText, failureText, judgingUnavailableText, policyText } from "./business-ai.ts";
 import { lostReasons } from "../../lib/health.ts";
+import { sealedFailure, takeoverOutcome } from "../../lib/takeover.ts";
 import { clip, fmtBytes, fmtElapsed, fmtInt, FUNCTION_KEY_MAX, pct } from "../../lib/format.ts";
 import {
   isRequestId,
@@ -732,6 +733,13 @@ function learningStep(summary: RequestRow, trace: Trace): PipelineStep | null {
   };
 }
 
+/** Why a body was not inspected: a recipe that could not open it, or its size. */
+function unreadReason({ takeover, business_ai }: Trace): string {
+  if (takeover && sealedFailure(takeover)) return takeoverOutcome(takeover);
+  const limit = "请求体超过 1 MiB，站点设为超限即拒绝";
+  return business_ai ? limit : `${limit}（旧版本的记录：超过 48 KiB 或没有 Content-Length）`;
+}
+
 /**
  * The judgement steps of one record, in the order of docs/06 6.4.4. A step that settled the
  * conclusion is marked decisive, and the steps after it are not listed. A record in the old format
@@ -812,15 +820,18 @@ export function pipelineSteps(
     return finish();
   }
 
+  if (trace.takeover && !sealedFailure(trace.takeover)) {
+    add({ id: "takeover", name: "解密", done: true, reason: takeoverOutcome(trace.takeover) });
+  }
+
   if (path === "body_not_inspectable") {
     add({
       id: "body",
       name: "请求体",
       done: true,
       decisive: true,
-      reason: trace.business_ai
-        ? "请求体超过 1 MiB，站点设为超限即拒绝"
-        : "请求体超过 1 MiB，站点设为超限即拒绝（旧版本的记录：超过 48 KiB 或没有 Content-Length）",
+      warn: sealedFailure(trace.takeover),
+      reason: unreadReason(trace),
     });
     return finish();
   }

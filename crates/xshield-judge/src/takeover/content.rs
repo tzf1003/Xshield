@@ -156,6 +156,17 @@ impl Reads {
             || self.boxes.iter().any(|boxed| boxed.location == *location)
     }
 
+    /// The names of the headers the recipe opens or takes apart.
+    pub(super) fn opened_headers(&self) -> impl Iterator<Item = &str> {
+        self.decrypted
+            .iter()
+            .chain(self.boxes.iter().map(|boxed| &boxed.location))
+            .filter_map(|location| match location {
+                Location::Header(name) => Some(name.as_str()),
+                _ => None,
+            })
+    }
+
     /// Whether a field is one the recipe reads at all.
     fn covers(&self, location: &Location) -> bool {
         self.opened(location) || self.judged.contains(location)
