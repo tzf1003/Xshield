@@ -15,7 +15,10 @@ use super::Reason;
 use crate::values::{ExtractedRequest, extract_request, media_kind};
 
 /// Deeper than this, a document does not open.
-const DEPTH_MAX: usize = 64;
+const DEPTH_MAX: usize = 32;
+
+/// Longer than any name a recipe can write.
+const LEADING_MAX: usize = 1024;
 
 /// A message as the gateway holds it, owned so that it can be rewritten.
 #[derive(Clone, Default)]
@@ -287,6 +290,35 @@ pub(super) struct Written {
 }
 
 impl Written {
+    /// Notes a name and its leading parts, in one pass over it. A position is at most
+    /// [`LEADING_MAX`] long, so nothing longer is kept: a name from the message may be long and
+    /// have very many parts.
+    fn lead(&mut self, name: &str) {
+        let mut folded = String::new();
+        let mut noted = None;
+        for (at, c) in name.char_indices() {
+            if matches!(c, '.' | '[') && noted != Some(folded.len()) {
+                if folded.is_empty() && at <= LEADING_MAX {
+                    self.leading.insert(name[..at].to_owned());
+                } else if !folded.is_empty() {
+                    self.leading.insert(folded.clone());
+                    noted = Some(folded.len());
+                }
+            }
+            if c.is_alphanumeric() {
+                folded.extend(c.to_lowercase());
+                if folded.len() > LEADING_MAX {
+                    return;
+                }
+            }
+        }
+        if !folded.is_empty() {
+            self.leading.insert(folded);
+        } else if name.len() <= LEADING_MAX {
+            self.leading.insert(name.to_owned());
+        }
+    }
+
     /// Adds one reading of the request. A name counts as often as the reading that finds it most.
     fn add(&mut self, extracted: &ExtractedRequest) {
         let mut counts: HashMap<String, usize> = HashMap::new();
@@ -310,12 +342,8 @@ impl Written {
             if name.is_empty() {
                 continue;
             }
-            for (end, _) in name.match_indices(['.', '[']) {
-                self.leading.insert(fold(&name[..end]));
-            }
-            let whole = fold(name);
-            self.leading.insert(whole.clone());
-            *counts.entry(whole).or_insert(0) += 1;
+            self.lead(name);
+            *counts.entry(fold(name)).or_insert(0) += 1;
         }
         for (name, count) in counts {
             let most = self.counts.entry(name).or_insert(0);

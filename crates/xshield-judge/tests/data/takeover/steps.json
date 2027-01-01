@@ -1915,15 +1915,15 @@
     ],
     [
      "none",
-     "null"
+     ""
     ],
     [
      "empty",
-     "{}"
+     ""
     ],
     [
      "list",
-     "[]"
+     ""
     ],
     [
      "big",
@@ -1967,6 +1967,438 @@
     [
      "kid",
      "1"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "a listed object",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "kihuFqfpKyAh1xjD"
+  },
+  "recipe": {
+   "name": "a listed object",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k",
+    "beside": [
+     "json:meta"
+    ]
+   }
+  },
+  "body": "{\"meta\":{\"app\":\"web\",\"user\":{\"id\":7,\"a.b\":\"x\"},\"tags\":[\"a\",\"b\"],\"rows\":[{\"id\":1,\"n\":{\"k\":true}},{\"id\":2}],\"grid\":[[1,2],[3]],\"none\":null,\"empty\":{},\"list\":[],\"where\":{\"$gt\":\"\"},\"名称 1\":\"王&=+% \",\"big\":12345678901234567890.50},\"d\":\"Uxj0vHkBR/WvTmrO09wC+lJsQy17dppDEzV5xl1lPfAcqCYFCsEU+A+NF32ubfoaM3xE9XTLtYs+947M4TmhIg==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "meta.app",
+     "web"
+    ],
+    [
+     "meta.user.id",
+     "7"
+    ],
+    [
+     "meta.user.a.b",
+     "x"
+    ],
+    [
+     "meta.tags[]",
+     "a"
+    ],
+    [
+     "meta.tags[]",
+     "b"
+    ],
+    [
+     "meta.rows[].id",
+     "1"
+    ],
+    [
+     "meta.rows[].n.k",
+     "true"
+    ],
+    [
+     "meta.rows[].id",
+     "2"
+    ],
+    [
+     "meta.grid[][]",
+     "1"
+    ],
+    [
+     "meta.grid[][]",
+     "2"
+    ],
+    [
+     "meta.grid[][]",
+     "3"
+    ],
+    [
+     "meta.none",
+     ""
+    ],
+    [
+     "meta.empty",
+     ""
+    ],
+    [
+     "meta.list",
+     ""
+    ],
+    [
+     "meta.where.$gt",
+     ""
+    ],
+    [
+     "meta.名称 1",
+     "王&=+% "
+    ],
+    [
+     "meta.big",
+     "12345678901234567890.50"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "a listed list",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "kihuFqfpKyAh1xjD"
+  },
+  "recipe": {
+   "name": "a listed list",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:d | base64 | aes-ecb secret:k",
+    "beside": [
+     "json:ids",
+     "json:rows"
+    ]
+   }
+  },
+  "body": "{\"ids\":[101,102],\"rows\":[{\"app\":\"web\",\"user\":{\"id\":7,\"a.b\":\"x\"},\"tags\":[\"a\",\"b\"],\"rows\":[{\"id\":1,\"n\":{\"k\":true}},{\"id\":2}],\"grid\":[[1,2],[3]],\"none\":null,\"empty\":{},\"list\":[],\"where\":{\"$gt\":\"\"},\"名称 1\":\"王&=+% \",\"big\":12345678901234567890.50}],\"d\":\"Uxj0vHkBR/WvTmrO09wC+lJsQy17dppDEzV5xl1lPfAcqCYFCsEU+A+NF32ubfoaM3xE9XTLtYs+947M4TmhIg==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "ids[]",
+     "101"
+    ],
+    [
+     "ids[]",
+     "102"
+    ],
+    [
+     "rows[].app",
+     "web"
+    ],
+    [
+     "rows[].user.id",
+     "7"
+    ],
+    [
+     "rows[].user.a.b",
+     "x"
+    ],
+    [
+     "rows[].tags[]",
+     "a"
+    ],
+    [
+     "rows[].tags[]",
+     "b"
+    ],
+    [
+     "rows[].rows[].id",
+     "1"
+    ],
+    [
+     "rows[].rows[].n.k",
+     "true"
+    ],
+    [
+     "rows[].rows[].id",
+     "2"
+    ],
+    [
+     "rows[].grid[][]",
+     "1"
+    ],
+    [
+     "rows[].grid[][]",
+     "2"
+    ],
+    [
+     "rows[].grid[][]",
+     "3"
+    ],
+    [
+     "rows[].none",
+     ""
+    ],
+    [
+     "rows[].empty",
+     ""
+    ],
+    [
+     "rows[].list",
+     ""
+    ],
+    [
+     "rows[].where.$gt",
+     ""
+    ],
+    [
+     "rows[].名称 1",
+     "王&=+% "
+    ],
+    [
+     "rows[].big",
+     "12345678901234567890.50"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "a listed object around the ciphertext",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "kihuFqfpKyAh1xjD"
+  },
+  "recipe": {
+   "name": "a listed object around the ciphertext",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:p.d | base64 | aes-ecb secret:k",
+    "beside": [
+     "json:p"
+    ]
+   }
+  },
+  "body": "{\"p\":{\"v\":{\"n\":1},\"d\":\"Uxj0vHkBR/WvTmrO09wC+lJsQy17dppDEzV5xl1lPfAcqCYFCsEU+A+NF32ubfoaM3xE9XTLtYs+947M4TmhIg==\",\"ids\":[5,6]}}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "p.v.n",
+     "1"
+    ],
+    [
+     "p.ids[]",
+     "5"
+    ],
+    [
+     "p.ids[]",
+     "6"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "a listed piece that is an object",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "kihuFqfpKyAh1xjD"
+  },
+  "recipe": {
+   "name": "a listed piece that is an object",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "json:p | base64 | field v | base64 | aes-ecb secret:k",
+    "beside": [
+     "json:p | base64 | field m"
+    ]
+   }
+  },
+  "body": "{\"p\":\"eyJtIjp7ImFwcCI6IndlYiIsInVzZXIiOnsiaWQiOjcsImEuYiI6IngifSwidGFncyI6WyJhIiwiYiJdLCJyb3dzIjpbeyJpZCI6MSwibiI6eyJrIjp0cnVlfX0seyJpZCI6Mn1dLCJncmlkIjpbWzEsMl0sWzNdXSwibm9uZSI6bnVsbCwiZW1wdHkiOnt9LCJsaXN0IjpbXSwid2hlcmUiOnsiJGd0IjoiIn0sIuWQjeensCAxIjoi546LJj0rJSAiLCJiaWciOjEyMzQ1Njc4OTAxMjM0NTY3ODkwLjUwfSwidiI6IlV4ajB2SGtCUi9XdlRtck8wOXdDK2xKc1F5MTdkcHBERXpWNXhsMWxQZkFjcUNZRkNzRVUrQStORjMydWJmb2FNM3hFOVhUTHRZcys5NDdNNFRtaElnPT0ifQ==\"}",
+  "opens": {
+   "body": "{\"id\":7,\"name\":\"王护士 é😀\",\"n\":12345678901234567890.50}",
+   "query": [
+    [
+     "m.app",
+     "web"
+    ],
+    [
+     "m.user.id",
+     "7"
+    ],
+    [
+     "m.user.a.b",
+     "x"
+    ],
+    [
+     "m.tags[]",
+     "a"
+    ],
+    [
+     "m.tags[]",
+     "b"
+    ],
+    [
+     "m.rows[].id",
+     "1"
+    ],
+    [
+     "m.rows[].n.k",
+     "true"
+    ],
+    [
+     "m.rows[].id",
+     "2"
+    ],
+    [
+     "m.grid[][]",
+     "1"
+    ],
+    [
+     "m.grid[][]",
+     "2"
+    ],
+    [
+     "m.grid[][]",
+     "3"
+    ],
+    [
+     "m.none",
+     ""
+    ],
+    [
+     "m.empty",
+     ""
+    ],
+    [
+     "m.list",
+     ""
+    ],
+    [
+     "m.where.$gt",
+     ""
+    ],
+    [
+     "m.名称 1",
+     "王&=+% "
+    ],
+    [
+     "m.big",
+     "12345678901234567890.50"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "the address holds everything",
+  "by": "crypto-js",
+  "secrets": {
+   "k": "kihuFqfpKyAh1xjD"
+  },
+  "recipe": {
+   "name": "the address holds everything",
+   "when": {
+    "path": [
+     "/s/*"
+    ]
+   },
+   "request": {
+    "data": "query:d | base64 | aes-ecb secret:k",
+    "beside": [
+     "query:_t"
+    ]
+   }
+  },
+  "query": "d=ApgsfKIgWbL8bUMYhQR8k1Aznt%2F75uHQXxQ8Z%2B6VCZlOomZWUGvsQ12mG6PUsyeWCReLsnF0ma%2B3oakDOxkbYDvTkNcVJvssOr6QllnnCEaGF0UYxKpeJAqQd8Ac0S1Vfguov0Bo1eF2pMfOyK3RQqr3byrKvPY6W%2FH9TqqGgSi1M2ZiApcj7AiXpxsnEcDULBDmEJEa%2BKNnv35dGp9lihEzOisqBEsItjgR8N9HekY9nwkQxzik3CqUHr7MXmjCLktU9sWi%2FoU8dVwH7F7s9lysanNrhr817Av92EtN5xA%3D&_t=5",
+  "body": "",
+  "opens": {
+   "query": [
+    [
+     "_t",
+     "5"
+    ],
+    [
+     "app",
+     "web"
+    ],
+    [
+     "user.id",
+     "7"
+    ],
+    [
+     "user.a.b",
+     "x"
+    ],
+    [
+     "tags[]",
+     "a"
+    ],
+    [
+     "tags[]",
+     "b"
+    ],
+    [
+     "rows[].id",
+     "1"
+    ],
+    [
+     "rows[].n.k",
+     "true"
+    ],
+    [
+     "rows[].id",
+     "2"
+    ],
+    [
+     "grid[][]",
+     "1"
+    ],
+    [
+     "grid[][]",
+     "2"
+    ],
+    [
+     "grid[][]",
+     "3"
+    ],
+    [
+     "none",
+     ""
+    ],
+    [
+     "empty",
+     ""
+    ],
+    [
+     "list",
+     ""
+    ],
+    [
+     "where.$gt",
+     ""
+    ],
+    [
+     "名称 1",
+     "王&=+% "
+    ],
+    [
+     "big",
+     "12345678901234567890.50"
     ]
    ]
   }

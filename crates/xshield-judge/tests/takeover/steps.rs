@@ -21,7 +21,7 @@ fn run(case: &Value, secrets: BTreeMap<String, Zeroizing<String>>) {
     let engine = engine(&json!({ "recipes": [case["recipe"]] }), secrets);
     let request = Request {
         path: "/s/x",
-        query: "",
+        query: case["query"].as_str().unwrap_or_default(),
         headers: &[("content-type", b"application/json")],
         body: text(&case["body"]).as_bytes(),
     };

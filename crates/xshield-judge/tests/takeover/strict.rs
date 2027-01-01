@@ -768,8 +768,9 @@ fn listed_neighbours_are_judged_as_parameters() {
         [
             pair("a", "1"),
             pair("kid", "12345678901234567890"),
-            // A listed object stands for all that is in it.
-            pair("meta", r#"{"app":"x","no":[]}"#),
+            // A listed object stands for all that is in it, one parameter for each value.
+            pair("meta.app", "x"),
+            pair("meta.no", ""),
             pair("items[].id", "1.50"),
             pair("items[].id", "王&=+% "),
         ]
@@ -777,13 +778,49 @@ fn listed_neighbours_are_judged_as_parameters() {
     // A list can be the content.
     let found = body("[1]", r#""kid":null"#, "");
     assert_eq!(judged_body(&found), "[1]");
-    assert_eq!(judged_query(&found), [pair("kid", "null")]);
+    assert_eq!(judged_query(&found), [pair("kid", "")]);
+    let found = body(
+        "{}",
+        r#""meta":{"ids":[101,102],"who":null,"none":{},"m":[[true]]}"#,
+        "",
+    );
+    assert_eq!(
+        judged_query(&found),
+        [
+            pair("meta.ids[]", "101"),
+            pair("meta.ids[]", "102"),
+            pair("meta.who", ""),
+            pair("meta.none", ""),
+            pair("meta.m[][]", "true"),
+        ]
+    );
+    // A long name over many values is made into parameters only as far as the limit.
+    let long = "n".repeat(100_000);
+    let many = vec!["1"; 100].join(",");
+    assert!(matches!(
+        body("{}", &format!(r#""meta":{{"{long}":[{many}]}}"#), ""),
+        Outcome::Failed(Reason::TooLarge)
+    ));
     for extra in [r#""other":1"#, r#""items":[{"x":1}]"#, r#""items":{}"#] {
         assert!(
             matches!(body("{}", extra, ""), Outcome::Failed(Reason::UnknownField)),
             "{extra}"
         );
     }
+}
+
+/// A name from the network may be long and have very many parts, and costs one pass.
+#[test]
+fn a_name_with_very_many_parts_does_not_slow_the_choice_of_a_recipe() {
+    let site = Site::new("a2");
+    let mut sent = site.seal(PLAIN);
+    sent.body = format!(r#"{{"{}":1}}"#, "a.".repeat(300_000)).into();
+    let started = std::time::Instant::now();
+    assert!(
+        sent.with(|request| site.engine.recipe_for(request))
+            .is_none()
+    );
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
 }
 
 /// What the recipe reads as it is reaches the judge, whatever is put there.

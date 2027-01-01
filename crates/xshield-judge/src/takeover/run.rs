@@ -43,6 +43,8 @@ pub(super) struct Rewrap {
     /// The index of the gateway key that opened it.
     key: usize,
     wrap: Wrap,
+    /// The key did not open: wrapped and thrown away, so that it takes as long as if it had.
+    discard: bool,
 }
 
 pub(super) struct Run<'r> {
@@ -363,18 +365,34 @@ impl<'r> Run<'r> {
         }
         let (plain, used) = self.open_asymmetric(step, value)?;
         self.secret_dependent = true;
-        let Some(plain) = plain else {
+        let discard = plain.is_none();
+        let plain = plain.unwrap_or_else(|| {
             self.poison.get_or_insert(if step.is_swap() {
                 Reason::NotGatewayKey
             } else {
                 Reason::Key
             });
-            return Ok(dummy());
-        };
+            dummy()
+        });
         let wrap = match step {
             Step::Rsa { padding, .. } => Wrap::Rsa(*padding),
             Step::Sm2 { order, .. } => Wrap::Sm2(*order),
             _ => return Err(Reason::Key),
+        };
+        // Which gateway key would have opened it is not known: the first of its kind stands in.
+        let used = if discard {
+            self.keys
+                .swap
+                .iter()
+                .position(|pair| {
+                    matches!(
+                        (&pair.0, wrap),
+                        (Swapped::Rsa { .. }, Wrap::Rsa(_)) | (Swapped::Sm2 { .. }, Wrap::Sm2(_))
+                    )
+                })
+                .unwrap_or(used)
+        } else {
+            used
         };
         if record
             && step.is_swap()
@@ -386,6 +404,7 @@ impl<'r> Run<'r> {
                 plain: plain.clone(),
                 key: used,
                 wrap,
+                discard,
             });
         }
         Ok(plain)
@@ -631,7 +650,7 @@ pub(super) fn rewrap(message: &mut Message, keys: &Keys<'_>, rewraps: &[Rewrap])
     };
     for item in rewraps {
         let mut changed = message.clone();
-        if one(&mut changed, item).is_ok() {
+        if one(&mut changed, item).is_ok() && !item.discard {
             *message = changed;
         }
     }

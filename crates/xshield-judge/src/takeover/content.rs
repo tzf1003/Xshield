@@ -156,18 +156,6 @@ impl Reads {
             || self.boxes.iter().any(|boxed| boxed.location == *location)
     }
 
-    /// Whether anything is read below a position.
-    fn reads_below(&self, path: &[Segment]) -> bool {
-        self.decrypted
-            .iter()
-            .chain(&self.judged)
-            .chain(self.boxes.iter().map(|boxed| &boxed.location))
-            .any(|location| {
-                matches!(location, Location::Json(other)
-                    if other.len() > path.len() && other.starts_with(path))
-            })
-    }
-
     /// Whether a field is one the recipe reads at all.
     fn covers(&self, location: &Location) -> bool {
         self.opened(location) || self.judged.contains(location)
@@ -437,12 +425,77 @@ fn unreadable(reading: &Reading<'_>) -> bool {
             .is_err()
 }
 
-/// A value as a parameter: a string's text, anything else as it is written.
-fn plain_text(node: &Node<'_>) -> Result<String, Reason> {
+/// The names and values of the parameters made from one request may be this long together.
+const PARAMETERS_MAX: usize = 4 << 20;
+
+/// The parameters made from what a request holds, one for each value, so that each is judged
+/// under a name of its own.
+#[derive(Default)]
+struct Parameters {
+    list: Vec<(String, String)>,
+    size: usize,
+}
+
+impl Parameters {
+    /// Adds one, counting as it goes: the names come from the message and repeat.
+    fn add(&mut self, name: &str, value: &str) -> Result<(), Reason> {
+        self.size = self.size.saturating_add(name.len() + value.len());
+        if self.size > PARAMETERS_MAX {
+            return Err(Reason::TooLarge);
+        }
+        self.list.push((name.to_owned(), value.to_owned()));
+        Ok(())
+    }
+
+    /// Adds every value a document holds, named by where it is under `name`.
+    fn document(&mut self, node: &Node<'_>, name: &mut String) -> Result<(), Reason> {
+        let length = name.len();
+        match &node.kind {
+            Kind::Object(members) if !members.is_empty() => {
+                for (member, node) in members {
+                    if length > 0 {
+                        name.push('.');
+                    }
+                    name.push_str(member);
+                    self.document(node, name)?;
+                    name.truncate(length);
+                }
+            }
+            Kind::Array(items) if !items.is_empty() => {
+                name.push_str("[]");
+                for node in items {
+                    self.document(node, name)?;
+                }
+                name.truncate(length);
+            }
+            _ => self.add(name, &value_of(node)?)?,
+        }
+        Ok(())
+    }
+
+    /// `name=value` pairs as a query string.
+    fn encoded(&self) -> impl Iterator<Item = String> {
+        self.list.iter().map(|(name, value)| parameter(name, value))
+    }
+}
+
+fn parameter(name: &str, value: &str) -> String {
+    format!(
+        "{}={}",
+        percent_encode(name.as_bytes()),
+        percent_encode(value.as_bytes())
+    )
+}
+
+/// A single value as a parameter: a string's text, a number or boolean as it is written, and
+/// nothing for `null`, `{}` and `[]`.
+fn value_of(node: &Node<'_>) -> Result<String, Reason> {
     if node.is_string() {
         node.text().ok_or(Reason::NotJson)
-    } else {
+    } else if matches!(node.kind, Kind::Scalar) && node.raw != "null" {
         Ok(node.raw.to_owned())
+    } else {
+        Ok(String::new())
     }
 }
 
@@ -452,8 +505,7 @@ fn text_of(bytes: &[u8]) -> Result<&str, Reason> {
 
 /// The pieces of split values that are not decrypted: each is judged, or the message does not
 /// open.
-fn pieces(run: &mut Run<'_>, reads: &Reads) -> Result<Vec<(String, String)>, Reason> {
-    let mut out = Vec::new();
+fn pieces(run: &mut Run<'_>, reads: &Reads, out: &mut Parameters) -> Result<(), Reason> {
     for boxed in &reads.boxes {
         let pipeline = Pipeline {
             source: Source::At(boxed.location.clone()),
@@ -475,7 +527,7 @@ fn pieces(run: &mut Run<'_>, reads: &Reads) -> Result<Vec<(String, String)>, Rea
                     if !boxed.judged.contains(&inner) {
                         return Err(Reason::UnknownField);
                     }
-                    out.push((format!("part{index}"), part));
+                    out.add(&format!("part{index}"), &part)?;
                 }
             }
         } else {
@@ -497,56 +549,71 @@ fn pieces(run: &mut Run<'_>, reads: &Reads) -> Result<Vec<(String, String)>, Rea
                     if !judged.contains(name) {
                         return Err(Reason::UnknownField);
                     }
-                    out.push((name.clone(), plain_text(member)?));
+                    out.document(member, &mut name.clone())?;
                 }
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
-/// The fields of a document that stay as they are, each by its position.
+/// The fields of a document that stay as they are, each by its position. `at` is the position of
+/// `node`, grown and shrunk on the way so that a long name is not copied for each field under it.
 fn neighbours(
     node: &Node<'_>,
-    path: &mut Vec<Segment>,
+    at: &mut Location,
     reads: &Reads,
     listed: bool,
-    out: &mut Vec<(String, String)>,
+    out: &mut Parameters,
 ) -> Result<(), Reason> {
-    let location = Location::Json(path.clone());
-    if reads.opened(&location) {
+    if reads.opened(at) {
         return Ok(());
     }
     // A listed object or list stands for all that is in it.
-    let listed = listed || reads.judged.contains(&location);
-    if listed && !reads.reads_below(path) {
-        out.push((name_of(path), plain_text(node)?));
-        return Ok(());
-    }
+    let listed = listed || reads.judged.contains(at);
     match &node.kind {
         Kind::Object(members) if !members.is_empty() => {
             for (name, node) in members {
-                path.push(Segment::Key(name.clone()));
-                neighbours(node, path, reads, listed, out)?;
-                path.pop();
+                descend(at, Segment::Key(name.clone()));
+                neighbours(node, at, reads, listed, out)?;
+                ascend(at);
             }
         }
         Kind::Array(items) if !items.is_empty() => {
-            path.push(Segment::Each);
+            descend(at, Segment::Each);
             for node in items {
-                neighbours(node, path, reads, listed, out)?;
+                neighbours(node, at, reads, listed, out)?;
             }
-            path.pop();
+            ascend(at);
         }
-        _ if listed => out.push((name_of(path), plain_text(node)?)),
+        _ if listed => {
+            if let Location::Json(path) = at {
+                out.add(&name_of(path), &value_of(node)?)?;
+            }
+        }
         _ => return Err(Reason::UnknownField),
     }
     Ok(())
 }
 
-fn form_neighbours(reading: &Reading<'_>, reads: &Reads) -> Result<Vec<(String, String)>, Reason> {
+fn descend(at: &mut Location, segment: Segment) {
+    if let Location::Json(path) = at {
+        path.push(segment);
+    }
+}
+
+fn ascend(at: &mut Location) {
+    if let Location::Json(path) = at {
+        path.pop();
+    }
+}
+
+fn form_neighbours(
+    reading: &Reading<'_>,
+    reads: &Reads,
+    out: &mut Parameters,
+) -> Result<(), Reason> {
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
     for pair in reading.form()? {
         if !seen.insert(pair.name.as_str()) {
             return Err(Reason::Duplicate);
@@ -559,20 +626,9 @@ fn form_neighbours(reading: &Reading<'_>, reads: &Reads) -> Result<Vec<(String, 
             return Err(Reason::UnknownField);
         }
         let value = pair.value.as_deref().ok_or(Reason::Encoding)?;
-        out.push((pair.name.clone(), text_of(value)?.to_owned()));
+        out.add(&pair.name, text_of(value)?)?;
     }
-    Ok(out)
-}
-
-/// `name=value` pairs as a query string.
-fn parameters(pairs: &[(String, String)]) -> impl Iterator<Item = String> {
-    pairs.iter().map(|(name, value)| {
-        format!(
-            "{}={}",
-            percent_encode(name.as_bytes()),
-            percent_encode(value.as_bytes())
-        )
-    })
+    Ok(())
 }
 
 /// What a request half opens, as the judge is to read it.
@@ -597,28 +653,29 @@ pub(super) fn request(run: &mut Run<'_>, half: &Half, reads: &Reads) -> Result<J
             Some(location) => {
                 // The fields next to the ciphertext are judged as parameters: the content may
                 // be a list, which they cannot be put into.
-                let mut extra = Vec::new();
+                let mut extra = Parameters::default();
                 match location {
                     Location::Json(_) => {
                         let root = run.reading.json()?;
                         if !matches!(root.kind, Kind::Object(_)) {
                             return Err(Reason::UnknownField);
                         }
-                        neighbours(root, &mut Vec::new(), reads, false, &mut extra)?;
+                        let mut at = Location::Json(Vec::new());
+                        neighbours(root, &mut at, reads, false, &mut extra)?;
                     }
-                    Location::Form(_) => extra = form_neighbours(&run.reading, reads)?,
+                    Location::Form(_) => form_neighbours(&run.reading, reads, &mut extra)?,
                     _ => {}
                 }
-                extra.extend(pieces(run, reads)?);
+                pieces(run, reads, &mut extra)?;
                 let plain = run.data(half)?;
                 parse_json(&plain)?;
-                let query = (!extra.is_empty()).then(|| {
+                let query = (!extra.list.is_empty()).then(|| {
                     let original = &run.reading.message.query;
                     let mut all: Vec<String> = Vec::new();
                     if !original.is_empty() {
                         all.push(original.clone());
                     }
-                    all.extend(parameters(&extra));
+                    all.extend(extra.encoded());
                     all.join("&")
                 });
                 Ok(Judged {
@@ -733,24 +790,24 @@ fn query_content(
             };
             let value = Zeroizing::new(value.ok_or(Reason::Encoding)?);
             let plain = run.apply(&each, value, true)?;
-            judged.extend(parameters(&[(name, text_of(&plain)?.to_owned())]));
+            judged.push(parameter(&name, text_of(&plain)?));
         } else {
             return Err(Reason::UnknownField);
         }
     }
-    judged.extend(parameters(&pieces(run, reads)?));
+    let mut made = Parameters::default();
+    pieces(run, reads, &mut made)?;
     if !every {
         let plain = run.data(half)?;
         let node = parse_json(&plain)?;
         let Kind::Object(members) = &node.kind else {
             return Err(Reason::NotJson);
         };
-        let mut opened = Vec::with_capacity(members.len());
         for (name, member) in members {
-            opened.push((name.clone(), plain_text(member)?));
+            made.document(member, &mut name.clone())?;
         }
-        judged.extend(parameters(&opened));
     }
+    judged.extend(made.encoded());
     Ok(Judged {
         body: None,
         content_type: None,
@@ -781,7 +838,8 @@ pub(super) fn response(run: &mut Run<'_>, half: &Half) -> Result<Bytes, Reason> 
             }
             // Alone in the body, the content is the body; otherwise it takes the place of its
             // ciphertext.
-            if !has_other_leaves(run.reading.json()?, &reads, &mut Vec::new()) {
+            let mut at = Location::Json(Vec::new());
+            if !has_other_leaves(run.reading.json()?, &reads, &mut at) {
                 return Ok(plain);
             }
             let message = run.reading.message;
@@ -794,21 +852,21 @@ pub(super) fn response(run: &mut Run<'_>, half: &Half) -> Result<Bytes, Reason> 
 }
 
 /// Whether a document holds a leaf the recipe does not read.
-fn has_other_leaves(node: &Node<'_>, reads: &Reads, path: &mut Vec<Segment>) -> bool {
-    if reads.covers(&Location::Json(path.clone())) {
+fn has_other_leaves(node: &Node<'_>, reads: &Reads, at: &mut Location) -> bool {
+    if reads.covers(at) {
         return false;
     }
     match &node.kind {
         Kind::Object(members) if !members.is_empty() => members.iter().any(|(name, node)| {
-            path.push(Segment::Key(name.clone()));
-            let found = has_other_leaves(node, reads, path);
-            path.pop();
+            descend(at, Segment::Key(name.clone()));
+            let found = has_other_leaves(node, reads, at);
+            ascend(at);
             found
         }),
         Kind::Array(items) if !items.is_empty() => {
-            path.push(Segment::Each);
-            let found = items.iter().any(|node| has_other_leaves(node, reads, path));
-            path.pop();
+            descend(at, Segment::Each);
+            let found = items.iter().any(|node| has_other_leaves(node, reads, at));
+            ascend(at);
             found
         }
         _ => true,
