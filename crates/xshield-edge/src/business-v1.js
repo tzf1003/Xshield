@@ -347,6 +347,8 @@
   // new sheet; only the Styles panel changes a sheet without any of these.
   const sheetRules = new WeakMap(), written = new Set();
   let writtenAll = false, relearn = 0;
+  // The page's rules about what is in sight, and what the sheets were then.
+  let sightRules, sightOf;
   const rulesOf = sheet => {
     // Switching a sheet off, or to other media, shows what its rules hid.
     let text = sheet.disabled + ' ' + sheet.media?.mediaText;
@@ -358,6 +360,7 @@
   let outside = false;
   // A media list does not say which sheet it belongs to.
   function restyle(sheet) {
+    sightOf = undefined;
     if (writtenAll || (sheet && written.has(sheet))) return;
     if (!fromPage(capture().stack)) {
       outside = true;
@@ -396,6 +399,72 @@
   for (const name of ['appendMedium', 'deleteMedium']) method(window.MediaList, name, () => restyle());
   setter(window.MediaList, 'mediaText', () => restyle());
   setter(window.CSSStyleRule, 'selectorText', rule => restyle(rule.parentStyleSheet));
+  // What the page itself says about what is in sight: an element's own style,
+  // and the rules of its sheets, read again once a sheet has come, gone or
+  // changed. A rule typed into the browser's Styles panel or put in by an
+  // extension is in none of these sheets, and an adopted sheet does not say
+  // who adopted it. Nothing is certain while a sheet cannot be read.
+  const sight = {display: 'none', visibility: 'hidden', opacity: '0', 'content-visibility': 'hidden'};
+  const declared = /(?:^|;)\s*(display|visibility|opacity|content-visibility)\s*:([^;]*)/gi;
+  // Each of these an element's own style sets, and whether that hides it. Read
+  // from the text: asking the object would redefine a dozen properties on it.
+  function inlineSight(box) {
+    const found = new Map();
+    for (const [, name, text] of (box.getAttribute('style') || '').matchAll(declared)) {
+      const property = name.toLowerCase(), value = text.replace(/!\s*important/i, '').trim().toLowerCase();
+      found.set(property, property === 'opacity' ? value !== '' && Number(value) === 0 : value === sight[property]);
+    }
+    return found;
+  }
+  const styleOf = window.CSSStyleRule && Object.getOwnPropertyDescriptor(CSSStyleRule.prototype, 'style')?.get;
+  function pageRule(box, property, hides) {
+    try {
+      let now = '';
+      for (const sheet of document.styleSheets) now += sheet.cssRules.length + ' ';
+      if (now !== sightOf) {
+        sightRules = [];
+        const read = (rules, around) => {
+          for (const rule of rules) {
+            const selector = rule instanceof CSSStyleRule ?
+              rule.selectorText.replaceAll('&', ':is(' + around + ')') : undefined;
+            if (selector) {
+              const style = styleOf.call(rule);
+              for (const property in sight) {
+                const value = style.getPropertyValue(property);
+                if (value) sightRules.push({selector, property, hides: value === sight[property], strong: !!style.getPropertyPriority(property)});
+              }
+            }
+            read(rule.styleSheet?.cssRules || rule.cssRules || [], selector || around);
+          }
+        };
+        for (const sheet of document.styleSheets) read(sheet.cssRules, ':root');
+        sightOf = now;
+      }
+    } catch { return true; }
+    return sightRules.some(rule => {
+      // Only a strong rule brings out what an element's own style hides.
+      if (rule.property !== property || rule.hides !== hides || (!hides && !rule.strong)) return false;
+      try { return box.matches(rule.selector); } catch { return false; }
+    });
+  }
+  // Whether the page itself keeps this out of sight.
+  function putAway(el) {
+    if (el.closest('[hidden],dialog:not([open]),[popover],details:not([open])')) return true;
+    for (let box = el; box; box = box.parentElement) {
+      const now = getComputedStyle(box);
+      for (const property in sight) {
+        if (now.getPropertyValue(property) === sight[property] && (inlineSight(box).get(property) ||
+            box.getAnimations().length || pageRule(box, property, true))) return true;
+      }
+    }
+    return false;
+  }
+  // Whether the page hides this by its own style and a rule from elsewhere shows it.
+  const broughtOut = (box, now) => [...inlineSight(box)].some(([property, hides]) =>
+    hides && now.getPropertyValue(property) !== sight[property] && !box.getAnimations().length &&
+    !pageRule(box, property, false));
+  // The controls that were found so.
+  const unmasked = new WeakSet();
   const redefined = new WeakSet();
   for (const property of ['style', 'styleMap']) {
     const descriptor = window.CSSStyleRule && Object.getOwnPropertyDescriptor(CSSStyleRule.prototype, property);
@@ -858,12 +927,17 @@
     let pending = false;
     // A library switch hides its input and draws the control around it.
     if (el.matches('input[role=switch]') && !el.getBoundingClientRect().width && el.parentElement) el = el.parentElement;
-    const rect = el.getBoundingClientRect(), own = getComputedStyle(el);
+    const rect = el.getBoundingClientRect(), own = getComputedStyle(el), control = el;
+    // A greyed button that is out of sight, though the page did not put it
+    // away, still says no.
+    const gone = () => (disabled || control.closest('[disabled],[inert],[aria-disabled=true]') || own.pointerEvents === 'none' || own.cursor === 'not-allowed' || disabledClass(control)) &&
+      document.visibilityState !== 'hidden' && !fills(control) && !putAway(control) ? 'disabled' : 'hidden';
     // These three are inherited, so what the control ends up with already
     // counts every box around it. Asking the boxes themselves is wrong: a
     // dialog turns the pointer off for its frame and on again for its content
     // (Ant Design, Bootstrap).
-    if (!rect.width || !rect.height || document.visibilityState === 'hidden' || own.visibility !== 'visible') return 'hidden';
+    if (!rect.width || !rect.height || document.visibilityState === 'hidden' || own.visibility !== 'visible' ||
+        el.checkVisibility?.() === false) return gone();
     disabled ||= own.pointerEvents === 'none' || own.cursor === 'not-allowed' || disabledClass(el);
     for (let i = 0; el; i++, el = el.parentElement) {
       if (i >= 32) return 'unknown';
@@ -872,10 +946,15 @@
       // Awesome's icons both carry it on what is plainly on screen); [hidden]
       // still counts, since the browser itself stops rendering it.
       if (el.matches('[hidden]') ||
-          style.display === 'none' || (!pressed && style.opacity === '0') || style.contentVisibility === 'hidden') return 'hidden';
+          style.display === 'none' || (!pressed && style.opacity === '0') || style.contentVisibility === 'hidden') return gone();
+      if (broughtOut(el, style)) {
+        unmasked.add(control);
+        return 'hidden';
+      }
       disabled ||= el.matches('[disabled],[inert],[aria-disabled=true]');
       pending ||= el.matches('[aria-busy=true]');
     }
+    unmasked.delete(control);
     return pending ? 'unknown' : disabled ? 'disabled' : 'enabled';
   }
 
@@ -1027,8 +1106,24 @@
     if (!data) return;
     const state = availability(el, clicked);
     if (state === 'enabled' || state === 'disabled') data.shown = true;
-    const cause = state === 'enabled' && (ref?.moved || tampered.get(el) || (fills(el) && veiledFor(el, verb)));
-    return {source: data.source, object, action: verb, state, ...(cause && {tamper: cause})};
+    const own = state === 'enabled' && (ref?.moved || tampered.get(el));
+    // A box stands in for the missing button, and a grey button that was got
+    // out of the way is the missing one.
+    const missing = !own && (state === 'enabled' ? fills(el) : greyed.has(el)) && veiledFor(el, verb);
+    const cause = own || missing;
+    const item = {source: data.source, object, action: verb, state, ...(cause && {tamper: cause})};
+    if (missing) absent.add(item);
+    return item;
+  }
+  // Items whose mark is for a button that is missing, not for their own control.
+  const absent = new WeakSet();
+  // What is missing says nothing about another button that is there and usable.
+  function lend(from, to, button) {
+    if (!from.tamper || (button && to.state === 'enabled' && absent.has(from))) return;
+    if (!to.tamper) {
+      to.tamper = from.tamper;
+      if (absent.has(from)) absent.add(to);
+    } else if (!absent.has(from)) absent.delete(to);
   }
 
   // Which controls became usable through a change the page did not make.
@@ -1197,7 +1292,7 @@
     pendingStyles = undefined;
     for (const [el, {cause, added, lifted}] of causes) {
       const before = usable.get(el), now = availability(el);
-      if (cause && now === 'hidden' && before === 'disabled') veil(el, el, cause);
+      if (cause && before === 'disabled' && (now === 'hidden' || (now === 'disabled' && !el.getBoundingClientRect().width))) veil(el, el, cause);
       read(el, now, cause);
       if (added) {
         const holder = holderOf(el);
@@ -1329,116 +1424,171 @@
   for (const name of ['click','change','keydown','submit','dragstart','drop']) {
     addEventListener(name, event => {
       if (!event.isTrusted) return;
-      const target = event.target instanceof Element ? event.target : undefined;
-      // A form with no save button of its own, or one that saves when a box
-      // is left, fires its own change handler here; record what it leaves
-      // behind before anything clears it.
-      if (name === 'change' && target && textual(target) && !target.closest(overlays)) {
-        acted = true;
-        filled(target);
-        left = interaction && {interaction, at: performance.now()};
-        mark();
-        return;
-      }
-      // A toolbar shortcut has no control or record of its own to bind to,
-      // unless it is typed while a dialog is open: then it still answers for
-      // whatever opened that dialog, below.
-      const shortcutPress = name === 'keydown' && shortcut(event);
-      if (shortcutPress && !((interaction || opened) && target?.closest(overlays))) {
-        const at = performance.now();
-        acted = true;
-        // Ctrl+S reads as the page's own save, no more usable than that is.
-        const action = /^s$/i.test(event.key) && !event.altKey ? 'edit' : 'unknown';
-        interaction = {button:{action, state:'enabled', ...(clean() && {untouched:true})}, el:target, key:true, at, until:at + 2000};
-        mark();
-        return;
-      }
-      if (name === 'keydown' && !shortcutPress && !['Enter',' ','F2','Delete'].includes(event.key)) return;
-      let el = event.submitter;
-      for (const node of event.composedPath()) {
-        if (el) break;
-        el = controlOf(node);
-      }
-      // A shortcut that fell through to here, above, answers for the dialog
-      // around it, so it needs a starting element of its own to climb from.
-      if (!el && shortcutPress) el = target;
-      // An icon library draws a row's whole control as a bare glyph: the
-      // click lands on it directly, with no ancestor a selector would find.
-      if (!el && event.target instanceof Element && iconLike(event.target)) el = event.target;
-      const prior = interaction || opened;
-      interaction = undefined;
-      // Whatever the user just did may be what a forced-open control is for.
-      acted = true;
-      // A row dragged, or merely clicked with no control of its own, may be
-      // what a key pressed afterward, or what is dropped, acts on: a desktop
-      // list's way of picking a record before a shortcut or a move. A click
-      // with nothing a selector finds may still land on a word, picture or
-      // cell the page made pressable on its own (spot), or on an item of a
-      // list a control already opened (floated), which answers for that
-      // control rather than for anything of its own.
-      let forced = false, floated = false;
-      if (!el && name === 'click' && event.target instanceof Element) {
-        floated = !!prior && !!event.target.closest(overlays);
-        el = floated ? event.target : spot(event.target);
-        forced = !!el;
-      }
-      if (el && !forced) {
-        picked = undefined;
-      } else if ((name === 'click' || name === 'dragstart') && event.target instanceof Element) {
-        picked = {row: event.target, at: performance.now()};
-      } else if ((name === 'keydown' || name === 'drop') && !el && picked && performance.now() - picked.at < 5000) {
-        el = picked.row;
-        forced = true;
-        picked = undefined;
-      }
-      if (!el) {
-        // A click landing on nothing, right after the mouse went down to
-        // leave a field that had just answered for a record, is the person
-        // clicking elsewhere on the page - not giving up that field's say.
-        if (name === 'click' && left && left.at >= downAt) interaction = left.interaction;
-        return;
-      }
-      // A menu may unmount before its handler starts the request. Capture
-      // only the associated control while the original row is still present.
-      try {
-        const item = floated ? undefined : itemFor(el, el.closest('[role=menu]') ? scan() : new Map(), true, forced);
-        const at = performance.now();
-        const within = el.closest(overlays);
-        if (item) interaction = done({item:{...item, clicked:true}}, el, 2000);
-        // The button of a confirmation or of a form in a dialog names no
-        // record. It answers for the control that opened the dialog.
-        else if (within && prior && at - prior.at < 600000) {
-          const side = prior.item ? 'item' : 'button';
-          const carried = {...prior[side]};
-          if (pressable(el)) {
-            // Its own words count when they name something. A word that only
-            // confirms, or saves what is being created, keeps the opener's.
-            const verb = controlAction(el);
-            if (verb && !(verb === 'edit' && carried.action === 'create')) carried.action = verb;
-            carried.state = availability(el, true);
-            // The record's own greyed control for this action still says no.
-            if (carried.action !== prior[side].action &&
-                snapshot.get(carried.object + ':' + carried.action)?.state === 'disabled') carried.state = 'disabled';
-          // A choice from the list the opener put up still speaks for the
-          // opener, used though it was not typed into.
-          } else if (floated && prior.el?.isConnected && prior.el.matches('input')) {
-            carried.state = availability(prior.el, true, true);
-          }
-          const tamper = carried.tamper || tampered.get(el) || (floated && tampered.get(prior.el));
-          delete carried.tamper;
-          if (tamper && carried.state === 'enabled') carried.tamper = tamper;
-          // What was picked may have changed since the dialog opened.
-          if (carried.untouched && (tamper || !clean())) delete carried.untouched;
-          interaction = {[side]: carried, el: prior.el, said: prior.said, at, until:at + 2000};
-        } else {
-          const button = buttonFor(el, forced);
-          if (button) interaction = done({button}, el, 2000);
-        }
-        // Anything chosen outside a dialog ends the one before it.
-        if (!within || interaction) opened = interaction;
-      } catch {}
-      mark();
+      const held = name === 'click' && release();
+      // A click that a key makes does not belong to an earlier press, and a
+      // press that turns into a drag is not a press any more.
+      if (name === 'keydown' || name === 'dragstart') press = undefined;
+      act(name, event);
+      // A list that opens on the press covers what was pressed, and the click
+      // lands on nothing.
+      if (held && !interaction) ({interaction, opened} = held);
     }, true);
+  }
+  // A control may act before there is a click: a number box on the press, a
+  // list that must not lose the focus, a slider on the release, and a touch
+  // library that swallows the click and makes its own. What is pressed speaks
+  // from the press on; the click starts from where things stood before it.
+  let press;
+  function release() {
+    const held = press;
+    press = undefined;
+    if (!held) return;
+    if (interaction === held.interaction) interaction = held.before.interaction;
+    if (opened === held.opened) opened = held.before.opened;
+    if (picked === held.picked) picked = held.before.picked;
+    return held.interaction && held;
+  }
+  const again = held => { if (held === press && held.interaction) interaction = held.interaction; };
+  addEventListener('pointerdown', event => {
+    if (!event.isTrusted) return;
+    press = undefined;
+    // The browser never clicks a button that it keeps disabled itself.
+    if (event.button || event.target.closest?.(':disabled')) return;
+    // Only a box typed in since this press is still spoken for on a click that
+    // lands on nothing; `mousedown` comes later, and not before every press.
+    downAt = performance.now();
+    const before = {interaction, opened, picked};
+    act('click', event);
+    press = {before, interaction, opened, picked};
+  }, true);
+  // Let go after a while: what happens next is still what was pressed.
+  addEventListener('pointerup', event => {
+    if (!event.isTrusted || !press) return;
+    again(press);
+    if (!interaction || interaction !== press.interaction) return;
+    interaction.at = performance.now();
+    interaction.until = interaction.at + 2000;
+  }, true);
+  // A finger that scrolls presses nothing.
+  addEventListener('pointercancel', event => { if (event.isTrusted) release(); }, true);
+  // The box that the press leaves speaks for what it saves on being left. That
+  // may take a check first; a button that is held repeats only later than this.
+  addEventListener('focusout', event => {
+    const held = press, typed = held?.before.interaction;
+    if (!event.isTrusted || !held) return;
+    if (interaction === held.interaction && typed?.el === event.target && performance.now() < typed.until) interaction = typed;
+    if (interaction !== held.interaction) later(() => again(held), 300);
+  }, true);
+  function act(name, event) {
+    const target = event.target instanceof Element ? event.target : undefined;
+    // A form with no save button of its own, or one that saves when a box
+    // is left, fires its own change handler here; record what it leaves
+    // behind before anything clears it.
+    if (name === 'change' && target && textual(target) && !target.closest(overlays)) {
+      acted = true;
+      filled(target);
+      left = interaction && {interaction, at: performance.now()};
+      mark();
+      return;
+    }
+    // A toolbar shortcut has no control or record of its own to bind to,
+    // unless it is typed while a dialog is open: then it still answers for
+    // whatever opened that dialog, below.
+    const shortcutPress = name === 'keydown' && shortcut(event);
+    if (shortcutPress && !((interaction || opened) && target?.closest(overlays))) {
+      const at = performance.now();
+      acted = true;
+      // Ctrl+S reads as the page's own save, no more usable than that is.
+      const action = /^s$/i.test(event.key) && !event.altKey ? 'edit' : 'unknown';
+      interaction = {button:{action, state:'enabled', ...(clean() && {untouched:true})}, el:target, key:true, at, until:at + 2000};
+      mark();
+      return;
+    }
+    if (name === 'keydown' && !shortcutPress && !['Enter',' ','F2','Delete'].includes(event.key)) return;
+    let el = event.submitter;
+    for (const node of event.composedPath()) {
+      if (el) break;
+      el = controlOf(node);
+    }
+    // A shortcut that fell through to here, above, answers for the dialog
+    // around it, so it needs a starting element of its own to climb from.
+    if (!el && shortcutPress) el = target;
+    // An icon library draws a row's whole control as a bare glyph: the
+    // click lands on it directly, with no ancestor a selector would find.
+    if (!el && event.target instanceof Element && iconLike(event.target)) el = event.target;
+    const prior = interaction || opened;
+    interaction = undefined;
+    // Whatever the user just did may be what a forced-open control is for.
+    acted = true;
+    // A row dragged, or merely clicked with no control of its own, may be
+    // what a key pressed afterward, or what is dropped, acts on: a desktop
+    // list's way of picking a record before a shortcut or a move. A click
+    // with nothing a selector finds may still land on a word, picture or
+    // cell the page made pressable on its own (spot), or on an item of a
+    // list a control already opened (floated), which answers for that
+    // control rather than for anything of its own.
+    let forced = false, floated = false;
+    if (!el && name === 'click' && event.target instanceof Element) {
+      floated = !!prior && !!event.target.closest(overlays);
+      el = floated ? event.target : spot(event.target);
+      forced = !!el;
+    }
+    if (el && !forced) {
+      picked = undefined;
+    } else if ((name === 'click' || name === 'dragstart') && event.target instanceof Element) {
+      picked = {row: event.target, at: performance.now()};
+    } else if ((name === 'keydown' || name === 'drop') && !el && picked && performance.now() - picked.at < 5000) {
+      el = picked.row;
+      forced = true;
+      picked = undefined;
+    }
+    if (!el) {
+      // A click landing on nothing, right after the mouse went down to
+      // leave a field that had just answered for a record, is the person
+      // clicking elsewhere on the page - not giving up that field's say.
+      if (name === 'click' && left && left.at >= downAt) interaction = left.interaction;
+      return;
+    }
+    // A menu may unmount before its handler starts the request. Capture
+    // only the associated control while the original row is still present.
+    try {
+      const item = floated ? undefined : itemFor(el, el.closest('[role=menu]') ? scan() : new Map(), true, forced);
+      const at = performance.now();
+      const within = el.closest(overlays);
+      if (item) interaction = done({item:{...item, clicked:true}}, el, 2000);
+      // The button of a confirmation or of a form in a dialog names no
+      // record. It answers for the control that opened the dialog.
+      else if (within && prior && at - prior.at < 600000) {
+        const side = prior.item ? 'item' : 'button';
+        const carried = {...prior[side]};
+        if (pressable(el)) {
+          // Its own words count when they name something. A word that only
+          // confirms, or saves what is being created, keeps the opener's.
+          const verb = controlAction(el);
+          if (verb && !(verb === 'edit' && carried.action === 'create')) carried.action = verb;
+          carried.state = unmasked.has(prior.el) ? 'hidden' : availability(el, true);
+          // The record's own greyed control for this action still says no.
+          if (carried.action !== prior[side].action &&
+              snapshot.get(carried.object + ':' + carried.action)?.state === 'disabled') carried.state = 'disabled';
+        // A choice from the list the opener put up still speaks for the
+        // opener, used though it was not typed into.
+        } else if (floated && prior.el?.isConnected && prior.el.matches('input')) {
+          carried.state = availability(prior.el, true, true);
+        }
+        const tamper = carried.tamper || tampered.get(el) || (floated && tampered.get(prior.el));
+        delete carried.tamper;
+        if (tamper && carried.state === 'enabled') carried.tamper = tamper;
+        // What was picked may have changed since the dialog opened.
+        if (carried.untouched && (tamper || !clean())) delete carried.untouched;
+        interaction = {[side]: carried, el: prior.el, said: prior.said, at, until:at + 2000};
+      } else {
+        const button = buttonFor(el, forced);
+        if (button) interaction = done({button}, el, 2000);
+      }
+      // Anything chosen outside a dialog ends the one before it.
+      if (!within || interaction) opened = interaction;
+    } catch {}
+    mark();
   }
   // Typing is the person's next act, so what follows is not the click's. A box
   // left filled in is itself an edit, since some forms save a few seconds
@@ -1518,10 +1668,10 @@
       // A box never overrides a button already found, and never overrides
       // another box unless this one is enabled.
       if (other && box && !(boxes.has(key) && item.state === 'enabled')) {
-        if (item.tamper) other.tamper ||= item.tamper;
+        lend(item, other, !boxes.has(key));
         continue;
       }
-      if (other?.tamper) item.tamper ||= other.tamper;
+      if (other) lend(other, item, !box);
       // The first button for this key always replaces whatever box held it.
       if (!box && boxes.delete(key)) {
         found.set(key, item);
@@ -1640,7 +1790,9 @@
       // scan reads a combobox or date picker without knowing it was just
       // pressed (see availability()'s pressed argument), so it alone must
       // never downgrade a click's own reading to unknown.
-      const known = snapshot.get(preferred), tamper = known?.tamper || current.tamper || lost;
+      const known = snapshot.get(preferred);
+      // A box or a shortcut hears of a missing button through `lost`.
+      const tamper = (known && !absent.has(known) && known.tamper) || current.tamper || lost;
       // A later answer may have listed the record again.
       entries.unshift([preferred, {...current, ...(known && {source:known.source}),
         ...(overruled(clicked, scripted) && {state: buttonSays(clicked)}), ...(tamper && {tamper})}]);
