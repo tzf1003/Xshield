@@ -17,6 +17,7 @@ use super::origin::{Body, Identity, PLACES, Row};
 use super::place::Place;
 use super::planted::Planted;
 use super::request::{Item, Report, Submitted};
+use super::tamper::Tampering;
 use super::{Action, Actions, Control, OriginEvidence, Permission, RequestEvidence, Target};
 
 const OBJECTS: usize = 1024;
@@ -210,6 +211,7 @@ impl Proof {
             page: if self.expired { "missing" } else { page }.into(),
             conflict: (origin == "allow" && matches!(page, "disabled" | "hidden"))
                 || (right.prohibited() && page == "enabled"),
+            tamper: None,
             detail,
         }
     }
@@ -687,6 +689,7 @@ impl Lease {
 
 #[derive(Debug, Default)]
 pub(crate) struct Evidence {
+    tampering: Tampering,
     planted: Planted,
     policy: Vec<u8>,
     generation: u128,
@@ -925,6 +928,8 @@ impl Evidence {
 
     fn observe_document(&mut self, req: &mut RequestEvidence<'_>) -> Option<u128> {
         let report = req.report.as_ref()?;
+        // Kept even when the report is late or names a stale response.
+        self.tampering.record(report);
         let status = self.page(report, req.id, req.now, req.ttl);
         req.input.hook = status.into();
         if status != "valid" {
@@ -1028,6 +1033,11 @@ impl Evidence {
             req.input.targets.push(evidence);
             checks.push((target, proof));
         }
+        let ids: Vec<_> = checks.iter().map(|(target, _)| target.id).collect();
+        let scripted = req.report.as_ref().is_some_and(|report| report.scripted);
+        let page = req.report.as_ref().map(|report| report.page);
+        self.tampering
+            .apply(&mut req.input, &ids, action, page, scripted);
         if let (Some(capture), Some(selected)) = (capture, fields.selection.as_deref()) {
             capture.input = Some(self.snapshot(req.key, selected, &checks, &req.input));
         }
