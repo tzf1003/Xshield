@@ -24,6 +24,20 @@ export function parseTakeover(value: unknown): Check {
   ) {
     return fail("takeover.secrets 要写成 名字: 钥匙编号");
   }
+  for (const part of ["swap", "page"] as const) {
+    const list = value[part];
+    if (
+      list !== undefined &&
+      !(
+        Array.isArray(list) &&
+        list.every(
+          (item) => isRecord(item) && typeof item.in === "string" && typeof item.key === "string",
+        )
+      )
+    ) {
+      return fail(`takeover.${part} 的每一项要有 in 和 key`);
+    }
+  }
   if (value.paused !== undefined && typeof value.paused !== "boolean") {
     return fail("takeover.paused 要写成 true 或 false");
   }
@@ -35,6 +49,8 @@ const KEY_ORDER = [
   "recipes",
   "secrets",
   "paused",
+  "swap",
+  "page",
   "name",
   "when",
   "request",
@@ -47,8 +63,10 @@ const KEY_ORDER = [
   "fields",
   "beside",
   "sign",
+  "in",
   "at",
   "is",
+  "key",
 ];
 
 function ordered(value: unknown): unknown {
@@ -113,6 +131,16 @@ export function takeoverChanges(
       .filter((name) => other.has(name))
       .join("\n");
   if (order(before.recipes, kept) !== order(after.recipes, old)) parts.push("配方顺序调整");
+  for (const [part, label] of [
+    ["swap", "换钥匙位置"],
+    ["page", "页面私钥"],
+  ] as const) {
+    if (
+      JSON.stringify(ordered(before[part] ?? [])) !== JSON.stringify(ordered(after[part] ?? []))
+    ) {
+      parts.push(`${label}改动`);
+    }
+  }
   if ((before.paused ?? false) !== (after.paused ?? false)) {
     parts.push(after.paused ? "暂停" : "恢复");
   }
@@ -139,7 +167,8 @@ export function takeoverText(value: unknown): string {
   if (!parsed.ok) return parsed.message;
   if (!parsed.value) return "未开启";
   const names = parsed.value.recipes.map((item) => item.name).join("、");
-  const recipes = `${parsed.value.paused ? "已暂停；" : ""}配方 ${names}`;
+  const swaps = parsed.value.swap?.length ?? 0;
+  const recipes = `${parsed.value.paused ? "已暂停；" : ""}配方 ${names}${swaps > 0 ? `；换 ${swaps} 把公钥` : ""}`;
   const secrets = Object.entries(parsed.value.secrets ?? {}).map(
     ([name, id]) => `${name}（${id.slice(0, 6)}…）`,
   );
@@ -165,13 +194,38 @@ const OPEN_FAILURES: Record<string, string> = {
 
 /** Whether a recipe matched the request and could not open it. */
 export function sealedFailure(takeover: TraceTakeover | undefined): boolean {
-  return takeover !== undefined && takeover.request !== "opened" && takeover.request !== "none";
+  return (
+    takeover?.request !== undefined && !["opened", "none", "not_judged"].includes(takeover.request)
+  );
+}
+
+/** The name of an opened position, as a person would say it. */
+function position(name: string): string {
+  // One piece of a value that a protocol joins with a separator, counted from 0.
+  const piece = /^(.*)\/(\d+)$/.exec(name);
+  if (piece) {
+    const [, whole = "", index = ""] = piece;
+    const of = whole === "body" ? "正文" : `${position(whole)} `;
+    return `${of}的第 ${Number(index) + 1} 段`;
+  }
+  if (name === "body") return "整个正文";
+  if (name.startsWith("header:")) return `请求头 ${name.slice("header:".length)}`;
+  return name.replace(/^(json|form|query):/, "");
 }
 
 /** Which recipe was used and what came of it, in one line. */
-export function takeoverOutcome({ recipe, request }: TraceTakeover): string {
-  if (request === "opened") return `已用配方 ${recipe} 解开`;
-  if (request === "none") return `配方 ${recipe}：请求里没有要解的内容`;
+export function takeoverOutcome({ recipe, request, rewrapped, unlisted }: TraceTakeover): string {
+  const names = (unlisted ?? []).map(position).join("、");
+  if (recipe === undefined || request === undefined) {
+    const back = rewrapped ? "，转发时已换回用源站的公钥包" : "";
+    return `${names} 用换过的公钥加密，已解开${back}。这个接口没有配方`;
+  }
+  const swapped = rewrapped ? "；转发时把钥匙换回用源站的公钥包" : "";
+  const beside = names ? `；配方之外还解开了 ${names}` : "";
+  const end = `${swapped}${beside}`;
+  if (request === "opened") return `已用配方 ${recipe} 解开${end}`;
+  if (request === "none") return `配方 ${recipe}：请求里没有要解的内容${end}`;
+  if (request === "not_judged") return `配方 ${recipe}：没有按配方判定，只换了钥匙${end}`;
   const why = OPEN_FAILURES[request] ?? `原因代码 ${request}`;
-  return `加密内容没解开（配方 ${recipe}）：${why}`;
+  return `加密内容没解开（配方 ${recipe}）：${why}${end}`;
 }

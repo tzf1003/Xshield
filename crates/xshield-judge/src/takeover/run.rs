@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 use super::crypto::{
     self, Bytes, RSA_BLOCKS_MAX, RSA_LET_BLOCKS_MAX, Swapped, base64_decode, base64_encode,
     block_size, decrypt, digest_hex, dummy, hex_encode, hmac_hex, key_sizes, rsa_blocks,
-    rsa_decrypt, sm2_decrypt,
+    rsa_decrypt, sm2_open,
 };
 use super::message::{Message, Reading, locate, parse_json, percent_encode, percent_strict, write};
 use super::{Engine, Keys, Reason};
@@ -31,7 +31,8 @@ pub(super) struct Saved {
 #[derive(Clone, Copy)]
 enum Wrap {
     Rsa(RsaPadding),
-    Sm2(Sm2Order),
+    /// The order, and whether the byte 04 stood before it.
+    Sm2(Sm2Order, bool),
 }
 
 /// A key that was unwrapped with the gateway's key and is to be wrapped for the origin.
@@ -45,6 +46,18 @@ pub(super) struct Rewrap {
     wrap: Wrap,
     /// The key did not open: wrapped and thrown away, so that it takes as long as if it had.
     discard: bool,
+}
+
+impl Rewrap {
+    /// The key as the recipe unwrapped it.
+    pub(super) fn plain(&self) -> Bytes {
+        self.plain.clone()
+    }
+
+    /// The gateway key that opened the value, if one did.
+    pub(super) fn opened_by(&self) -> Option<usize> {
+        (!self.discard).then_some(self.key)
+    }
 }
 
 pub(super) struct Run<'r> {
@@ -339,7 +352,7 @@ impl<'r> Run<'r> {
         {
             self.tried.push(location.clone());
         }
-        let (plain, used) = self.open_asymmetric(step, value)?;
+        let (plain, used, headed) = self.open_asymmetric(step, value)?;
         self.secret_dependent = true;
         let discard = plain.is_none();
         let plain = plain.unwrap_or_else(|| {
@@ -352,7 +365,7 @@ impl<'r> Run<'r> {
         });
         let wrap = match step {
             Step::Rsa { padding, .. } => Wrap::Rsa(*padding),
-            Step::Sm2 { order, .. } => Wrap::Sm2(*order),
+            Step::Sm2 { order, .. } => Wrap::Sm2(*order, headed),
             _ => return Err(Reason::Key),
         };
         // Which gateway key would have opened it is not known: the first of its kind stands in.
@@ -363,7 +376,7 @@ impl<'r> Run<'r> {
                 .position(|pair| {
                     matches!(
                         (&pair.0, wrap),
-                        (Swapped::Rsa { .. }, Wrap::Rsa(_)) | (Swapped::Sm2 { .. }, Wrap::Sm2(_))
+                        (Swapped::Rsa { .. }, Wrap::Rsa(_)) | (Swapped::Sm2 { .. }, Wrap::Sm2(..))
                     )
                 })
                 .unwrap_or(used)
@@ -386,12 +399,13 @@ impl<'r> Run<'r> {
         Ok(plain)
     }
 
-    /// Opens an RSA or SM2 step. `Ok((None, _))` when the key does not fit the ciphertext.
+    /// Opens an RSA or SM2 step: the plain text, the key that opened it and whether an SM2
+    /// ciphertext started with 04. The text is `None` when the key does not fit the ciphertext.
     fn open_asymmetric(
         &mut self,
         step: &Step,
         data: &[u8],
-    ) -> Result<(Option<Bytes>, usize), Reason> {
+    ) -> Result<(Option<Bytes>, usize, bool), Reason> {
         match step {
             Step::Rsa { padding, key } => {
                 let candidates: Vec<(usize, &openssl::pkey::PKey<openssl::pkey::Private>)> =
@@ -441,31 +455,33 @@ impl<'r> Run<'r> {
                 if self.computing {
                     self.let_blocks += blocks;
                 }
-                Ok(((opened == 1).then_some(plain).flatten(), used))
+                Ok(((opened == 1).then_some(plain).flatten(), used, false))
             }
             Step::Sm2 { key, order } => {
                 let mut plain = None;
                 let mut used = 0;
+                let mut headed = false;
                 let mut opened = 0;
                 match key {
                     PrivateKey::Swap => {
                         for (index, pair) in self.keys.swap.iter().enumerate() {
                             if let Swapped::Sm2 { gateway, .. } = &pair.0
-                                && let Some(out) = sm2_decrypt(gateway, data, *order)
+                                && let Some((out, head)) = sm2_open(gateway, data, *order)
                             {
                                 opened += 1;
-                                used = index;
+                                (used, headed) = (index, head);
                                 plain = Some(out);
                             }
                         }
                     }
                     PrivateKey::Secret(name) => {
-                        plain = sm2_decrypt(self.engine.sm2_secret(name)?, data, *order);
-                        opened = usize::from(plain.is_some());
+                        let found = sm2_open(self.engine.sm2_secret(name)?, data, *order);
+                        opened = usize::from(found.is_some());
+                        plain = found.map(|(out, _)| out);
                     }
                     PrivateKey::Page => {}
                 }
-                Ok(((opened == 1).then_some(plain).flatten(), used))
+                Ok(((opened == 1).then_some(plain).flatten(), used, headed))
             }
             _ => Err(Reason::Key),
         }
@@ -623,8 +639,9 @@ pub(super) fn rewrap(message: &mut Message, keys: &Keys<'_>, rewraps: &[Rewrap])
             (Swapped::Rsa { origin, .. }, Wrap::Rsa(padding)) => {
                 crypto::rsa_encrypt(origin, &item.plain, padding)?
             }
-            (Swapped::Sm2 { origin, .. }, Wrap::Sm2(order)) => {
-                crypto::sm2_encrypt(origin, &item.plain, order)?
+            (Swapped::Sm2 { origin, .. }, Wrap::Sm2(order, headed)) => {
+                let head: &[u8] = if headed { &[4] } else { &[] };
+                [head, &crypto::sm2_encrypt(origin, &item.plain, order)?].concat()
             }
             _ => return Err(Reason::Key),
         };

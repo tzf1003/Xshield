@@ -25,7 +25,7 @@ use xshield_postgres::{
     decision_stats,
     edge_status_store::{self, EdgeStatus},
     site_spec_store::{
-        self, DeleteOutcome, HistoryEntry, NOTE_MAX_CHARS, RollbackOutcome, SiteRecord,
+        self, DeleteOutcome, HistoryEntry, NOTE_MAX_CHARS, NewKeys, RollbackOutcome, SiteRecord,
         WriteOutcome,
     },
 };
@@ -34,7 +34,7 @@ use crate::{
     ControlState,
     error::{ApiError, ApiResult, ValidationBody},
     params::{DAY_MILLIS, Params, json_body, now_millis},
-    site_takeover::{self, Typed},
+    site_takeover::{self, Purpose, Typed},
 };
 
 /// Names a site may not take: they are routes of the API.
@@ -476,9 +476,9 @@ pub async fn create(
     let typed = Typed::read(body.takeover_secrets.as_deref())?;
     let note = note_from(&body.fields)?;
     check_hosts_free(&state.pool, &spec).await?;
-    let ready = site_takeover::ready(&state, spec, typed).await?;
+    let ready = site_takeover::ready(&state, spec, typed, Purpose::Write).await?;
     let record =
-        site_spec_store::create_with(&state.pool, &ready.spec, &ready.secrets, note.as_deref())
+        site_spec_store::create_with(&state.pool, &ready.spec, &ready.keys, note.as_deref())
             .await?;
     Ok((
         StatusCode::CREATED,
@@ -529,12 +529,12 @@ pub async fn update(
         None => None,
     };
     check_hosts_free(&state.pool, &spec).await?;
-    let ready = site_takeover::ready(&state, spec, typed).await?;
+    let ready = site_takeover::ready(&state, spec, typed, Purpose::Write).await?;
     let outcome = site_spec_store::update_with(
         &state.pool,
         &name,
         &ready.spec,
-        &ready.secrets,
+        &ready.keys,
         expected,
         note.as_deref(),
     )
@@ -600,7 +600,9 @@ async fn checked(state: &ControlState, body: &SiteWrite) -> ApiResult<()> {
     let spec = spec_from_body(body)?;
     let typed = Typed::read(body.takeover_secrets.as_deref())?;
     check_hosts_free(&state.pool, &spec).await?;
-    site_takeover::ready(state, spec, typed).await.map(drop)
+    site_takeover::ready(state, spec, typed, Purpose::Check)
+        .await
+        .map(drop)
 }
 
 /// A history row: its version, what changed, when, and the summary of the change from
@@ -705,16 +707,23 @@ pub async fn rollback(
     let expected = expected_version(&body)?;
     let note = note_from(&body)?;
     // A history row is never changed, so what is checked here is what the rollback restores.
+    let mut keys = NewKeys::default();
     if let Some(target) = site_spec_store::version(&state.pool, &name, to_version)
         .await?
         .and_then(|entry| entry.spec)
         && target.takeover().is_some()
     {
-        site_takeover::check(&state, target).await?;
+        keys = site_takeover::restore(&state, target).await?;
     }
-    let outcome =
-        site_spec_store::rollback(&state.pool, &name, to_version, expected, note.as_deref())
-            .await?;
+    let outcome = site_spec_store::rollback_with(
+        &state.pool,
+        &name,
+        to_version,
+        &keys,
+        expected,
+        note.as_deref(),
+    )
+    .await?;
     match outcome {
         RollbackOutcome::Applied(record) => Ok(Json(detail_view(&state, &record).await?)),
         RollbackOutcome::NotFound => Err(site_not_found()),

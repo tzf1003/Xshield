@@ -98,6 +98,8 @@ TAKEOVER_NEGATIVES = [
     ('takeover_secret_in_clear', lambda section: section.update(secrets={'app_key': '0123456789abcdef'})),
     ('takeover_unknown_key', lambda section: section.update(enabled=False)),
     ('takeover_paused_as_text', lambda section: section.update(paused='yes')),
+    ('takeover_swap_place', lambda section: section.update(swap=[{'in': 'cookie', 'key': 'M' * 128}])),
+    ('takeover_page_key_name', lambda section: section.update(page=[{'in': 'html', 'key': 'not a name'}])),
     ('takeover_without_halves', lambda section: [section['recipes'][0].pop(side) for side in ('request', 'response')]),
     ('takeover_data_and_fields', lambda section: section['recipes'][0]['request'].update(fields={'json:a': 'base64'})),
     ('takeover_request_when', lambda section: section['recipes'][0]['request'].update(when={'has': ['json:data']})),
@@ -267,6 +269,13 @@ def check_assessment(schema: dict, sample: dict) -> None:
                   tamper='dom_edit')
     marked = dict(audit, targets=[target], sent_by='script', session_tamper='other')
     check('decision_log:page_tamper', valid(schema, dict(allowed, trace=dict(trace, business_ai=marked))))
+    unlisted = {'unlisted': ['json:password'], 'rewrapped': True}
+    check('decision_log:takeover_unlisted', valid(schema, dict(allowed, trace=dict(trace, takeover=unlisted))))
+    # A request that is refused is not forwarded, so nothing was wrapped again.
+    refused = {'unlisted': ['json:password']}
+    check('decision_log:takeover_unlisted_refused', valid(schema, dict(allowed, trace=dict(trace, takeover=refused))))
+    check('negative:takeover_row_of_nothing',
+          not valid(schema, dict(allowed, trace=dict(trace, takeover={'rewrapped': True}))))
     for reason, change in (
         ('missing', dict(assessment=None)),
         ('unverified', dict(assessment=dict(receipt, scope='unverified'))),

@@ -13,13 +13,20 @@ const page_ = 'req_' + '1'.padStart(32, '0');
 const hook = ['business-v1.js', 'visitor-v1.js']
   .map(name => readFileSync(join(__dirname, '../../crates/xshield-edge/src', name), 'utf8')).join('\n');
 const app = `addEventListener('DOMContentLoaded', () => {
+  // \`/?long\` lists far more records than one cookie can report.
+  const rows = location.search === '?long' ? Array.from({length:100}, (_, i) => 200 + i) : [];
   document.querySelector('main').innerHTML =
-    '<table><tbody><tr data-id="101"><td><button class="del">delete</button></td></tr></tbody></table>' +
+    '<table><tbody><tr data-id="101"><td><button class="del">delete</button></td></tr>' +
+    rows.map(id => '<tr data-id="' + id + '"><td><button class="go">delete</button></td></tr>').join('') +
+    '</tbody></table>' +
     '<button id="blank">open</button><button id="post">post</button><a id="bare" href="#">审批</a>' +
     '<button id="frame">frame</button><iframe name="side" src="/blank"></iframe>' +
     '<button id="targeted">targeted</button>' +
     '<form target="side" action="/patients/101/print2" method="get"></form>';
   document.querySelector('.del').onclick = () => { location.href = '/patients/101/delete'; };
+  for (const button of document.querySelectorAll('.go')) {
+    button.onclick = () => { location.href = '/patients/' + button.closest('tr').dataset.id + '/delete'; };
+  }
   document.getElementById('blank').onclick = () => window.open('/patients/101/print');
   document.getElementById('post').onclick = () => {
     const f = document.createElement('form');
@@ -35,7 +42,7 @@ const html = `<!doctype html><html><head><meta charset=utf-8>
 <script src="/_xshield/visitor-v1.js" data-page="${page_}" data-business="1"></script>
 <script src="/app.js"></script></head><body><main></main></body></html>`;
 
-async function open(browser) {
+async function open(browser, path = '/') {
   const context = await browser.newContext({serviceWorkers:'block'});
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
@@ -51,7 +58,7 @@ async function open(browser) {
       : ['text/html', '<!doctype html><title>t</title>'];
     return route.fulfill({contentType:type, body});
   });
-  await page.goto(origin + '/');
+  await page.goto(origin + path);
   const cdp = await context.newCDPSession(page);
   const run = code => cdp.send('Runtime.evaluate', {expression:code, userGesture:true});
   return {context, page, cdp, run, navigations};
@@ -78,6 +85,21 @@ async function main() {
       assert.equal(carried.to, '/patients/101/delete');
       assert.equal(carried.report.items[0].object, '101');
       assert.equal(carried.report.scripted, undefined);
+      checks++;
+      await page.context().close();
+    }
+    // A long table: what travels is cut to what one cookie holds, the click first.
+    {
+      const {page, navigations} = await open(browser, '/?long');
+      await page.click('tr[data-id="250"] button');
+      await page.waitForTimeout(200);
+      const {cookie} = navigations.at(-1);
+      const carried = decode(cookie);
+      assert.ok(carried, 'a long table still leaves a cookie');
+      assert.ok(/_pgc=[^;]*/.exec(cookie)[0].length <= 4096, 'no longer than a browser keeps');
+      assert.equal(carried.report.items[0].object, '250');
+      assert.equal(carried.report.items[0].clicked, true);
+      assert.ok(carried.report.items.length < 101, 'the report was cut to fit');
       checks++;
       await page.context().close();
     }

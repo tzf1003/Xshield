@@ -19,17 +19,20 @@ use openssl::sign::Signer;
 use openssl::symm::{Cipher, decrypt, encrypt};
 use pingora::prelude::Opt;
 use serde_json::{Value, json};
+use xshield_core::context::takeover::PublicKey;
 use xshield_core::context::{DecisionPath, DecisionRecord, Outcome, SiteSpec, Skip};
 use xshield_core::model::GATEWAY_JEV_ENDPOINT;
 use xshield_edge::proxy::EdgeProxy;
 use xshield_edge::server::build_server;
 use xshield_edge::sink::DecisionSink;
-use xshield_edge::sites::{EdgeSite, SiteTable};
+use xshield_edge::sites::{EdgeSite, Opener, SiteTable};
 use xshield_judge::context::ContextKey;
 use xshield_judge::engine::Judge;
 use xshield_judge::jev::{JevFailure, JevPort};
 use xshield_judge::state::{ACCESS_OPTIONS, ATTACK_OPTIONS};
-use xshield_judge::takeover::Engine;
+use xshield_judge::takeover::{
+    Engine, Keys, OriginKey, Outcome as Opening, PageKey, Request, SwapPair,
+};
 use zeroize::Zeroizing;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -151,6 +154,18 @@ impl Message {
     }
 }
 
+fn read_line(stream: &mut TcpStream) -> Option<String> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while !line.ends_with(b"\r\n") {
+        if stream.read(&mut byte).ok()? == 0 {
+            return None;
+        }
+        line.push(byte[0]);
+    }
+    Some(String::from_utf8_lossy(&line[..line.len() - 2]).into_owned())
+}
+
 fn read_message(stream: &mut TcpStream) -> Option<Message> {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
@@ -174,16 +189,15 @@ fn read_message(stream: &mut TcpStream) -> Option<Message> {
         .and_then(|(_, value)| value.parse::<usize>().ok());
     let mut body = Vec::new();
     if chunked {
-        let mut rest = Vec::new();
-        let _ = stream.read_to_end(&mut rest);
-        let mut rest = rest.as_slice();
-        while let Some(end) = rest.windows(2).position(|pair| pair == b"\r\n") {
-            let size = usize::from_str_radix(std::str::from_utf8(&rest[..end]).ok()?, 16).ok()?;
+        // Chunk by chunk: a request is not followed by the end of the connection.
+        loop {
+            let size = usize::from_str_radix(&read_line(stream)?, 16).ok()?;
+            let mut chunk = vec![0; size + 2];
+            stream.read_exact(&mut chunk).ok()?;
             if size == 0 {
                 break;
             }
-            body.extend_from_slice(&rest[end + 2..end + 2 + size]);
-            rest = &rest[end + 4 + size..];
+            body.extend_from_slice(&chunk[..size]);
         }
     } else if let Some(length) = length {
         body = vec![0; length];
@@ -242,11 +256,13 @@ fn origin(reply: Arc<Reply>) -> (u16, mpsc::Receiver<Message>) {
                     write!(head, "{name}: {value}\r\n").unwrap();
                 }
                 let length = answer.body.len();
-                write!(
-                    head,
-                    "Content-Length: {length}\r\nConnection: close\r\n\r\n"
-                )
-                .unwrap();
+                write!(head, "Content-Length: {length}\r\n").unwrap();
+                // A `stale` answer does not say that the origin closes, so the gateway keeps the
+                // connection for the next request, which then finds it dead and is sent again.
+                if !answer.headers.iter().any(|(name, _)| name == "x-stale") {
+                    head.push_str("Connection: close\r\n");
+                }
+                head.push_str("\r\n");
                 let _ = stream.write_all(head.as_bytes());
                 let _ = stream.write_all(&answer.body);
             });
@@ -278,6 +294,16 @@ fn gateway(
     reply: Arc<Reply>,
     sites: impl FnOnce(u16) -> Vec<Arc<EdgeSite>>,
 ) -> Gateway {
+    gateway_with(model, reply, sites, None)
+}
+
+/// As [`gateway`], serving TLS with the certificate and key files of `tls`.
+fn gateway_with(
+    model: Model,
+    reply: Arc<Reply>,
+    sites: impl FnOnce(u16) -> Vec<Arc<EdgeSite>>,
+    tls: Option<&(String, String)>,
+) -> Gateway {
     let (origin_port, seen) = origin(reply);
     let table = Arc::new(SiteTable::new());
     table.replace(sites(origin_port));
@@ -293,7 +319,7 @@ fn gateway(
     let server = build_server(
         EdgeProxy::new(table, judge, sink, "edge-test".to_owned()).expect("judge threads"),
         &[format!("127.0.0.1:{port}")],
-        None,
+        tls,
         Some(Opt::default()),
     )
     .expect("server");
@@ -328,6 +354,18 @@ impl Gateway {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> Exchange {
+        self.exchange(host, method, target, headers, (body, false))
+    }
+
+    /// As [`Gateway::send`], with the body in chunks of no declared length when `chunked`.
+    fn exchange(
+        &self,
+        host: &str,
+        method: &str,
+        target: &str,
+        headers: &[(&str, &str)],
+        (body, chunked): (&[u8], bool),
+    ) -> Exchange {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
         stream.set_read_timeout(Some(TIMEOUT)).expect("timeout");
         let mut head =
@@ -335,13 +373,24 @@ impl Gateway {
         for (name, value) in headers {
             write!(head, "{name}: {value}\r\n").unwrap();
         }
-        if method == "POST" || !body.is_empty() {
+        if chunked {
+            head.push_str("Transfer-Encoding: chunked\r\n");
+        } else if method == "POST" || !body.is_empty() {
             write!(head, "Content-Length: {}\r\n", body.len()).unwrap();
         }
         head.push_str("\r\n");
         stream.write_all(head.as_bytes()).expect("send head");
         // An over-limit body may be refused before all of it is taken.
-        let _ = stream.write_all(body);
+        if chunked {
+            for piece in body.chunks(64) {
+                let _ = write!(stream, "{:x}\r\n", piece.len());
+                let _ = stream.write_all(piece);
+                let _ = stream.write_all(b"\r\n");
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+        } else {
+            let _ = stream.write_all(body);
+        }
         let reply = read_message(&mut stream).expect("a reply");
         let id = reply
             .header("x-xshield-request-id")
@@ -362,7 +411,7 @@ impl Gateway {
     }
 }
 
-fn engine(spec: &SiteSpec, secrets: &[(&str, &str)]) -> Arc<Engine> {
+fn engine(spec: &SiteSpec, secrets: &[(&str, &str)]) -> Engine {
     let takeover = spec
         .takeover()
         .expect("a takeover section")
@@ -372,7 +421,7 @@ fn engine(spec: &SiteSpec, secrets: &[(&str, &str)]) -> Arc<Engine> {
         .iter()
         .map(|(name, value)| ((*name).to_owned(), Zeroizing::new((*value).to_owned())))
         .collect();
-    Arc::new(Engine::load(takeover, secrets).expect("the recipes load"))
+    Engine::load(takeover, secrets).expect("the recipes load")
 }
 
 fn site(mut config: Value, origin_port: u16, secrets: &[(&str, &str)]) -> Arc<EdgeSite> {
@@ -381,7 +430,7 @@ fn site(mut config: Value, origin_port: u16, secrets: &[(&str, &str)]) -> Arc<Ed
     let engine = spec.takeover().map(|_| engine(&spec, secrets));
     let site = EdgeSite::new(spec, 1, 1_700).expect("site");
     Arc::new(match engine {
-        Some(engine) => site.with_takeover(engine),
+        Some(engine) => site.with_takeover(Arc::new(Opener::new(engine))),
         None => site,
     })
 }
@@ -1034,6 +1083,601 @@ fn the_business_script_is_told_which_header_marks_what_is_opened() {
     assert!(!page("plain.test").contains("data-sealed"));
 }
 
+// ---- keys the gateway swaps for the origin's ----
+
+/// A protocol of the test data as a site that swaps its keys configures it: the gateway holds
+/// its own private key, and the origin only opens what is wrapped for the origin's.
+struct Swapping {
+    data: Value,
+    /// The takeover section, with the keys to swap and the pages' own.
+    takeover: Value,
+    secrets: Vec<(String, String)>,
+    /// The recipes as the origin would run them on what it receives.
+    origin: Engine,
+}
+
+fn swapping(name: &str) -> Swapping {
+    let data = vector(name);
+    let mut takeover = data["takeover"].clone();
+    let mut secrets: Vec<(String, String)> = data["keys"]["secrets"]
+        .as_object()
+        .expect("secrets")
+        .iter()
+        .map(|(name, value)| (name.clone(), text(value).to_owned()))
+        .collect();
+    let mut origin = takeover.clone();
+    for recipe in origin["recipes"].as_array_mut().expect("recipes") {
+        let request = &mut recipe["request"];
+        *request = serde_json::from_str(
+            &request
+                .to_string()
+                .replace(" swap", " secret:xs_origin_key"),
+        )
+        .expect("json");
+        recipe.as_object_mut().expect("a recipe").remove("response");
+    }
+    let mut known: BTreeMap<String, Zeroizing<String>> = secrets
+        .iter()
+        .map(|(name, value)| (name.clone(), Zeroizing::new(value.clone())))
+        .collect();
+    let private = text(&data["keys"]["swap"][0]["originPrivate"]);
+    known.insert(
+        "xs_origin_key".to_owned(),
+        Zeroizing::new(private.to_owned()),
+    );
+    let origin: xshield_core::context::takeover::Takeover =
+        xshield_core::context::takeover::Takeover::from_json(&origin.to_string()).expect("recipes");
+    let origin = Engine::load(origin, known).expect("the origin's recipes");
+    takeover["swap"] = data["keys"]["swap"]
+        .as_array()
+        .expect("keys")
+        .iter()
+        .map(|pair| json!({"in": "html", "key": pair["origin"]}))
+        .collect();
+    if let Some(page) = data["keys"]["page"].as_array() {
+        takeover["page"] = json!([{"in": "html", "key": "pagekey"}]);
+        secrets.push(("pagekey".to_owned(), text(&page[0]).to_owned()));
+    }
+    Swapping {
+        data,
+        takeover,
+        secrets,
+        origin,
+    }
+}
+
+impl Swapping {
+    fn opener(&self, spec: &SiteSpec) -> Opener {
+        let borrowed: Vec<(&str, &str)> = self
+            .secrets
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        let swap = self.data["keys"]["swap"]
+            .as_array()
+            .expect("keys")
+            .iter()
+            .map(|pair| {
+                let written = match text(&pair["kind"]) {
+                    "rsa" => PublicKey::Rsa(text(&pair["origin"]).to_owned()),
+                    _ => PublicKey::Sm2(text(&pair["origin"]).to_owned()),
+                };
+                let origin = OriginKey::parse(&written).expect("a public key");
+                SwapPair::from_text(origin, text(&pair["gateway"]), "html".to_owned())
+                    .and_then(|pair| pair.key())
+                    .expect("a pair")
+            })
+            .collect();
+        let page = self
+            .secrets
+            .iter()
+            .filter(|(name, _)| name == "pagekey")
+            .map(|(_, key)| PageKey::from_text(key).expect("a page key"))
+            .collect();
+        Opener::with_keys(engine(spec, &borrowed), swap, page)
+    }
+
+    /// A site with these recipes, configured further by `extra`.
+    fn site(&self, name: &str, mode: &str, extra: &Value, port: u16) -> Arc<EdgeSite> {
+        let mut config = json!({
+            "name": name, "hosts": [format!("{name}.test")], "mode": mode,
+            "origin": format!("http://127.0.0.1:{port}"),
+            "session": {"header": "x-session"}, "entries": ["/b1/*", "/b2/*", "/b3/*", "/b4/*",
+            "/d1/*", "/f2/*", "/f4/*", "/account"], "takeover": self.takeover,
+        });
+        for (key, value) in extra.as_object().expect("extra") {
+            if key == "paused" {
+                config["takeover"]["paused"] = value.clone();
+            } else {
+                config[key] = value.clone();
+            }
+        }
+        let spec = SiteSpec::from_value(&config).expect("spec");
+        let opener = self.opener(&spec);
+        let site = EdgeSite::new(spec, 1, 1_700).expect("site");
+        Arc::new(site.with_takeover(Arc::new(opener)))
+    }
+
+    fn exchange(&self, name: &str) -> &Value {
+        self.data["exchanges"]
+            .as_array()
+            .expect("exchanges")
+            .iter()
+            .find(|exchange| exchange["name"] == name)
+            .expect("an exchange")
+    }
+
+    /// Whether the origin, with its own private key, opens `forwarded` to `expected`.
+    fn assert_origin_opens(&self, forwarded: &Message, expected: &Value, at: &str) {
+        let target = forwarded.start.split(' ').nth(1).expect("target");
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let headers: Vec<(&str, &[u8])> = forwarded
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_bytes()))
+            .collect();
+        let chosen = self
+            .origin
+            .recipe_for(&Request {
+                path,
+                query,
+                headers: &headers,
+                body: &forwarded.body,
+            })
+            .unwrap_or_else(|| panic!("{at}: no recipe"));
+        match self.origin.open_request(chosen, &Keys::default()).outcome {
+            Opening::Nothing => assert_eq!(expected, "nothing", "{at}"),
+            Opening::Failed(reason) => panic!("{at}: {}", reason.code()),
+            Opening::Opened(judged) => {
+                if let Some(plain) = expected["body"].as_str() {
+                    let body = judged.body.expect("a body");
+                    assert_eq!(String::from_utf8_lossy(&body), plain, "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// What a client sends for one exchange: method, target, headers and body.
+fn request_of(exchange: &Value) -> (&str, String, Vec<(&str, &str)>, &[u8]) {
+    let request = &exchange["request"];
+    let (path, query) = (
+        text(&request["path"]),
+        request["query"].as_str().unwrap_or(""),
+    );
+    let target = if query.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{query}")
+    };
+    (
+        text(&request["method"]),
+        target,
+        pairs(&request["headers"]),
+        request["body"].as_str().unwrap_or("").as_bytes(),
+    )
+}
+
+/// An origin that answers each exchange of a protocol with its recorded answer.
+fn recorded(data: &Value) -> Arc<Reply> {
+    let exchanges = data["exchanges"].as_array().expect("exchanges").clone();
+    let answers: HashMap<String, Value> = exchanges
+        .iter()
+        .filter_map(|e| {
+            let path = text(&e["request"]["path"]).to_owned();
+            e.get("answer").map(|answer| (path, answer.clone()))
+        })
+        .collect();
+    Arc::new(move |message: &Message| {
+        let target = message.start.split(' ').nth(1).unwrap();
+        let path = target.split('?').next().unwrap();
+        match answers.get(path) {
+            Some(answer) if !answer.is_null() => Answer {
+                status: u16::try_from(answer["status"].as_u64().unwrap()).unwrap(),
+                headers: pairs(&answer["headers"])
+                    .into_iter()
+                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                    .collect(),
+                body: text(&answer["body"]).as_bytes().to_vec(),
+            },
+            _ => Answer::json(r#"{"ok":true}"#),
+        }
+    })
+}
+
+#[test]
+fn a_key_wrapped_for_the_gateway_reaches_the_origin_wrapped_for_the_origin() {
+    for name in ["b1", "b2", "b3", "b4", "d1", "f2", "f4"] {
+        let swapping = swapping(name);
+        let host = format!("{name}.test");
+        let gate = gateway(Model::at(OWN_MODEL), recorded(&swapping.data), |port| {
+            vec![swapping.site(name, "enforce", &json!({}), port)]
+        });
+        for exchange in swapping.data["exchanges"].as_array().expect("exchanges") {
+            let label = format!("{name} {}", exchange["name"]);
+            let (method, target, headers, body) = request_of(exchange);
+            for chunked in [false, true] {
+                if chunked && body.is_empty() {
+                    continue;
+                }
+                let done = gate.exchange(&host, method, &target, &headers, (body, chunked));
+                assert_eq!(done.reply.status(), 200, "{label} {:?}", done.record);
+                let forwarded = done.forwarded.expect("reached the origin");
+                swapping.assert_origin_opens(&forwarded, &exchange["opens"], &label);
+                let taken = done.record.trace.takeover.as_ref().expect("a recipe");
+                let opens = exchange["opens"] != "nothing";
+                assert_eq!(
+                    taken.request,
+                    if opens { "opened" } else { "none" },
+                    "{label}"
+                );
+                assert_eq!(taken.rewrapped, opens, "{label}");
+                // Every header but those the recipe reads a key from goes on as it came.
+                for (key, value) in &headers {
+                    if !["encrypt-key", "x-api-encrypt"].contains(key) {
+                        assert_eq!(forwarded.header(key), Some(*value), "{label} {key}");
+                    }
+                }
+                if let Some(answer) = exchange.get("answer").filter(|a| !a.is_null()) {
+                    assert_eq!(done.reply.text(), text(&answer["body"]), "{label}");
+                }
+                let row = serde_json::to_string(&done.record).unwrap();
+                for pair in swapping.data["keys"]["swap"].as_array().expect("keys") {
+                    assert!(!row.contains(text(&pair["gateway"])), "{label}: {row}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_retry_sends_the_same_wrapped_bytes_again() {
+    let swapping = swapping("b1");
+    let reply: Arc<Reply> = Arc::new(|_: &Message| Answer::json("{}").with("x-stale", "1"));
+    let gate = gateway(Model::at(OWN_MODEL), reply, |port| {
+        vec![swapping.site("b1", "enforce", &json!({}), port)]
+    });
+    let exchange = swapping.exchange("list");
+    let (method, target, headers, body) = request_of(exchange);
+    // The first leaves a connection the origin has closed; the second finds it dead and is sent
+    // on a new one.
+    for _ in 0..3 {
+        let done = gate.send("b1.test", method, &target, &headers, body);
+        assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+        let forwarded = done.forwarded.expect("reached the origin");
+        swapping.assert_origin_opens(&forwarded, &exchange["opens"], "retry");
+    }
+}
+
+#[test]
+fn a_request_that_does_not_open_still_has_its_key_wrapped_for_the_origin() {
+    let swapping = swapping("b1");
+    let gate = gateway(Model::at(OWN_MODEL), recorded(&swapping.data), |port| {
+        vec![
+            swapping.site("b1", "observe", &json!({}), port),
+            swapping.site("b1strict", "enforce", &json!({}), port),
+        ]
+    });
+    let exchange = swapping.exchange("list");
+    let (method, target, headers, _) = request_of(exchange);
+    let tampered = openssl::base64::encode_block(&[0x5a; 32]);
+    let observed = gate.send("b1.test", method, &target, &headers, tampered.as_bytes());
+    assert_eq!(observed.reply.status(), 200, "{:?}", observed.record);
+    assert_eq!(observed.record.outcome, Outcome::WouldBlock);
+    let forwarded = observed.forwarded.expect("reached the origin");
+    assert_eq!(forwarded.body, tampered.as_bytes());
+    assert_ne!(forwarded.header("encrypt-key"), Some(headers[0].1));
+    let taken = observed.record.trace.takeover.expect("a recipe");
+    assert!(taken.rewrapped, "{taken:?}");
+
+    let refused = gate.send(
+        "b1strict.test",
+        method,
+        &target,
+        &headers,
+        tampered.as_bytes(),
+    );
+    assert_eq!(refused.reply.status(), 403);
+    assert!(refused.forwarded.is_none());
+    assert!(!refused.record.trace.takeover.expect("a recipe").rewrapped);
+
+    // A page that was loaded before the key was swapped wraps for the origin, as it did.
+    let mut old = headers.clone();
+    let stale = openssl::base64::encode_block(&[0x11; 128]);
+    old[0].1 = &stale;
+    let observed = gate.send("b1.test", method, &target, &old, b"x");
+    let forwarded = observed.forwarded.expect("reached the origin");
+    assert_eq!(forwarded.header("encrypt-key"), Some(stale.as_str()));
+    assert!(!observed.record.trace.takeover.expect("a recipe").rewrapped);
+    let refused = gate.send("b1strict.test", method, &target, &old, b"x");
+    assert_eq!(refused.reply.status(), 403);
+}
+
+#[test]
+fn a_body_over_the_limit_goes_on_whole_with_the_keys_beside_it_wrapped_again() {
+    let swapping = swapping("b1");
+    let gate = gateway(Model::at(OWN_MODEL), recorded(&swapping.data), |port| {
+        vec![swapping.site("b1", "observe", &json!({}), port)]
+    });
+    let exchange = swapping.exchange("list");
+    let (method, target, headers, _) = request_of(exchange);
+    let large = vec![b'A'; 2 * 1024 * 1024];
+    let done = gate.send("b1.test", method, &target, &headers, &large);
+    assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+    let forwarded = done.forwarded.expect("reached the origin");
+    assert_eq!(forwarded.body.len(), large.len());
+    assert_ne!(forwarded.header("encrypt-key"), Some(headers[0].1));
+    let taken = done.record.trace.takeover.expect("a recipe");
+    assert_eq!(
+        (taken.request.as_str(), taken.rewrapped),
+        ("too_large", true)
+    );
+}
+
+#[test]
+fn a_bypassed_path_and_a_paused_takeover_only_have_their_keys_wrapped_again() {
+    let swapping = swapping("d1");
+    let path = text(&swapping.exchange("reset")["request"]["path"]).to_owned();
+    let named = json!({
+        "routes": [{"path": path, "name_from": [["header.x-name"]]}],
+        "bypass": [format!("{path}/ping")],
+    });
+    let gate = gateway(Model::at(OWN_MODEL), recorded(&swapping.data), |port| {
+        vec![
+            swapping.site("d1", "enforce", &json!({"bypass": ["/d1/*"]}), port),
+            swapping.site("d1paused", "enforce", &json!({"paused": true}), port),
+            swapping.site("d1named", "enforce", &named, port),
+        ]
+    });
+    let exchange = swapping.exchange("reset");
+    let (method, target, headers, body) = request_of(exchange);
+    for host in ["d1.test", "d1paused.test"] {
+        let done = gate.send(host, method, &target, &headers, body);
+        assert_eq!(done.reply.status(), 200, "{host} {:?}", done.record);
+        let bypassed = done.record.decision_path == DecisionPath::Bypass;
+        assert_eq!(bypassed, host == "d1.test", "{host}");
+        let forwarded = done.forwarded.expect("reached the origin");
+        swapping.assert_origin_opens(&forwarded, &exchange["opens"], host);
+        let taken = done.record.trace.takeover.expect("a recipe");
+        assert_eq!(
+            (taken.request.as_str(), taken.rewrapped),
+            ("not_judged", true)
+        );
+    }
+    // A name the request states is bypassed only once the recipe has opened the request, and the
+    // origin still gets the key wrapped for it.
+    let mut named = headers.clone();
+    named.push(("x-name", "ping"));
+    let done = gate.send("d1named.test", method, &target, &named, body);
+    assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+    assert_eq!(done.record.decision_path, DecisionPath::Bypass);
+    let forwarded = done.forwarded.expect("reached the origin");
+    swapping.assert_origin_opens(&forwarded, &exchange["opens"], "d1named.test");
+    let taken = done.record.trace.takeover.expect("a recipe");
+    assert_eq!((taken.request.as_str(), taken.rewrapped), ("opened", true));
+    // A bypassed path no recipe swaps on is still forwarded as it arrives, whatever its size.
+    let large = vec![b'A'; 100 * 1024 * 1024];
+    let done = gate.send("d1.test", "POST", "/d1/nothing-here", &[], &large);
+    assert_eq!(done.reply.status(), 200);
+    assert_eq!(done.forwarded.expect("forwarded").body.len(), large.len());
+}
+
+#[test]
+fn a_rule_over_response_fields_forwards_the_wrapped_key_too() {
+    let swapping = swapping("d1");
+    let reply: Arc<Reply> = Arc::new(|message: &Message| {
+        let answer = Answer::json(r#"{"rows":[{"a":1}]}"#);
+        if message.start.contains(" /login ") {
+            answer.with("set-cookie", "SID=s1; Path=/")
+        } else {
+            answer
+        }
+    });
+    let gate = gateway(Model::at(OWN_MODEL), reply, |port| {
+        let rule = json!({"rules": [{
+            "key": "POST /d1/reset", "action": "read", "deny_response_fields": ["rows[].secret"]
+        }]});
+        let extra = json!({
+            "authorization": rule, "entries": ["POST /login"], "session": {"cookie": "SID"},
+        });
+        vec![swapping.site("d1", "enforce", &extra, port)]
+    });
+    // The rule needs a user, so the session is a logged-in one.
+    let cookie = login(&gate, "d1.test");
+    let exchange = swapping.exchange("reset");
+    let (method, target, mut headers, body) = request_of(exchange);
+    headers.push(("cookie", &cookie));
+    for chunked in [false, true] {
+        let done = gate.exchange("d1.test", method, &target, &headers, (body, chunked));
+        assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+        let forwarded = done.forwarded.expect("reached the origin");
+        swapping.assert_origin_opens(&forwarded, &exchange["opens"], "protected");
+    }
+}
+
+/// A self-signed certificate and its key, written to files.
+fn self_signed() -> (String, String) {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("takeover_h2");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let key = PKey::from_rsa(openssl::rsa::Rsa::generate(2048).expect("rsa")).expect("key");
+    let mut name = openssl::x509::X509NameBuilder::new().expect("name");
+    name.append_entry_by_text("CN", "d1.test").expect("cn");
+    let name = name.build();
+    let mut cert = openssl::x509::X509::builder().expect("cert");
+    cert.set_version(2).expect("version");
+    cert.set_subject_name(&name).expect("subject");
+    cert.set_issuer_name(&name).expect("issuer");
+    cert.set_pubkey(&key).expect("public key");
+    let now = openssl::asn1::Asn1Time::days_from_now(0).expect("now");
+    cert.set_not_before(&now).expect("start");
+    let later = openssl::asn1::Asn1Time::days_from_now(2).expect("later");
+    cert.set_not_after(&later).expect("end");
+    cert.sign(&key, MessageDigest::sha256()).expect("sign");
+    let (cert_file, key_file) = (dir.join("cert.pem"), dir.join("key.pem"));
+    std::fs::write(&cert_file, cert.build().to_pem().expect("pem")).expect("write");
+    std::fs::write(&key_file, key.private_key_to_pem_pkcs8().expect("pem")).expect("write");
+    (
+        cert_file.to_str().expect("path").to_owned(),
+        key_file.to_str().expect("path").to_owned(),
+    )
+}
+
+/// `curl` speaks HTTP/2; a machine without it cannot run this test (CI has it).
+#[test]
+fn a_body_with_a_wrapped_key_goes_on_over_http2() {
+    if std::process::Command::new("curl")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("SKIPPED: curl is not installed");
+        return;
+    }
+    let swapping = swapping("d1");
+    let tls = self_signed();
+    let gate = gateway_with(
+        Model::at(OWN_MODEL),
+        recorded(&swapping.data),
+        |port| vec![swapping.site("d1", "enforce", &json!({}), port)],
+        Some(&tls),
+    );
+    let exchange = swapping.exchange("reset");
+    let (method, target, headers, body) = request_of(exchange);
+    let file = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("takeover_h2/body");
+    std::fs::write(&file, body).expect("body");
+    let url = format!("https://d1.test:{}{target}", gate.port);
+    let resolve = format!("d1.test:{}:127.0.0.1", gate.port);
+    let data = format!("@{}", file.to_str().expect("path"));
+    for sized in [true, false] {
+        let mut curl = std::process::Command::new("curl");
+        curl.args(["--silent", "--http2", "--insecure", "--resolve", &resolve])
+            .args([
+                "--noproxy",
+                "d1.test",
+                "--max-time",
+                "20",
+                "--request",
+                method,
+            ])
+            .args(["--write-out", "\n%{http_version} %{http_code}"]);
+        for (name, value) in &headers {
+            curl.arg("--header").arg(format!("{name}: {value}"));
+        }
+        if !sized {
+            // No length on the wire, as a browser sends a streamed body.
+            curl.args(["--header", "Content-Length:"]);
+        }
+        let out = curl
+            .args(["--data-binary", &data, &url])
+            .output()
+            .expect("curl");
+        let printed = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(printed.ends_with("\n2 200"), "{sized} {printed}");
+        let forwarded = gate.seen.recv_timeout(TIMEOUT).expect("reached the origin");
+        swapping.assert_origin_opens(&forwarded, &exchange["opens"], "h2");
+        let record = gate.records.recv_timeout(TIMEOUT).expect("a record");
+        assert!(
+            record.trace.takeover.expect("a recipe").rewrapped,
+            "{sized}"
+        );
+    }
+    // A value no recipe reads is wrapped back over HTTP/2 as well.
+    let pair = &swapping.data["keys"]["swap"][0];
+    let public = PKey::private_key_from_der(
+        &openssl::base64::decode_block(text(&pair["gateway"])).expect("base64"),
+    )
+    .expect("gateway key")
+    .rsa()
+    .expect("rsa");
+    let mut sealed = vec![0; public.size() as usize];
+    public
+        .public_encrypt(b"correct horse", &mut sealed, openssl::rsa::Padding::PKCS1)
+        .expect("wraps");
+    let body = json!({"password": openssl::base64::encode_block(&sealed)}).to_string();
+    let url = format!("https://d1.test:{}/account", gate.port);
+    let out = std::process::Command::new("curl")
+        .args(["--silent", "--http2", "--insecure", "--resolve", &resolve])
+        .args(["--noproxy", "d1.test", "--max-time", "20"])
+        .args(["--header", "content-type: application/json"])
+        .args([
+            "--write-out",
+            "\n%{http_version} %{http_code}",
+            "--data",
+            &body,
+            &url,
+        ])
+        .output()
+        .expect("curl");
+    let printed = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(printed.ends_with("\n2 200"), "{printed}");
+    let forwarded = gate.seen.recv_timeout(TIMEOUT).expect("reached the origin");
+    let sent: Value = serde_json::from_slice(&forwarded.body).expect("json");
+    let private = PKey::private_key_from_der(
+        &openssl::base64::decode_block(text(&pair["originPrivate"])).expect("base64"),
+    )
+    .expect("origin key")
+    .rsa()
+    .expect("rsa");
+    let mut plain = vec![0; private.size() as usize];
+    let sealed = openssl::base64::decode_block(text(&sent["password"])).expect("base64");
+    let length = private
+        .private_decrypt(&sealed, &mut plain, openssl::rsa::Padding::PKCS1)
+        .expect("the origin opens it");
+    assert_eq!(&plain[..length], b"correct horse");
+}
+
+#[test]
+fn an_origin_key_of_512_bits_is_answered_with_a_longer_one_of_the_gateways() {
+    let origin_key =
+        PKey::from_rsa(openssl::rsa::Rsa::generate(512).expect("rsa")).expect("origin key");
+    let written = openssl::base64::encode_block(&origin_key.public_key_to_der().expect("der"));
+    let origin = OriginKey::parse(&PublicKey::Rsa(written.clone())).expect("a public key");
+    let pair = SwapPair::generate(origin, "html".to_owned()).expect("a pair");
+    let gateway_key = PKey::public_key_from_der(pair.public()).expect("public");
+    assert_eq!(gateway_key.bits(), 1024);
+    let reply: Arc<Reply> = Arc::new(|_: &Message| Answer::json("{}"));
+    let gate = gateway(Model::at(OWN_MODEL), reply, |port| {
+        let config = json!({
+            "name": "short", "hosts": ["short.test"], "mode": "enforce",
+            "origin": format!("http://127.0.0.1:{port}"),
+            "session": {"header": "x-session"}, "entries": ["/login"],
+            "takeover": {
+                "recipes": [{"name": "login", "when": {"path": ["/login"]},
+                    "request": {"fields": {"json:password": "base64 | rsa-pkcs1 swap"}}}],
+                "swap": [{"in": "html", "key": written}],
+            },
+        });
+        let spec = SiteSpec::from_value(&config).expect("spec");
+        let opener = Opener::with_keys(
+            engine(&spec, &[]),
+            vec![pair.key().expect("key")],
+            Vec::new(),
+        );
+        let site = EdgeSite::new(spec, 1, 1_700).expect("site");
+        vec![Arc::new(site.with_takeover(Arc::new(opener)))]
+    });
+    // The page wraps with the gateway's key.
+    let mut sealed = vec![0; 128];
+    let wrapped = openssl::rsa::Padding::PKCS1;
+    gateway_key
+        .rsa()
+        .expect("rsa")
+        .public_encrypt(b"correct horse", &mut sealed, wrapped)
+        .expect("wrapped");
+    let body = json!({"password": openssl::base64::encode_block(&sealed)}).to_string();
+    let done = gate.send("short.test", "POST", "/login", &[], body.as_bytes());
+    assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+    let forwarded: Value = serde_json::from_slice(&done.forwarded.expect("origin").body).unwrap();
+    let sent = openssl::base64::decode_block(text(&forwarded["password"])).expect("base64");
+    let mut plain = vec![0; 64];
+    let length = origin_key
+        .rsa()
+        .expect("rsa")
+        .private_decrypt(&sent, &mut plain, wrapped)
+        .expect("the origin opens it");
+    assert_eq!(&plain[..length], b"correct horse");
+}
+
 /// `/rpc` names its interface in the body and `/side` in the query; `ping` is bypassed on both.
 fn routed(port: u16) -> Arc<EdgeSite> {
     let opens = "json:data | base64 | aes-ecb secret:k";
@@ -1333,4 +1977,262 @@ fn a_broad_recipe_lets_an_upload_through_and_still_reads_a_form() {
                   \u{89}PNG =&=&\r\n--b--\r\n";
     let done = send("/form/put", upload.as_bytes());
     assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+}
+
+// ---- values wrapped with the gateway's key where no recipe says so ----
+
+/// A page that holds the gateway's public key, and the origin that holds its own private one.
+struct Wrapping {
+    written: String,
+    origin: PKey<openssl::pkey::Private>,
+    pair: SwapPair,
+}
+
+impl Wrapping {
+    fn new() -> Self {
+        let origin =
+            PKey::from_rsa(openssl::rsa::Rsa::generate(2048).expect("rsa")).expect("origin key");
+        let written = openssl::base64::encode_block(&origin.public_key_to_der().expect("der"));
+        let parsed = OriginKey::parse(&PublicKey::Rsa(written.clone())).expect("a public key");
+        Self {
+            pair: SwapPair::generate(parsed, "html".to_owned()).expect("a pair"),
+            written,
+            origin,
+        }
+    }
+
+    /// A value as the page wraps it.
+    fn wrap(&self, plain: &str) -> String {
+        let public = PKey::public_key_from_der(self.pair.public())
+            .expect("public")
+            .rsa()
+            .expect("rsa");
+        let mut sealed = vec![0; public.size() as usize];
+        public
+            .public_encrypt(plain.as_bytes(), &mut sealed, openssl::rsa::Padding::PKCS1)
+            .expect("wraps");
+        openssl::base64::encode_block(&sealed)
+    }
+
+    /// What the origin reads of a value that reached it.
+    fn read(&self, sealed: &str) -> String {
+        let sealed = openssl::base64::decode_block(sealed).expect("base64");
+        let key = self.origin.rsa().expect("rsa");
+        let mut plain = vec![0; key.size() as usize];
+        let length = key
+            .private_decrypt(&sealed, &mut plain, openssl::rsa::Padding::PKCS1)
+            .expect("the origin opens it");
+        String::from_utf8(plain[..length].to_vec()).expect("text")
+    }
+
+    /// A site whose only recipe is for a path nothing here uses.
+    fn site(&self, host: &str, extra: &Value, port: u16) -> Arc<EdgeSite> {
+        let mut config = json!({
+            "name": host.trim_end_matches(".test"), "hosts": [host], "mode": "enforce",
+            "origin": format!("http://127.0.0.1:{port}"),
+            "session": {"cookie": "SID"}, "entries": ["/login", "/auth/login"],
+            "bypass": ["/auth/*", "/upload"],
+            "takeover": {
+                "recipes": [{"name": "unused", "when": {"path": ["/never"]},
+                    "request": {"fields": {"json:p": "base64 | rsa-pkcs1 swap"}}}],
+                "swap": [{"in": "html", "key": self.written}],
+            },
+        });
+        let mut paused = false;
+        let mut removed = false;
+        for (key, value) in extra.as_object().expect("extra") {
+            match key.as_str() {
+                "paused" => paused = value.as_bool().expect("a flag"),
+                "removed" => removed = value.as_bool().expect("a flag"),
+                _ => config[key] = value.clone(),
+            }
+        }
+        if paused {
+            config["takeover"]["paused"] = json!(true);
+        }
+        if removed {
+            config.as_object_mut().expect("config").remove("takeover");
+        }
+        let spec = SiteSpec::from_value(&config).expect("spec");
+        let keys = vec![self.pair.key().expect("key")];
+        let opener = if removed {
+            Opener::keys_only(keys)
+        } else {
+            Opener::with_keys(engine(&spec, &[]), keys, Vec::new())
+        };
+        let site = EdgeSite::new(spec, 1, 1_700).expect("site");
+        Arc::new(site.with_takeover(Arc::new(opener)))
+    }
+}
+
+/// Logs in on the application that is shown `patient-7` and nothing else.
+fn shop() -> Arc<Reply> {
+    Arc::new(|message: &Message| {
+        let target = message.start.split(' ').nth(1).unwrap();
+        match target {
+            "/login" | "/auth/login" => {
+                Answer::json(r#"{"ok":true}"#).with("set-cookie", "SID=s1; Path=/")
+            }
+            "/api/list" => Answer::json(r#"{"rows":[{"patientId":"patient-7"}]}"#),
+            _ => Answer::json(r#"{"ok":true}"#),
+        }
+    })
+}
+
+/// The value of a member of the JSON body the origin received.
+fn received(exchange: &Exchange, pointer: &str) -> String {
+    let forwarded = exchange.forwarded.as_ref().expect("reached the origin");
+    let body: Value = serde_json::from_slice(&forwarded.body).expect("json");
+    text(body.pointer(pointer).expect("the member")).to_owned()
+}
+
+#[test]
+fn a_value_wrapped_outside_every_recipe_is_read_and_reaches_the_origin_openable() {
+    let page = Wrapping::new();
+    let gate = gateway(Model::at(OWN_MODEL), shop(), |port| {
+        vec![page.site("shop.test", &json!({}), port)]
+    });
+    // A login that wraps the password alone.
+    let body = json!({"user": "ann", "password": page.wrap("correct horse")}).to_string();
+    let done = post(&gate, "shop.test", "/login", "SID=none", &body);
+    assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+    assert_eq!(page.read(&received(&done, "/password")), "correct horse");
+    let taken = done.record.trace.takeover.as_ref().expect("a row of it");
+    assert_eq!(taken.unlisted, ["json:password"]);
+    assert_eq!((taken.recipe.as_str(), taken.request.as_str()), ("", ""));
+    assert!(taken.rewrapped);
+    let row = serde_json::to_string(&done.record).expect("json");
+    assert!(!row.contains("correct horse"), "{row}");
+
+    // A page no recipe was written for, and numbers in a list.
+    let cookie = login(&gate, "shop.test");
+    list_plain(&gate, &cookie);
+    let body = json!({
+        "oldPassword": page.wrap("old-secret"), "newPassword": page.wrap("new-secret"),
+    })
+    .to_string();
+    let done = post(&gate, "shop.test", "/account/password", &cookie, &body);
+    assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+    assert_eq!(page.read(&received(&done, "/oldPassword")), "old-secret");
+    assert_eq!(page.read(&received(&done, "/newPassword")), "new-secret");
+
+    // A wrapped number is judged by what it holds: the one shown passes, another does not.
+    for (patient, status) in [("patient-7", 200), ("patient-99", 403)] {
+        let body = json!({"patientId": page.wrap(patient)}).to_string();
+        let done = post(&gate, "shop.test", "/api/open", &cookie, &body);
+        assert_eq!(done.reply.status(), status, "{patient} {:?}", done.record);
+        assert_eq!(done.forwarded.is_some(), status == 200);
+        let row = serde_json::to_string(&done.record).expect("json");
+        assert!(row.contains(patient), "{row}");
+        if status == 200 {
+            assert_eq!(page.read(&received(&done, "/patientId")), patient);
+        }
+    }
+    let body = json!({"ids": [page.wrap("patient-7"), page.wrap("patient-99")]}).to_string();
+    let done = post(&gate, "shop.test", "/api/open", &cookie, &body);
+    assert_eq!(done.reply.status(), 403, "{:?}", done.record);
+
+    // The same in chunks.
+    let body = json!({"password": page.wrap("correct horse")}).to_string();
+    let headers = [("content-type", "application/json")];
+    let done = gate.exchange(
+        "shop.test",
+        "POST",
+        "/login",
+        &headers,
+        (body.as_bytes(), true),
+    );
+    assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+    assert_eq!(page.read(&received(&done, "/password")), "correct horse");
+}
+
+fn list_plain(gate: &Gateway, cookie: &str) {
+    let done = post(gate, "shop.test", "/api/list", cookie, "{}");
+    assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+}
+
+#[test]
+fn a_key_wrapped_for_the_gateway_is_wrapped_back_where_nothing_is_judged() {
+    let page = Wrapping::new();
+    let gate = gateway(Model::at(OWN_MODEL), shop(), |port| {
+        vec![
+            page.site("shop.test", &json!({}), port),
+            page.site("paused.test", &json!({"paused": true}), port),
+            page.site("removed.test", &json!({"removed": true}), port),
+        ]
+    });
+    let body = json!({"password": page.wrap("correct horse")}).to_string();
+    // A bypassed login, a paused takeover and one that was taken out.
+    for (host, path) in [
+        ("shop.test", "/auth/login"),
+        ("paused.test", "/login"),
+        ("removed.test", "/login"),
+    ] {
+        let done = post(&gate, host, path, "SID=none", &body);
+        assert_eq!(done.reply.status(), 200, "{host} {:?}", done.record);
+        assert_eq!(page.read(&received(&done, "/password")), "correct horse");
+        let bypassed = done.record.decision_path == DecisionPath::Bypass;
+        assert_eq!(bypassed, path.starts_with("/auth/"), "{host}");
+        let taken = done.record.trace.takeover.expect("a row of it");
+        assert_eq!(taken.unlisted, ["json:password"], "{host}");
+        assert!(taken.rewrapped, "{host}");
+    }
+
+    // An upload of another kind on a bypassed path goes on as it arrives, whatever its size.
+    let large = vec![b'A'; 100 * 1024 * 1024];
+    let headers = [("content-type", "application/octet-stream")];
+    let done = gate.send("shop.test", "POST", "/upload", &headers, &large);
+    assert_eq!(done.reply.status(), 200);
+    let unchanged = done.forwarded.expect("forwarded").body == large;
+    assert!(unchanged, "the upload changed");
+    assert!(done.record.trace.takeover.is_none());
+
+    // A body over the read limit keeps its bytes; the key in a header is still wrapped back.
+    let large = format!(r#"{{"note":"{}"}}"#, "a".repeat(2 * 1024 * 1024));
+    let key = page.wrap("0123456789abcdef");
+    let headers = [("content-type", "application/json"), ("encrypt-key", &key)];
+    let done = gate.send(
+        "shop.test",
+        "POST",
+        "/auth/login",
+        &headers,
+        large.as_bytes(),
+    );
+    assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+    let forwarded = done.forwarded.expect("reached the origin");
+    let unchanged = forwarded.body == large.as_bytes();
+    assert!(unchanged, "the body changed");
+    let sent = forwarded.header("encrypt-key").expect("the header");
+    assert_eq!(page.read(sent), "0123456789abcdef");
+}
+
+#[test]
+fn a_retry_and_a_flood_of_values_cost_no_more_than_a_request_may() {
+    let page = Wrapping::new();
+    let reply: Arc<Reply> = Arc::new(|_: &Message| Answer::json("{}").with("x-stale", "1"));
+    let gate = gateway(Model::at(OWN_MODEL), reply, |port| {
+        vec![page.site("shop.test", &json!({}), port)]
+    });
+    let body = json!({"password": page.wrap("correct horse")}).to_string();
+    // The first leaves a connection the origin has closed; the next is sent again on a new one.
+    for _ in 0..3 {
+        let done = post(&gate, "shop.test", "/auth/login", "SID=none", &body);
+        assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+        assert_eq!(page.read(&received(&done, "/password")), "correct horse");
+    }
+
+    // A body full of values of a ciphertext's length, none of which opens: only so many are
+    // tried, and it still goes on as it came.
+    let fake = openssl::base64::encode_block(&[7; 256]);
+    let body = format!("[{}]", vec![format!(r#""{fake}""#); 2000].join(","));
+    let started = Instant::now();
+    let done = post(&gate, "shop.test", "/auth/login", "SID=none", &body);
+    assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let unchanged = done.forwarded.expect("forwarded").body == body.as_bytes();
+    assert!(unchanged, "the body changed");
 }

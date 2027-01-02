@@ -397,9 +397,14 @@ export interface Trace {
 }
 
 export interface TraceTakeover {
-  recipe: string;
-  /** `opened`, `none` (nothing to open), or the code of why it did not open. */
-  request: string;
+  /** The recipe's name; absent when no recipe was for the request. */
+  recipe?: string;
+  /** `opened`, `none` (nothing to open), `not_judged` (keys only), or the code of why it did not open. */
+  request?: string;
+  /** A key wrapped for the gateway was wrapped again for the origin when forwarding. */
+  rewrapped?: boolean;
+  /** The positions opened that no recipe says, names only, at most eight. */
+  unlisted?: string[];
 }
 
 export interface TraceRisk {
@@ -1051,6 +1056,10 @@ export interface TakeoverSpec {
   recipes: TakeoverRecipe[];
   /** Name in a recipe → id of the stored secret. The text of a secret never reaches the console. */
   secrets?: Record<string, string>;
+  /** Where the origin's public keys are, which the gateway stands in for. */
+  swap?: Array<{ in: string; key: string; at?: string }>;
+  /** The private keys of page scripts, by secret name. */
+  page?: Array<{ in: string; key: string }>;
   /** Nothing is opened while true; the site's content still stays away from hosted models. */
   paused?: boolean;
 }

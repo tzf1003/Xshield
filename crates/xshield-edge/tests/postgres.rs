@@ -13,6 +13,7 @@ use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, PgPool, Row};
 use xshield_core::context::log::BusinessAiEvent;
+use xshield_core::context::takeover::PublicKey;
 use xshield_core::context::trace::TraceBusinessAi;
 use xshield_core::context::{
     Api, Conclusion, ContextKind, DecisionPath, DecisionRecord, JevRecord, Outcome, Timing, Trace,
@@ -20,7 +21,7 @@ use xshield_core::context::{
 use xshield_core::model::{ApiKey, JEV_TIMEOUT_MS, JevRoute, JevSpec};
 use xshield_edge::jev_settings::JevLoader;
 use xshield_edge::sink::{Counters, DecisionSink, Gap, now_millis, write_analysis, write_postgres};
-use xshield_edge::sites::{ORIGIN_INVALID, SiteStatus, SiteTable};
+use xshield_edge::sites::{ORIGIN_INVALID, SECRET_UNREADABLE, SiteStatus, SiteTable};
 use xshield_edge::source::{SiteLoader, SiteSource};
 use xshield_edge::status::{self, Beat, Instance};
 use xshield_judge::context::ContextKey;
@@ -28,9 +29,10 @@ use xshield_judge::engine::Judge;
 use xshield_judge::jev::{JevFailure, JevPort, environment_settings_from};
 use xshield_judge::slot::{JevSlot, Source};
 use xshield_judge::state::Prompt;
+use xshield_judge::takeover::{OriginKey, SwapPair};
 use xshield_postgres::key_seal::KeySealer;
 use xshield_postgres::model_config_store::{JevSave, revert_jev_to_env, save_jev};
-use xshield_postgres::site_secret_store;
+use xshield_postgres::{site_secret_store, site_swap_store};
 
 // The schema comes from `migrations/`, the same files the control plane applies
 // (docs/07 section 7.8.1), so a column the edge reads or writes cannot drift from
@@ -951,4 +953,114 @@ async fn the_gateway_follows_the_saved_jev_settings() {
         .expect("revert");
     loader.refresh(&pool).await;
     assert_eq!(slot.status().source, None);
+}
+
+/// The origin's public key and the gateway's private key of a protocol of the engine's test data.
+fn swap_keys_of(vector: &str) -> (String, String) {
+    let data: serde_json::Value = serde_json::from_str(vector).expect("test data");
+    let pair = &data["keys"]["swap"][0];
+    let text = |name: &str| pair[name].as_str().expect("a key").to_owned();
+    (text("origin"), text("gateway"))
+}
+
+fn fingerprint(origin: &str) -> String {
+    OriginKey::parse(&PublicKey::Rsa(origin.to_owned()))
+        .expect("the origin's key")
+        .fingerprint()
+}
+
+#[tokio::test]
+#[ignore = "requires a reachable PostgreSQL database (XSHIELD_TEST_DATABASE_BASE_URL)"]
+async fn every_key_pair_of_a_site_is_loaded_and_a_listed_key_without_one_is_not_served() {
+    let (listed, listed_private) = swap_keys_of(include_str!(
+        "../../xshield-judge/tests/data/takeover/b1.json"
+    ));
+    let (gone, gone_private) = swap_keys_of(include_str!(
+        "../../xshield-judge/tests/data/takeover/b2.json"
+    ));
+    let (third, third_private) = swap_keys_of(include_str!(
+        "../../xshield-judge/tests/data/takeover/b4.json"
+    ));
+    let pool = database("swap").await;
+    let sealer = Arc::new(KeySealer::from_context_secret(&[7; 32]).expect("a 32-byte secret"));
+    let keep = async |sealer: &KeySealer, origin: &str, private: &str| {
+        let origin =
+            OriginKey::parse(&PublicKey::Rsa(origin.to_owned())).expect("the origin's key");
+        let pair = SwapPair::from_text(origin, private, "html".to_owned()).expect("a pair");
+        let row = site_swap_store::seal(
+            sealer,
+            "emr",
+            pair.id(),
+            pair.origin().fingerprint(),
+            &pair.encode().expect("a text"),
+        )
+        .expect("sealed");
+        sqlx::query("INSERT INTO site_swap_keys (site, id, origin, sealed, made_at) VALUES ('emr', $1, $2, $3, now())")
+            .bind(&row.id)
+            .bind(&row.origin)
+            .bind(&row.sealed)
+            .execute(&pool)
+            .await
+            .expect("insert");
+    };
+    let mut spec = spec("a.test", "http://127.0.0.1:1");
+    spec["takeover"] = json!({
+        "recipes": [{
+            "name": "login",
+            "when": {"path": ["/login"]},
+            "request": {"data": "body | base64 | rsa-pkcs1 swap"}
+        }],
+        "swap": [{"in": "html", "key": listed}]
+    });
+    sqlx::query("INSERT INTO site_configs (name, spec, version) VALUES ('emr', $1, 1)")
+        .bind(spec)
+        .execute(&pool)
+        .await
+        .expect("save site");
+    let table = Arc::new(SiteTable::new());
+    let mut loader = SiteLoader::new(SiteSource::Postgres(pool.clone()), Arc::clone(&table))
+        .with_sealer(sealer.clone());
+    let pairs = |table: &SiteTable| {
+        let site = table.find("a.test").expect("served");
+        site.takeover().expect("loaded").keys().swap.len()
+    };
+
+    // A key that is listed with no pair that opens is not served.
+    keep(&sealer, &gone, &gone_private).await;
+    let other = KeySealer::from_context_secret(&[8; 32]).expect("a 32-byte secret");
+    keep(&other, &listed, &listed_private).await;
+    loader.refresh().await.expect("refresh");
+    assert!(table.find("a.test").is_none());
+    assert_eq!(
+        table.statuses()["emr"].error.as_deref(),
+        Some(SECRET_UNREADABLE)
+    );
+
+    // With a pair that opens, it is held with that of a key listed no longer. A row that does not
+    // open is left out.
+    sqlx::query("DELETE FROM site_swap_keys WHERE origin = $1")
+        .bind(fingerprint(&listed))
+        .execute(&pool)
+        .await
+        .expect("delete");
+    keep(&sealer, &listed, &listed_private).await;
+    keep(&other, &third, &third_private).await;
+    sqlx::query("UPDATE site_configs SET version = 2")
+        .execute(&pool)
+        .await
+        .expect("a new version");
+    loader.refresh().await.expect("refresh");
+    assert_eq!(table.statuses()["emr"].error, None);
+    assert_eq!(pairs(&table), 2);
+
+    // Taking the takeover out keeps the keys: open pages still wrap with them.
+    sqlx::query("UPDATE site_configs SET spec = spec - 'takeover', version = 3")
+        .execute(&pool)
+        .await
+        .expect("no takeover");
+    loader.refresh().await.expect("refresh");
+    assert_eq!(table.statuses()["emr"].error, None);
+    let site = table.find("a.test").expect("served");
+    assert!(site.takeover().expect("keys").engine().is_none());
+    assert_eq!(pairs(&table), 2);
 }

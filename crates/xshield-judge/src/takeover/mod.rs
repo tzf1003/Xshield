@@ -12,21 +12,28 @@ mod content;
 mod crypto;
 mod load;
 mod message;
+mod pair;
 mod run;
+mod solve;
+mod unlisted;
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use xshield_core::context::config::is_plain_path;
-use xshield_core::context::takeover::{Half, Location, Recipe, Takeover};
+use xshield_core::context::takeover::{Content, Half, Location, Recipe, Takeover};
 use zeroize::Zeroizing;
 
 pub use crypto::{KeyError, PageKey, SwapKey};
 pub use load::{LoadError, LoadReason};
+pub use pair::{OriginKey, SwapPair};
+pub use solve::{Draft, Start, Trial, solve};
+pub use unlisted::Unlisted;
 
 use crypto::Bytes;
 use message::{Message, Names, Reading, Wanted};
 use run::{Run, Saved};
+use unlisted::Look;
 
 /// Why a message did not open. The codes go to the log; the caller never shows them to a client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +218,7 @@ pub struct Opened {
     /// What to judge.
     pub outcome: Outcome,
     forward: Forward,
+    unlisted: Option<Unlisted>,
     saved: Saved,
 }
 
@@ -219,6 +227,12 @@ impl Opened {
     #[must_use]
     pub fn forward(&self) -> &Forward {
         &self.forward
+    }
+
+    /// What was wrapped with a key of the gateway where the recipe did not say so.
+    #[must_use]
+    pub fn unlisted(&self) -> Option<&Unlisted> {
+        self.unlisted.as_ref()
     }
 }
 
@@ -257,6 +271,17 @@ impl fmt::Debug for Engine {
 const REQUEST: usize = 0;
 const RESPONSE: usize = 1;
 
+/// What running the request half of a recipe made of a request.
+struct Ran {
+    outcome: Outcome,
+    forward: Forward,
+    lets: run::Lets,
+    /// What was unwrapped with a key of the gateway.
+    used: Vec<Bytes>,
+    /// The gateway keys that opened a value.
+    swapped: Vec<usize>,
+}
+
 impl Engine {
     fn recipe(&self, index: usize) -> Option<&Recipe> {
         self.takeover.recipes().get(index)
@@ -286,6 +311,58 @@ impl Engine {
     pub fn opens_response(&self, request: &Opened) -> bool {
         self.recipe(request.recipe)
             .is_some_and(|recipe| recipe.response.is_some())
+    }
+
+    /// Whether a recipe for `path` unwraps with the gateway's key, so that a request to it has
+    /// to be forwarded with the origin's.
+    #[must_use]
+    pub fn path_swaps(&self, path: &str) -> bool {
+        self.takeover.recipes().iter().any(|recipe| {
+            recipe
+                .when
+                .paths
+                .iter()
+                .any(|pattern| content::path_matches(pattern, path))
+                && recipe.request.iter().any(|half| {
+                    half.items()
+                        .iter()
+                        .flat_map(|item| item.steps.iter())
+                        .any(|step| step.is_swap())
+                })
+        })
+    }
+
+    /// What to forward of a request whose body was not read whole: the keys wrapped for the
+    /// gateway in its headers and address are wrapped again for the origin, and its body goes on
+    /// as it comes. With it, the positions opened that no recipe reads.
+    #[must_use]
+    pub fn forward_unread(&self, chosen: &Chosen<'_>, keys: &Keys<'_>) -> (Forward, Vec<String>) {
+        let request = chosen.request;
+        let original = message(request.query, request.headers, &[]);
+        let Some((index, half)) = self
+            .recipe(chosen.recipe)
+            .and_then(|recipe| Some((chosen.recipe, recipe.request.as_ref()?)))
+        else {
+            let (forward, unlisted) = after_recipe(
+                &original,
+                Forward::default(),
+                &Outcome::Nothing,
+                false,
+                (keys, &[]),
+            );
+            let places = unlisted.map(|unlisted| unlisted.places).unwrap_or_default();
+            return (forward, places);
+        };
+        let fixed = &self.fixed[index][REQUEST];
+        let mut run = Run::new(self, keys, &original, None, fixed);
+        run.unwrap_rest(half);
+        let mut forward = self.forward(half, &original, &mut run, false, fixed, keys);
+        forward.body = None;
+        let used: Vec<Bytes> = run.rewraps.iter().map(run::Rewrap::plain).collect();
+        let (forward, unlisted) =
+            after_recipe(&original, forward, &Outcome::Nothing, false, (keys, &used));
+        let places = unlisted.map(|unlisted| unlisted.places).unwrap_or_default();
+        (forward, places)
     }
 
     /// Whether any recipe opens responses.
@@ -400,25 +477,37 @@ impl Engine {
             } else {
                 Outcome::Failed(Reason::Missing)
             };
+            // A recipe with no request half may still be for a request that wraps a value.
+            let (forward, unlisted) =
+                after_recipe(&original, Forward::default(), &outcome, false, (keys, &[]));
             return Opened {
                 recipe,
                 outcome,
-                forward: Forward::default(),
+                forward,
+                unlisted,
                 saved: Saved {
                     message: original,
                     lets: BTreeMap::new(),
                 },
             };
         };
-        let (mut outcome, forward, lets) =
-            self.run_request(recipe, chosen, half, &original, names, keys);
+        let Ran {
+            mut outcome,
+            forward,
+            lets,
+            used,
+            ..
+        } = self.run_request(recipe, chosen, half, &original, names, keys);
         if ambiguous {
             outcome = Outcome::Failed(Reason::Ambiguous);
         }
+        let data = matches!(half.content, Content::Data(_));
+        let (forward, unlisted) = after_recipe(&original, forward, &outcome, data, (keys, &used));
         Opened {
             recipe,
             outcome,
             forward,
+            unlisted,
             saved: Saved {
                 message: original,
                 lets,
@@ -434,7 +523,7 @@ impl Engine {
         original: &Message,
         names: Option<Names>,
         keys: &Keys<'_>,
-    ) -> (Outcome, Forward, run::Lets) {
+    ) -> Ran {
         let mut run = Run::new(self, keys, original, None, &self.fixed[index][REQUEST]);
         run.reading = Reading::with_names(original, names);
         run.compute(half);
@@ -480,7 +569,18 @@ impl Engine {
             (None, Some(judged)) => Outcome::Opened(judged),
             (None, None) => Outcome::Nothing,
         };
-        (outcome, forward, run.lets)
+        let swapped = run
+            .rewraps
+            .iter()
+            .filter_map(run::Rewrap::opened_by)
+            .collect();
+        Ran {
+            outcome,
+            forward,
+            used: run.rewraps.iter().map(run::Rewrap::plain).collect(),
+            lets: run.lets,
+            swapped,
+        }
     }
 
     /// The original message with the unwrapped keys wrapped for the origin.
@@ -528,17 +628,7 @@ impl Engine {
                 }
             }
         }
-        Forward {
-            headers: changed
-                .headers
-                .iter()
-                .zip(&original.headers)
-                .filter(|(new, old)| new.1 != old.1)
-                .map(|(new, _)| new.clone())
-                .collect(),
-            query: (changed.query != original.query).then_some(changed.query),
-            body: (changed.body != original.body).then_some(changed.body),
-        }
+        differences(original, changed)
     }
 
     /// Opens the response of an opened request.
@@ -607,6 +697,108 @@ impl Engine {
             Ok(content) => Answer::Opened(content),
             Err(reason) => Answer::Failed(reason),
         }
+    }
+}
+
+/// What to forward of a request on a site whose pages wrap with keys of the gateway, where no
+/// recipe is for it: each value so wrapped is wrapped again for the origin. With it, what the
+/// judge may read of them.
+#[must_use]
+pub fn open_unlisted(request: &Request<'_>, keys: &Keys<'_>) -> (Forward, Option<Unlisted>) {
+    let original = message(request.query, request.headers, request.body);
+    after_recipe(
+        &original,
+        Forward::default(),
+        &Outcome::Nothing,
+        false,
+        (keys, &[]),
+    )
+}
+
+/// Looks for values wrapped with a key of the gateway where the recipe did not: on what goes to
+/// the origin, after the recipe's own changes, and on what the judge is given. The content a
+/// recipe opened from `data` is not looked at again, as it goes on as it came.
+fn after_recipe(
+    original: &Message,
+    forward: Forward,
+    outcome: &Outcome,
+    data: bool,
+    (keys, used): (&Keys<'_>, &[Bytes]),
+) -> (Forward, Option<Unlisted>) {
+    if keys.swap.is_empty() {
+        return (forward, None);
+    }
+    let mut look = Look::new(keys.swap, used);
+    let sent = look.walk(&applied(original, forward), false);
+    let places = sent.places;
+    let (view, opened_body) = match outcome {
+        // One that does not open is judged by nothing of it.
+        Outcome::Failed(_) => (None, false),
+        Outcome::Nothing => (Some(original.clone()), false),
+        Outcome::Opened(judged) => {
+            let mut view = original.clone();
+            if let Some(body) = &judged.body {
+                view.body = body.to_vec();
+            }
+            if let Some(query) = &judged.query {
+                view.query.clone_from(query);
+            }
+            (Some(view), data)
+        }
+    };
+    let mut unlisted = Unlisted {
+        places,
+        ..Unlisted::default()
+    };
+    if let Some(view) = view {
+        let read = look.walk(&view, opened_body);
+        unlisted.headers = read.headers;
+        unlisted.judged = Judged {
+            body: (read.judged.body != view.body).then(|| Zeroizing::new(read.judged.body)),
+            content_type: read.content_type,
+            query: (read.judged.query != view.query).then_some(read.judged.query),
+        };
+    }
+    (
+        differences(original, sent.forward),
+        (!unlisted.places.is_empty()).then_some(unlisted),
+    )
+}
+
+/// `original` with the changes of `forward`.
+fn applied(original: &Message, forward: Forward) -> Message {
+    let mut changed = original.clone();
+    for (name, value) in forward.headers {
+        let name = message::header_name(&name);
+        if let Some(header) = changed
+            .headers
+            .iter_mut()
+            .find(|(header, _)| message::header_name(header) == name)
+        {
+            header.1 = value;
+        }
+    }
+    if let Some(query) = forward.query {
+        changed.query = query;
+    }
+    if let Some(body) = forward.body {
+        changed.body = body;
+    }
+    changed
+}
+
+/// What differs from `original` in `changed`.
+fn differences(original: &Message, changed: Message) -> Forward {
+    Forward {
+        headers: changed
+            .headers
+            .iter()
+            .zip(&original.headers)
+            .filter(|(new, old)| new.1 != old.1)
+            .map(|(new, _)| new.clone())
+            .collect(),
+        query: (changed.query != original.query).then_some(changed.query),
+        body: (changed.body != original.body).then_some(changed.body),
     }
 }
 

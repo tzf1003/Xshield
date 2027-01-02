@@ -238,7 +238,7 @@ GET /api/patients ──响应里出现 id=7──┐
 |---|---|
 | `entry` / `bypass` | 命中的入口、绕过模式原文（不止是布尔值，界面要显示“命中 `/share/*`”） |
 | `refused` | 网关自己回的错误码：`unauthenticated`（401）、`forbidden`（403）、`rate_limited`（429，Jev 调用限额用完）、`body_not_inspectable`（413，站点设了 `on_body_over_limit: reject` 且请求体超过 1 MiB；旧记录同。403：应用加密的请求没解开）、`unknown_site`（404） |
-| `takeover` | 请求对上[接管配方](03-admin-config-audit.md#324-加密流量接管)时写：`recipe` 是配方名，`request` 是 `opened`、`none` 或没解开的原因代码。没有配方或已暂停时不写 |
+| `takeover` | 请求对上[接管配方](03-admin-config-audit.md#324-加密流量接管)时写：`recipe` 是配方名，`request` 是 `opened`、`none`、`not_judged` 或没解开的原因代码，`rewrapped` 表示转发时把钥匙换回了源站的，`unlisted` 是没有配方说到而打开了的位置名（最多 8 个，有它而没有配方时 `recipe`、`request` 不写）。没有可写的时不写；放行路径和暂停的站点只在换回钥匙时写 |
 | `values[]` | 请求里拆出的**全部**值，按提取顺序，含惰性值（`inert: true`），不设数量上限（[01 §1.3](01-request-flow.md#13-请求值)）；记录写出前按 7.4.4 裁剪 |
 | `values[].kind` | `reference` / `route` / `privilege` / `input` / `header`（请求头或 Cookie 的值，位置 `header.<名>` / `cookie.<名>`），与 `state` 里的 `kind` 同一函数（`values::value_kind`） |
 | `values[].at`、`key`、`slot` | 位置、键名和位置标识超过 256 字节（`TRACE_NAME_BYTES_MAX`）时截到 256 字节，不切断字符；`values[].at_len` 记截断前的 `at` 长度（字节），只用于显示“已裁剪”，判定不看它。来源的字段名和请求不截，因为 `seen_as` 要逐字相同 |
@@ -686,6 +686,21 @@ CREATE INDEX site_secrets_site_idx ON site_secrets (site);
 
 钥匙单独存表：放进 `site_configs.spec` 会跟着历史版本和接口返回到处走。行写进去就不改也不删：换钥匙是新增一行，删除站点时也保留，因为历史版本仍指着它们，重建同名站点后还能回滚到那些版本。钥匙与站点配置在同一个事务里写入。
 
+迁移 `0018_site_swap_keys.sql` 增加网关自己的钥匙对，源站的每一把可换公钥一对：
+
+```sql
+CREATE TABLE site_swap_keys (
+    site    text NOT NULL,
+    id      text NOT NULL CHECK (id ~ '^[0-9a-f]{16}$'),      -- the gateway's public key
+    origin  text NOT NULL CHECK (origin ~ '^[0-9a-f]{16}$'),  -- the origin's public key
+    sealed  bytea NOT NULL,  -- the origin's public key, the gateway's private key, where it was
+    made_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (site, id)
+);
+```
+
+指纹是公钥字节（RSA 是 DER，SM2 是 64 字节的点）SHA-256 的前 16 位十六进制。`sealed` 用 `XSHIELD_CONTEXT_KEY_HEX` 派生的 AES-256-GCM，附加数据是 `site_swap_keys.sealed`、站点名和 `id`，里面是源站的公钥、网关的私钥和公钥所在位置。网关载入站点的每一行；删除站点时一起删（它只对开着的页面有用，页面随站点一起失效）。
+
 与 PR #73 草稿的差异：`site_config_history` 从“修改前 / 修改后”改为“版本号 + 全文 + 变更类型 + 备注”；`decision_log` 加列、分区；新增 `edge_status`、`jev_prompts`。网关与控制面之间的表契约以本节为准，`crates/xshield-edge/tests/postgres.rs` 的建表语句随之更新。
 
 迁移 `0011_function_evidence.sql`（功能的学习证据，见 [7.9.19](#7919-功能的学习证据与管理档提议)）只把 `object_response_evidence_kind_check` 换成允许四个功能类型（`function`、`function_anon`、`function_admin`、`function_refused`）的约束，并更新表和列的注释；不建表、不回填、不改其他约束。已应用的迁移不改动，`_sqlx_migrations` 的校验和因此不变。
@@ -997,7 +1012,8 @@ CREATE INDEX site_secrets_site_idx ON site_secrets (site);
 
 - `spec.takeover.secrets` 里写着的编号沿用已有钥匙；`takeover_secrets` 里的每一项得到新编号，替换同名的旧编号。钥匙是 1 字节到 16 KiB 的文字，不含 NUL，首尾空白去掉，每站最多 64 个名字。
 - 保存前用全部钥匙试载一次配方，载不进就不保存；`validate` 做同样检查但不写库。回滚到带接管的版本时先做同样检查。
-- 失败返回 400 `SITE_CONFIG_TAKEOVER_INVALID`，`field` 指出哪一项（如 `takeover.recipes[0].request.data`、`takeover.secrets.k`），`reason` 取 `shape`、`name`、`limit`、`syntax`、`undefined`、`cycle`、`literal_key`、`misplaced`、`parts`、`not_supported`、`secret_unused`、`secret_missing`、`secret_invalid`、`secret_unknown`（编号不属于本站点）、`secret_unreadable`（换过 `XSHIELD_CONTEXT_KEY_HEX`，需重新填写）。
+- `spec.takeover.swap` 里的每一把源站公钥，保存和回滚时控制面做一对网关自己的钥匙（已经有可打开的就沿用），加密后和配置在同一个事务里写进 `site_swap_keys`（迁移 `0018_site_swap_keys.sql`）。从 `swap` 里去掉一项不删它的行；删除站点时一起删。`validate` 不生成钥匙。接口返回、历史版本和日志里都没有网关的私钥。
+- 失败返回 400 `SITE_CONFIG_TAKEOVER_INVALID`，`field` 指出哪一项（如 `takeover.recipes[0].request.data`、`takeover.secrets.k`），`reason` 取 `shape`、`name`、`limit`、`syntax`、`undefined`、`cycle`、`literal_key`、`misplaced`、`parts`、`key_invalid`（`takeover.swap[i].key` 不是可换的公钥：RSA 的 512 到 4096 位公钥，或 SM2 曲线上的点）、`secret_unused`、`secret_missing`、`secret_invalid`、`secret_unknown`（编号不属于本站点）、`secret_unreadable`（换过 `XSHIELD_CONTEXT_KEY_HEX`，需重新填写）。
 - 控制面没有设置 `XSHIELD_CONTEXT_KEY_HEX` 时，带钥匙的配置返回 503 `SITE_SECRET_UNAVAILABLE`，其他站点不受影响。
 - 网关载入时取不到或解不开钥匙报 `SITE_SECRET_UNREADABLE`，配方或钥匙不对报 `SITE_CONFIG_TAKEOVER_INVALID`；两种情况都继续用旧版本，每 5 秒再试。
 

@@ -35,6 +35,12 @@ const ROUNDS_MAX: u32 = 1_000_000;
 const SECRETS_MAX: usize = 64;
 const SECRET_ID_LEN: usize = 32;
 const DERIVED_BYTES_MAX: usize = 64;
+const SWAPS_MAX: usize = 16;
+const PAGE_KEYS_MAX: usize = 4;
+const PLACE_BYTES_MAX: usize = 512;
+/// The base64 of the DER public key of an RSA key of 512 to 4096 bits, with room to spare.
+const RSA_KEY_CHARS: std::ops::RangeInclusive<usize> = 100..=1_000;
+const SM2_KEY_CHARS: usize = 128;
 
 /// Why a recipe section was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -689,6 +695,71 @@ impl Takeover {
     }
 }
 
+/// Where a page keeps a key that the gateway reads or replaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyPlace {
+    /// Written in the page itself.
+    Html,
+    /// In the script served at this path.
+    Script(String),
+    /// In the answer of the API at this path.
+    Answer {
+        /// The path of the API.
+        path: String,
+        /// The dotted position of the key in the answer; the whole answer when `None`.
+        at: Option<String>,
+    },
+}
+
+impl KeyPlace {
+    /// The text of `in`.
+    #[must_use]
+    pub fn written(&self) -> String {
+        match self {
+            Self::Html => "html".to_owned(),
+            Self::Script(path) => format!("script:{path}"),
+            Self::Answer { path, .. } => format!("answer:{path}"),
+        }
+    }
+}
+
+/// The public key of the origin that the gateway stands in for, as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublicKey {
+    /// The DER of an RSA public key in base64, on one line.
+    Rsa(String),
+    /// An SM2 public point: 128 lower case hex digits, without the leading `04`.
+    Sm2(String),
+}
+
+impl PublicKey {
+    /// The text of `key`.
+    #[must_use]
+    pub fn written(&self) -> &str {
+        match self {
+            Self::Rsa(text) | Self::Sm2(text) => text,
+        }
+    }
+}
+
+/// A public key of the origin that a page wraps with, which the gateway swaps for its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwapEntry {
+    /// Where the page keeps it.
+    pub place: KeyPlace,
+    /// The origin's public key.
+    pub key: PublicKey,
+}
+
+/// A private key of the page's own, which opens its responses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageEntry {
+    /// Where the page keeps it.
+    pub place: KeyPlace,
+    /// The name of the secret that holds it.
+    pub key: String,
+}
+
 /// The `takeover` section of a site: the recipes, and which stored secret each name stands for.
 ///
 /// A secret is listed by the id under which the control plane stored it; its text is never part of
@@ -698,6 +769,8 @@ impl Takeover {
 pub struct SiteTakeover {
     takeover: Takeover,
     secrets: BTreeMap<String, String>,
+    swap: Vec<SwapEntry>,
+    page: Vec<PageEntry>,
     paused: bool,
 }
 
@@ -708,6 +781,22 @@ impl Serialize for SiteTakeover {
         if !self.secrets.is_empty() {
             section.serialize_entry("secrets", &self.secrets)?;
         }
+        if !self.swap.is_empty() {
+            let swap: Vec<WrittenKey<'_>> = self
+                .swap
+                .iter()
+                .map(|entry| WrittenKey::new(&entry.place, entry.key.written()))
+                .collect();
+            section.serialize_entry("swap", &swap)?;
+        }
+        if !self.page.is_empty() {
+            let page: Vec<WrittenKey<'_>> = self
+                .page
+                .iter()
+                .map(|entry| WrittenKey::new(&entry.place, &entry.key))
+                .collect();
+            section.serialize_entry("page", &page)?;
+        }
         if self.paused {
             section.serialize_entry("paused", &true)?;
         }
@@ -716,8 +805,8 @@ impl Serialize for SiteTakeover {
 }
 
 impl SiteTakeover {
-    /// Parses and validates a section:
-    /// `{"recipes": [...], "secrets": {"name": "id"}, "paused": false}`.
+    /// Parses and validates a section: `{"recipes": [...], "secrets": {"name": "id"},
+    /// "swap": [...], "page": [...], "paused": false}`.
     ///
     /// # Errors
     /// [`TakeoverError`] names the first invalid item.
@@ -727,6 +816,8 @@ impl SiteTakeover {
         let mut section = members(&raw, "section")?;
         let list = section.require("recipes")?;
         let listed = section.take("secrets");
+        let swapped = section.take("swap");
+        let paged = section.take("page");
         let paused = match section.take("paused") {
             Some(raw) => serde_json::from_str(raw.get())
                 .map_err(|_| error("paused", TakeoverReason::Shape))?,
@@ -745,11 +836,22 @@ impl SiteTakeover {
                 secrets.insert(name, id);
             }
         }
+        let swap = match swapped {
+            Some(raw) => swap_entries(&raw)?,
+            None => Vec::new(),
+        };
+        let page = match paged {
+            Some(raw) => page_entries(&raw)?,
+            None => Vec::new(),
+        };
         let section = Self {
             takeover,
             secrets,
+            swap,
+            page,
             paused,
         };
+        section.check_keys_are_configured()?;
         section.check_secrets()?;
         Ok(section)
     }
@@ -771,7 +873,7 @@ impl SiteTakeover {
         if self.secrets.len() > SECRETS_MAX {
             return Err(error("secrets", TakeoverReason::Limit));
         }
-        let used = self.takeover.secret_names();
+        let used = self.secret_names();
         for (name, id) in &self.secrets {
             let at = format!("secrets.{name}");
             let is_id = id.len() == SECRET_ID_LEN
@@ -788,10 +890,55 @@ impl SiteTakeover {
         Ok(())
     }
 
+    // A recipe that unwraps with a key of the gateway's or of the page needs one to be named.
+    fn check_keys_are_configured(&self) -> Result<(), TakeoverError> {
+        let uses = |wanted: &dyn Fn(&PrivateKey) -> bool| {
+            self.takeover.recipes.iter().any(|recipe| {
+                [&recipe.request, &recipe.response]
+                    .into_iter()
+                    .flatten()
+                    .flat_map(Half::items)
+                    .any(|item| {
+                        item.steps.iter().any(|step| match step {
+                            Step::Rsa { key, .. } | Step::Sm2 { key, .. } => wanted(key),
+                            _ => false,
+                        })
+                    })
+            })
+        };
+        if self.swap.is_empty() && uses(&|key| *key == PrivateKey::Swap) {
+            return Err(error("swap", TakeoverReason::Parts));
+        }
+        if self.page.is_empty() && uses(&|key| *key == PrivateKey::Page) {
+            return Err(error("page", TakeoverReason::Parts));
+        }
+        Ok(())
+    }
+
     /// The recipes.
     #[must_use]
     pub fn takeover(&self) -> &Takeover {
         &self.takeover
+    }
+
+    /// The public keys of the origin that the pages wrap with.
+    #[must_use]
+    pub fn swap(&self) -> &[SwapEntry] {
+        &self.swap
+    }
+
+    /// The private keys of the pages' own.
+    #[must_use]
+    pub fn page(&self) -> &[PageEntry] {
+        &self.page
+    }
+
+    /// Every secret name in use: by a recipe, or as a page's private key.
+    #[must_use]
+    pub fn secret_names(&self) -> BTreeSet<&str> {
+        let mut names = self.takeover.secret_names();
+        names.extend(self.page.iter().map(|entry| entry.key.as_str()));
+        names
     }
 
     /// Whether opening is switched off. The section still keeps the site away from external
@@ -806,6 +953,125 @@ impl SiteTakeover {
     pub fn secrets(&self) -> &BTreeMap<String, String> {
         &self.secrets
     }
+}
+
+#[derive(Serialize)]
+struct WrittenKey<'a> {
+    #[serde(rename = "in")]
+    place: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at: Option<&'a str>,
+    key: &'a str,
+}
+
+impl<'a> WrittenKey<'a> {
+    fn new(place: &'a KeyPlace, key: &'a str) -> Self {
+        let at = match place {
+            KeyPlace::Answer { at, .. } => at.as_deref(),
+            KeyPlace::Html | KeyPlace::Script(_) => None,
+        };
+        Self {
+            place: place.written(),
+            at,
+            key,
+        }
+    }
+}
+
+fn swap_entries(written: &RawValue) -> Result<Vec<SwapEntry>, TakeoverError> {
+    let list = array(written, "swap")?;
+    if list.len() > SWAPS_MAX {
+        return Err(error("swap", TakeoverReason::Limit));
+    }
+    list.iter()
+        .enumerate()
+        .map(|(index, raw)| {
+            let at = format!("swap[{index}]");
+            let (place, key) = keyed(raw, &at)?;
+            let key = public_key(&key)
+                .ok_or_else(|| error(&format!("{at}.key"), TakeoverReason::Syntax))?;
+            Ok(SwapEntry { place, key })
+        })
+        .collect()
+}
+
+fn page_entries(written: &RawValue) -> Result<Vec<PageEntry>, TakeoverError> {
+    let list = array(written, "page")?;
+    if list.len() > PAGE_KEYS_MAX {
+        return Err(error("page", TakeoverReason::Limit));
+    }
+    list.iter()
+        .enumerate()
+        .map(|(index, raw)| {
+            let at = format!("page[{index}]");
+            let (place, key) = keyed(raw, &at)?;
+            if !identifier(&key) {
+                return Err(error(&format!("{at}.key"), TakeoverReason::Name));
+            }
+            Ok(PageEntry { place, key })
+        })
+        .collect()
+}
+
+/// The place and key of one `swap` or `page` entry.
+fn keyed(raw: &RawValue, at: &str) -> Result<(KeyPlace, String), TakeoverError> {
+    let mut entry = members(raw, at)?;
+    let written = string(&entry.require("in")?, &format!("{at}.in"))?;
+    let position = match entry.take("at") {
+        Some(raw) => Some(string(&raw, &format!("{at}.at"))?),
+        None => None,
+    };
+    let key = string(&entry.require("key")?, &format!("{at}.key"))?;
+    entry.finish()?;
+    let place = key_place(&written, position)
+        .ok_or_else(|| error(&format!("{at}.in"), TakeoverReason::Syntax))?;
+    Ok((place, key))
+}
+
+/// `html`, `script:<path>` or `answer:<path>`; only an answer has a position inside it.
+fn key_place(written: &str, position: Option<String>) -> Option<KeyPlace> {
+    let path = |text: &str| {
+        (text.len() <= PLACE_BYTES_MAX
+            && text.starts_with('/')
+            && !text
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '?' || c == '#'))
+        .then(|| text.to_owned())
+    };
+    let dotted =
+        |text: &str| text.len() <= PLACE_BYTES_MAX && text.split('.').all(|part| !part.is_empty());
+    match written.split_once(':') {
+        None if written == "html" && position.is_none() => Some(KeyPlace::Html),
+        Some(("script", rest)) if position.is_none() => path(rest).map(KeyPlace::Script),
+        Some(("answer", rest)) if position.as_deref().is_none_or(dotted) => {
+            path(rest).map(|path| KeyPlace::Answer { path, at: position })
+        }
+        _ => None,
+    }
+}
+
+/// An SM2 point in hex, with or without the leading `04` that pages write, or else the base64 of
+/// an RSA key, as PEM or on one line. Whether it is a key at all, and of a size that is accepted,
+/// is for whoever uses it to tell.
+fn public_key(written: &str) -> Option<PublicKey> {
+    let text = written.trim();
+    let point = text
+        .strip_prefix("04")
+        .filter(|point| point.len() == SM2_KEY_CHARS)
+        .unwrap_or(text);
+    if point.len() == SM2_KEY_CHARS && point.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Some(PublicKey::Sm2(point.to_ascii_lowercase()));
+    }
+    let compact: String = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("-----"))
+        .flat_map(str::chars)
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let base64 = compact
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='));
+    (base64 && RSA_KEY_CHARS.contains(&compact.len())).then_some(PublicKey::Rsa(compact))
 }
 
 fn error(at: &str, reason: TakeoverReason) -> TakeoverError {

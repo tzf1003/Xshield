@@ -571,3 +571,127 @@ fn a_secret_entry_that_is_not_valid_is_named_without_its_text() {
     assert_eq!(error.field(), "takeover");
     assert_eq!(error.reason.code(), "shape");
 }
+
+/// A recipe that unwraps with the gateway's key, and answers with the page's.
+fn swapping(extra: &str) -> String {
+    format!(
+        r#"{{"recipes":[{{"name":"r","when":{{"path":["/api/*"]}},
+            "request":{{"let":{{"key":"header:k | base64 | rsa-pkcs1 swap"}},"data":"body | base64 | aes-ecb key"}},
+            "response":{{"let":{{"key":"header:k | base64 | rsa-pkcs1 page"}},"data":"body | base64 | aes-ecb key"}}}}]{extra}}}"#
+    )
+}
+
+#[test]
+fn a_site_section_names_the_keys_the_gateway_swaps_and_the_pages_own() {
+    let base64 = "M".repeat(128);
+    let pem = format!("-----BEGIN PUBLIC KEY-----\\n{base64}\\n-----END PUBLIC KEY-----\\n");
+    let sm2 = "AB".repeat(64);
+    let text = swapping(&format!(
+        r#","swap":[{{"in":"script:/assets/user","key":"{pem}"}},
+            {{"in":"answer:/api/key","at":"data.key","key":"{sm2}"}},{{"in":"html","key":"{base64}"}}],
+            "page":[{{"in":"script:/assets/user","key":"pagekey"}}]"#
+    ));
+    let section = SiteTakeover::from_json(&text).expect("valid");
+    // The key of a page is a secret in use, and is written on one line.
+    assert_eq!(
+        section.secret_names().into_iter().collect::<Vec<_>>(),
+        ["pagekey"]
+    );
+    assert_eq!(section.swap()[0].key, PublicKey::Rsa(base64.clone()));
+    assert_eq!(
+        section.swap()[1].key,
+        PublicKey::Sm2(sm2.to_ascii_lowercase())
+    );
+    // The form a page keeps, with the leading `04`, is kept as the same key.
+    let headed = SiteTakeover::from_json(&text.replace(&sm2, &format!("04{sm2}"))).expect("valid");
+    assert_eq!(headed.swap()[1].key, section.swap()[1].key);
+    assert_eq!(
+        section.swap()[1].place,
+        KeyPlace::Answer {
+            path: "/api/key".to_owned(),
+            at: Some("data.key".to_owned())
+        }
+    );
+    assert_eq!(section.swap()[2].place, KeyPlace::Html);
+    assert_eq!(section.page()[0].key, "pagekey");
+    let written = serde_json::to_string(&section).expect("json");
+    assert_eq!(
+        SiteTakeover::from_json(&written).expect("read back"),
+        section
+    );
+    let id = "0".repeat(32);
+    let secrets = BTreeMap::from([("pagekey".to_owned(), id)]);
+    section.with_secrets(secrets).expect("the page uses it");
+}
+
+#[test]
+fn a_swap_or_page_entry_that_is_not_valid_is_named() {
+    let key = "M".repeat(128);
+    let page = r#""page":[{"in":"html","key":"p"}]"#;
+    let swap = format!(r#""swap":[{{"in":"html","key":"{key}"}}]"#);
+    let entry = |place: &str| format!(r#""swap":[{{{place},"key":"{key}"}}],{page}"#);
+    let many = |count: usize, item: &str| vec![item; count].join(",");
+    let one = format!(r#"{{"in":"html","key":"{key}"}}"#);
+    for (extra, at, reason) in [
+        // The recipes use both kinds of key.
+        (page.to_owned(), "swap", TakeoverReason::Parts),
+        (swap.clone(), "page", TakeoverReason::Parts),
+        (
+            entry(r#""in":"style""#),
+            "swap[0].in",
+            TakeoverReason::Syntax,
+        ),
+        (
+            entry(r#""in":"script:assets""#),
+            "swap[0].in",
+            TakeoverReason::Syntax,
+        ),
+        (
+            entry(r#""in":"script:/a?b""#),
+            "swap[0].in",
+            TakeoverReason::Syntax,
+        ),
+        (
+            entry(r#""in":"html","at":"a""#),
+            "swap[0].in",
+            TakeoverReason::Syntax,
+        ),
+        (
+            entry(r#""in":"answer:/a","at":"a..b""#),
+            "swap[0].in",
+            TakeoverReason::Syntax,
+        ),
+        (
+            entry(r#""in":"html","of":1"#),
+            "swap[0]",
+            TakeoverReason::Shape,
+        ),
+        (
+            format!(r#""swap":[{{"in":"html","key":"short"}}],{page}"#),
+            "swap[0].key",
+            TakeoverReason::Syntax,
+        ),
+        (
+            format!(r#""swap":[{}],{page}"#, many(17, &one)),
+            "swap",
+            TakeoverReason::Limit,
+        ),
+        (
+            format!(
+                r#"{swap},"page":[{}]"#,
+                many(5, r#"{"in":"html","key":"p"}"#)
+            ),
+            "page",
+            TakeoverReason::Limit,
+        ),
+        (
+            format!(r#"{swap},"page":[{{"in":"html","key":"a key"}}]"#),
+            "page[0].key",
+            TakeoverReason::Name,
+        ),
+    ] {
+        let text = swapping(&format!(",{extra}"));
+        let error = SiteTakeover::from_json(&text).expect_err("rejected");
+        assert_eq!((error.at.as_str(), error.reason), (at, reason), "{extra}");
+    }
+}

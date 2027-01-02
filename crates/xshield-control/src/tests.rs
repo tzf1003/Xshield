@@ -1206,8 +1206,8 @@ fn refused_takeovers(
         ),
         (
             json!({"spec": takeover_site(name, "json:d | base64 | rsa-pkcs1 swap")}),
-            "takeover.recipes[0].request",
-            "not_supported",
+            "takeover.swap",
+            "parts",
         ),
     ]
 }
@@ -1265,4 +1265,206 @@ async fn a_takeover_that_would_not_load_is_refused_naming_the_item_and_stores_no
         &json!({"expected_version": 1}),
     );
     assert_eq!(send(&app, request).await.status(), StatusCode::OK);
+}
+
+/// The origin's public key and private key of a protocol of the engine's test data.
+fn origin_pair(vector: &str) -> (String, String) {
+    let data: Value = serde_json::from_str(vector).expect("test data");
+    let pair = &data["keys"]["swap"][0];
+    let text = |name: &str| pair[name].as_str().expect("a key").to_owned();
+    (text("origin"), text("originPrivate"))
+}
+
+/// A site whose pages wrap a key with the origin's `key`, and open answers with their own.
+fn swapping_site(name: &str, key: &str) -> Value {
+    let mut spec = takeover_site(name, "body | base64 | aes-ecb key");
+    let recipe = &mut spec["takeover"]["recipes"][0];
+    recipe["request"]["let"] = json!({"key": "header:k | base64 | rsa-pkcs1 swap"});
+    recipe["response"] = json!({
+        "let": {"key": "header:k | base64 | rsa-pkcs1 page"},
+        "data": "body | base64 | aes-ecb key"
+    });
+    spec["takeover"]["swap"] = json!([{"in": "html", "key": key}]);
+    spec["takeover"]["page"] = json!([{"in": "html", "key": "pagekey"}]);
+    spec
+}
+
+async fn swap_rows(pool: &PgPool, site: &str) -> Vec<(String, String)> {
+    sqlx::query_as("SELECT id, origin FROM site_swap_keys WHERE site = $1 ORDER BY made_at, id")
+        .bind(site)
+        .fetch_all(pool)
+        .await
+        .expect("rows")
+}
+
+/// The gateway's private keys of a site, as the sealed rows hold them.
+async fn gateway_private_keys(state: &Arc<ControlState>, site: &str) -> Vec<String> {
+    let sealer = state.key_sealer.as_ref().expect("a context secret");
+    xshield_postgres::site_swap_store::load(&state.pool, site)
+        .await
+        .expect("rows")
+        .iter()
+        .map(|row| {
+            let text = xshield_postgres::site_swap_store::open(sealer, site, row).expect("open");
+            let pair: Value = serde_json::from_str(&text).expect("a pair");
+            pair["gateway"].as_str().expect("the key").to_owned()
+        })
+        .collect()
+}
+
+/// A page key has to be an RSA private key, and a key to swap a public key.
+async fn refuses_keys_that_do_not_fit(
+    state: &Arc<ControlState>,
+    site: &str,
+    origin: &str,
+    page_private: &str,
+) {
+    let app = router(Arc::clone(state));
+    let cookie = session_cookie(state);
+    let not_a_key = "M".repeat(128);
+    for (key, texts, field, reason) in [
+        (
+            origin,
+            json!({"pagekey": "text"}),
+            "takeover.secrets.pagekey",
+            "secret_invalid",
+        ),
+        (
+            origin,
+            json!({}),
+            "takeover.secrets.pagekey",
+            "secret_missing",
+        ),
+        (
+            &not_a_key,
+            json!({"pagekey": page_private}),
+            "takeover.swap[0].key",
+            "key_invalid",
+        ),
+    ] {
+        let body = json!({"spec": swapping_site(site, key), "takeover_secrets": texts});
+        let request = json_request("POST", "/api/sites", Some(&cookie), &body);
+        let (status, refusal) = exchange(&app, request, page_private).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
+        assert_eq!(
+            (&refusal["field"], &refusal["reason"]),
+            (&json!(field), &json!(reason))
+        );
+    }
+}
+
+/// Under another context secret the stored pairs do not open, and a save makes one anew.
+async fn makes_a_pair_anew_under_another_secret(
+    uri: &str,
+    site: &str,
+    origin: &str,
+    page_private: &str,
+) {
+    let other = sealing_state(8).await;
+    let app = router(Arc::clone(&other));
+    let cookie = session_cookie(&other);
+    let mut body = json!({"spec": swapping_site(site, origin), "expected_version": 6});
+    body["takeover_secrets"] = json!({"pagekey": page_private});
+    let request = json_request("PUT", uri, Some(&cookie), &body);
+    let (status, answer) = exchange(&app, request, page_private).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(swap_rows(&other.pool, site).await.len(), 3);
+}
+
+#[tokio::test]
+#[ignore = "requires a reachable PostgreSQL database (XSHIELD_DATABASE_URL)"]
+async fn each_swapped_origin_key_keeps_one_pair_of_the_gateways_own() {
+    let (first, page_private) = origin_pair(include_str!(
+        "../../xshield-judge/tests/data/takeover/b1.json"
+    ));
+    let (second, _) = origin_pair(include_str!(
+        "../../xshield-judge/tests/data/takeover/b2.json"
+    ));
+    let state = sealing_state(7).await;
+    let app = router(Arc::clone(&state));
+    let cookie = session_cookie(&state);
+    let name = format!("swap-{}", std::process::id());
+    let uri = format!("/api/sites/{name}");
+    let post = |uri: &str, body: Value| json_request("POST", uri, Some(&cookie), &body);
+    let put = |body: Value| json_request("PUT", &uri, Some(&cookie), &body);
+    let secrets = json!({"pagekey": page_private});
+
+    refuses_keys_that_do_not_fit(&state, &name, &first, &page_private).await;
+    let body = json!({"spec": swapping_site(&name, &first), "takeover_secrets": secrets});
+    let (status, report) = exchange(
+        &app,
+        post("/api/sites/validate", body.clone()),
+        &page_private,
+    )
+    .await;
+    assert_eq!(
+        (status, &report["valid"]),
+        (StatusCode::OK, &json!(true)),
+        "{report}"
+    );
+    assert!(
+        swap_rows(&state.pool, &name).await.is_empty(),
+        "checking made a pair"
+    );
+
+    let (status, site) = exchange(&app, post("/api/sites", body), &page_private).await;
+    assert_eq!(status, StatusCode::CREATED, "{site}");
+    let made = swap_rows(&state.pool, &name).await;
+    assert_eq!(made.len(), 1);
+    let id = site["spec"]["takeover"]["secrets"]["pagekey"].clone();
+    let spec = |key: &str| {
+        let mut spec = swapping_site(&name, key);
+        spec["takeover"]["secrets"] = json!({"pagekey": id});
+        spec
+    };
+
+    // A stale version makes no row; the same origin key keeps its pair.
+    let outdated = json!({"spec": spec(&second), "expected_version": 0});
+    let (status, _) = exchange(&app, put(outdated), &page_private).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(swap_rows(&state.pool, &name).await, made);
+    for (version, key, rows) in [(1, &first, 1), (2, &second, 2), (3, &first, 2)] {
+        let body = json!({"spec": spec(key), "expected_version": version});
+        let (status, answer) = exchange(&app, put(body), &page_private).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(swap_rows(&state.pool, &name).await.len(), rows, "{version}");
+        assert_eq!(swap_rows(&state.pool, &name).await[0], made[0]);
+    }
+
+    // Removing the section keeps the pairs for the pages that are open.
+    let plain = takeover_site(&name, "body | base64");
+    let body = json!({"spec": plain, "expected_version": 4});
+    let (status, _) = exchange(&app, put(body), &page_private).await;
+    assert_eq!(status, StatusCode::OK);
+    let rollback = json!({"to_version": 1, "expected_version": 5});
+    let (status, answer) = exchange(
+        &app,
+        post(&format!("{uri}/rollback"), rollback),
+        &page_private,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(swap_rows(&state.pool, &name).await.len(), 2);
+
+    // The private keys are in no answer and no configuration.
+    let (_, history) = exchange(
+        &app,
+        get(&format!("{uri}/versions"), Some(&cookie)),
+        &page_private,
+    )
+    .await;
+    for private in gateway_private_keys(&state, &name).await {
+        assert!(!history.to_string().contains(&private));
+        assert!(!answer.to_string().contains(&private));
+    }
+
+    makes_a_pair_anew_under_another_secret(&uri, &name, &first, &page_private).await;
+    let deleted = json_request(
+        "DELETE",
+        &uri,
+        Some(&cookie),
+        &json!({"expected_version": 7}),
+    );
+    assert_eq!(send(&app, deleted).await.status(), StatusCode::OK);
+    assert!(swap_rows(&state.pool, &name).await.is_empty());
 }
