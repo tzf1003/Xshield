@@ -642,8 +642,12 @@ pub struct TraceAuthorization {
 pub struct TraceTakeover {
     /// The recipe's name.
     pub recipe: String,
-    /// `opened`, `none` (nothing was encrypted), or the code of why it did not open.
+    /// `opened`, `none` (nothing was encrypted), the code of why it did not open, or
+    /// `not_judged` (a bypassed path or a paused takeover, where only keys are handled).
     pub request: String,
+    /// A key the page wrapped for the gateway was wrapped again for the origin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rewrapped: bool,
 }
 
 /// The trace of one decision.

@@ -180,7 +180,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["recipes"],
-      "description": "加密流量接管配方（docs/03 3.2）：应用自己加密请求和返回时，网关按它读出明文。网关解开对得上配方的请求和返回，按明文判断和学习，转发的内容不改。开了这一节的站点，内容不发给外部模型。步骤的写法以网关代码为准。",
+      "description": "加密流量接管配方（docs/03 3.2）：应用自己加密请求和返回时，网关按它读出明文。网关解开对得上配方的请求和返回，按明文判断和学习；除了把页面用网关公钥包的钥匙换回源站的，转发的内容不改。开了这一节的站点，内容不发给外部模型。步骤的写法以网关代码为准。",
       "properties": {
         "recipes": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/takeover_recipe"}},
         "secrets": {
@@ -190,10 +190,42 @@
           "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
           "description": "配方里 secret:名字 对应的钥匙编号。编号由控制面生成，钥匙的内容不在配置里。"
         },
-        "paused": {"type": "boolean", "default": false, "description": "为 true 时不找配方、不解开，和没写一样；内容仍不发给外部模型。"}
+        "paused": {"type": "boolean", "default": false, "description": "为 true 时不按配方判断，和没写一样；换回钥匙照做，内容仍不发给外部模型。"},
+        "swap": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {"$ref": "#/$defs/takeover_swap"},
+          "description": "源站的公钥在哪里。网关为每一把做一对自己的钥匙，用它打开页面包的钥匙，再用源站的公钥包回去。"
+        },
+        "page": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {"$ref": "#/$defs/takeover_page"},
+          "description": "页面脚本里解开返回用的私钥。"
+        }
       }
     },
     "takeover_name": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+    "takeover_place": {"type": "string", "maxLength": 512, "pattern": "^(html|script:/.*|answer:/.*)$", "description": "html、script:脚本位置，或 answer:接口路径。"},
+    "takeover_swap": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["in", "key"],
+      "properties": {
+        "in": {"$ref": "#/$defs/takeover_place"},
+        "at": {"type": "string", "minLength": 1, "maxLength": 512, "description": "只有 answer 写：返回里公钥所在的点分路径。"},
+        "key": {"type": "string", "minLength": 100, "maxLength": 1200, "description": "源站的公钥：RSA 是 base64 的 DER（PEM 也收，保存时规整成一行，512 到 4096 位），SM2 是 128 位十六进制。"}
+      }
+    },
+    "takeover_page": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["in", "key"],
+      "properties": {
+        "in": {"$ref": "#/$defs/takeover_place"},
+        "key": {"$ref": "#/$defs/takeover_name"}
+      }
+    },
     "takeover_pipeline": {"type": "string", "minLength": 1, "maxLength": 1024},
     "takeover_positions": {"type": "array", "maxItems": 64, "items": {"type": "string"}},
     "takeover_recipe": {

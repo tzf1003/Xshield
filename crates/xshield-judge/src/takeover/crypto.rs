@@ -113,6 +113,14 @@ impl fmt::Debug for PageKey {
 }
 
 impl PageKey {
+    /// An RSA private key from PEM, or from the base64 of its DER, as a secret holds it.
+    ///
+    /// # Errors
+    /// [`KeyError`] when it is not one.
+    pub fn from_text(private: &str) -> Result<Self, KeyError> {
+        rsa_private(private).map(Self)
+    }
+
     /// An RSA private key in PKCS#8 or PKCS#1 DER.
     ///
     /// # Errors

@@ -98,6 +98,8 @@ TAKEOVER_NEGATIVES = [
     ('takeover_secret_in_clear', lambda section: section.update(secrets={'app_key': '0123456789abcdef'})),
     ('takeover_unknown_key', lambda section: section.update(enabled=False)),
     ('takeover_paused_as_text', lambda section: section.update(paused='yes')),
+    ('takeover_swap_place', lambda section: section.update(swap=[{'in': 'cookie', 'key': 'M' * 128}])),
+    ('takeover_page_key_name', lambda section: section.update(page=[{'in': 'html', 'key': 'not a name'}])),
     ('takeover_without_halves', lambda section: [section['recipes'][0].pop(side) for side in ('request', 'response')]),
     ('takeover_data_and_fields', lambda section: section['recipes'][0]['request'].update(fields={'json:a': 'base64'})),
     ('takeover_request_when', lambda section: section['recipes'][0]['request'].update(when={'has': ['json:data']})),
