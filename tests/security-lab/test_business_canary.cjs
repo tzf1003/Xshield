@@ -366,7 +366,7 @@ const listApp = `addEventListener('DOMContentLoaded', () => {
   const may = id => id % 100 !== 5 && id % 100 !== 6;
   const count = has('long') ? 300 : has('forty') ? 40 : 6;
   const ids = has('forty') ? Array.from({length:40}, (_, i) => 101 + i) : Array.from({length:count}, (_, i) => 101 + i);
-  const grey = id => has('long') ? id === 350 : has('forty') ? id === 140 : !may(id);
+  const grey = id => has('long') ? id === 350 || (has('top') && id === 101) : has('forty') ? id === 140 : !may(id);
   const note = has('lib') ? ' data-row-key="name' : '';
   const cell = id => {
     const off = grey(id) ? has('soft') ? '' : ' disabled' : '', soft = grey(id) && has('soft') ? ' no' : '';
@@ -432,6 +432,12 @@ const listApp = `addEventListener('DOMContentLoaded', () => {
     };
     for (const button of main.querySelectorAll('tbody button:not(.e)')) button.onclick = () => sendSoon();
     for (const act of main.querySelectorAll('.act')) act.addEventListener('click', () => sendSoon());
+    // A button that locks itself once its own request has left.
+    // No second button on the page that would answer for the toolbar's verb.
+    if (has('locks')) for (const other of main.querySelectorAll('#tstop, #tsave, #dlg, #page2')) other.remove();
+    if (has('locks')) for (const button of main.querySelectorAll('tbody button.e, #tedit')) {
+      button.addEventListener('click', () => setTimeout(() => { button.disabled = true; }, 0));
+    }
     for (const box of main.querySelectorAll('.box')) box.addEventListener('input', () => { if (!has('saving')) sendSoon(); });
   };
   const draw = window.draw = () => { body().innerHTML = ids.map(line).join(''); wire(); };
@@ -1078,6 +1084,26 @@ async function listCases(browser) {
     assert.deepEqual([button.state, button.tamper, button.untouched], ['enabled', undefined, true],
       'saved as the tab is left');
     await done(tab, 'saved as left');
+  }
+
+  // A press on a button that could be used does not speak for what somebody
+  // else sends once the page has greyed it.
+  for (const [pressed, read] of [['.r101 .e', report => found(report, 101)], ['#tedit', report => report.button]]) {
+    const tab = await openList(browser, 'locks');
+    await press(pressed)(tab);
+    await tab.page.waitForTimeout(50);
+    const claim = read(await sentBy(tab, () => tab.run("fetch('/api/x')")));
+    assert.equal(claim?.state, 'disabled', 'greyed since the press, sent from the console: ' + pressed);
+    await done(tab, pressed);
+  }
+  {
+    // Too long to read whole and out of sight: a greyed button is still told.
+    const tab = await openList(browser, 'long,top,saving');
+    await tab.page.keyboard.type('0');
+    await tab.page.waitForTimeout(200);
+    const claim = found(await sentBy(tab, () => tab.run("fetch('/api/x')")), 101);
+    assert.ok(['disabled', 'hidden'].includes(claim?.state), 'a long list out of sight: ' + claim?.state);
+    await done(tab, 'long and out of sight');
   }
 
   // A column that counts the lines holds no number of a record.

@@ -2492,7 +2492,7 @@
     // A look at the page that was cut short may have missed the button that
     // is in sight, in a table of its own.
     for (const [key, item] of found) {
-      if (!item || (!whole && item.state === 'hidden' && !sure.has(key))) found.delete(key);
+      if (!item || (!whole && item.state === 'hidden' && !sure.has(key) && document.visibilityState !== 'hidden')) found.delete(key);
       else if (coveredItems.has(item)) item.state = 'unknown';
       else if (item.state === 'hidden' && stands.has(key)) item.state = 'enabled';
     }
@@ -2508,7 +2508,7 @@
   // A box's own verb stands for 'edit' here, the same as its fallback below.
   function buttonSays(act) {
     // Out of sight, every button reads as hidden: what it said when used stands.
-    if (act.said && document.visibilityState === 'hidden') return act.said;
+    if (act.said && act.said !== 'enabled' && document.visibilityState === 'hidden') return act.said;
     if (act.button) return spoken.get(act.button.action === 'unknown' && fills(act.el) ? 'edit' : act.button.action);
     const key = act.item.object + ':' + act.item.action;
     return boxed.has(key) ? undefined : snapshot.get(key)?.state;
@@ -2522,9 +2522,9 @@
   // still be turned down by the button it shares an action with.
   function overruled(act, scripted) {
     if (!(act.el instanceof Element)) return false; // a click borrowed from another frame
-    const says = act.said === 'enabled' ? undefined : buttonSays(act);
+    const says = act.said === 'enabled' && !scripted ? undefined : buttonSays(act);
     if (says === 'disabled') return scripted || act.key || (fills(act.el) && !act.el.matches('[role=switch]'));
-    return scripted && says === 'unknown';
+    return scripted && (says === 'unknown' || (says === 'hidden' && document.visibilityState === 'hidden'));
   }
   // Scans ahead of building a record of an act, so `buttonSays` above never
   // answers from a scan older than the act it judges; `said` keeps that
