@@ -2402,7 +2402,10 @@
     return [...found].map(row => [rank(row), row]).sort(([a], [b]) => a - b).slice(0, most).map(([, row]) => row);
   }
   // The row of the last act a scan was made for, and when a scan last ran.
-  let pinned, scannedAt = 0;
+  let pinned, scannedAt = 0, outOfSight = false;
+  // A scan made out of sight, where every button reads as hidden, is no good
+  // once the page can be seen again.
+  const stale = () => outOfSight && document.visibilityState !== 'hidden';
   // `focus` is the control just used. The controls of its row are read even on
   // a page too large to read whole: its own grey button must be heard.
   function scan(focus) {
@@ -2496,6 +2499,7 @@
     for (const key of sent.keys()) if (!found.has(key)) sent.delete(key);
     snapshot = found;
     dirty = false;
+    outOfSight = document.visibilityState === 'hidden';
     scannedAt = performance.now();
     return menus;
   }
@@ -2529,7 +2533,7 @@
     // A person acts a few times a second at most, so this is not held to the
     // budget of passive scans. Typing in one box scans once a second.
     const row = el.closest(rows);
-    if ((dirty || (row && row !== pinned)) && !(interaction?.el === el && performance.now() - scannedAt < 1000)) scan(el);
+    if (stale() || ((dirty || (row && row !== pinned)) && !(interaction?.el === el && performance.now() - scannedAt < 1000))) scan(el);
     const act = {...part, el, at: performance.now()};
     return {...act, said: buttonSays(act), until: act.at + lasts};
   }
@@ -2559,7 +2563,7 @@
     const clicked = (act && now < act.until ? act : undefined) || borrowedClick();
     const current = clicked?.item;
     catchUp();
-    if (dirty && ((clicked && now - clicked.at < 1000) || scanCost < 16384)) scan(clicked?.el);
+    if ((dirty || stale()) && ((clicked && now - clicked.at < 1000) || scanCost < 16384)) scan(clicked?.el);
     // A box or a shortcut stands in for a button. One that something outside
     // the page got out of the way, perhaps since the act, is still missed.
     let lost;

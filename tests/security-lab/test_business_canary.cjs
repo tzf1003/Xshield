@@ -1055,6 +1055,22 @@ async function listCases(browser) {
     assert.ok(['disabled', 'hidden'].includes(claim?.state), 'a box beside a greyed button, sent by ' + who + ': ' + claim?.state);
     await done(tab, who);
   }
+  // The same with a page that is out of sight at every press and back at the
+  // next move: what was read meanwhile is read again.
+  const flip = "window.away = 0; Object.defineProperty(document, 'visibilityState', " +
+    "{configurable:true, get:() => away ? 'hidden' : 'visible'}); " +
+    "for (const type of ['pointermove', 'keydown']) addEventListener(type, () => { away = 0; }, true); " +
+    "for (const type of ['pointerdown', 'input']) addEventListener(type, () => { away = 1; }, true)";
+  for (const [who, send] of [['the page', tab => tab.page.keyboard.type('9')], ['the console', tab => tab.run("fetch('/api/x')")]]) {
+    const tab = await openList(browser, 'saving');
+    await tab.run(flip);
+    await tab.page.click('.r101 td:nth-child(2)');
+    await tab.page.click('.r105 .box');
+    await tab.page.keyboard.type('234');
+    const claim = found(await sentBy(tab, send), 105);
+    assert.ok(['disabled', 'hidden'].includes(claim?.state), 'a box beside a greyed button after presses out of sight, sent by ' + who + ': ' + claim?.state);
+    await done(tab, who);
+  }
   {
     // A page that edits one record and has no button: it saves as it is left.
     const tab = await typed('saving,alone', undefined, '#auto');
