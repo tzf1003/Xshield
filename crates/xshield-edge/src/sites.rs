@@ -8,7 +8,7 @@ use http::Uri;
 use serde::Serialize;
 use tokio::sync::Notify;
 use xshield_core::context::SiteSpec;
-use xshield_judge::takeover::Engine;
+use xshield_judge::takeover::{Engine, Keys, PageKey, SwapKey};
 
 static NEXT_POLICY: AtomicI64 = AtomicI64::new(1);
 
@@ -24,6 +24,55 @@ pub const SECRET_UNREADABLE: &str = "SITE_SECRET_UNREADABLE";
 /// The stable code for a site whose takeover recipes cannot be loaded with its secrets.
 pub const TAKEOVER_INVALID: &str = "SITE_CONFIG_TAKEOVER_INVALID";
 
+/// The takeover recipes of a site and the keys they are run with.
+pub struct Opener {
+    engine: Engine,
+    /// Every pair the gateway holds for the site, those of keys no longer listed too: a page
+    /// that is open still wraps with them.
+    swap: Vec<SwapKey>,
+    /// The private keys of the site's page scripts.
+    page: Vec<PageKey>,
+}
+
+impl Opener {
+    /// Recipes that need no keys besides their own secrets.
+    #[must_use]
+    pub fn new(engine: Engine) -> Self {
+        Self::with_keys(engine, Vec::new(), Vec::new())
+    }
+
+    /// Recipes with the gateway's key pairs and the page private keys.
+    #[must_use]
+    pub fn with_keys(engine: Engine, swap: Vec<SwapKey>, page: Vec<PageKey>) -> Self {
+        Self { engine, swap, page }
+    }
+
+    /// The loaded recipes.
+    #[must_use]
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    /// The keys to open and wrap back with.
+    #[must_use]
+    pub fn keys(&self) -> Keys<'_> {
+        Keys {
+            swap: &self.swap,
+            page: &self.page,
+        }
+    }
+}
+
+impl std::fmt::Debug for Opener {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Opener")
+            .field("swap", &self.swap.len())
+            .field("page", &self.page.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// A site together with the parsed origin address, the version it was loaded at and
 /// when this process loaded that version.
 #[derive(Debug, Clone)]
@@ -35,7 +84,7 @@ pub struct EdgeSite {
     loaded_at_millis: i64,
     address: (String, u16),
     tls: bool,
-    takeover: Option<Arc<Engine>>,
+    takeover: Option<Arc<Opener>>,
 }
 
 /// Why a site cannot be served.
@@ -94,14 +143,14 @@ impl EdgeSite {
 
     /// The same site with the takeover recipes of its configuration loaded.
     #[must_use]
-    pub fn with_takeover(mut self, engine: Arc<Engine>) -> Self {
-        self.takeover = Some(engine);
+    pub fn with_takeover(mut self, opener: Arc<Opener>) -> Self {
+        self.takeover = Some(opener);
         self
     }
 
-    /// The loaded takeover recipes, absent on a site without them. No request is opened yet.
+    /// The loaded takeover recipes, absent on a site without them.
     #[must_use]
-    pub fn takeover(&self) -> Option<&Arc<Engine>> {
+    pub fn takeover(&self) -> Option<&Arc<Opener>> {
         self.takeover.as_ref()
     }
 

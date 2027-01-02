@@ -1,27 +1,29 @@
 //! Traffic an application encrypts itself (docs/03 section 3.2.4): the site's recipe opens the
-//! request before it is judged and the response before it is learned from. Nothing that is
-//! forwarded changes.
+//! request before it is judged and the response before it is learned from. The only thing
+//! that is forwarded changed is a key the page wrapped for the gateway, wrapped again for the
+//! origin.
 
 use std::sync::Arc;
 
 use bytes::Bytes;
 use pingora::http::RequestHeader;
+use pingora::{ErrorType::InternalError, OrErr as _, Result};
 use tokio::sync::OwnedSemaphorePermit;
 use xshield_core::context::Resolved;
 use xshield_core::context::takeover::SiteTakeover;
 use xshield_core::context::trace::{SafetyVerdict, TraceTakeover};
 use xshield_judge::takeover::{
-    Answer, Engine, Judged, Keys, Opened, Outcome as Opening, Request, Response,
+    Answer, Forward, Judged, Opened, Outcome as Opening, Request, Response,
 };
 
 use super::Inspector;
 use crate::judging::OwnedFacts;
-use crate::sites::EdgeSite;
+use crate::sites::{EdgeSite, Opener};
 
 /// A request that matched a recipe, kept until its response has been opened with the same
 /// engine: a configuration that changes in between does not change the one in hand.
 pub struct Sealed {
-    engine: Arc<Engine>,
+    opener: Arc<Opener>,
     opened: Opened,
     recipe: String,
 }
@@ -32,10 +34,82 @@ pub struct SealedResponse {
     headers: Vec<(String, Vec<u8>)>,
 }
 
-/// The engine that opens the traffic of `site`, unless it has none or opening is paused.
-pub(super) fn engine(site: &EdgeSite) -> Option<Arc<Engine>> {
-    let paused = (site.spec().takeover()).is_none_or(SiteTakeover::paused);
-    site.takeover().filter(|_| !paused).cloned()
+/// Whether the site has stopped opening its traffic. Keys are still wrapped again: pages that
+/// are open keep sending keys wrapped for the gateway.
+pub(super) fn paused(site: &EdgeSite) -> bool {
+    (site.spec().takeover()).is_some_and(SiteTakeover::paused)
+}
+
+/// What goes on to the origin in place of what came: a key wrapped for the gateway, wrapped
+/// for the origin. It is kept for the life of the request, so a retry sends the same bytes.
+#[derive(Clone)]
+pub struct Rewrapped {
+    headers: Vec<(String, Vec<u8>)>,
+    query: Option<String>,
+    body: Option<Bytes>,
+}
+
+impl Rewrapped {
+    fn new(forward: &Forward) -> Option<Box<Self>> {
+        (!forward.is_unchanged()).then(|| {
+            Box::new(Self {
+                headers: forward.headers.clone(),
+                query: forward.query.clone(),
+                body: forward.body.as_deref().map(Bytes::copy_from_slice),
+            })
+        })
+    }
+
+    /// The body that takes the place of the one that came.
+    pub(super) fn body(&self) -> Option<&Bytes> {
+        self.body.as_ref()
+    }
+
+    /// Puts the changes on the request that is about to go out. A header keeps the case it came
+    /// in, and of several of one name only the first, the one that was read, is changed.
+    pub(super) fn apply(&self, upstream: &mut RequestHeader) -> Result<()> {
+        for (name, value) in &self.headers {
+            let case = upstream
+                .case_header_iter()
+                .find(|(case, _)| case.as_slice().eq_ignore_ascii_case(name.as_bytes()))
+                .map_or_else(
+                    || Bytes::copy_from_slice(name.as_bytes()),
+                    |(case, _)| Bytes::copy_from_slice(case.as_slice()),
+                );
+            let mut values: Vec<http::HeaderValue> = upstream
+                .headers
+                .get_all(name.as_str())
+                .iter()
+                .cloned()
+                .collect();
+            let Some(first) = values.first_mut() else {
+                continue;
+            };
+            *first = http::HeaderValue::from_bytes(value)
+                .or_err(InternalError, "a wrapped key is not a header value")?;
+            upstream.remove_header(name.as_str());
+            for value in values {
+                upstream.append_header(case.clone(), value)?;
+            }
+        }
+        if let Some(query) = &self.query {
+            let path = upstream.uri.path();
+            let path_and_query = if query.is_empty() {
+                path.to_owned()
+            } else {
+                format!("{path}?{query}")
+            };
+            let misfit = "a wrapped key does not fit the address";
+            let mut parts = upstream.uri.clone().into_parts();
+            parts.path_and_query = Some(path_and_query.parse().or_err(InternalError, misfit)?);
+            upstream.set_uri(http::Uri::from_parts(parts).or_err(InternalError, misfit)?);
+        }
+        if let Some(body) = &self.body {
+            upstream.remove_header("Transfer-Encoding");
+            upstream.insert_header("Content-Length", body.len().to_string())?;
+        }
+        Ok(())
+    }
 }
 
 /// The headers of a message, one entry per occurrence, as the engine reads them.
@@ -75,9 +149,10 @@ impl Sent {
     }
 
     /// Finds the recipe for the request and opens it; `None` when no recipe is for it. A body
-    /// over the limit is never opened in part.
-    pub(super) fn open(&self, engine: Arc<Engine>) -> Option<Matched> {
+    /// over the limit is never opened in part, though the keys beside it are still wrapped again.
+    pub(super) fn open(&self, opener: Arc<Opener>) -> Option<Matched> {
         let headers = borrowed(&self.headers);
+        let engine = opener.engine();
         let request = Request {
             path: &self.path,
             query: &self.query,
@@ -91,12 +166,13 @@ impl Sent {
         }?;
         let recipe = engine.recipe_name(&chosen).unwrap_or_default().to_owned();
         if self.over_limit {
-            return Some(Matched::TooLarge(recipe));
+            let forward = engine.forward_unread(&chosen, &opener.keys());
+            return Some(Matched::TooLarge(recipe, Rewrapped::new(&forward)));
         }
-        let opened = engine.open_request(chosen, &Keys::default());
+        let result = engine.open_request(chosen, &opener.keys());
         Some(Matched::Opened(Box::new(Sealed {
-            engine,
-            opened,
+            opener,
+            opened: result,
             recipe,
         })))
     }
@@ -130,8 +206,9 @@ impl Prepared {
 
 /// A request a recipe is for.
 pub(super) enum Matched {
-    /// The body is larger than the gateway reads, so the recipe's name is all there is.
-    TooLarge(String),
+    /// The body is larger than the gateway reads, so the recipe's name and the keys beside the
+    /// body are all there is.
+    TooLarge(String, Option<Box<Rewrapped>>),
     Opened(Box<Sealed>),
 }
 
@@ -139,13 +216,36 @@ impl Matched {
     /// What the row says when the request does not open.
     pub(super) fn failure(&self) -> Option<TraceTakeover> {
         match self {
-            Self::TooLarge(recipe) => Some(TraceTakeover {
+            Self::TooLarge(recipe, _) => Some(TraceTakeover {
                 recipe: recipe.clone(),
                 request: "too_large".to_owned(),
+                rewrapped: false,
             }),
             Self::Opened(sealed) => {
                 matches!(sealed.opened.outcome, Opening::Failed(_)).then(|| sealed.trace())
             }
+        }
+    }
+
+    /// What to forward instead of what came, when a key has to be wrapped again.
+    pub(super) fn rewrapped(&self) -> Option<Box<Rewrapped>> {
+        match self {
+            Self::TooLarge(_, rewrapped) => rewrapped.clone(),
+            Self::Opened(sealed) => Rewrapped::new(sealed.opened.forward()),
+        }
+    }
+
+    /// The row of a request that is not judged by what the recipe reads: a bypassed path, or a
+    /// takeover that is paused. Only a key that was wrapped again is worth a row.
+    pub(super) fn not_judged(&self) -> TraceTakeover {
+        let recipe = match self {
+            Self::TooLarge(recipe, _) => recipe.clone(),
+            Self::Opened(sealed) => sealed.recipe.clone(),
+        };
+        TraceTakeover {
+            recipe,
+            request: "not_judged".to_owned(),
+            rewrapped: true,
         }
     }
 }
@@ -168,6 +268,7 @@ impl Sealed {
         TraceTakeover {
             recipe: self.recipe.clone(),
             request: request.to_owned(),
+            rewrapped: false,
         }
     }
 
@@ -211,7 +312,7 @@ impl Sealed {
     pub(super) fn apply(&self, facts: &mut OwnedFacts) {
         facts
             .headers
-            .retain(|(name, _)| !self.engine.opens_header(&self.opened, name));
+            .retain(|(name, _)| !self.opener.engine().opens_header(&self.opened, name));
         let Some(judged) = self.judged() else {
             return;
         };
@@ -251,7 +352,7 @@ impl Sealed {
 
     /// Whether the recipe opens the response too.
     pub(super) fn opens_response(&self) -> bool {
-        self.engine.opens_response(&self.opened)
+        self.opener.engine().opens_response(&self.opened)
     }
 
     pub(super) fn answered(self: Box<Self>, headers: Vec<(String, Vec<u8>)>) -> SealedResponse {
@@ -266,13 +367,14 @@ impl SealedResponse {
     /// The content of the response `body`.
     pub fn open(&self, body: &[u8]) -> Answer {
         let headers = borrowed(&self.headers);
-        self.request.engine.open_response(
+        let opener = &self.request.opener;
+        opener.engine().open_response(
             &self.request.opened,
             &Response {
                 headers: &headers,
                 body,
             },
-            &Keys::default(),
+            &opener.keys(),
         )
     }
 }

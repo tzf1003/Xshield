@@ -187,6 +187,10 @@ pub struct RequestContext {
     bypass: bool,
     /// The recipe the request matched on a site whose application encrypts its traffic.
     sealed: Option<Box<takeover::Sealed>>,
+    /// What is forwarded instead of what came, when a wrapped key had to be changed.
+    rewrapped: Option<Box<takeover::Rewrapped>>,
+    /// The row of the keys wrapped again on a request that is not judged by its recipe.
+    unjudged_keys: Option<TraceTakeover>,
     /// The headers of a response the recipe opens before it is learned from.
     sealed_headers: Option<Vec<(String, Vec<u8>)>>,
     /// The edge answered `100 Continue` itself, so the origin must not answer it again.
@@ -195,6 +199,22 @@ pub struct RequestContext {
     forwarded: Option<u64>,
     /// Set once when the observation is submitted, consumed at `logging`.
     learned: Option<oneshot::Receiver<ObservationSummary>>,
+}
+
+/// What the row of a forwarded or refused request says of the takeover.
+fn takeover_row(
+    ctx: &mut RequestContext,
+    sealed: Option<&takeover::Sealed>,
+    forwarded: bool,
+) -> Option<TraceTakeover> {
+    let unjudged = ctx.unjudged_keys.take();
+    match sealed {
+        Some(sealed) => Some(TraceTakeover {
+            rewrapped: forwarded && ctx.rewrapped.is_some(),
+            ..sealed.trace()
+        }),
+        None => unjudged.filter(|_| forwarded),
+    }
 }
 
 /// A request body as the edge read it.
@@ -681,7 +701,11 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         let rewrite = rewrite
             .with_local_context(self.judging.judge.local_context())
             .with_reported_xhr(self.reports.may_report_xhr(site.spec().name()));
-        if takeover::engine(site).is_some_and(|engine| engine.opens_responses()) {
+        if !takeover::paused(site)
+            && site
+                .takeover()
+                .is_some_and(|opener| opener.engine().opens_responses())
+        {
             let tag = self.judging.judge.site_tag(site.spec().name());
             rewrite.with_sealed(&format!("x-{tag}"))
         } else {
@@ -768,7 +792,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         (ctx.sent, ctx.typed, ctx.echo) = (judgement.sent, judgement.typed, judgement.echo);
         (ctx.bypass, ctx.resolved) = (bypass, Some(resolved));
         let mut record = judgement.record;
-        record.trace.takeover = sealed.as_ref().map(|sealed| sealed.trace());
+        record.trace.takeover = takeover_row(ctx, sealed.as_deref(), judgement.forward);
         ctx.sealed = sealed;
         // Before the deferred analysis, which marks its own audit partial.
         self.score(session, spec, inspected_attack, &mut record);
@@ -1022,8 +1046,9 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
     /// The interface name comes from the URL, the headers and the query, and from the body only when
     /// a route names the request from it. A bypassed request is forwarded as it arrives: its body is
     /// never read, so an upload of any size reaches the origin untouched, unless it had to be read to
-    /// be named, or a takeover recipe may name it otherwise (see [`EdgeProxy::open_sealed`]). Returns
-    /// the route, the body to judge, and whether the route is bypassed.
+    /// be named, a takeover recipe may name it otherwise (see [`EdgeProxy::open_sealed`]), or a
+    /// recipe for its path swaps a key: the origin cannot open a key wrapped for the gateway.
+    /// Returns the route, the body to judge, and whether the route is bypassed.
     async fn resolve_and_read(
         &self,
         session: &mut Session,
@@ -1033,6 +1058,9 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
     ) -> Result<(Resolved, Buffered, bool)> {
         let spec = site.spec();
         let url_path = session.req_header().uri.path().to_owned();
+        let swaps = site
+            .takeover()
+            .is_some_and(|opener| opener.engine().path_swaps(&url_path));
         let read_first = if spec.names_from_body(&url_path) {
             Some(self.buffer_body(session, ctx).await?)
         } else {
@@ -1050,10 +1078,11 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         let bypass = bypassed(spec, session, &resolved);
         // A name the request itself states is not taken before a recipe had its turn: the
         // recipe may read another one out of the ciphertext.
-        let named = resolved.api().is_some() && takeover::engine(site).is_some();
+        let named =
+            resolved.api().is_some() && site.takeover().is_some() && !takeover::paused(site);
         let buffered = match read_first {
             Some(read) => read,
-            None if bypass && !named => {
+            None if bypass && !named && !swaps => {
                 answer_continue_without_reading(session, ctx).await?;
                 Buffered::whole(Bytes::new())
             }
@@ -1065,10 +1094,11 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
     /// Opens what the application encrypted itself, before anything reads the request. `Err`
     /// holds what [`EdgeProxy::evaluate`] returns for a request that is settled here.
     ///
-    /// `bypass` is settled here too. A path bypassed by its address is left alone. One bypassed
-    /// by a name the request states (`routes`) is opened first when a recipe is for it, and the
-    /// bypass is decided again by what was opened, so that a bypassed name written beside the
-    /// ciphertext releases nothing.
+    /// `bypass` is settled here too. A path bypassed by its address is not judged, and is opened
+    /// only for the keys that have to be wrapped again, as a paused takeover is. One bypassed by a
+    /// name the request states (`routes`) is opened first when a recipe is for it, and the bypass
+    /// is decided again by what was opened, so that a bypassed name written beside the ciphertext
+    /// releases nothing.
     async fn open_sealed(
         &self,
         session: &mut Session,
@@ -1079,26 +1109,39 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         bypass: &mut bool,
     ) -> Result<std::result::Result<takeover::Prepared, bool>> {
         let by_address = *bypass && resolved.api().is_none();
-        let Some(engine) = takeover::engine(site).filter(|_| !by_address) else {
+        let judged = !by_address && !takeover::paused(site);
+        let path = session.req_header().uri.path();
+        let Some(opener) = site
+            .takeover()
+            .filter(|opener| judged || opener.engine().path_swaps(path))
+        else {
             return Ok(Ok(takeover::Prepared::plain(resolved)));
         };
+        let opener = Arc::clone(opener);
         let spec = site.spec();
         let sent = takeover::Sent::new(session.req_header(), body.clone(), over_limit);
         let queued = Instant::now();
-        let Some((matched, permit)) = self.judging.prepare(move || sent.open(engine)).await else {
+        let Some((matched, permit)) = self.judging.prepare(move || sent.open(opener)).await else {
             self.refuse_unavailable(session, ctx, spec, &resolved, queued.elapsed())
                 .await?;
             return Ok(Err(true));
         };
+        ctx.rewrapped = matched.as_ref().and_then(takeover::Matched::rewrapped);
+        let mut prepared = takeover::Prepared::plain(resolved);
+        prepared.permit = Some(permit);
+        if !judged {
+            if ctx.rewrapped.is_some() {
+                ctx.unjudged_keys = matched.as_ref().map(takeover::Matched::not_judged);
+            }
+            return Ok(Ok(prepared));
+        }
         if let Some(trace) = matched.as_ref().and_then(takeover::Matched::failure) {
             let read = (body.len(), over_limit);
             let answered = self
-                .refuse_sealed(session, ctx, site, resolved, trace, read)
+                .refuse_sealed(session, ctx, site, prepared.resolved, trace, read)
                 .await?;
             return Ok(Err(answered));
         }
-        let mut prepared = takeover::Prepared::plain(resolved);
-        prepared.permit = Some(permit);
         if let Some(takeover::Matched::Opened(sealed)) = matched {
             // The interface name is read from what the recipe opened.
             let header = session.req_header();
@@ -1192,7 +1235,10 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             self.judging
                 .judge
                 .session_label(spec, ctx.credential.as_deref(), now_ms());
-        record.trace.takeover = Some(trace);
+        record.trace.takeover = Some(TraceTakeover {
+            rewrapped: spec.mode() != Mode::Enforce && ctx.rewrapped.is_some(),
+            ..trace
+        });
         // An application may put its ciphertext in the query, and none of it is recorded.
         record.query = None;
         record.trace.body_over_limit = over_limit;
@@ -1523,6 +1569,8 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             sealed_headers: None,
             continued: false,
             forwarded: None,
+            rewrapped: None,
+            unjudged_keys: None,
             learned: None,
         }
     }
@@ -1705,18 +1753,31 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         if ctx.continued {
             upstream.remove_header("Expect");
         }
+        if let Some(rewrapped) = &ctx.rewrapped {
+            rewrapped.apply(upstream)?;
+        }
         Ok(())
     }
 
     /// Counts the bytes of a body that was over the read limit, to record how much passed unjudged.
-    /// The body itself is never touched.
+    /// That body is never touched. One that was read whole and holds a key wrapped for the gateway
+    /// is replaced by the one that holds it wrapped for the origin, at its end; this runs again on
+    /// a retry.
     async fn request_body_filter(
         &self,
         _session: &mut Session,
         body: &mut Option<Bytes>,
-        _end_of_stream: bool,
+        end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
+        if let Some(replaced) = ctx.rewrapped.as_ref().and_then(|r| r.body()) {
+            *body = Some(if end_of_stream {
+                replaced.clone()
+            } else {
+                Bytes::new()
+            });
+            return Ok(());
+        }
         if let (Some(total), Some(chunk)) = (ctx.forwarded.as_mut(), body.as_ref()) {
             *total = total.saturating_add(chunk.len() as u64);
         }

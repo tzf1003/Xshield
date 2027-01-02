@@ -9,6 +9,7 @@ import { pipelineSteps } from "../src/features/request-detail/detail-model.ts";
 import { normalizeSpec, rebaseSpec, valueText } from "../src/features/sites/spec-model.ts";
 import { canonical, semanticChanges } from "../src/lib/diff.ts";
 import { shapeIssues } from "../src/lib/site-validate.ts";
+import { sealedFailure, takeoverOutcome } from "../src/lib/takeover.ts";
 import { parseSiteText, specToYaml } from "../src/lib/yaml.ts";
 import { requestDetails } from "./helpers/fixtures.ts";
 
@@ -151,6 +152,15 @@ test("a request's detail says which recipe opened it, and why one did not", () =
     "加密内容没解开，网关返回 403，未转发请求",
   );
 
+  // A bypassed request whose key was wrapped back says so; one left alone does not.
+  const bypassed: RequestRow = { ...summary, decision_path: "bypass", outcome: "allowed" };
+  const swapped = { recipe: "login", request: "not_judged", rewrapped: true };
+  const steps = pipelineSteps(bypassed, { v: 1, takeover: swapped }, null);
+  assert.deepEqual(steps.map((step) => step.id).slice(0, 4), ["site", "api", "bypass", "takeover"]);
+  assert.match(steps[3]?.reason ?? "", /只换了钥匙/);
+  const alone = pipelineSteps(bypassed, { v: 1 }, null);
+  assert.ok(alone.every((step) => step.id !== "takeover"));
+
   // A body over the limit has no recipe, and keeps its own words.
   const large: Trace = { v: 1, refused: "body_not_inspectable" };
   assert.match(deliveryText({ summary, trace: large }), /413/);
@@ -161,4 +171,29 @@ test("a request's detail says which recipe opened it, and why one did not", () =
     null,
   ).find((step) => step.id === "takeover");
   assert.equal(opened?.reason, "已用配方 login 解开");
+});
+
+test("a change of the swapped keys is named, and a re-wrapped key is said on the request", () => {
+  const key = "M".repeat(128);
+  const swapping: TakeoverSpec = {
+    ...takeover,
+    swap: [{ in: "script:/assets/app", key }],
+    page: [{ in: "html", key: "k" }],
+  };
+  const parsed = parseSiteText(specToYaml({ ...site, takeover: swapping }));
+  assert.ok(parsed.ok);
+  assert.deepEqual(parsed.value.takeover, swapping);
+  assert.deepEqual(semanticChanges(site, { ...site, takeover: swapping }), [
+    "加密接管 换钥匙位置改动；页面私钥改动",
+  ]);
+  assert.match(valueText("takeover", swapping), /换 1 把公钥/);
+  assert.equal(
+    takeoverOutcome({ recipe: "api", request: "opened", rewrapped: true }),
+    "已用配方 api 解开；转发时把钥匙换回用源站的公钥包",
+  );
+  const unjudged = { recipe: "api", request: "not_judged", rewrapped: true };
+  assert.equal(sealedFailure(unjudged), false);
+  assert.match(takeoverOutcome(unjudged), /只换了钥匙/);
+  const broken = { ...plain, takeover: { ...takeover, swap: [{ in: 1 }] } } as unknown as SiteSpec;
+  assert.equal(normalizeSpec(broken).ok, false);
 });

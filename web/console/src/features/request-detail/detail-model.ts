@@ -797,13 +797,18 @@ export function pipelineSteps(
   add(interfaceStep(summary));
 
   if (path === "bypass") {
+    // A bypassed request is not judged, but keys wrapped for the gateway are still wrapped back.
+    const rewrapped = trace.takeover?.rewrapped ? trace.takeover : null;
     add({
       id: "bypass",
       name: "绕过",
       done: true,
       decisive: true,
-      reason: `命中 ${trace.bypass ?? "绕过规则"}，直接转发`,
+      reason: `命中 ${trace.bypass ?? "绕过规则"}，${rewrapped ? "不判定" : "直接转发"}`,
     });
+    if (rewrapped) {
+      add({ id: "takeover", name: "解密", done: true, reason: takeoverOutcome(rewrapped) });
+    }
     return finish();
   }
   add({ id: "bypass", name: "绕过", done: true, reason: "未命中" });

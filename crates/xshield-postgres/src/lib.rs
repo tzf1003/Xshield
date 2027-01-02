@@ -24,3 +24,4 @@ pub mod object_tier_store;
 pub mod partitions;
 pub mod site_secret_store;
 pub mod site_spec_store;
+pub mod site_swap_store;

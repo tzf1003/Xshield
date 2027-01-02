@@ -1,19 +1,23 @@
 //! Saving a site's takeover section (docs/07 sections 7.8.1 and 7.9.12).
 //!
 //! The text of a secret comes in beside the configuration, in `takeover_secrets`. It gets a new id,
-//! which is what the configuration holds, and is stored sealed. No configuration is saved, or
-//! restored, whose recipes the gateway could not load with the secrets it names.
+//! which is what the configuration holds, and is stored sealed. For each public key of the origin
+//! that `swap` names, the gateway gets a key pair of its own, made here and stored with the
+//! configuration. No configuration is saved, or restored, whose recipes the gateway could not
+//! load.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use axum::http::StatusCode;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::value::RawValue;
 use xshield_core::context::SiteSpec;
-use xshield_core::context::takeover::{Half, PrivateKey, SiteTakeover, Step};
-use xshield_judge::takeover::{Engine, LoadError, LoadReason};
-use xshield_postgres::site_secret_store::{self, SealedSecret};
+use xshield_core::context::takeover::SiteTakeover;
+use xshield_judge::takeover::{Engine, LoadError, LoadReason, OriginKey, PageKey, SwapPair};
+use xshield_postgres::{
+    key_seal::KeySealer, site_secret_store, site_spec_store::NewKeys, site_swap_store,
+};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -65,10 +69,10 @@ impl Typed {
     }
 }
 
-/// A configuration that may be written, with the new secrets to write in the same transaction.
+/// A configuration that may be written, with the new keys to write in the same transaction.
 pub(crate) struct Ready {
     pub(crate) spec: SiteSpec,
-    pub(crate) secrets: Vec<SealedSecret>,
+    pub(crate) keys: NewKeys,
 }
 
 fn refused(field: impl Into<String>, reason: &'static str) -> ApiError {
@@ -81,12 +85,25 @@ fn secret_field(name: &str) -> String {
     format!("takeover.secrets.{name}")
 }
 
-/// Gives the typed secrets their ids, seals them, and checks that the recipes load.
+/// Whether the configuration is going to be written, which is when key pairs are made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Write,
+    Check,
+}
+
+/// Gives the typed secrets their ids, seals them, checks that the recipes load, and, for a write,
+/// makes a key pair for each origin key that has none.
 ///
 /// # Errors
 /// `SITE_CONFIG_TAKEOVER_INVALID` naming the item, `SITE_SECRET_UNAVAILABLE` (503) when the site
-/// has secrets and no context secret is set, or `INTERNAL`.
-pub(crate) async fn ready(state: &ControlState, spec: SiteSpec, typed: Typed) -> ApiResult<Ready> {
+/// has secrets or keys to swap and no context secret is set, or `INTERNAL`.
+pub(crate) async fn ready(
+    state: &ControlState,
+    spec: SiteSpec,
+    typed: Typed,
+    purpose: Purpose,
+) -> ApiResult<Ready> {
     let mut new = BTreeMap::new();
     for (name, _) in &typed.0 {
         let id = site_secret_store::new_id()
@@ -101,17 +118,14 @@ pub(crate) async fn ready(state: &ControlState, spec: SiteSpec, typed: Typed) ->
     let Some(section) = spec.takeover() else {
         return Ok(Ready {
             spec,
-            secrets: Vec::new(),
+            keys: NewKeys::default(),
         });
     };
-    refuse_unsupported(section)?;
     let site = spec.name();
     let mut texts = BTreeMap::new();
-    let mut secrets = Vec::new();
+    let mut keys = NewKeys::default();
     if !section.secrets().is_empty() {
-        let sealer = state.key_sealer.as_ref().ok_or_else(|| {
-            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "SITE_SECRET_UNAVAILABLE")
-        })?;
+        let sealer = sealer(state)?;
         let kept: Vec<(&String, &String)> = section
             .secrets()
             .iter()
@@ -134,7 +148,7 @@ pub(crate) async fn ready(state: &ControlState, spec: SiteSpec, typed: Typed) ->
             }
             // The id is there: it was made for this name above.
             if let Some(id) = new.get(&name) {
-                secrets.push(
+                keys.secrets.push(
                     site_secret_store::seal(sealer, site, id.clone(), &text).map_err(|error| {
                         ApiError::internal("site secret seal", format!("{error:?}"))
                     })?,
@@ -143,45 +157,98 @@ pub(crate) async fn ready(state: &ControlState, spec: SiteSpec, typed: Typed) ->
             texts.insert(name, text);
         }
     }
+    check_page_keys(section, &texts)?;
     load(section, texts).await?;
-    Ok(Ready { spec, secrets })
+    let origins = origin_keys(section)?;
+    if purpose == Purpose::Write && !origins.is_empty() {
+        keys.swap = missing_pairs(state, site, origins).await?;
+    }
+    Ok(Ready { spec, keys })
 }
 
-/// Refuses an earlier configuration that could not be loaded today.
+fn sealer(state: &ControlState) -> ApiResult<&KeySealer> {
+    state
+        .key_sealer
+        .as_ref()
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "SITE_SECRET_UNAVAILABLE"))
+}
+
+// The private key of a page is a secret like any other, and has to be an RSA key.
+fn check_page_keys(
+    section: &SiteTakeover,
+    texts: &BTreeMap<String, Zeroizing<String>>,
+) -> ApiResult<()> {
+    for entry in section.page() {
+        let field = || secret_field(&entry.key);
+        let text = texts
+            .get(&entry.key)
+            .ok_or_else(|| refused(field(), "secret_missing"))?;
+        PageKey::from_text(text).map_err(|_| refused(field(), "secret_invalid"))?;
+    }
+    Ok(())
+}
+
+// Each key that `swap` names, with the place it was written for.
+fn origin_keys(section: &SiteTakeover) -> ApiResult<Vec<(OriginKey, String)>> {
+    section
+        .swap()
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let key = OriginKey::parse(&entry.key)
+                .map_err(|_| refused(format!("takeover.swap[{index}].key"), "key_invalid"))?;
+            Ok((key, entry.place.written()))
+        })
+        .collect()
+}
+
+// A pair is kept for as long as its origin key is named, and longer: open pages hold the
+// gateway's public key. One that no longer opens, under another context secret, is made anew.
+async fn missing_pairs(
+    state: &ControlState,
+    site: &str,
+    origins: Vec<(OriginKey, String)>,
+) -> ApiResult<Vec<site_swap_store::SwapRow>> {
+    let sealer = sealer(state)?;
+    let mut have: BTreeSet<String> = site_swap_store::load(&state.pool, site)
+        .await?
+        .into_iter()
+        .filter(|row| {
+            site_swap_store::open(sealer, site, row)
+                .is_ok_and(|text| SwapPair::decode(&text).is_ok())
+        })
+        .map(|row| row.origin)
+        .collect();
+    let mut rows = Vec::new();
+    for (origin, place) in origins {
+        let fingerprint = origin.fingerprint();
+        if !have.insert(fingerprint.clone()) {
+            continue;
+        }
+        // Making an RSA key takes long enough to hold up the other requests.
+        let pair = tokio::task::spawn_blocking(move || SwapPair::generate(origin, place))
+            .await
+            .map_err(|error| ApiError::internal("swap key task", error))?
+            .map_err(|error| ApiError::internal("swap key", error))?;
+        let text = pair
+            .encode()
+            .map_err(|error| ApiError::internal("swap key", error))?;
+        rows.push(
+            site_swap_store::seal(sealer, site, pair.id(), fingerprint, &text)
+                .map_err(|error| ApiError::internal("swap key seal", format!("{error:?}")))?,
+        );
+    }
+    Ok(rows)
+}
+
+/// Refuses an earlier configuration that could not be loaded today, and makes the pairs that
+/// restoring it needs.
 ///
 /// # Errors
 /// The same as [`ready`].
-pub(crate) async fn check(state: &ControlState, spec: SiteSpec) -> ApiResult<()> {
-    ready(state, spec, Typed::default()).await.map(drop)
-}
-
-// The gateway has no key pair of its own yet, so a recipe that needs one would open nothing.
-fn refuse_unsupported(section: &SiteTakeover) -> ApiResult<()> {
-    for (index, recipe) in section.takeover().recipes().iter().enumerate() {
-        for (side, half) in [("request", &recipe.request), ("response", &recipe.response)] {
-            let needs_gateway_key = half.iter().flat_map(Half::items).any(|item| {
-                item.steps.iter().any(|step| {
-                    matches!(
-                        step,
-                        Step::Rsa {
-                            key: PrivateKey::Swap | PrivateKey::Page,
-                            ..
-                        } | Step::Sm2 {
-                            key: PrivateKey::Swap | PrivateKey::Page,
-                            ..
-                        }
-                    )
-                })
-            });
-            if needs_gateway_key {
-                return Err(refused(
-                    format!("takeover.recipes[{index}].{side}"),
-                    "not_supported",
-                ));
-            }
-        }
-    }
-    Ok(())
+pub(crate) async fn restore(state: &ControlState, spec: SiteSpec) -> ApiResult<NewKeys> {
+    let ready = ready(state, spec, Typed::default(), Purpose::Write).await?;
+    Ok(ready.keys)
 }
 
 // Loading derives every key that depends on secrets alone, which can take a while.
@@ -205,7 +272,7 @@ fn load_refused(section: &SiteTakeover, error: &LoadError) -> ApiError {
         LoadReason::InvalidKey => "secret_invalid",
     };
     let takeover = section.takeover();
-    if section.secrets().contains_key(name) || takeover.secret_names().contains(name.as_str()) {
+    if section.secrets().contains_key(name) || section.secret_names().contains(name.as_str()) {
         return refused(secret_field(name), reason);
     }
     let half = takeover.recipes().get(*recipe).and_then(|found| {

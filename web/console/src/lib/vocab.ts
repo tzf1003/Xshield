@@ -397,7 +397,7 @@ export const TAKEOVER_REASON_TEXT: Record<string, string> = {
   literal_key: "钥匙不能直接写在配方里",
   misplaced: "这个位置不能这样写",
   parts: "缺少或多了必需的部分",
-  not_supported: "这一版还不支持需要网关钥匙的步骤（swap、page）",
+  key_invalid: "不是可以换的公钥",
   secret_unused: "没有配方用到这个钥匙",
   secret_missing: "缺少这个钥匙",
   secret_invalid: "钥匙的内容或长度不对",

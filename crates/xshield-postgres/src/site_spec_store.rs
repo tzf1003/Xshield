@@ -15,6 +15,7 @@ use sqlx::{AssertSqlSafe, PgPool, Postgres, Row, Transaction, postgres::PgRow};
 use xshield_core::context::SiteSpec;
 
 use crate::site_secret_store::{self, SealedSecret};
+use crate::site_swap_store::{self, SwapRow};
 
 /// Longest note accepted with a write, in characters.
 pub const NOTE_MAX_CHARS: usize = 500;
@@ -305,6 +306,26 @@ async fn next_version(
     Ok(current.unwrap_or(0) + 1)
 }
 
+/// The new keys a configuration names, stored in the transaction that writes it.
+#[derive(Default)]
+pub struct NewKeys {
+    /// The sealed secrets of the takeover recipes.
+    pub secrets: Vec<SealedSecret>,
+    /// The key pairs made for the origin's public keys.
+    pub swap: Vec<SwapRow>,
+}
+
+impl NewKeys {
+    async fn insert(
+        &self,
+        transaction: &mut Transaction<'_, Postgres>,
+        site: &str,
+    ) -> Result<(), sqlx::Error> {
+        site_secret_store::insert(transaction, site, &self.secrets).await?;
+        site_swap_store::insert(transaction, site, &self.swap).await
+    }
+}
+
 /// Creates a site as version 1, or the next version after an earlier delete.
 ///
 /// # Errors
@@ -315,17 +336,17 @@ pub async fn create(
     spec: &SiteSpec,
     note: Option<&str>,
 ) -> Result<SiteRecord, SiteSpecStoreError> {
-    create_with(pool, spec, &[], note).await
+    create_with(pool, spec, &NewKeys::default(), note).await
 }
 
-/// [`create`] that also stores the new secrets the configuration names, all or nothing.
+/// [`create`] that also stores the new keys the configuration names, all or nothing.
 ///
 /// # Errors
 /// The same as [`create`].
 pub async fn create_with(
     pool: &PgPool,
     spec: &SiteSpec,
-    secrets: &[SealedSecret],
+    keys: &NewKeys,
     note: Option<&str>,
 ) -> Result<SiteRecord, SiteSpecStoreError> {
     let json = spec_to_json(spec)?;
@@ -341,7 +362,7 @@ pub async fn create_with(
         .bind(version)
         .fetch_one(&mut *transaction)
         .await?;
-    site_secret_store::insert(&mut transaction, spec.name(), secrets).await?;
+    keys.insert(&mut transaction, spec.name()).await?;
     insert_history(
         &mut transaction,
         spec.name(),
@@ -373,7 +394,7 @@ pub async fn update(
     write(pool, name, spec, expected_version, Change::Update, note).await
 }
 
-/// [`update`] that also stores the new secrets the configuration names, all or nothing: a stale
+/// [`update`] that also stores the new keys the configuration names, all or nothing: a stale
 /// `expected_version` writes neither.
 ///
 /// # Errors
@@ -382,7 +403,7 @@ pub async fn update_with(
     pool: &PgPool,
     name: &str,
     spec: &SiteSpec,
-    secrets: &[SealedSecret],
+    keys: &NewKeys,
     expected_version: i64,
     note: Option<&str>,
 ) -> Result<WriteOutcome, SiteSpecStoreError> {
@@ -390,7 +411,7 @@ pub async fn update_with(
         pool,
         name,
         spec,
-        secrets,
+        keys,
         expected_version,
         Change::Update,
         note,
@@ -411,14 +432,15 @@ pub async fn write(
     change: Change,
     note: Option<&str>,
 ) -> Result<WriteOutcome, SiteSpecStoreError> {
-    write_with(pool, name, spec, &[], expected_version, change, note).await
+    let keys = NewKeys::default();
+    write_with(pool, name, spec, &keys, expected_version, change, note).await
 }
 
 async fn write_with(
     pool: &PgPool,
     name: &str,
     spec: &SiteSpec,
-    secrets: &[SealedSecret],
+    keys: &NewKeys,
     expected_version: i64,
     change: Change,
     note: Option<&str>,
@@ -445,7 +467,7 @@ async fn write_with(
         .bind(version)
         .fetch_one(&mut *transaction)
         .await?;
-    site_secret_store::insert(&mut transaction, name, secrets).await?;
+    keys.insert(&mut transaction, name).await?;
     insert_history(
         &mut transaction,
         name,
@@ -486,6 +508,7 @@ pub async fn delete(
         .bind(name)
         .execute(&mut *transaction)
         .await?;
+    site_swap_store::delete(&mut transaction, name).await?;
     // In this transaction, so the learning state goes with the site, and a site
     // created later under the same name never learns from the old site's traffic.
     crate::object_learning_store::forget_site(
@@ -518,6 +541,22 @@ pub async fn rollback(
     pool: &PgPool,
     name: &str,
     to_version: i64,
+    expected_version: i64,
+    note: Option<&str>,
+) -> Result<RollbackOutcome, SiteSpecStoreError> {
+    let keys = NewKeys::default();
+    rollback_with(pool, name, to_version, &keys, expected_version, note).await
+}
+
+/// [`rollback`] that also stores the keys made for the restored configuration.
+///
+/// # Errors
+/// The same as [`rollback`].
+pub async fn rollback_with(
+    pool: &PgPool,
+    name: &str,
+    to_version: i64,
+    keys: &NewKeys,
     expected_version: i64,
     note: Option<&str>,
 ) -> Result<RollbackOutcome, SiteSpecStoreError> {
@@ -559,6 +598,7 @@ pub async fn rollback(
         .bind(version)
         .fetch_one(&mut *transaction)
         .await?;
+    keys.insert(&mut transaction, name).await?;
     insert_history(
         &mut transaction,
         name,
