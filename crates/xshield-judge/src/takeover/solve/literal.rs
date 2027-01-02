@@ -73,35 +73,6 @@ fn quoted(value: &str) -> Vec<Quoted<'_>> {
     out
 }
 
-/// The fixed texts of a value that is a template, `= …`.
-fn fixed(value: &str) -> Vec<&str> {
-    let Some(body) = value.strip_prefix("= ") else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let (mut start, mut inside, mut quote) = (0, false, false);
-    for (at, c) in body.char_indices() {
-        match c {
-            '\'' => quote = !quote,
-            '{' if !inside && !quote => {
-                out.push(&body[start..at]);
-                inside = true;
-            }
-            '}' if inside && !quote => {
-                inside = false;
-                start = at + 1;
-            }
-            _ if !inside && body[at..].starts_with(" | ") => {
-                out.push(&body[start..at]);
-                return out;
-            }
-            _ => {}
-        }
-    }
-    out.push(&body[start..]);
-    out
-}
-
 /// All strings of a half.
 fn strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
     match value {
@@ -276,8 +247,9 @@ pub(super) fn hide_ivs(
     }
 }
 
-/// Whether a text that the recipe holds, in quotes or fixed in a template, shares bytes with a
-/// secret of `names`.
+/// Whether a text that the recipe holds in quotes shares bytes with a secret of `names`. The
+/// fixed text of a template is not looked at: it is made of the names of the message's fields and
+/// of the solver's own separators, which say nothing of a secret.
 pub(super) fn shows(recipe: &Value, secrets: &Secrets, names: &BTreeSet<String>) -> bool {
     let mut values = Vec::new();
     for part in ["request", "response"] {
@@ -287,12 +259,8 @@ pub(super) fn shows(recipe: &Value, secrets: &Secrets, names: &BTreeSet<String>)
     }
     let written: Vec<&str> = values
         .iter()
-        .flat_map(|value| {
-            quoted(value)
-                .into_iter()
-                .map(|found| found.text)
-                .chain(fixed(value))
-        })
+        .flat_map(|value| quoted(value))
+        .map(|found| found.text)
         .filter(|text| text.len() >= PIECE)
         .collect();
     held(secrets, names)
@@ -326,11 +294,9 @@ mod tests {
     }
 
     #[test]
-    fn a_secret_in_a_fixed_text_or_in_quotes_shows() {
+    fn a_secret_in_quotes_shows() {
         let (secrets, names) = held("Zq1-salt-of-the-site");
         for data in [
-            "= {json:data}&Zq1-salt-of | md5",
-            "= salt-of-the{json:data} | md5",
             "json:data | drop 'of-the-site'",
             "json:data | aes-ecb secret:s iv=hex'5a71312d73616c742d6f66'",
         ] {

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use openssl::base64::{decode_block, encode_block};
+use openssl::hash::{MessageDigest, hash};
 use openssl::symm::{Cipher, encrypt, encrypt_aead};
 use serde_json::{Value, json};
 use xshield_core::context::takeover::Takeover;
@@ -892,4 +893,44 @@ fn an_iv_that_shows_nothing_stays_a_text() {
     let (draft, _) = run(&trial, &Value::Null);
     let written = draft["takeover"].to_string();
     assert!(written.contains(&format!("iv='{OTHER}'")), "{written}");
+}
+
+/// The fixed text of a signature names the fields it signs. A salt may spell one of them; the
+/// recipe is written all the same, and the salt stays a secret.
+#[test]
+fn a_salt_that_spells_a_field_name_does_not_keep_a_recipe_out() {
+    const SALT: &str = "username2024";
+    let (key, other) = (KEY.as_bytes(), OTHER.as_bytes());
+    let mut trial = made((key, other), (key, other), false, &[KEY, OTHER, SALT]);
+    for (n, exchange) in trial["exchanges"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let sent = exchange["request"]["body"].as_str().unwrap_or("");
+        let mut body: Value = serde_json::from_str(sent).expect("a body");
+        let name = format!("user-{n}");
+        let signed = format!(
+            "data={}&username={name}&key={SALT}",
+            body["data"].as_str().unwrap_or("")
+        );
+        let digest = hash(MessageDigest::md5(), signed.as_bytes()).expect("a digest");
+        body["username"] = json!(name);
+        body["sign"] = json!(
+            digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<Vec<_>>()
+                .concat()
+        );
+        exchange["request"]["body"] = json!(body.to_string());
+    }
+    opens_and_hides("a salt that spells a field", &trial, &Value::Null, &[KEY]);
+    let (draft, _) = run(&trial, &Value::Null);
+    let written = draft["takeover"].to_string();
+    assert!(
+        written.contains("&username={json:username}&key={secret:"),
+        "{written}"
+    );
 }
