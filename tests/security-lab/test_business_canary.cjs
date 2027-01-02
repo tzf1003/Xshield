@@ -432,7 +432,7 @@ const listApp = `addEventListener('DOMContentLoaded', () => {
     };
     for (const button of main.querySelectorAll('tbody button:not(.e)')) button.onclick = () => sendSoon();
     for (const act of main.querySelectorAll('.act')) act.addEventListener('click', () => sendSoon());
-    for (const box of main.querySelectorAll('.box')) box.addEventListener('input', () => sendSoon());
+    for (const box of main.querySelectorAll('.box')) box.addEventListener('input', () => { if (!has('saving')) sendSoon(); });
   };
   const draw = window.draw = () => { body().innerHTML = ids.map(line).join(''); wire(); };
   wire();
@@ -499,6 +499,24 @@ const listApp = `addEventListener('DOMContentLoaded', () => {
         menu.before(more);
       }
     }
+  }
+  // A form that saves what was typed a while later: shortly after a 9, or when
+  // a 0 makes it take the tab for one that has gone out of sight.
+  if (has('saving')) {
+    main.insertAdjacentHTML('afterbegin', '<input id=auto>');
+    let waiting;
+    const save = () => { clearTimeout(waiting); waiting = 0; sendSoon(); };
+    const leave = () => {
+      el('own').textContent = 'saving';
+      Object.defineProperty(document, 'visibilityState', {configurable:true, get:() => 'hidden'});
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+    document.addEventListener('input', () => { clearTimeout(waiting); waiting = setTimeout(save, 60000); });
+    document.addEventListener('keydown', event => {
+      if (event.key === '9') setTimeout(save, 400);
+      if (event.key === '0') setTimeout(leave, 100);
+    });
+    document.addEventListener('visibilitychange', () => { if (waiting) save(); });
   }
   fetch('/api/w').then(response => response.json()).then(() => document.body.classList.add('ready'));
 });`;
@@ -1008,6 +1026,37 @@ async function listCases(browser) {
     await tab.page.fill('.r105 .cell', '2');
     assert.notEqual(found(await press('.r105 .ok')(tab), 105)?.state, 'enabled', 'a grey 编辑 still says no');
     await done(tab, 'grey inline');
+  }
+
+  // What was typed is sent later: the page is judged as it is by then, and a
+  // tab that has gone out of sight says what was last seen.
+  const save = (tab, meanwhile) => sentBy(tab, async () => { await tab.page.keyboard.type('9'); await meanwhile?.(); });
+  const leave = tab => sentBy(tab, () => tab.page.keyboard.type('0'));
+  const typed = async (variants, picked, box) => {
+    const tab = await openList(browser, variants);
+    if (picked) await tab.page.click('.r' + picked + ' td:nth-child(2)');
+    await tab.page.click(box);
+    await tab.page.keyboard.type('234');
+    return tab;
+  };
+  for (const id of [101, 105]) {
+    const row = await typed('saving', undefined, '.r' + id + ' .box');
+    const claim = found(await leave(row), id);
+    assert.deepEqual([claim?.state, claim?.tamper], [id === 101 ? 'enabled' : 'disabled', undefined], 'a box of row ' + id);
+    await done(row, 'out of sight, row ' + id);
+    const above = await typed('saving,select', id, '#auto');
+    // A box has no name to match a row's button by: the row itself travels.
+    const report = await leave(above), {button} = report;
+    assert.deepEqual([button.state, button.tamper, button.untouched, found(report, id)?.state],
+      ['enabled', undefined, true, id === 101 ? 'enabled' : 'disabled'], 'a box above the list, row ' + id);
+    await done(above, 'out of sight, above ' + id);
+  }
+  for (const [picked, box] of [[105, '#auto'], [undefined, '.r105 .box']]) {
+    const tab = await typed('saving,select', picked, box);
+    const report = await save(tab, () => tab.run("document.querySelector('.r105 .e').disabled = false")), claim = picked ? report.button : found(report, 105);
+    assert.ok(claim.tamper || (claim.state !== 'enabled' && !claim.untouched) || (picked && !claim.untouched),
+      'freed after the last key: ' + box + ' ' + JSON.stringify(claim));
+    await done(tab, box);
   }
 
   // A column that counts the lines holds no number of a record.

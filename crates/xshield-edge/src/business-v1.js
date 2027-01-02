@@ -1976,11 +1976,12 @@
   // A control that names no record: saving a profile, changing a password,
   // exporting a table or opening an empty form.
   // Nothing but the page's code and the person has changed what a button acts on.
-  function clean() {
+  function intact() {
     examine();
     catchUp();
-    return loaded && !touched && !missing.size && !meddled() && !overflowed && document.visibilityState !== 'hidden';
+    return loaded && !touched && !missing.size && !meddled() && !overflowed;
   }
+  const clean = () => intact() && document.visibilityState !== 'hidden';
   // What an operation is called, wherever in a label the word stands: 批量删除
   // does what 删除 does, and 停用 does not do what 编辑 does.
   const deeds = [/编辑|修改|更新|\b(?:edit|modify|update)\b/i, /删除|移除|\b(?:delete|remove)\b/i,
@@ -2185,7 +2186,7 @@
   function act(name, event) {
     const target = event.target instanceof Element ? event.target : undefined;
     if (name === 'click') {
-      lastBox = undefined;
+      lastBox = typing = undefined;
       pick(target);
     }
     else if (name === 'change' && target) boxUsed(target);
@@ -2310,10 +2311,14 @@
   // left filled in is itself an edit, since some forms save a few seconds
   // after the last keystroke with no button of their own; one inside a dialog
   // still answers for whatever opened the dialog, not for itself.
-  let lastBox;
+  let lastBox, typing;
   function filled(el) {
     let act;
     boxUsed(el);
+    // Typing on in one box is one act, so its later keys do not each have the
+    // whole page looked at: `acted`, set below, does that once it is asked for.
+    if (el === typing) acted = false;
+    typing = el;
     if (!el.closest(overlays)) try {
       const item = itemFor(el, new Map(), true), state = availability(el, true);
       const tamper = markOf(el);
@@ -2527,7 +2532,12 @@
     return {...act, said: buttonSays(act), until: act.at + lasts};
   }
   // The act a request opened now would answer for, while it is still fresh.
-  const live = () => interaction && performance.now() < interaction.until ? interaction : undefined;
+  function live() {
+    if (!interaction || performance.now() >= interaction.until) return;
+    const {typed, button} = interaction;
+    if (typed && button?.untouched && !intact()) delete button.untouched;
+    return interaction;
+  }
 
   // Coalesce DOM changes until actual traffic. Metadata-only reports still
   // link fresh origin responses to this document. No separate reporting IO.
@@ -2547,7 +2557,9 @@
     const clicked = (act && now < act.until ? act : undefined) || borrowedClick();
     const current = clicked?.item;
     catchUp();
-    if (dirty && ((clicked && now - clicked.at < 1000) || scanCost < 16384)) scan(clicked?.el);
+    // Out of sight, every button reads as hidden: what was last seen stands.
+    const shown = document.visibilityState !== 'hidden';
+    if (dirty && shown && ((clicked && now - clicked.at < 1000) || scanCost < 16384)) scan(clicked?.el);
     // A box or a shortcut stands in for a button. One that something outside
     // the page got out of the way, perhaps since the act, is still missed.
     let lost;
@@ -2579,7 +2591,7 @@
     }
     const encode = value => encodeURIComponent(JSON.stringify(value));
     let size = encode(stamp).length;
-    const entries = dirty ? [] : [...snapshot];
+    const entries = dirty && shown ? [] : [...snapshot];
     if (localContext) entries.unshift(...selections());
     const preferred = current && current.object + ':' + current.action;
     // The clicked record's other controls, greyed ones above all, travel with it.
@@ -2623,9 +2635,9 @@
   // recent click itself, not a whole report: the asking frame keeps its own
   // items and bindings. Only reachable through the frame tree, never across tabs.
   try { window.__xshieldClick = () => {
-    if (!interaction || performance.now() >= interaction.until) return;
-    interaction.clock ||= () => performance.now();
-    return interaction;
+    const lent = live();
+    if (lent) lent.clock ||= () => performance.now();
+    return lent;
   }; } catch {}
   // The nearest click held by a sibling frame, when this document has none.
   // The top frame is its own starting point everywhere but here: queued as
