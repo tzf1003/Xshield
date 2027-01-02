@@ -60,6 +60,7 @@ fn respond(
             would_block: decision.record.outcome == Outcome::WouldBlock,
             skip_learning: decision.skip_learning,
             password: decision.password,
+            delivery: crate::engine::Delivery::Answer,
             sent: &decision.sent,
             typed: &decision.typed,
             echo: &decision.echo,
@@ -467,4 +468,40 @@ async fn issued_login_rows_belong_only_to_the_new_session() {
             .as_deref(),
         Some(RID)
     );
+}
+
+#[tokio::test]
+async fn a_new_sign_in_on_the_same_credential_starts_without_the_old_evidence() {
+    // The status and the answer of the second sign-in, and whether it is one.
+    for (again, status, kept) in [(true, 200, false), (true, 302, false), (false, 200, true)] {
+        let model = FakeJev::new();
+        let judge = judge(&model);
+        let site = policy("enforce", "deny");
+        model.answer("ALLOW", "BENIGN");
+        let first = login(RID, None, 10);
+        let entered = judge.judge(&site, &first).await;
+        respond(&judge, &site, &first, &entered, 302, Some(SID), b"");
+        let list = RequestFacts {
+            request_id: LIST,
+            ..get("/orders", None, Some(SID), 20)
+        };
+        let listed = judge.judge(&site, &list).await;
+        respond(&judge, &site, &list, &listed, 200, None, ROW);
+        let next = if again {
+            login(AGAIN, Some(SID), 30)
+        } else {
+            RequestFacts {
+                request_id: AGAIN,
+                ..get("/orders", None, Some(SID), 30)
+            }
+        };
+        let second = judge.judge(&site, &next).await;
+        respond(&judge, &site, &next, &second, status, None, b"[]");
+        let update = judge.judge(&site, &edit(SID)).await;
+        assert_eq!(
+            update.record.outcome == Outcome::Allowed,
+            kept,
+            "{again} {status}"
+        );
+    }
 }

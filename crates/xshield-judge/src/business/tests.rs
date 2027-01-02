@@ -24,12 +24,21 @@ use crate::values::extract_request;
 use xshield_core::context::IdentityRole;
 use xshield_core::context::business::PageItem;
 
+mod authored;
+mod clicks;
 mod entries;
+mod formats;
 mod forms;
+mod narrowed;
+mod numbers;
 mod offers;
+mod operations;
 mod options;
+mod own_numbers;
 mod parents;
+mod served;
 mod session_order;
+mod shown;
 mod typed;
 mod workflow;
 
@@ -65,6 +74,13 @@ struct Lab {
     site: SiteSpec,
     store: ContextStore,
     now: u64,
+    // What is kept for every login. Off unless a test turns it on.
+    site_wide: Option<super::Shared>,
+    // The method that a response answers.
+    answers: &'static str,
+    delivery: crate::engine::Delivery,
+    // Whether requests carry the credential of a login.
+    signed_in: bool,
 }
 
 impl Lab {
@@ -81,6 +97,10 @@ impl Lab {
             .unwrap(),
             store: ContextStore::new(),
             now: 1000,
+            site_wide: None,
+            answers: "GET",
+            delivery: crate::engine::Delivery::Answer,
+            signed_in: true,
         }
     }
 
@@ -118,7 +138,7 @@ impl Lab {
             query,
             content_type: Some(media),
             body: body.as_bytes(),
-            credential: None,
+            credential: self.signed_in.then_some("the-credential-of-this-login"),
             client: "",
             now_ms: self.now,
             route: None,
@@ -128,8 +148,26 @@ impl Lab {
             body_over_limit: false,
         };
         let values = extract_request(path, query, req.content_type, req.body);
-        let pending = RequestEvidence::extract(&self.key, &self.site, &req, &values, page);
-        pending.apply(Some(self.store.session([4; 16], [7; 16], self.now)))
+        let stance = (self.site_wide.as_ref())
+            .map_or_else(crate::business::Stance::default, |shared| {
+                shared.envelopes.stance(&self.key, path, &shared.kinds)
+            });
+        let mut pending =
+            RequestEvidence::extract_for(&self.key, &self.site, &req, &values, page, None, stance)
+                .0;
+        if let Some(shared) = self.site_wide.as_mut()
+            && let Some(asked) = pending.asked.take()
+        {
+            shared.envelopes.expect(id, asked);
+        }
+        let session = self.store.session([4; 16], [7; 16], self.now);
+        let mut audit = super::FormAudit::default();
+        let input = pending.apply_for(Some(session), self.site_wide.as_ref(), None, &mut audit);
+        if let Some(shared) = self.site_wide.as_mut() {
+            let session = self.store.session([4; 16], [7; 16], self.now);
+            super::store_written(shared, Some(session), audit.writes);
+        }
+        input
     }
 
     fn response(&mut self, id: u128, path: &str, text: &str) {
@@ -143,11 +181,12 @@ impl Lab {
             location: None,
             issued_credential: None,
             client: "",
-            method: "GET",
+            method: self.answers,
             path,
             status: 200,
             route: None,
-            content_type: Some(if text.starts_with('<') {
+            // JSON after a blank is labelled as a page, as PHP does.
+            content_type: Some(if text.starts_with(['<', ' ']) {
                 "text/html"
             } else {
                 "application/json"
@@ -161,8 +200,17 @@ impl Lab {
             echo: &[],
             skip_learning: false,
             password: false,
+            delivery: self.delivery,
         };
-        let evidence = OriginEvidence::extract_for(&self.key, &self.site, &obs, local);
+        let mut evidence = OriginEvidence::extract_for(&self.key, &self.site, &obs, local);
+        if let Some(shared) = &mut self.site_wide {
+            evidence.distrust(shared);
+            shared.names.learn(evidence.names());
+            shared.kinds.learn(evidence.kinds());
+            shared.columns.learn(evidence.numbers());
+            let asked = shared.envelopes.answered(id);
+            shared.envelopes.learn(&self.key, asked, &obs);
+        }
         evidence.publish(self.session());
     }
 
@@ -282,10 +330,10 @@ fn login_shell_accepts_only_session_rows_and_monotone_page_reports() {
         "duplicate"
     );
     let old = report(1, 1, 3, "11", "disabled");
-    assert_eq!(
-        lab.request(6, "PATCH", "/orders/11", "{}", Some(&old)).hook,
-        "late"
-    );
+    // It was sent first. It explains its own request and changes no state.
+    let overtaken = lab.request(6, "PATCH", "/orders/11", "{}", Some(&old));
+    assert_eq!(overtaken.hook, "valid");
+    assert_eq!(overtaken.targets[0].page, "enabled");
     assert_eq!(lab.edit(7, 11).targets[0].page, "enabled");
     let missing = report(1, 3, 3, "15", "enabled");
     let input = lab.request(8, "PATCH", "/orders/15", "{}", Some(&missing));
@@ -487,20 +535,43 @@ fn duplicate_fields_and_overflow_are_explicit_gaps() {
     let input = lab.edit(2, 11);
     assert!(input.incomplete);
     assert_eq!(input.targets[0].origin, "absent");
-    let fields = (0..33)
+    let fields = (0..129)
         .map(|i| format!(r#""column{i}":true"#))
         .collect::<Vec<_>>()
         .join(",");
     let input = lab.request(3, "PATCH", "/orders/11", &format!("{{{fields}}}"), None);
-    assert_eq!(input.fields.len(), 32);
+    assert_eq!(input.fields.len(), 128);
     assert!(input.incomplete);
-    let ids = (1..=33)
+    let ids = (1..=257)
         .map(|i| i.to_string())
         .collect::<Vec<_>>()
         .join(",");
     let input = lab.request(4, "POST", "/save", &format!(r#"{{"ids":[{ids}]}}"#), None);
-    assert_eq!(input.targets.len(), 32);
+    // None of them was shown, so one stands for all that were read.
+    assert_eq!(input.targets.len(), 1);
+    assert_eq!(input.targets[0].detail.alike.len(), 255);
     assert!(input.incomplete);
+}
+
+#[test]
+fn a_large_batch_keeps_every_object_that_differs() {
+    let mut lab = Lab::new();
+    let row = |i: u32| format!(r#"{{"id":{i},"canEdit":{}}}"#, i != 150);
+    let rows: Vec<_> = (101..=300).map(row).collect();
+    lab.fetch(1, "/orders", &format!("[{}]", rows.join(",")));
+    let mut send = |id, ids: std::ops::RangeInclusive<u32>| {
+        let ids: Vec<_> = ids.map(|i| i.to_string()).collect();
+        let body = format!(r#"{{"ids":[{}],"ward":4}}"#, ids.join(","));
+        let input = lab.request(id, "PUT", "/orders/batch", &body, None);
+        assert!(!input.incomplete);
+        let origins = input.targets.iter().map(|t| t.origin.clone());
+        (origins.collect::<Vec<_>>(), input.action)
+    };
+    assert_eq!(send(2, 151..=300), (vec!["allow".into()], "edit".into()));
+    assert_eq!(
+        send(3, 120..=301).0,
+        ["allow", "deny", "absent"].map(String::from)
+    );
 }
 
 #[test]
@@ -698,16 +769,18 @@ fn an_evicted_grant_cannot_be_recreated_by_an_older_inflight_page() {
         r#"[{"id":11,"canEdit":true},{"id":12,"canEdit":false}]"#,
     );
     lab.request(2, "GET", "/orders", "", None);
-    let rows = (100..1124)
-        .map(|i| format!(r#"{{"id":{i}}}"#))
-        .collect::<Vec<_>>()
-        .join(",");
-    lab.fetch(3, "/orders", &format!("[{rows}]"));
+    for (id, from) in (6..).zip((100..5220).step_by(1024)) {
+        let rows = (from..from + 1024)
+            .map(|i| format!(r#"{{"id":{i}}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        lab.fetch(id, "/orders", &format!("[{rows}]"));
+    }
     lab.response(2, "/orders", r#"[{"id":11,"canEdit":true}]"#);
-    let input = lab.edit(4, 11);
+    let input = lab.edit(14, 11);
     assert_eq!(input.targets[0].origin, "absent");
     assert!(input.incomplete);
-    assert!(confirmed_denial(&lab.edit(5, 12)));
+    assert!(confirmed_denial(&lab.edit(15, 12)));
 }
 
 #[test]

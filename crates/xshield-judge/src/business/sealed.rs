@@ -31,8 +31,9 @@ pub(crate) fn sealed_body(values: &[RequestValue]) -> bool {
     found
 }
 
-fn ciphertext(name: &str, text: &str) -> bool {
-    let carrier = matches!(
+/// Names under which applications send ciphertext.
+pub(super) fn carrier(name: &str) -> bool {
+    matches!(
         name,
         "" | "data"
             | "body"
@@ -47,7 +48,19 @@ fn ciphertext(name: &str, text: &str) -> bool {
             | "encryptdata"
             | "encrypteddata"
             | "encdata"
-    );
+    )
+}
+
+/// Ciphertext that stands for a whole reply, and not a token or a picture.
+pub(super) fn ciphertext_reply(text: &str) -> bool {
+    const KNOWN: [&str; 6] = ["eyJ", "/9j/", "iVBOR", "R0lGOD", "JVBER", "UEsDB"];
+    text.len() >= 24
+        && !KNOWN.iter().any(|start| text.starts_with(start))
+        && ciphertext("data", text)
+}
+
+fn ciphertext(name: &str, text: &str) -> bool {
+    let carrier = carrier(name);
     let any = |test: fn(&u8) -> bool| text.as_bytes().iter().any(test);
     if text.bytes().all(|b| b.is_ascii_hexdigit()) {
         // Shorter ones are identifiers and digests.

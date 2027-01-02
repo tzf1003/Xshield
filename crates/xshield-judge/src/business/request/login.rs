@@ -5,6 +5,55 @@ use super::{
     kind, leaf, operation,
 };
 
+/// Whether the administrator registered exactly this address, and its path says
+/// that it opens or renews a login: `/auth/login`, `/sso/callback`.
+pub(super) fn opens(
+    entry: &str,
+    path: &str,
+    req: &RequestFacts<'_>,
+    values: &ExtractedRequest,
+) -> bool {
+    let (_, registered) = entry.split_once(' ').unwrap_or(("", entry));
+    registered == path
+        && req.method_overrides.is_empty()
+        // That form has a closed description of its own.
+        && !values.values.iter().any(|value| value.at == "body.form_id")
+        && path.split('/').any(|part| {
+            let part = part.to_ascii_lowercase().replace(['-', '_'], "");
+            matches!(
+                part.as_str(),
+                "login"
+                    | "logon"
+                    | "signin"
+                    | "register"
+                    | "signup"
+                    | "sso"
+                    | "cas"
+                    | "saml"
+                    | "oauth"
+                    | "oauth2"
+                    | "oidc"
+                    | "token"
+                    | "refresh"
+                    | "refreshtoken"
+            )
+        })
+}
+
+/// Whether an entry is where a person signs in, with or without a password: a
+/// code sent by text message, or the way back from single sign-on. Renewing a
+/// token is not.
+pub(crate) fn signs_in(method: &str, path: &str) -> bool {
+    path.split('/').any(|part| {
+        let part = part.to_ascii_lowercase().replace(['-', '_'], "");
+        match part.as_str() {
+            "login" | "logon" | "signin" => method == "POST",
+            "acs" | "callback" | "cas" | "saml" => true,
+            _ => false,
+        }
+    })
+}
+
 impl RequestEvidence<'_> {
     pub(super) fn login_controls(
         &self,

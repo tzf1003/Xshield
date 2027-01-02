@@ -127,6 +127,7 @@ fn page_resources_leave_no_gap_in_the_evidence() {
     for (media, gap) in [
         ("text/css; charset=utf-8", false),
         ("image/png", false),
+        ("application/pdf", false),
         ("text/csv", true),
     ] {
         let mut lab = Lab::new();
@@ -152,10 +153,11 @@ fn page_resources_leave_no_gap_in_the_evidence() {
             echo: &[],
             skip_learning: false,
             password: false,
+            delivery: crate::engine::Delivery::Answer,
         };
         OriginEvidence::extract(&lab.key, &lab.site, &obs).publish(lab.session());
         let input = lab.request(3, "GET", "/orders/8", "", None);
-        assert_eq!((input.gap, input.incomplete), (gap, gap), "{media}");
+        assert_eq!((input.reading.gap, input.incomplete), (gap, gap), "{media}");
         assert_eq!(origin(&input), "absent");
     }
 }
@@ -207,11 +209,12 @@ fn a_redirect_of_the_origin_leads_to_its_page() {
             echo: &[],
             skip_learning: false,
             password: false,
+            delivery: crate::engine::Delivery::Answer,
         };
         OriginEvidence::extract(&lab.key, &lab.site, &obs).publish(lab.session());
         let input = lab.request(20, "GET", "/lin/ops/issues/5", "", None);
         assert_eq!(origin(&input), expected, "{sent} {location:?}");
-        assert!(!input.gap);
+        assert!(!input.reading.gap);
     }
 }
 
@@ -453,4 +456,62 @@ fn a_redirect_counts_only_for_the_host_the_browser_opens() {
         let input = lab.request(2, "GET", "/patients/999", "", None);
         assert_eq!(origin(&input) == "allow", shown, "{host}");
     }
+}
+
+#[test]
+fn a_stored_document_needs_the_address_or_the_name_the_origin_gave() {
+    let mut lab = Lab::new();
+    lab.fetch(
+        1,
+        "/api/records",
+        r#"[{"id":7,"url":"/uploads/张三.pdf","report":"http://local.test/files/8f2c.docx?sign=x",
+            "attachment":"李四.xlsx","path":"2024/scan.pdf"}]"#,
+    );
+    for (id, path, shown) in [
+        (2, "/uploads/%E5%BC%A0%E4%B8%89.pdf", true),
+        (3, "/files/8f2c.docx", true),
+        (4, "/download/%E6%9D%8E%E5%9B%9B.xlsx", true),
+        (5, "/files/2024/scan.pdf", true),
+        (6, "/uploads/%E7%8E%8B%E4%BA%94.pdf", false),
+        (7, "/uploads/wangwu.PDF", false),
+        (8, "/other/%E5%BC%A0%E4%B8%89.pdf", false),
+    ] {
+        let input = lab.request(id, "GET", path, "", None);
+        assert_eq!(origin(&input) == "allow", shown, "{path}");
+    }
+}
+
+#[test]
+fn a_login_cannot_name_a_stored_document_itself() {
+    for (body, reply) in [
+        (r#"{"note":"wangwu.pdf"}"#, r#"[{"note":"wangwu.pdf"}]"#),
+        (
+            r#"{"note":"see /uploads/wangwu.pdf"}"#,
+            r#"[{"note":"/uploads/wangwu.pdf"}]"#,
+        ),
+        (
+            r#"{"note":"uploads/wangwu.pdf"}"#,
+            r#"[{"note":"uploads/wangwu.pdf"}]"#,
+        ),
+    ] {
+        let mut lab = Lab::new();
+        lab.request(1, "POST", "/api/notes", body, None);
+        lab.fetch(2, "/api/notes", reply);
+        let input = lab.request(3, "GET", "/uploads/wangwu.pdf", "", None);
+        assert_eq!(origin(&input), "absent", "{body}");
+    }
+    // The origin repeats the name of a file that this login uploaded.
+    let mut lab = Lab::new();
+    let upload = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"mine.pdf\"\r\n\r\nx\r\n--b--";
+    lab.send(
+        1,
+        "POST",
+        "/api/upload",
+        upload,
+        "multipart/form-data; boundary=b",
+        None,
+    );
+    lab.fetch(2, "/api/files", r#"[{"id":3,"name":"mine.pdf"}]"#);
+    let input = lab.request(3, "GET", "/uploads/mine.pdf", "", None);
+    assert_eq!(origin(&input), "allow");
 }

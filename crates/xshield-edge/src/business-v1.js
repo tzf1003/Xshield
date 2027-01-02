@@ -15,6 +15,7 @@
   } catch { return; }
 
   const header = 'X-Xshield-Page';
+  const cookieSet = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie').set;
   // Front-end canary. Page code writes the DOM through the calls wrapped
   // below. A control that becomes usable through any other write was changed
   // from developer tools, the console or a userscript. This only observes:
@@ -2550,17 +2551,16 @@
   // Whether the code asking for a request now comes from outside the page.
   // Called from the wrapped fetch and XHR, so the caller is on the stack.
   const fromOutside = () => foreignRun > 0 || !fromPage(capture().stack);
-  function report(prefetch, outside, act = live()) {
+  // `aside`: the report does not travel, so what it names is not told yet.
+  function report(prefetch, outside, aside, act = live(), room = maxBytes) {
     if (seq >= 0xffffffff) return;
     const scripted = outside || fromOutside();
     examine();
     const now = performance.now();
     if (now - interval >= 250) { scanCost = 0; interval = now; }
     // Every request made while the click is being answered. One the page did
-    // not start says so beside it, for the gateway to weigh. A frame with
-    // none of its own borrows only the click, keeping its own items and
-    // bindings: a list an opened frame fetches on its own still gets bound.
-    const clicked = (act && now < act.until ? act : undefined) || borrowedClick();
+    // not start says so beside it, for the gateway to weigh.
+    const clicked = act && now < act.until ? act : undefined;
     const current = clicked?.item;
     catchUp();
     if ((dirty || stale()) && ((clicked && now - clicked.at < 1000) || scanCost < 16384)) scan(clicked?.el);
@@ -2628,38 +2628,39 @@
       if (!item.selection && sent.get(key) === signature && !beside(item)) continue;
       if (stamp.items.length >= maxItems) break;
       size += encode(item).length + (stamp.items.length ? 3 : 0); // %2C
-      if (size > maxBytes) break;
+      if (size > room) break;
       stamp.items.push(item);
-      if (!item.selection && snapshot.has(key)) sent.set(key, signature);
+      if (!aside && !item.selection && snapshot.has(key)) sent.set(key, signature);
     }
     return {encoded:encode(stamp), stamp:{seq, prefetch}, click:clicked};
   }
 
   // A same-origin sibling frame of this tab, asking for this document's most
-  // recent click itself, not a whole report: the asking frame keeps its own
-  // items and bindings. Only reachable through the frame tree, never across tabs.
+  // recent click. Only reachable through the frame tree, never across tabs.
   try { window.__xshieldClick = () => {
-    const lent = live();
-    if (lent) lent.clock ||= () => performance.now();
-    return lent;
+    const act = live();
+    if (!act) return;
+    // Both frames keep the click alive by the clock of the one that has it.
+    act.clock ||= () => performance.now();
+    return report(false);
   }; } catch {}
-  // The nearest click held by a sibling frame, when this document has none.
-  // The top frame is its own starting point everywhere but here: queued as
-  // itself it would only match the seen set and end the search at once,
-  // finding none of its own iframes.
+  // The report of a request. Without a click of its own, the nearest click of
+  // another frame of this tab travels instead; what the answer shows is still
+  // this document's.
+  function reported(prefetch, outside, act = live()) {
+    const lent = act ? undefined : borrowedClick();
+    const event = report(prefetch, outside, !!lent, act);
+    return event && lent ? {...event, encoded:lent.encoded, click:lent.click} : event;
+  }
   function borrowedClick() {
-    const top = window.top;
-    const seen = new Set([window]);
-    const queue = [];
-    if (window === top) { for (let j = 0; j < top.frames.length && j < 8; j++) queue.push(top.frames[j]); }
-    else queue.push(top);
+    const seen = new Set(), queue = [window.top];
     for (let i = 0; i < 24 && queue.length; i++) {
       const view = queue.shift();
       if (!view || seen.has(view)) continue;
       seen.add(view);
       try {
-        const lent = view.__xshieldClick?.();
-        if (lent) return lent;
+        const lent = view !== window && view.__xshieldClick?.();
+        if (lent) return {encoded: lent.encoded, click: lent.click};
       } catch {}
       try { for (let j = 0; j < view.frames.length && j < 8; j++) queue.push(view.frames[j]); } catch {}
     }
@@ -2669,6 +2670,76 @@
     const now = click && (click.clock?.() ?? performance.now());
     if (click) click.until = Math.min(click.at + 10000, Math.max(click.until, now + 1000));
   }
+
+  // Carried only on a top-level navigation the page script cannot otherwise
+  // report: a script-built address, a submitted form, a new tab or window.
+  function navCookie(outside, to) {
+    try {
+      const address = to && to.length <= 2048 && encodeURIComponent(to);
+      // A browser drops a cookie that is longer than 4 KB, name and all.
+      const room = address && 4000 - address.length;
+      const event = room > 0 && report(false, outside, true, undefined, room);
+      if (!event || event.encoded.length > room) return;
+      const secure = location.protocol === 'https:' ? ';Secure' : '';
+      cookieSet.call(document, '_pgc=' + event.encoded + ':' + address +
+        ';Path=/;Max-Age=10;SameSite=Strict' + secure);
+    } catch {}
+  }
+  function destination(url) {
+    try {
+      const parsed = new URL(url, document.baseURI);
+      if (parsed.origin === location.origin) return parsed.pathname + parsed.search;
+    } catch {}
+  }
+  // A target naming a frame of this tab, not a window or this document itself.
+  function targetsFrame(target) {
+    if (!target || /^_(?:self|blank|parent|top)$/i.test(target)) return false;
+    try { return !!window.frames[target]; } catch { return false; }
+  }
+  if (window.navigation) {
+    navigation.addEventListener('navigate', ev => {
+      if (ev.hashChange || ev.destination?.sameDocument || ev.navigationType === 'reload' || !ev.canIntercept) return;
+      const to = destination(ev.destination?.url);
+      if (!to) return;
+      // A submission leaves no useful stack; the wrapped `submit` judged it already.
+      const outside = ev.formData ? formForeign : !fromPage(capture().stack);
+      navCookie(outside, to);
+    });
+  }
+  const originalSubmit = window.HTMLFormElement.prototype.submit;
+  let formForeign = false;
+  window.HTMLFormElement.prototype.submit = function(...args) {
+    formForeign = foreignRun > 0 || !fromPage(capture().stack);
+    try { return originalSubmit.apply(this, args); } finally { formForeign = false; }
+  };
+  const originalOpen = window.open;
+  window.open = function(url, ...rest) {
+    navCookie(foreignRun > 0 || !fromPage(capture().stack), destination(url));
+    return originalOpen.call(this, url, ...rest);
+  };
+  // A form aimed at a frame of this tab navigates that frame, not this
+  // document; its own `navigate` event never reaches us.
+  addEventListener('submit', event => {
+    const form = event.target;
+    if (form instanceof HTMLFormElement && targetsFrame(form.target)) {
+      navCookie(foreignRun > 0 || !fromPage(capture().stack), destination(form.action));
+    }
+  }, true);
+  // Loading a frame by address is a navigation of its own.
+  {
+    const descriptor = Object.getOwnPropertyDescriptor(window.HTMLIFrameElement.prototype, 'src');
+    if (descriptor?.set) {
+      Object.defineProperty(window.HTMLIFrameElement.prototype, 'src', {...descriptor, set(value) {
+        navCookie(foreignRun > 0 || !fromPage(capture().stack), destination(value));
+        descriptor.set.call(this, value);
+      }});
+    }
+  }
+  method(window.HTMLIFrameElement, 'setAttribute', (el, args) => {
+    if (String(args[0]).toLowerCase() === 'src') {
+      navCookie(foreignRun > 0 || !fromPage(capture().stack), destination(args[1]));
+    }
+  });
 
   function local(url) {
     if (!(typeof url === 'string' || url instanceof URL)) return;
@@ -2722,7 +2793,7 @@
       if (url && !init?.integrity && !request?.integrity && (!mode || ['cors','same-origin'].includes(mode))) {
         const headers = new Headers(init?.headers ?? request?.headers);
         if (![...headers.keys()].some(skip)) {
-          event = report(background(url, headers.get('purpose') || headers.get('x-purpose')));
+          event = reported(background(url, headers.get('purpose') || headers.get('x-purpose')));
           if (event) {
             headers.set(header, event.encoded);
             next = {...init, headers, mode:'same-origin'};
@@ -2734,7 +2805,7 @@
     if (!event) return result;
     return result.then(response => {
       if (event.click) answered(event.click);
-      if (event.stamp) try { track(response, event.stamp); } catch {}
+      try { track(response, event.stamp); } catch {}
       return response;
     });
   };
@@ -2772,7 +2843,7 @@
     const state = requests.get(this);
     requests.delete(this);
     try {
-      const event = state && report(state.prefetch, state.outside, state.act);
+      const event = state && reported(state.prefetch, state.outside, state.act);
       if (event) {
         setRequestHeader.call(this, header, event.encoded);
         const ready = () => {

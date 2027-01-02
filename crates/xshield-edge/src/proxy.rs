@@ -22,10 +22,13 @@ use xshield_core::context::{
     RequestView, Resolved, SessionCredential, SiteSpec, Skip, header_names,
 };
 use xshield_judge::context::Digest16;
-use xshield_judge::engine::{Judge, RequestFacts, Visitor, refused_row};
+use xshield_judge::engine::files::FileRead;
+use xshield_judge::engine::{Delivery, Judge, RequestFacts, Visitor, refused_row, renews_token};
 use xshield_judge::jev::JevPort;
 use xshield_judge::takeover::Engine;
-use xshield_judge::values::{RESPONSE_PARSE_MAX, is_json_media, media_kind, page_resource};
+use xshield_judge::values::{
+    RESPONSE_PARSE_MAX, is_data_media, is_json_media, media_kind, page_resource,
+};
 
 use crate::diagnostics::{self, Report, Reports, Rewrite};
 use crate::judging::{Judging, ObservationAudit, OwnedFacts, OwnedObservation};
@@ -136,6 +139,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
 /// What the judge said about a request that its response observation needs back.
 #[derive(Default, Clone, Copy)]
 struct Learning {
+    file: Option<FileRead>,
     skip: bool,
     password: bool,
     bound: Option<Digest16>,
@@ -160,6 +164,7 @@ pub struct RequestContext {
     capture: Option<Capture>,
     unread: Option<Skip>,
     content_type: Option<String>,
+    delivery: Delivery,
     issued: Option<String>,
     location: Option<String>,
     status: u16,
@@ -344,6 +349,10 @@ pub(crate) const METHOD_OVERRIDE_HEADERS: [&str; 3] = [
     "x-method-override",
 ];
 
+/// Some frameworks run the address in these headers instead of the one that was
+/// judged (CVE-2018-14773). No browser sends them.
+const ADDRESS_OVERRIDE_HEADERS: [&str; 2] = ["x-original-url", "x-rewrite-url"];
+
 /// The values of the method override headers, one per occurrence and in the order sent, for the judge to
 /// read as the methods the request names for itself. A value that is not text is left out: the judge reads
 /// only ASCII letters as a method, so such a value could not name one.
@@ -388,11 +397,39 @@ fn resolve_message(
         None => Body::Unread,
     };
     spec.resolve(&RequestView {
-        path: header.uri.path(),
+        path: judged_path(spec, header),
         query,
         headers: &headers,
         body,
     })
+}
+
+/// The path without the session that Java servers add to it for a browser whose
+/// cookies they have not seen yet: `/login.do;jsessionid=0A1B`. They read both
+/// alike. The origin receives the path as it was sent.
+fn judged_path<'a>(spec: &SiteSpec, header: &'a RequestHeader) -> &'a str {
+    let path = header.uri.path();
+    if !spec.strict_entries() {
+        return path;
+    }
+    path.split_once(';')
+        .filter(|(_, rest)| xshield_judge::values::is_path_session(rest))
+        .map_or(path, |(path, _)| path)
+}
+
+/// Whether the origin sends a stored file, which a user may have uploaded, and
+/// not an answer that it wrote for this login. Servers of files state its date
+/// and offer parts of it.
+fn delivery(headers: &http::HeaderMap) -> Delivery {
+    // Spring names every answer like this, so that no browser runs it.
+    let named = header_text(headers, "content-disposition")
+        .is_some_and(|value| value.replace(' ', "") != "inline;filename=f.txt");
+    let parts = header_text(headers, "accept-ranges").is_some_and(|unit| unit.trim() == "bytes");
+    if named || parts && headers.contains_key("last-modified") {
+        Delivery::File
+    } else {
+        Delivery::Answer
+    }
 }
 
 /// Whether the request is refused for a declared size over the limit: such a site does not read
@@ -503,9 +540,52 @@ fn issued_credential(site: &SiteSpec, response: &ResponseHeader) -> Option<Strin
     }
 }
 
-fn observable_type(content_type: &str) -> bool {
-    let kind = media_kind(content_type);
-    is_json_media(&kind) || kind.starts_with("text/html")
+/// A new token that the origin puts into the body of its answer, for a client
+/// that sends it in the credential header from then on.
+pub(crate) fn renewed_credential(
+    site: &SiteSpec,
+    path: &str,
+    credential: Option<&str>,
+    body: &[u8],
+) -> Option<String> {
+    let SessionCredential::Header(_) = site.session() else {
+        return None;
+    };
+    let credential = credential?;
+    if !renews_token(path) {
+        return None;
+    }
+    let root: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let token = [Some(&root), root.get("data"), root.get("result")]
+        .into_iter()
+        .flatten()
+        .find_map(|answer| {
+            ["access_token", "accessToken", "token"]
+                .iter()
+                .find_map(|name| answer.get(name)?.as_str())
+        })
+        .filter(|token| !token.is_empty() && !token.contains(char::is_whitespace))?;
+    let scheme = credential.split_once(' ').map(|(scheme, _)| scheme);
+    Some(scheme.map_or_else(|| token.to_owned(), |scheme| format!("{scheme} {token}")))
+}
+
+fn observable_type(kind: &str) -> bool {
+    is_json_media(kind) || kind.starts_with("text/html")
+}
+
+/// Business sites also read the types under which older applications return
+/// rows. A file with a script has none.
+fn observable(spec: &SiteSpec, path: &str, content_type: Option<&str>) -> bool {
+    let kind = content_type.map(media_kind).unwrap_or_default();
+    let script = path.rsplit_once('.').is_some_and(|(_, end)| end == "js");
+    observable_type(&kind) || spec.business_ai().is_some() && is_data_media(&kind) && !script
+}
+
+/// Scripts and styles, whose content names further files.
+fn names_parts(mime: &str) -> bool {
+    ["text/javascript", "application/javascript", "text/css"]
+        .iter()
+        .any(|kind| visitor::utf8_media(mime, kind))
 }
 
 /// Why a response's body will not be read, if any.
@@ -646,8 +726,44 @@ impl RequestContext {
         })
     }
 
+    /// Whether the body may go out only once it is complete and learned. The
+    /// browser asks for the files of a page as soon as it sees their names.
+    fn holds(&self, site: &SiteSpec, readable: Option<&str>) -> bool {
+        self.visit.collect
+            || self.visit.flow
+            || (site.business_ai().is_some()
+                && self.credential.is_some()
+                && readable.is_some_and(|mime| media_kind(mime) == "text/html"))
+    }
+
+    /// Prepare the response to a file that a page named. Returns whether its
+    /// content has to be read.
+    fn file_response(
+        &mut self,
+        request: &RequestHeader,
+        response: &mut ResponseHeader,
+        sized: Option<usize>,
+    ) -> Result<bool> {
+        let Some(FileRead::Bundle | FileRead::Unread) = self.learning.file else {
+            return Ok(false);
+        };
+        if !self.visit.collect {
+            visitor::revalidated_cache(response)?;
+        }
+        let parts = self.learning.file == Some(FileRead::Unread)
+            && self.status == 200
+            && request.method == http::Method::GET
+            && visitor_document(&response.headers, sized, 2 * RESPONSE_PARSE_MAX)
+            && header_text(&response.headers, "content-type").is_some_and(names_parts);
+        if !parts {
+            self.learning.file = None;
+        }
+        Ok(parts)
+    }
+
     fn request_facts(
         &mut self,
+        spec: &SiteSpec,
         header: &RequestHeader,
         visitor_cookie: Option<String>,
         buffered: &Buffered,
@@ -661,7 +777,7 @@ impl RequestContext {
             origin: self.origin.clone(),
             request_id: self.request_id.clone(),
             method: header.method.as_str().to_owned(),
-            path: header.uri.path().to_owned(),
+            path: judged_path(spec, header).to_owned(),
             query: header.uri.query().map(str::to_owned),
             content_type: header_text(&header.headers, "content-type").map(str::to_owned),
             body: buffered.bytes.clone(),
@@ -757,7 +873,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             && resolved.logical_path() == header.uri.path()
             && !over_limit
             && (header.method != http::Method::GET || bodyless);
-        let mut facts = ctx.request_facts(header, visitor_cookie, &buffered, &resolved);
+        let mut facts = ctx.request_facts(spec, header, visitor_cookie, &buffered, &resolved);
         if let Some(sealed) = &sealed {
             sealed.apply(&mut facts);
         }
@@ -787,6 +903,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             && (visitor.is_some_and(Visitor::asset)
                 || (!bypass && spec.is_exact_entry(header.uri.path())));
         ctx.learning = Learning {
+            file: judgement.file,
             skip: judgement.skip_learning,
             password: judgement.password,
             bound: judgement.bound,
@@ -1059,7 +1176,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         unread: Resolved,
     ) -> Result<(Resolved, Buffered, bool)> {
         let spec = site.spec();
-        let url_path = session.req_header().uri.path().to_owned();
+        let url_path = judged_path(spec, session.req_header()).to_owned();
         let read_first = if spec.names_from_body(&url_path) {
             Some(self.buffer_body(session, ctx).await?)
         } else {
@@ -1339,7 +1456,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         let facts = RequestFacts {
             request_id: &ctx.request_id,
             method: header.method.as_str(),
-            path: header.uri.path(),
+            path: site.map_or(header.uri.path(), |site| judged_path(site, header)),
             query: header.uri.query(),
             content_type: header_text(&header.headers, "content-type"),
             body: &[],
@@ -1487,6 +1604,10 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         let capture = ctx.capture.take();
         let overflow = capture.as_ref().is_some_and(|capture| capture.overflow);
         ctx.visit.collect = ctx.visit.collect && capture.as_ref().is_some_and(Capture::complete);
+        let file = ctx
+            .learning
+            .file
+            .filter(|_| capture.as_ref().is_some_and(Capture::complete));
         let body = match capture {
             Some(capture) if !capture.overflow => capture.bytes,
             _ => Vec::new(),
@@ -1502,6 +1623,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             .zip(ctx.sealed.take())
             .map(|(headers, sealed)| sealed.answered(headers));
         let request = session.req_header();
+        let path = judged_path(site.spec(), request).to_owned();
         ctx.learned = Some(self.judging.observe(
             site,
             OwnedObservation {
@@ -1514,7 +1636,9 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
                 issued_credential: ctx.issued.clone(),
                 location: ctx.location.take(),
                 method: request.method.as_str().to_owned(),
-                path: request.uri.path().to_owned(),
+                path,
+                query: request.uri.query().map(str::to_owned),
+                file,
                 status: ctx.status,
                 route: ctx.resolved.clone(),
                 content_type: ctx.content_type.clone(),
@@ -1527,6 +1651,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
                 echo: ctx.echo.clone(),
                 skip_learning: ctx.learning.skip,
                 password: ctx.learning.password,
+                delivery: ctx.delivery,
                 sealed,
             },
         ));
@@ -1556,6 +1681,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             capture: None,
             unread: None,
             content_type: None,
+            delivery: Delivery::Answer,
             issued: None,
             location: None,
             status: 0,
@@ -1734,13 +1860,18 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             }
         }
         ctx.origin_started = Some(Instant::now());
+        for name in ADDRESS_OVERRIDE_HEADERS {
+            upstream.remove_header(name);
+        }
         // A declared script or stylesheet can name further dependencies even
         // if the file itself has an explicit bypass.
-        if !ctx.bypass || ctx.visit.collect {
+        let unread = ctx.learning.file == Some(FileRead::Unread);
+        if ctx.learning.file.is_none() && !ctx.bypass || ctx.visit.collect || unread {
             upstream.remove_header("Accept-Encoding");
         }
-        if ctx.visit.collect {
-            // Revalidation alone cannot seed a new visitor's import graph.
+        if ctx.visit.collect || unread || business {
+            // "Not modified" cannot seed a new visitor's import graph, and does
+            // not show a new login which records its page lists.
             upstream.remove_header("If-None-Match");
             upstream.remove_header("If-Modified-Since");
         }
@@ -1836,6 +1967,7 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         self.flow_response(&site, ctx, session.req_header(), response);
         self.visitor_response(&site, ctx, &session.req_header().method, response, tls)?;
         let content_type = header_text(&response.headers, "content-type").map(str::to_owned);
+        ctx.delivery = delivery(&response.headers);
         let sized = header_text(&response.headers, "content-length")
             .and_then(|value| value.trim().parse::<usize>().ok());
         let request = session.req_header();
@@ -1848,16 +1980,14 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         let unread = skip_reason(ctx.bypass, &request.method, &response.headers, sized, limit);
         self.note_redirect(&site, ctx.hook, request, response);
         let readable = unread.is_none()
-            && content_type.as_deref().is_some_and(observable_type)
+            && observable(site.spec(), request.uri.path(), content_type.as_deref())
             && (200..300).contains(&ctx.status);
         ctx.visit.collect &= ctx.status == 200
             && ctx.visit.visitor.is_some()
             && visitor_document(&response.headers, sized, limit)
             && content_type.as_deref().is_some_and(|mime| {
                 if asset {
-                    ["text/javascript", "application/javascript", "text/css"]
-                        .iter()
-                        .any(|kind| visitor::utf8_media(mime, kind))
+                    names_parts(mime)
                 } else {
                     visitor::utf8_media(mime, "text/html")
                 }
@@ -1865,20 +1995,18 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         if ctx.visit.collect && asset {
             visitor::private_cache(response)?;
         }
+        let parts = ctx.file_response(request, response, sized)?;
+        let limit = if parts { 2 * RESPONSE_PARSE_MAX } else { limit };
+        let hold = parts || ctx.holds(site.spec(), content_type.as_deref().filter(|_| readable));
         let open = self.mark_sealed(&site, ctx, response, content_type.as_deref(), unread)?;
-        if readable || ctx.visit.collect || open {
+        if readable || ctx.visit.collect || parts || open {
             let rewrite = ctx
                 .rewrite(site.spec(), request, response, readable, asset, sized)
                 .map(|rewrite| self.configured(&site, rewrite));
             if rewrite.is_some() {
                 Rewrite::prepare(response, request.version)?;
             }
-            ctx.capture = Some(Capture::new(
-                limit,
-                sized,
-                ctx.visit.collect || ctx.visit.flow,
-                rewrite,
-            ));
+            ctx.capture = Some(Capture::new(limit, sized, hold, rewrite));
         }
         // A response with no body may never reach the body filter, so it is
         // observed here, before its header is written: the client's next request

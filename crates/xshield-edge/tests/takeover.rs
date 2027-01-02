@@ -655,6 +655,9 @@ fn application() -> Arc<Reply> {
                 )))
             }
             "/api/broken" => Answer::json(r#"{"data":"bm90IGNpcGhlcnRleHQ="}"#),
+            "/api/auth/refresh" => {
+                Answer::json(wrap(r#"{"data":{"accessToken":"token-0000000000000002"}}"#))
+            }
             _ => Answer::json(wrap(r#"{"ok":true}"#)),
         }
     })
@@ -778,6 +781,44 @@ fn an_encrypted_application_is_held_to_what_it_was_shown() {
             assert_eq!(done.reply.status(), status, "{host} {:?}", done.record);
         }
     }
+}
+
+#[test]
+fn a_token_renewed_in_an_encrypted_body_continues_the_login() {
+    let gate = gateway(Model::at(OWN_MODEL), application(), |port| {
+        vec![clinic(
+            "enforce",
+            &json!({"session": {"header": "authorization"}, "entries": ["/api/list"]}),
+            port,
+            "bearer.test",
+        )]
+    });
+    let send = |path: &str, token: &str, plain: &str| {
+        let token = format!("Bearer {token}");
+        let headers = [
+            ("Authorization", token.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+        gate.send(
+            "bearer.test",
+            "POST",
+            path,
+            &headers,
+            wrap(plain).as_bytes(),
+        )
+    };
+    let first = "token-0000000000000001";
+    let listed = send("/api/list", first, r#"{"page":7}"#);
+    assert_eq!(listed.reply.status(), 200, "{:?}", listed.record);
+    let renewed = send("/api/auth/refresh", first, "{}");
+    assert_eq!(renewed.reply.status(), 200, "{:?}", renewed.record);
+    let shown = send(
+        "/api/open",
+        "token-0000000000000002",
+        r#"{"patientId":"patient-7"}"#,
+    );
+    assert_eq!(shown.reply.status(), 200, "{:?}", shown.record);
+    assert_eq!(shown.record.session, renewed.record.session);
 }
 
 #[test]

@@ -32,7 +32,13 @@ impl Origin {
     /// Fetch and XHR may use query strings and methods outside the visitor
     /// protocol. Require a browser origin signal and check every other one
     /// supplied against the actual downstream scheme, host and port.
-    pub fn page_request(header: &RequestHeader, tls: bool) -> Option<String> {
+    /// `navigation` tells a page or frame being loaded from a script's request.
+    pub fn page_request(header: &RequestHeader, tls: bool, navigation: bool) -> Option<String> {
+        let (modes, dests): (&[&str], &[&str]) = if navigation {
+            (&["navigate"], &["document", "iframe", "frame"])
+        } else {
+            (&["same-origin", "cors"], &["empty"])
+        };
         let headers = &header.headers;
         let scheme = if tls { "https" } else { "http" };
         let host = match headers.get("host") {
@@ -63,8 +69,10 @@ impl Origin {
                 .is_some_and(|v| v != "same-origin")
             || headers
                 .get("sec-fetch-mode")
-                .is_some_and(|v| v != "same-origin" && v != "cors")
-            || headers.get("sec-fetch-dest").is_some_and(|v| v != "empty")
+                .is_some_and(|v| !modes.iter().any(|mode| v == mode))
+            || headers
+                .get("sec-fetch-dest")
+                .is_some_and(|v| !dests.iter().any(|dest| v == dest))
             || ["origin", "referer"].iter().any(|key| {
                 headers.get(*key).is_some_and(|value| {
                     !value
@@ -206,6 +214,8 @@ fn page_fetch(header: &RequestHeader, eligible: bool) -> PageFetch {
 /// it by itself and repeats its added headers there. The scheme is not compared:
 /// a gateway behind a TLS terminator sees plain HTTP for an HTTPS page.
 pub fn leaves_host(location: &str, host: &str) -> bool {
+    // A browser reads a backslash in such an address as a slash.
+    let location = location.replace('\\', "/");
     let Some((scheme, rest)) = location.split_once("//") else {
         return false;
     };
@@ -215,7 +225,7 @@ pub fn leaves_host(location: &str, host: &str) -> bool {
     {
         return false;
     }
-    let target = rest.split(['/', '?', '#', '\\']).next().unwrap_or_default();
+    let target = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let target = target.rsplit_once('@').map_or(target, |(_, host)| host);
     let split = |value: &str| {
         value.parse::<http::uri::Authority>().ok().map(|parsed| {
@@ -334,15 +344,33 @@ fn take(header: &mut RequestHeader, tls: bool) -> Result<Option<String>> {
     Ok(value.filter(|_| count == 1))
 }
 
-pub fn private_cache(response: &mut ResponseHeader) -> Result<()> {
-    let cache = if response.headers.get_all("cache-control").iter().any(|v| {
+fn cache_says(response: &ResponseHeader, word: &str) -> bool {
+    response.headers.get_all("cache-control").iter().any(|v| {
         v.to_str()
-            .is_ok_and(|s| s.to_ascii_lowercase().contains("no-transform"))
-    }) {
+            .is_ok_and(|s| s.to_ascii_lowercase().contains(word))
+    })
+}
+
+pub fn private_cache(response: &mut ResponseHeader) -> Result<()> {
+    let cache = if cache_says(response, "no-transform") {
         "private, no-store, no-transform"
     } else {
         "private, no-store"
     };
+    response.insert_header("Cache-Control", cache)
+}
+
+/// Keep the browser's copy, but let every page load ask the gateway first.
+pub fn revalidated_cache(response: &mut ResponseHeader) -> Result<()> {
+    if cache_says(response, "no-store") {
+        return Ok(());
+    }
+    let cache = if cache_says(response, "no-transform") {
+        "private, no-cache, no-transform"
+    } else {
+        "private, no-cache"
+    };
+    response.remove_header("Expires");
     response.insert_header("Cache-Control", cache)
 }
 
@@ -491,6 +519,9 @@ mod tests {
             ("//app.test:8443/", true),
             ("https://app.test@sso.test/", true),
             ("ftp://sso.test/", false),
+            ("/\\sso.test/a", true),
+            ("https:\\\\sso.test/login", true),
+            ("/a\\b", false),
         ] {
             assert_eq!(leaves_host(location, "app.test"), leaves, "{location}");
         }

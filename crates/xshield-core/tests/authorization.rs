@@ -311,6 +311,16 @@ fn snapshots_and_field_checks_reject_the_same_ambiguous_or_partial_documents() {
         reject(bad.as_bytes());
     }
     reject(b"{\"data\":\"\xff\"}");
+    for (body, readable) in [
+        (
+            r#"{"params":{"@type":"java.util.HashMap","住院号":1,"a.b":2}}"#,
+            true,
+        ),
+        (r#"{"params":{"@type":"a","\u0040type":"b"}}"#, false),
+    ] {
+        reject(body.as_bytes());
+        assert_eq!(Rule::readable_document(body.as_bytes()), readable);
+    }
     let nested = |depth| format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
     assert!(Rule::valid_document(nested(16).as_bytes()));
     reject(nested(17).as_bytes());

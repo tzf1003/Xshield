@@ -179,12 +179,6 @@ impl Document {
             )?;
         }
         if !blocked
-            && self.links.len() < 256
-            && let Some(file) = super::super::dependency::linked(reader, tag)
-        {
-            self.links.insert(file);
-        }
-        if !blocked
             && name == "a"
             && self.links.len() < 256
             && let Some(href) = tag.get("href")

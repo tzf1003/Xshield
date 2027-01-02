@@ -603,3 +603,38 @@ fn source_lookup_preserves_first_declarations_across_rules_and_routes() {
         }
     }
 }
+
+#[test]
+fn the_directory_of_an_application_may_hold_a_digit() {
+    let methods = site(&[
+        "GET /his3/login",
+        "POST /his3/login",
+        "GET /his3/share/{id}",
+    ]);
+    let prefixes = site(&["/his3/share/*", "/his3/login"]);
+    for input in [methods, prefixes] {
+        let spec = SiteSpec::from_value(&input).unwrap();
+        for (path, rest) in [
+            ("/his3/patients/101", "/patients/101"),
+            (
+                "/his3/patients/101?from=/his3/login",
+                "/patients/101?from=/his3/login",
+            ),
+            ("/his3/share/101", "/share/101"),
+            ("/his3", ""),
+            // Nobody registered any of these.
+            ("/his4/patients/101", "/his4/patients/101"),
+            ("/HIS3/patients/101", "/HIS3/patients/101"),
+            ("//his3/patients/101", "//his3/patients/101"),
+            ("/patients/his3/101", "/patients/his3/101"),
+            ("his3/patients/101", "his3/patients/101"),
+            ("?id=/his3/101", "?id=/his3/101"),
+            ("", ""),
+        ] {
+            assert_eq!(spec.below_home(path), rest, "{path}");
+        }
+    }
+    let plain = SiteSpec::from_value(&site(&["GET /his/login", "GET /v2/home"])).unwrap();
+    assert_eq!(plain.below_home("/his/patients/101"), "/his/patients/101");
+    assert_eq!(plain.below_home("/v2/patients/101"), "/patients/101");
+}

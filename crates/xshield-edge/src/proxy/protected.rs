@@ -724,7 +724,8 @@ mod tests {
         assert!(wire.starts_with("HTTP/1.1 403 "));
         assert!(!wire.to_ascii_lowercase().contains("x-origin:"));
         assert!(!wire.to_ascii_lowercase().contains("set-cookie:"));
-        assert!(!wire.contains("8404") && !wire.contains("internal"));
+        // The refusal carries a random number, which may contain 8404.
+        assert!(!wire.contains(":8404") && !wire.contains("internal"));
         assert_eq!(row.status, Some(403));
         assert_eq!(row.outcome, Outcome::Blocked);
         assert_eq!(row.decision_path, DecisionPath::AuthorizationDenied);

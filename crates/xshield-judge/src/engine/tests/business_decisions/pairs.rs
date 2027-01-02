@@ -212,7 +212,12 @@ async fn the_original_history_and_both_exact_links_are_required() {
     let headers = headers();
     for (index, detail, page) in [
         (r#"<a href="/books/7/v1">Other</a>"#, DETAIL, MARKUP),
-        (LINK, r#"<a href="/books/7?do=versions">Other</a>"#, MARKUP),
+        (
+            LINK,
+            r#"<form action="/books/7"><input type="hidden" name="do" value="revisions">
+                <button>Other</button></form>"#,
+            MARKUP,
+        ),
         (
             LINK,
             r#"<div hidden><a href="/books/7?do=revisions">Unavailable</a></div>"#,

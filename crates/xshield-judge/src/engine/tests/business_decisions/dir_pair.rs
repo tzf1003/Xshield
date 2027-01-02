@@ -248,6 +248,7 @@ async fn a_relogin_retires_old_navigation_and_starts_a_new_reference_scope() {
             path: login.path,
             client: login.client,
             password: accepted.password,
+            delivery: crate::engine::Delivery::Answer,
             sent: &accepted.sent,
             typed: &accepted.typed,
             echo: &accepted.echo,

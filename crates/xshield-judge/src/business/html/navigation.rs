@@ -131,8 +131,10 @@ fn folder(path: &str) -> Option<String> {
     };
     // A numeric parent is already covered by the normal route template.
     // Keep its resource and endpoint semantics, e.g. /orders/731/summary.
+    // Nothing says what the first word of an address, as in `/his3/login`, is.
+    let first = parent.strip_prefix('/')?.split('/').next();
     id.bytes()
-        .any(|byte| byte.is_ascii_alphabetic())
+        .any(|byte| byte.is_ascii_alphabetic() && first != Some(&id))
         .then_some(id)
 }
 

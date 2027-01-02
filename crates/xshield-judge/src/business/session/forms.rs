@@ -275,20 +275,6 @@ impl Evidence {
             .then_some((editor, row))
     }
 
-    pub(super) fn dependency_source(
-        &self,
-        dep: super::super::html::Dependency,
-        now: u64,
-    ) -> Option<u128> {
-        self.documents.iter().rev().find_map(|(&id, doc)| {
-            let page = doc.forms.as_ref()?;
-            (now < doc.expires
-                && page.location == (dep.page, None)
-                && page.links.contains(&dep.link))
-            .then_some(id)
-        })
-    }
-
     pub(super) fn prepare_editor(&mut self, req: &mut RequestEvidence<'_>) -> Option<u128> {
         let Some((target, path)) = req.editor else {
             self.submit_editor(req);
@@ -323,6 +309,7 @@ impl Evidence {
             return;
         };
         req.input.incomplete = true;
+        req.input.reading.unread = true;
         let Some(post) = req.native.take() else {
             return;
         };
@@ -484,6 +471,12 @@ impl Evidence {
                 controls,
             });
         }
+    }
+
+    /// Whether a page had this form, even if it says nothing any more.
+    pub(super) fn binds(&self, signature: Digest16) -> bool {
+        let mut forms = self.documents.values().filter_map(|doc| doc.forms.as_ref());
+        forms.any(|forms| forms.controls.contains_key(&signature))
     }
 
     pub(super) fn form(

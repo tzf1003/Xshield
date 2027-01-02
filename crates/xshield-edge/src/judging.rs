@@ -19,15 +19,18 @@ use crate::sink::DecisionSink;
 use bytes::Bytes;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
+use xshield_core::context::SiteSpec;
 use xshield_core::context::business::PageReport;
 use xshield_core::context::log::BusinessAiEvent;
 use xshield_core::context::{DecisionRecord, ObservationSummary, Outcome, Resolved, Skip};
 use xshield_judge::context::Digest16;
 use xshield_judge::engine::DeferredAnalysis;
+use xshield_judge::engine::files::FileRead;
 use xshield_judge::engine::{Judge, Judgement, Observation, RequestFacts, Visitor};
 use xshield_judge::jev::JevPort;
 use xshield_judge::takeover::Answer;
 
+use crate::proxy::renewed_credential;
 use crate::proxy::takeover::SealedResponse;
 use crate::sites::EdgeSite;
 
@@ -212,6 +215,9 @@ pub struct OwnedObservation {
     pub location: Option<String>,
     pub method: String,
     pub path: String,
+    /// Set for a file whose content names further files.
+    pub file: Option<FileRead>,
+    pub query: Option<String>,
     pub status: u16,
     pub route: Option<Resolved>,
     pub content_type: Option<String>,
@@ -224,6 +230,7 @@ pub struct OwnedObservation {
     pub echo: Vec<Digest16>,
     pub skip_learning: bool,
     pub password: bool,
+    pub delivery: xshield_judge::engine::Delivery,
     /// How to open the response the application encrypted, before it is learned from.
     pub sealed: Option<SealedResponse>,
 }
@@ -251,6 +258,15 @@ impl OwnedObservation {
         }
     }
 
+    /// A token the origin renewed in the body of its answer. Read once the body is the content,
+    /// so a response the application encrypted is read like any other.
+    fn take_renewed_credential(&mut self, site: &SiteSpec) {
+        if self.issued_credential.is_none() {
+            let credential = self.credential.as_deref();
+            self.issued_credential = renewed_credential(site, &self.path, credential, &self.body);
+        }
+    }
+
     #[must_use]
     pub fn view(&self) -> Observation<'_> {
         Observation {
@@ -273,6 +289,7 @@ impl OwnedObservation {
             echo: &self.echo,
             skip_learning: self.skip_learning,
             password: self.password,
+            delivery: self.delivery,
         }
     }
 }
@@ -450,6 +467,14 @@ impl<J: JevPort + 'static> Judging<J> {
             // Opened on the learner, so the client's next request waits for it like for the
             // rest of the learning.
             observation.unseal();
+            observation.take_renewed_credential(site.spec());
+            if observation.file == Some(FileRead::Unread) {
+                judge.observe_file(
+                    site.spec(),
+                    &observation.view(),
+                    observation.query.as_deref(),
+                );
+            }
             let _ = summary.send(judge.observe_bound(
                 site.spec(),
                 &observation.view(),

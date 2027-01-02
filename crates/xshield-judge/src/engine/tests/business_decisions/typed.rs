@@ -386,16 +386,36 @@ async fn only_the_named_model_on_this_machine_receives_the_typed_input() {
 }
 
 #[tokio::test]
-async fn text_past_the_limit_is_reported_as_left_out() {
+async fn long_text_takes_several_calls() {
     let site = policy("deny", "deny");
-    let judge = typed_judge(MODEL, LOCAL);
-    open(&judge, &site, br#"[{"id":1001}]"#).await;
-    let text = "long text ".repeat(8000);
-    let body = format!(r#"{{"id":1001,"action":"edit","title":"{text}"}}"#);
-    judge.judge(&site, &save(B, body.as_bytes())).await;
-    let sent = judge.jev().fake.sent.lock().unwrap().clone();
-    let input: serde_json::Value = serde_json::from_str(sent.last().unwrap()).unwrap();
-    assert_eq!(input["input"]["attack"]["complete"], false);
+    for (repeat, calls, complete) in [(8_000, 2, true), (400_000, 32, false)] {
+        let judge = typed_judge(MODEL, LOCAL);
+        open(&judge, &site, br#"[{"id":1001}]"#).await;
+        let before = judge.jev().fake.sent.lock().unwrap().len();
+        let text = "long text ".repeat(repeat);
+        let body = format!(r#"{{"id":1001,"action":"edit","title":"{text}"}}"#);
+        judge.judge(&site, &save(B, body.as_bytes())).await;
+        let sent = judge.jev().fake.sent.lock().unwrap()[before..].to_vec();
+        assert_eq!(sent.len(), calls);
+        let mut parts = Vec::new();
+        for body in &sent {
+            let input = serde_json::from_str::<serde_json::Value>(body).unwrap()["input"].take();
+            assert_eq!(input["attack"]["complete"], complete);
+            assert_eq!(input["access"]["targets"][0]["shown"], "same_kind");
+            for value in input["attack"]["values"].as_array().unwrap() {
+                let part = value["part"].as_str().unwrap_or_default();
+                parts.extend(part.split_once('/').map(|(n, _)| n.parse::<u32>().unwrap()));
+            }
+        }
+        parts.sort_unstable();
+        assert!(
+            !complete
+                || parts
+                    .iter()
+                    .copied()
+                    .eq(1..=u32::try_from(parts.len()).unwrap())
+        );
+    }
 }
 
 #[tokio::test]
@@ -495,5 +515,83 @@ async fn a_permissive_model_cannot_open_the_same_number_of_an_unseen_parent() {
         let target = last(&judge)["input"]["access"]["targets"][0].clone();
         assert_eq!(target["shown"], if allowed { "same_kind" } else { "never" });
         assert_eq!(target["shown_in"].as_array().unwrap().is_empty(), !allowed);
+    }
+}
+
+#[tokio::test]
+async fn an_edit_tells_the_edited_object_from_the_ones_it_only_names() {
+    let site = policy("deny", "deny");
+    let judge = typed_judge(MODEL, LOCAL);
+    open(&judge, &site, br#"[{"id":1001,"customerId":31}]"#).await;
+    let edit = RequestFacts {
+        path: "/orders/update",
+        ..save(B, br#"{"id":1001,"customerId":31,"title":"Q3 plan"}"#)
+    };
+    judge.judge(&site, &edit).await;
+    let targets = last(&judge)["input"]["access"]["targets"].clone();
+    for target in targets.as_array().unwrap() {
+        let edited = target["at"] == "body.id";
+        let part = if edited { "operated" } else { "mentioned" };
+        assert_eq!(target["part"], part, "{target}");
+    }
+    assert_eq!(targets.as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_public_sighting_is_named_where_the_position_refuses_it() {
+    for (accepts, shown) in [(true, "same_kind"), (false, "public_only")] {
+        let mut config = serde_json::to_value(policy("deny", "deny")).unwrap();
+        config["objects"] = json!({
+            "classes": [{"id": "order", "name": "订单"}],
+            "slots": [
+                {"key": "GET /orders [].id", "class": "order", "source": "admin",
+                 "tier": "public", "reliability": "high"},
+                {"key": "POST /save body.id", "class": "order", "source": "admin",
+                 "accepts_public": accepts, "reliability": "high"}
+            ]
+        });
+        let site = SiteSpec::from_value(&config).unwrap();
+        let judge = typed_judge(MODEL, LOCAL);
+        open(&judge, &site, br#"[{"id":1001}]"#).await;
+        judge.judge(&site, &save(B, EDIT)).await;
+        let target = last(&judge)["input"]["access"]["targets"][0].clone();
+        assert_eq!(target["shown"], shown, "{target}");
+    }
+}
+
+#[tokio::test]
+async fn only_what_reached_the_origin_makes_a_number_doubtful() {
+    let site = policy("deny", "deny");
+    let refused: &[u8] = br#"{"id":1001,"action":"edit","patientId":1002}"#;
+    let saved: &[u8] = br#"{"id":1001,"action":"edit","patient":"1002"}"#;
+    for (body, credential, forward, shown) in [
+        (refused, None, false, "same_kind"),
+        (refused, Some("desk-session"), false, "same_kind"),
+        // The origin only repeats what this one wrote.
+        (saved, Some("desk-session"), true, "never"),
+    ] {
+        let judge = typed_judge(MODEL, LOCAL);
+        open(&judge, &site, br#"[{"id":1001,"canEdit":true}]"#).await;
+        let facts = RequestFacts {
+            credential,
+            ..save(B, body)
+        };
+        assert_eq!(judge.judge(&site, &facts).await.forward, forward);
+        let list = judge.judge(&site, &read(C, "/orders", 160)).await;
+        judge.observe_bound(
+            &site,
+            &Observation {
+                path: "/orders",
+                request_id: C,
+                body: br#"[{"id":1001,"patientId":1002}]"#,
+                ..list_response("desk-session", 161)
+            },
+            None,
+            false,
+            list.bound,
+        );
+        judge.judge(&site, &read(D, "/patients/1002", 170)).await;
+        let target = last(&judge)["input"]["access"]["targets"][0].clone();
+        assert_eq!(target["shown"], shown, "{credential:?} {forward}");
     }
 }

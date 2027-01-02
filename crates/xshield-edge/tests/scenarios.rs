@@ -221,6 +221,23 @@ fn write_payload(stream: &mut TcpStream, path: &str, payload: &[u8]) {
     }
 }
 
+/// An application that keeps its token in a header and renews it in a body.
+fn bearer_reply(path: &str, head: &str) -> (u16, String, &'static str, Vec<u8>) {
+    let status = match path {
+        "/api/patients" if header_of(head, "if-none-match").is_some() => 304,
+        // An old framework would run the address in here.
+        "/api/patients" if header_of(head, "x-original-url").is_some() => 500,
+        _ => 200,
+    };
+    let body = json!({"data": {"accessToken": "bearer-token-0002"}}).to_string();
+    let body = match path {
+        "/api/auth/refresh" => body.as_str(),
+        _ if status == 304 => "",
+        _ => r#"{"ok":true}"#,
+    };
+    (status, String::new(), "application/json", body.into())
+}
+
 /// A tiny origin with no authorization: anyone may read any patient.
 fn origin(hits: Arc<Mutex<Vec<(String, usize)>>>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("origin bind");
@@ -247,6 +264,7 @@ fn origin(hits: Arc<Mutex<Vec<(String, usize)>>>) -> u16 {
                 let path = target.split('?').next().unwrap_or("");
                 let (status, extra, content_type, payload): (u16, String, &str, Vec<u8>) =
                     match (method.as_str(), path) {
+                        _ if head.contains("bearer.test") => bearer_reply(path, &head),
                         ("POST", "/login") => {
                             let form = String::from_utf8_lossy(&body).into_owned();
                             let user = form
@@ -409,6 +427,34 @@ fn harness() -> &'static Harness {
                 "enforce.test",
                 origin_port,
                 r#","mode":"enforce""#,
+            ),
+            Arc::new(
+                EdgeSite::new(
+                    SiteSpec::from_value(&json!({
+                        "name":"pages", "hosts":["pages.test"], "mode":"enforce",
+                        "origin":format!("http://127.0.0.1:{origin_port}"),
+                        "session":{"cookie":"SID"}, "business_ai":{},
+                        "entries":["GET /", "GET /api/home", "POST /login"]
+                    }))
+                    .expect("site"),
+                    1,
+                    1_700,
+                )
+                .expect("edge site"),
+            ),
+            Arc::new(
+                EdgeSite::new(
+                    SiteSpec::from_value(&json!({
+                        "name":"bearer", "hosts":["bearer.test"], "mode":"enforce",
+                        "origin":format!("http://127.0.0.1:{origin_port}"),
+                        "session":{"header":"Authorization"}, "business_ai":{},
+                        "entries":["GET /api/home"]
+                    }))
+                    .expect("site"),
+                    1,
+                    1_700,
+                )
+                .expect("edge site"),
             ),
             site("observe", "observe.test", origin_port, ""),
             site("down", "down.test", closed_port, ""),
@@ -1219,6 +1265,76 @@ fn anonymous_page_and_its_bundle_belong_to_one_browser() {
     let unknown = visitor_get("/scripts.js", &format!("{cookie}; SID=unknown-visitor"));
     assert_eq!(unknown.status, 401);
     assert!(record(&unknown).trace.unrecognized_credential);
+}
+
+#[test]
+fn a_login_loads_exactly_the_files_its_pages_name() {
+    let read = |path: &str| get("pages.test", path, Some("sess-pages"));
+    assert_eq!(read("/api/home").status, 200);
+    let named = |path: &str| record(&read(path)).decision_path == DecisionPath::Bypass;
+    assert!(!named("/scripts.js"));
+    let page = read("/");
+    assert_eq!(page.status, 200);
+    assert!(!named("/lazy.js"));
+
+    let script = read("/static/main.js");
+    assert_eq!(script.status, 200);
+    assert!(script.head.contains("private, no-cache"), "{}", script.head);
+    let row = record(&script);
+    assert_eq!(row.decision_path, DecisionPath::Bypass);
+    assert!(row.jev.is_none());
+    assert_eq!(row.trace.asset_source.as_ref(), Some(&page.request_id));
+    for path in ["/scripts.js", "/static-chunk.js", "/lazy.js"] {
+        assert!(named(path), "{path}");
+    }
+    for path in ["/scripts.js?id=9", "/font.woff2", "/static/other.js"] {
+        assert!(!named(path), "{path}");
+    }
+
+    // A login page and its scripts are open to everyone, before a login too.
+    let home = get("pages.test", "/", None);
+    let load = |path: &str| {
+        call_with(
+            "pages.test",
+            "GET",
+            path,
+            None,
+            &[("Cookie", home.visitor())],
+            b"",
+        )
+    };
+    assert_eq!(load("/static/main.js").status, 200);
+    let late = |path: &str| get("pages.test", path, Some("sess-late"));
+    assert_eq!(late("/api/home").status, 200);
+    let lazy = record(&late("/lazy.js"));
+    assert_eq!(lazy.decision_path, DecisionPath::Bypass);
+}
+
+#[test]
+fn a_token_renewed_in_a_body_continues_the_login_that_asked_for_it() {
+    let send = |method: &str, path: &str, token: &str| {
+        let token = format!("Bearer {token}");
+        let extra = [
+            ("Authorization", token.as_str()),
+            ("If-None-Match", "\"v1\""),
+            ("X-Original-URL", "/api/patients/9/delete"),
+        ];
+        call_with("bearer.test", method, path, None, &extra, b"{}")
+    };
+    let first = send("GET", "/api/home", "bearer-token-0001");
+    assert_eq!(first.status, 200);
+    // The browser has the list already, but this login has not shown it.
+    let shown = send("GET", "/api/patients", "bearer-token-0001");
+    assert_eq!(shown.status, 200);
+    assert_eq!(
+        send("GET", "/api/patients", "bearer-token-0002").status,
+        401
+    );
+    let renewed = send("POST", "/api/auth/refresh", "bearer-token-0001");
+    assert_eq!(renewed.status, 200, "{}", renewed.text());
+    let list = send("GET", "/api/patients", "bearer-token-0002");
+    assert_eq!(list.status, 200);
+    assert_eq!(record(&list).session, record(&shown).session);
 }
 
 #[test]

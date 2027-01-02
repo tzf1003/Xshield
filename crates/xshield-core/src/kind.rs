@@ -49,9 +49,19 @@ pub fn kind_words(text: &str) -> Vec<String> {
     }
     spaced
         .split(|c: char| !c.is_ascii_alphabetic())
-        .map(|word| word.to_ascii_lowercase().trim_end_matches('s').to_owned())
+        .map(|word| singular(&word.to_ascii_lowercase()))
         .filter(|word| word.len() >= 3 && !GENERIC_WORDS.contains(&word.as_str()))
         .collect()
+}
+
+/// `categories` and `category` are one word, and so are `movies` and `movie`.
+#[must_use]
+pub fn singular(word: &str) -> String {
+    let stem = word.trim_end_matches('s');
+    match stem.strip_suffix("ie").filter(|rest| rest.len() >= 3) {
+        Some(rest) => format!("{rest}y"),
+        None => stem.to_owned(),
+    }
 }
 
 /// The kind a word names: a compound with an identifier ending loses the ending

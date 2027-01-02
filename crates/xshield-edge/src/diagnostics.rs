@@ -2,7 +2,7 @@
 //! affect tracing only. Business observations are private input to the judge,
 //! which must also match each source and object in the current login.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -21,9 +21,11 @@ use crate::visitor::Origin;
 
 const HEADER: &str = "x-xshield-action";
 const PAGE_HEADER: &str = "x-xshield-page";
+/// Carries the same report where a page or frame is loaded and no header can
+/// be set: `<report>:<address it was written for>`.
+const PAGE_COOKIE: &[u8] = b"_pgc";
 const REPORT_BYTES: usize = 6144;
 const REPORT_ITEMS: usize = 32;
-const PAGE_SOURCES: usize = 128;
 pub const SCRIPT: &str = "/_xshield/visitor-v1.js";
 // The visitor adapter wraps the page adapter so its original unsigned-header
 // check still sees just the application's headers on a dual-mode document.
@@ -247,6 +249,55 @@ fn page_phrase(text: &str, limit: usize, site_words: &[String]) -> bool {
         .any(|word| words.contains(word))
 }
 
+/// Removes the page script's cookie from the request, leaving the others as
+/// they were sent.
+fn take_page_cookie(request: &mut RequestHeader) -> Vec<String> {
+    let ours = |pair: &[u8]| {
+        let name = pair.split(|b| *b == b'=').next().unwrap_or_default();
+        name.trim_ascii() == PAGE_COOKIE
+    };
+    let sent: Vec<_> = request.headers.get_all("cookie").iter().cloned().collect();
+    let mut found = Vec::new();
+    let mut kept = Vec::with_capacity(sent.len());
+    let mut changed = false;
+    for value in sent {
+        let (mine, others): (Vec<_>, Vec<_>) = value
+            .as_bytes()
+            .split(|b| *b == b';')
+            .partition(|p| ours(p));
+        if mine.is_empty() {
+            kept.push(value);
+            continue;
+        }
+        changed = true;
+        found.extend(mine.into_iter().filter_map(|pair| {
+            let (_, report) = std::str::from_utf8(pair).ok()?.split_once('=')?;
+            Some(report.trim().to_owned())
+        }));
+        let rest = others.join(&b';');
+        if let Ok(rest) = http::HeaderValue::from_bytes(rest.trim_ascii_start())
+            && !rest.is_empty()
+        {
+            kept.push(rest);
+        }
+    }
+    if changed {
+        request.remove_header("cookie");
+        for value in kept {
+            // Both parts were a header of this request a moment ago.
+            let _ = request.append_header("Cookie", value);
+        }
+    }
+    found
+}
+
+/// The report in a page cookie, when it was written for this very address.
+fn written_for<'a>(cookie: &'a str, request: &RequestHeader) -> Option<&'a str> {
+    let (report, to) = cookie.split_once(':')?;
+    let here = request.uri.path_and_query()?.as_str();
+    (percent_decode(to, false) == here).then_some(report)
+}
+
 fn parse_page(encoded: &str, site_words: &[String]) -> Option<PageReport> {
     if encoded.len() > REPORT_BYTES
         || !encoded
@@ -346,7 +397,7 @@ impl<T> Page<T> {
                 return "duplicate";
             }
             self.seen |= bit;
-            return "late";
+            return if bit == 0 { "late" } else { "overtaken" };
         }
         self.seen = self.seen.checked_shl(sequence - self.highest).unwrap_or(0) | 1;
         self.highest = sequence;
@@ -359,7 +410,7 @@ impl<T> Page<T> {
 #[derive(Default)]
 pub struct Reports {
     visitors: Mutex<BTreeMap<String, Page<String>>>,
-    documents: Mutex<BTreeMap<String, Page<VecDeque<u128>>>>,
+    documents: Mutex<BTreeMap<String, Page<()>>>,
     /// Sites seen redirecting a reported request to another host.
     redirecting: Mutex<BTreeSet<String>>,
 }
@@ -391,7 +442,7 @@ impl Reports {
                 site: spec.policy_scope().to_owned(),
                 version,
                 authority: authority.to_owned(),
-                binding: VecDeque::new(),
+                binding: (),
                 created: Instant::now(),
                 highest: 0,
                 seen: 0,
@@ -428,23 +479,42 @@ impl Reports {
         request_id: &str,
         at: Instant,
     ) -> (Option<PageReport>, &'static str) {
-        if !request.headers.contains_key(PAGE_HEADER)
-            || site.is_some_and(|s| legacy_header(s.spec(), PAGE_HEADER))
-        {
-            return (None, "missing");
-        }
-        let repeated = request.headers.get_all(PAGE_HEADER).iter().nth(1).is_some();
-        let value = request.remove_header(PAGE_HEADER);
-        let Some(site) = site.filter(|s| s.spec().business_ai().is_some()) else {
+        let business = site.is_some_and(|s| s.spec().business_ai().is_some());
+        let cookie = if business {
+            take_page_cookie(request)
+        } else {
+            Vec::new()
+        };
+        let header = request.headers.contains_key(PAGE_HEADER)
+            && !site.is_some_and(|s| legacy_header(s.spec(), PAGE_HEADER));
+        let (repeated, value) = if header {
+            let repeated = request.headers.get_all(PAGE_HEADER).iter().nth(1).is_some();
+            let value = request.remove_header(PAGE_HEADER);
+            (
+                repeated,
+                value.and_then(|v| Some(v.to_str().ok()?.to_owned())),
+            )
+        } else {
+            // Until it expires the cookie also travels with other requests.
+            let mut here = cookie
+                .iter()
+                .filter_map(|value| written_for(value, request));
+            let value = here.next().map(str::to_owned);
+            if value.is_none() {
+                return (None, "missing");
+            }
+            (here.next().is_some(), value)
+        };
+        let Some(site) = site.filter(|_| business) else {
             return (None, "missing");
         };
         let Some(mut report) = value
             .filter(|_| !repeated)
-            .and_then(|v| parse_page(v.to_str().ok()?, site.spec().advanced().secret_fields()))
+            .and_then(|v| parse_page(&v, site.spec().advanced().secret_fields()))
         else {
             return (None, "invalid");
         };
-        let Some(authority) = Origin::page_request(request, tls) else {
+        let Some(authority) = Origin::page_request(request, tls, !header) else {
             return (None, "mismatch");
         };
         let mut pages = self
@@ -461,12 +531,13 @@ impl Reports {
         {
             return (None, "mismatch");
         }
-        // A control of a response this page was never seen to ask for says
-        // nothing. A report that names only such responses is not this page's.
+        // A control of a response from before this page says nothing, and the
+        // judge knows which responses showed this login what. A report that
+        // names only older ones is not this page's.
+        let opened = request_number(&report.page);
         let named = report.items.len();
         report.items.retain(|item| {
-            let seen =
-                item.source == report.page || page.binding.contains(&request_number(&item.source));
+            let seen = request_number(&item.source) >= opened;
             if !seen {
                 report.tamper = report.tamper.or(item.tamper);
             }
@@ -474,21 +545,13 @@ impl Reports {
         });
         let foreign = named > 0 && report.items.is_empty() && report.button.is_none();
         let status = page.check(at, report.seq, DOCUMENT_LIFETIME);
-        if !matches!(status, "matched" | "late") {
+        if !matches!(status, "matched" | "overtaken" | "late") {
             return (None, status);
         }
-        // Only gateway IDs go in this window. Whether a response actually
-        // supplied the object is decided from the judge's origin observation.
-        if page.binding.len() >= PAGE_SOURCES {
-            page.binding.pop_front();
-        }
-        // The page made this request even when its report does not count, and
-        // may name what it returned.
-        page.binding.push_back(request_number(request_id));
         if foreign {
             return (None, "mismatch");
         }
-        if status != "matched" {
+        if status == "late" {
             return (None, status);
         }
         (Some(report), "valid")
@@ -569,6 +632,7 @@ impl Reports {
                     {
                         match p.check(at, *sequence, LIFETIME) {
                             "matched" if *ambiguous => "ambiguous",
+                            "overtaken" => "late",
                             status => status,
                         }
                     }
@@ -600,7 +664,6 @@ pub struct Rewrite {
     declared: bool,
     business: bool,
     local_context: bool,
-    /// Report on XHR although no connect policy confines it.
     /// The `data-xhr` attribute that asks the script to report on XHR.
     xhr: &'static str,
     /// The `data-sealed` attribute naming the header that marks the responses the gateway opens.
@@ -820,6 +883,31 @@ fn html_media(mime: &str) -> bool {
         })
 }
 
+/// The page as its markup reads, one character for each byte. Structural
+/// scanning only has to find ASCII markup bytes. A byte outside the ASCII range
+/// is page content in every encoding this handles (a UTF-8 continuation byte,
+/// or a GBK/GB2312 lead or trail byte), never one of ours, so blanking it out
+/// keeps every offset lined up with `bytes` without decoding a body that may
+/// not even be valid UTF-8.
+fn markup(bytes: &[u8]) -> String {
+    let mut lower: String = bytes
+        .iter()
+        .map(|&b| {
+            if b.is_ascii() {
+                (b as char).to_ascii_lowercase()
+            } else {
+                '#'
+            }
+        })
+        .collect();
+    // A byte order mark is not page content: it reads as blank, so that the
+    // document still starts after it.
+    if bytes.starts_with(b"\xef\xbb\xbf") {
+        lower.replace_range(..3, "   ");
+    }
+    lower
+}
+
 /// Skip past any run of comments and XML declarations/processing
 /// instructions: old JSP scaffolding and IE's conditional comments leave
 /// these before and around the real markup. A comment ends at the first
@@ -892,7 +980,11 @@ fn navigation(headers: &http::HeaderMap) -> bool {
     let text = |name| headers.get(name).map(http::HeaderValue::as_bytes);
     let mode = text("sec-fetch-mode");
     let inside = text("sec-fetch-site") == Some(b"same-origin");
-    mode.is_none_or(|mode| mode == b"navigate")
+    // A browser sends no fetch metadata to a site it reaches over plain HTTP.
+    // There, a script library's own name for its requests tells them apart.
+    let background =
+        || text("x-requested-with").is_some_and(|by| by.eq_ignore_ascii_case(b"XMLHttpRequest"));
+    mode.map_or_else(|| !background(), |mode| mode == b"navigate")
         && match text("sec-fetch-dest") {
             None | Some(b"document") => true,
             Some(b"empty") => mode.is_some() && inside,
@@ -1066,22 +1158,7 @@ impl Rewrite {
         if !canonical_id(id) || (!visitor && !self.business) {
             return None;
         }
-        // Structural scanning only has to find ASCII markup bytes. A byte
-        // outside the ASCII range is page content in every encoding this
-        // handles (a UTF-8 continuation byte, or a GBK/GB2312 lead or trail
-        // byte), never one of ours, so blanking it out keeps every offset
-        // lined up with `bytes` without decoding a body that may not even be
-        // valid UTF-8.
-        let lower: String = bytes
-            .iter()
-            .map(|&b| {
-                if b.is_ascii() {
-                    (b as char).to_ascii_lowercase()
-                } else {
-                    '#'
-                }
-            })
-            .collect();
+        let lower = markup(bytes);
         // The script goes before any policy the page itself declares, and a
         // policy applies to what follows it.
         if !self.business && lower.contains("content-security-policy")
@@ -1108,6 +1185,10 @@ impl Rewrite {
             || lower.contains(SCRIPT)
             || lower.match_indices("<base").any(|(index, _)| {
                 let tag = &lower[index..];
+                // `<basefont>` of old pages is another element.
+                if tag.starts_with("<basefont") {
+                    return false;
+                }
                 if self.business {
                     return !own_base(tag, &self.host);
                 }
@@ -1224,6 +1305,70 @@ mod tests {
     }
 
     #[test]
+    fn a_navigation_brings_its_report_in_a_cookie_the_origin_never_sees() {
+        let site = app();
+        let tabs = Reports::default();
+        tabs.register_business(&document(1), "https://app.test:443", site.spec());
+        let to = "/visit/print.do?id=101&name=%E5%BC%A0";
+        let report = |seq: u32| {
+            encoded(&json!({"v":1,"page":id(1),"seq":seq,"items":[],
+                "button":{"action":"export","state":"enabled"}}))
+        };
+        let cookie = |seq, to: &str| {
+            let to = to
+                .replace('%', "%25")
+                .replace('?', "%3F")
+                .replace('&', "%26");
+            format!("_pgc={}:{}", report(seq), to.replace('=', "%3D"))
+        };
+        let take = |path: &str, mode: &str, dest: &str, cookies: &[String]| {
+            let mut request = RequestHeader::build("GET", path.as_bytes(), None).unwrap();
+            for (name, value) in [
+                ("Host", "app.test"),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("Sec-Fetch-Mode", mode),
+                ("Sec-Fetch-Dest", dest),
+            ] {
+                request.insert_header(name, value).unwrap();
+            }
+            for value in cookies {
+                request.append_header("Cookie", value).unwrap();
+            }
+            let (found, status) =
+                tabs.take_page(&mut request, Some(&site), true, &id(9), Instant::now());
+            assert_eq!(found.is_some(), status == "valid");
+            let left: Vec<_> = request.headers.get_all("cookie").iter().collect();
+            assert!(!left.iter().any(|v| v.to_str().unwrap().contains("_pgc")));
+            (
+                status,
+                left.into_iter()
+                    .map(|v| v.to_str().unwrap().to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mixed = format!("sid=a; {}; theme=dark", cookie(1, to));
+        assert_eq!(
+            take(to, "navigate", "document", std::slice::from_ref(&mixed)),
+            ("valid", vec!["sid=a; theme=dark".to_owned()])
+        );
+        // Counted once, and only where it was written for.
+        assert_eq!(take(to, "navigate", "document", &[mixed]).0, "duplicate");
+        let next = [cookie(2, to)];
+        assert_eq!(
+            take("/visit/print.do?id=102", "navigate", "document", &next),
+            ("missing", vec![])
+        );
+        assert_eq!(take(to, "cors", "empty", &next).0, "mismatch");
+        assert_eq!(take(to, "navigate", "iframe", &next).0, "valid");
+        let twice = [cookie(3, to), cookie(4, to)];
+        assert_eq!(take(to, "navigate", "document", &twice).0, "invalid");
+        assert_eq!(
+            take(to, "navigate", "document", &["_pgc=x".to_owned()]).0,
+            "missing"
+        );
+    }
+
+    #[test]
     fn shell_can_precede_login_and_each_tab_owns_its_response_ids() {
         let site = app();
         let tabs = Reports::default();
@@ -1241,7 +1386,10 @@ mod tests {
         let mut edit = json!({"v":1,"page":id(2),"seq":3,"prefetch":false,"items":[
             {"source":id(3),"object":"1001","action":"edit","state":"enabled"}
         ]});
-        assert_eq!(take(&site, 4, &edit), (None, "mismatch"));
+        // The judge, not this layer, decides whether a response actually
+        // showed this login something; a source no older than the page
+        // itself is forwarded for that check.
+        assert_eq!(take(&site, 4, &edit).1, "valid");
         edit["page"] = json!(id(1));
         // A policy reload may reuse the same DB version, but changes scope.
         assert_eq!(take(&app(), 5, &edit), (None, "mismatch"));
@@ -1252,13 +1400,13 @@ mod tests {
         assert_eq!(report.items[0].object, "1001");
         assert_eq!(take(&site, 7, &edit), (None, "duplicate"));
         edit["seq"] = json!(2);
-        assert_eq!(take(&site, 8, &edit), (None, "late"));
-        // The late request's response can still be named. A source the page
-        // never asked for is left out and the rest of the report counts.
+        // Requests that a page sends at once may arrive in another order.
+        assert_eq!(take(&site, 8, &edit).1, "valid");
+        assert_eq!(take(&site, 8, &edit), (None, "duplicate"));
+        // That request's response can still be named.
         edit["seq"] = json!(4);
         edit["items"] = json!([
-            {"source":id(8),"object":"1002","action":"edit","state":"enabled"},
-            {"source":id(99),"object":"1003","action":"edit","state":"enabled"}
+            {"source":id(8),"object":"1002","action":"edit","state":"enabled"}
         ]);
         let (accepted, status) = take(&site, 9, &edit);
         assert_eq!(status, "valid");
@@ -1283,6 +1431,38 @@ mod tests {
             ),
             (None, "late")
         );
+    }
+
+    #[test]
+    fn a_reference_older_than_the_page_is_dropped_but_a_stale_list_answer_still_counts() {
+        let site = app();
+        let tabs = Reports::default();
+        tabs.register_business(&document(50), "https://app.test:443", site.spec());
+        let take = |n, value: &serde_json::Value| {
+            let mut request = page_request(value);
+            tabs.take_page(&mut request, Some(&site), true, &id(n), Instant::now())
+        };
+        // A source from before the page itself loaded says nothing: this
+        // page cannot have read it.
+        let older = json!({"v":1,"page":id(50),"seq":1,"prefetch":false,"items":[
+            {"source":id(10),"object":"1001","action":"edit","state":"enabled"}
+        ]});
+        assert_eq!(take(51, &older), (None, "mismatch"));
+        // The page keeps reading the same long list hundreds of times; there
+        // is no window of recent requests to fall out of any more.
+        let mut seq = 2;
+        for _ in 0..200 {
+            let refresh = json!({"v":1,"page":id(50),"seq":seq,"prefetch":true,"items":[]});
+            assert_eq!(take(seq + 1000, &refresh).1, "valid");
+            seq += 1;
+        }
+        // The row named from the list's very first page is still counted.
+        let names_first_page = json!({"v":1,"page":id(50),"seq":seq,"prefetch":false,"items":[
+            {"source":id(51),"object":"1001","action":"edit","state":"enabled"}
+        ]});
+        let (accepted, status) = take(seq + 1000, &names_first_page);
+        assert_eq!(status, "valid");
+        assert_eq!(accepted.unwrap().items[0].source, id(51));
     }
 
     #[test]
@@ -1605,6 +1785,8 @@ mod tests {
         let body = "<body><table><tr><td>101</td></tr></table></body></html>";
         for html in [
             format!("<!DOCTYPE html>\n<html>{head}{body}"),
+            // A byte order mark, as .NET and many Windows editors write it.
+            format!("\u{feff}<!DOCTYPE html>\n<html>{head}{body}"),
             format!("<html>{head}{body}"),
             format!(
                 "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">\r\n\r\n<html xmlns=\"http://www.w3.org/1999/xhtml\">{head}{body}"
@@ -1629,6 +1811,7 @@ mod tests {
             "<style>td{color:red}</style><table><tr><td>101</td></tr></table>".to_owned(),
             "<center><font size=2>old</font></center><table><tr><td>101</td></tr></table>"
                 .to_owned(),
+            format!("<html><head><basefont size=\"2\"></head>{body}"),
             "<input type=\"hidden\" id=\"pid\" value=\"101\"><button>go</button>".to_owned(),
         ] {
             assert!(rewrite.render(html.as_bytes(), &id(1)).is_some(), "{html}");
@@ -1687,6 +1870,18 @@ mod tests {
         let mut response = ResponseHeader::build(200, None).unwrap();
         response.insert_header("Content-Type", "text/html").unwrap();
         assert!(Rewrite::business(site.spec(), &request, &response).is_some());
+        // Over plain HTTP there is no fetch metadata: a fragment that a script
+        // asks for must not get a second copy of the page script.
+        let mut fragment = request.clone();
+        fragment
+            .insert_header("X-Requested-With", "XMLHttpRequest")
+            .unwrap();
+        assert!(Rewrite::business(site.spec(), &fragment, &response).is_none());
+        // An Android web view names its application there on navigations too.
+        fragment
+            .insert_header("X-Requested-With", "com.example.his")
+            .unwrap();
+        assert!(Rewrite::business(site.spec(), &fragment, &response).is_some());
         let mut get = RequestHeader::build("GET", b"/list", None).unwrap();
         get.append_header("Host", "app.test").unwrap();
         get.append_header("Content-Length", "3").unwrap();
@@ -1835,7 +2030,8 @@ mod tests {
         assert_eq!(page.check(now, 1, LIFETIME), "matched");
         assert_eq!(page.check(now, 3, LIFETIME), "matched");
         assert_eq!(page.check(now, 1, LIFETIME), "duplicate");
-        assert_eq!(page.check(now, 2, LIFETIME), "late");
+        assert_eq!(page.check(now, 2, LIFETIME), "overtaken");
+        assert_eq!(page.check(now, 2, LIFETIME), "duplicate");
         assert_eq!(page.check(now, u32::MAX, LIFETIME), "matched");
         assert_eq!(page.check(now + LIFETIME, u32::MAX, LIFETIME), "late");
     }

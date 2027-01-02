@@ -128,6 +128,32 @@ fn json(kind: Option<&str>) -> bool {
         .is_some_and(|mime| is_json_media(&mime.trim().to_ascii_lowercase()))
 }
 
+/// Marks in file names that no server turns into a separator. A wide `？`, `．`
+/// or `；` becomes one where the server normalises its paths.
+const PUNCTUATION: &str = "（）【】《》〈〉「」『』、，。！“”‘’—–·";
+
+/// Whether every server reads the path alike. A browser escapes the letters of
+/// other scripts, spaces and brackets, as in `/uploads/%E5%BC%A0(1).pdf`. Any
+/// other escape could hide a separator or a second spelling.
+fn unambiguous(path: &str) -> bool {
+    if !path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"/-._~,%()@!+'".contains(&b))
+    {
+        return false;
+    }
+    let escapes = path.split('%').skip(1).all(|rest| {
+        let byte = rest
+            .get(..2)
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        byte.is_some_and(|byte| b" ()[]@!+'".contains(&byte) || !byte.is_ascii())
+    });
+    escapes
+        && crate::values::percent_decode(path, false)
+            .chars()
+            .all(|c| c.is_ascii() || c.is_alphanumeric() || PUNCTUATION.contains(c))
+}
+
 /// Validate bounded input outside the site lock, before anonymous fast paths.
 pub(super) fn preflight(turn: &Turn<'_>, trace: &mut Trace) -> Option<Verdict> {
     if !turn.spec.strict_entries() {
@@ -148,19 +174,13 @@ pub(super) fn preflight(turn: &Turn<'_>, trace: &mut Trace) -> Option<Verdict> {
     if turn.resolved.is_unknown()
         || !is_plain_path(path)
         || path.len() > xshield_core::context::trace::TRACE_PATH_BYTES_MAX
-        || !path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/-._~,".contains(&b))
+        || !unambiguous(path)
     {
         return Some(deny(trace, "path_ambiguous"));
     }
     if !request.method_overrides.is_empty()
         || turn.extracted.method_field_unread
-        || turn
-            .extracted
-            .values
-            .iter()
-            .any(|v| matches!(v.at.as_str(), "query._method" | "body._method"))
+        || !form_method(turn)
     {
         return Some(deny(trace, "method_conflict"));
     }
@@ -730,5 +750,74 @@ impl<J: JevPort> Judge<J> {
         let before = guard.store.len();
         guard.store.remove_session(&id);
         self.sync_store(before, &mut guard.store);
+    }
+}
+
+/// Whether a `_method` field, if there is one, says what the request does.
+/// Rails and Laravel forms send `PATCH` or `DELETE` that way. A site with
+/// rules per method cannot tell which of them the origin would follow.
+fn form_method(turn: &Turn<'_>) -> bool {
+    let mut fields = turn
+        .extracted
+        .values
+        .iter()
+        .filter(|v| matches!(v.at.as_str(), "query._method" | "body._method"));
+    let Some(field) = fields.next() else {
+        return true;
+    };
+    let ruled = turn
+        .spec
+        .authorization()
+        .is_some_and(|policy| !policy.rules.is_empty());
+    fields.next().is_none()
+        && !ruled
+        && turn.request.method == "POST"
+        && field.at == "body._method"
+        && ["put", "patch", "delete"]
+            .iter()
+            .any(|method| field.value.eq_ignore_ascii_case(method))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unambiguous;
+
+    #[test]
+    fn only_escaped_letters_and_spaces_leave_a_path_unambiguous() {
+        for path in [
+            "/a-b/1,2",
+            "/uploads/%E5%BC%A0%20%e4%b8%89.pdf",
+            "/uploads/a(1)@2+3!.pdf",
+            "/uploads/a%281%29%5B2%5D%27.pdf",
+            // Wide brackets, book title marks and a comma.
+            "/uploads/%EF%BC%881%EF%BC%89%E3%80%8A%E3%80%8B%EF%BC%8C.pdf",
+        ] {
+            assert!(unambiguous(path), "{path}");
+        }
+        for path in [
+            "/a%2Fb",
+            "/%61dmin",
+            "/a%252Fb",
+            "/a%",
+            "/a%5",
+            "/a%+5",
+            "/a%00",
+            // Not UTF-8, a wide slash, and a control character.
+            "/a%C0%AFb",
+            "/a%EF%BC%8Fb",
+            "/a%C2%85",
+            "/a:b",
+            "/a;b",
+            "/a%3Bb",
+            "/a%23b",
+            "/a%26b",
+            "/a%2f%28b",
+            // A wide question mark, full stop and semicolon.
+            "/a%EF%BC%9Fb",
+            "/a%EF%BC%8Eb",
+            "/a%EF%BC%9Bb",
+        ] {
+            assert!(!unambiguous(path), "{path}");
+        }
     }
 }
