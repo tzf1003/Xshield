@@ -71,8 +71,10 @@ pub(super) enum Named {
     Link,
     /// Another name of a row.
     Alias,
-    /// A reference in another row, or a value in a form.
+    /// A hidden field or a box of a form, or another number of a row.
     Reference,
+    /// A field of a row about something else, or one choice of many.
+    Mention,
     /// The same, but somebody wrote that number without having seen it.
     Doubted,
     Row,
@@ -92,8 +94,12 @@ pub(super) struct Linked {
 impl Row {
     pub(super) fn aside(&self) -> bool {
         let own = |link: &Linked| link.shape != Shape::Link && !link.doubted;
-        matches!(self.named, Named::Alias | Named::Reference | Named::Doubted)
-            && !self.links.iter().any(own)
+        !matches!(self.named, Named::Link | Named::Row) && !self.links.iter().any(own)
+    }
+
+    /// The response is about other records, and this one only comes up there.
+    pub(super) fn mentioned(&self) -> bool {
+        self.aside() && matches!(self.named, Named::Mention | Named::Doubted)
     }
 
     /// Add what the links prove, except for those this login wrote itself.
@@ -345,7 +351,7 @@ impl OriginEvidence {
         let doubts = |marks: &[Digest16]| marks.iter().any(|mark| written.contains(mark));
         for row in &mut self.rows {
             let held = self.held.get(&row.target.id);
-            if row.named == Named::Reference
+            if matches!(row.named, Named::Reference | Named::Mention)
                 && (written.doubts(row.target) || held.is_some_and(|mark| written.contains(mark)))
             {
                 row.named = Named::Doubted;
@@ -844,7 +850,12 @@ impl Reader<'_> {
         let known = self.positions.contains_key(&target);
         if let Some(row) = self.row(target) {
             // Another row may have referred to it before.
-            if known && !(named == Named::Alias && row.named == Named::Reference) {
+            let more = match named {
+                Named::Alias => matches!(row.named, Named::Reference | Named::Mention),
+                Named::Reference => row.named == Named::Mention,
+                _ => false,
+            };
+            if known && !more {
                 return;
             }
             row.named = named;
@@ -912,7 +923,7 @@ impl Reader<'_> {
             };
             let many = value.as_array().map_or(&[][..], Vec::as_slice);
             for id in std::iter::once(value).chain(many).filter_map(scalar) {
-                self.refer(&id, other, Named::Reference);
+                self.refer(&id, other, Named::Mention);
             }
         }
     }

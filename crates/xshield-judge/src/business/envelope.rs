@@ -1,6 +1,7 @@
 //! In a JSON-RPC call the top-level `id` numbers the message, not a record.
 //! Anyone can put the same words around a plain request, so the gateway takes
-//! them at their word only for an origin that has answered in kind.
+//! them at their word only where the origin has answered in kind: one origin
+//! often has both, `/api/rpc` beside `/api/patients`.
 use std::collections::{HashSet, VecDeque};
 
 use serde::{Deserialize, Deserializer, de::IgnoredAny};
@@ -8,21 +9,28 @@ use serde_json::Value;
 
 use super::{Kinds, kind};
 use crate::context::{ContextKey, Digest16};
-use crate::engine::Delivery;
+use crate::engine::{Delivery, Observation};
 
-/// Bounds the first words of addresses that are kept per site.
-const SEGMENTS: usize = 256;
+/// Bounds the beginnings of addresses that are kept per site, in each set.
+/// `plain` may go on where calls were answered, and so hold twice as many.
+const ADDRESSES: usize = 1024;
+/// Words of an address that are looked at, from the front.
+const DEPTH: usize = 8;
 /// Requests whose answers are still awaited. One that is lost teaches nothing.
 const AWAITED: usize = 1024;
 
 /// What the origin has shown about JSON-RPC.
 #[derive(Debug, Default)]
 pub(crate) struct Envelopes {
-    /// It answered a call in an envelope.
-    spoken: bool,
-    /// First words of addresses under which it took a JSON write and answered
-    /// without one.
+    /// Beginnings of the addresses that answered a call in an envelope.
+    spoken: HashSet<Digest16>,
+    /// Those that two different addresses begin with, as in
+    /// `/call/patients/read` and `/call/orders/read`.
+    shared: HashSet<Digest16>,
+    /// Beginnings of the addresses that answered anything in plain JSON.
     plain: HashSet<Digest16>,
+    /// First words of the addresses that did so for a JSON write.
+    written: HashSet<Digest16>,
     awaited: VecDeque<(u128, Asked)>,
 }
 
@@ -40,25 +48,20 @@ pub(crate) enum Stance {
 }
 
 /// What the answer to one request can teach.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Asked {
     /// The `id` of a complete call.
     id: Option<Digest16>,
-    /// The first word of its address, if it writes a JSON document.
-    writes: Option<Digest16>,
+    /// It writes a JSON document.
+    writes: bool,
 }
 
 impl Asked {
     /// A request with a JSON document, if its answer can teach anything.
-    pub(super) fn new(
-        key: &ContextKey,
-        method: &str,
-        path: &str,
-        document: &Value,
-    ) -> Option<Self> {
+    pub(super) fn new(key: &ContextKey, method: &str, document: &Value) -> Option<Self> {
         let id = call_id(document).map(|id| digest(key, id));
-        let writes = matches!(method, "POST" | "PUT" | "PATCH").then(|| first_word(key, path));
-        (id.is_some() || writes.is_some()).then_some(Self { id, writes })
+        let writes = matches!(method, "POST" | "PUT" | "PATCH");
+        (id.is_some() || writes).then_some(Self { id, writes })
     }
 }
 
@@ -78,25 +81,65 @@ fn digest(key: &ContextKey, id: &Value) -> Digest16 {
     key.mac("business.envelope.id", id.to_string().as_bytes())
 }
 
-fn first_word(key: &ContextKey, path: &str) -> Digest16 {
-    let word = path.split('/').find(|word| !word.is_empty());
-    let word = word.unwrap_or_default().to_ascii_lowercase();
-    key.mac("business.envelope.address", word.as_bytes())
+fn words(path: &str) -> impl Iterator<Item = &str> {
+    path.split('/').filter(|word| !word.is_empty()).take(DEPTH)
+}
+
+/// The address cut after its first word, after its second, and so on, up to
+/// the whole. `/patients/7001` and `/patients/7002` are one address.
+fn beginnings(key: &ContextKey, path: &str) -> Vec<Digest16> {
+    let mut address = String::new();
+    let mut cuts = Vec::new();
+    for word in words(path) {
+        address.push('/');
+        for c in word.chars() {
+            match c {
+                '0'..='9' if address.ends_with('#') => {}
+                '0'..='9' => address.push('#'),
+                c => address.push(c.to_ascii_lowercase()),
+            }
+        }
+        cuts.push(key.mac("business.envelope.address", address.as_bytes()));
+    }
+    if cuts.is_empty() {
+        cuts.push(key.mac("business.envelope.address", b"/"));
+    }
+    cuts
+}
+
+/// How many words of an address have been seen at the front of another.
+fn reach(seen: &HashSet<Digest16>, address: &[Digest16]) -> usize {
+    (address.iter().rposition(|cut| seen.contains(cut))).map_or(0, |at| at + 1)
+}
+
+fn note(seen: &mut HashSet<Digest16>, address: &[Digest16]) {
+    for cut in address {
+        if seen.len() < ADDRESSES {
+            seen.insert(*cut);
+        }
+    }
 }
 
 impl Envelopes {
+    /// An address that has answered in an envelope numbers its messages. For
+    /// another, the nearest one that has answered decides. A word for records
+    /// of this site says more than one neighbour does, and less than two.
     pub(crate) fn stance(&self, key: &ContextKey, path: &str, kinds: &Kinds) -> Stance {
-        let plain = self.plain.len() >= SEGMENTS || self.plain.contains(&first_word(key, path));
-        let named = || {
-            path.split('/')
-                .filter_map(|word| kind(key, word))
-                .any(|kind| kinds.contains(&kind))
-        };
-        // An address that names records of this site keeps its ids as well.
-        if plain || !self.spoken && named() {
-            Stance::Object
-        } else if self.spoken {
+        let address = beginnings(key, path);
+        let spoken = reach(&self.spoken, &address);
+        let plain = reach(&self.plain, &address);
+        let named = words(path)
+            .enumerate()
+            .filter(|(_, word)| kind(key, word).is_some_and(|kind| kinds.contains(&kind)))
+            .last()
+            .map_or(0, |(at, _)| at + 1);
+        if spoken == address.len()
+            || spoken > plain && spoken >= named
+            || reach(&self.shared, &address) > plain
+        {
             Stance::Message
+        } else if named > 0 || self.written.contains(&address[0]) {
+            Stance::Object
         } else {
             Stance::Unsure
         }
@@ -118,44 +161,57 @@ impl Envelopes {
     pub(crate) fn learn(
         &mut self,
         key: &ContextKey,
-        asked: Asked,
-        status: u16,
-        content_type: Option<&str>,
-        delivery: Delivery,
-        body: &[u8],
+        asked: Option<Asked>,
+        answer: &Observation<'_>,
     ) {
+        let media = answer.content_type.unwrap_or_default();
         // A stored file may be whatever somebody uploaded.
-        if !(200..300).contains(&status)
-            || delivery != Delivery::Answer
-            || !content_type.is_some_and(|media| media.to_ascii_lowercase().contains("json"))
+        if !(200..300).contains(&answer.status)
+            || answer.delivery != Delivery::Answer
+            || !media.to_ascii_lowercase().contains("json")
         {
             return;
         }
-        let body = body.trim_ascii();
+        let asked = asked.unwrap_or_default();
+        let address = beginnings(key, answer.path);
+        // Most answers come from an address that is known by now. A full set
+        // still takes the beginnings where a call was answered.
+        let plain = reach(&self.plain, &address);
+        let known = plain == address.len()
+            || self.plain.len() >= ADDRESSES && reach(&self.spoken, &address) <= plain;
+        if asked.id.is_none() && !asked.writes && known {
+            return;
+        }
+        let body = answer.body.trim_ascii();
         let replies = match body.first() {
             Some(b'{') => serde_json::from_slice::<Reply>(body).map(|reply| vec![reply]),
             Some(b'[') => serde_json::from_slice::<Vec<Reply>>(body),
             _ => return,
         };
-        if let Some(id) = asked.id
+        let plain = match &replies {
+            Ok(replies) => !replies.iter().all(Reply::envelope),
+            // A list of numbers is an answer too; a broken body is none.
+            Err(_) => serde_json::from_slice::<IgnoredAny>(body).is_ok(),
+        };
+        if plain {
+            for cut in &address {
+                if self.plain.len() < ADDRESSES || self.spoken.contains(cut) {
+                    self.plain.insert(*cut);
+                }
+            }
+            if asked.writes {
+                note(&mut self.written, &address[..1]);
+            }
+        } else if let Some(id) = asked.id
             && body.starts_with(b"{")
             && let Ok([reply]) = replies.as_deref()
-            && reply.envelope()
             && digest(key, &reply.id) == id
         {
-            self.spoken = true;
-        }
-        if let Some(address) = asked.writes
-            && self.plain.len() < SEGMENTS
-        {
-            let plain = match replies {
-                Ok(replies) => !replies.iter().all(Reply::envelope),
-                // A list of numbers is an answer too; a broken body is none.
-                Err(_) => serde_json::from_slice::<IgnoredAny>(body).is_ok(),
-            };
-            if plain {
-                self.plain.insert(address);
+            let known = reach(&self.spoken, &address);
+            if known > 0 && known < address.len() {
+                note(&mut self.shared, &address[known - 1..known]);
             }
+            note(&mut self.spoken, &address);
         }
     }
 }

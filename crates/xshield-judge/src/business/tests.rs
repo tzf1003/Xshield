@@ -208,16 +208,8 @@ impl Lab {
             shared.names.learn(evidence.names());
             shared.kinds.learn(evidence.kinds());
             shared.columns.learn(evidence.numbers());
-            if let Some(asked) = shared.envelopes.answered(id) {
-                shared.envelopes.learn(
-                    &self.key,
-                    asked,
-                    obs.status,
-                    obs.content_type,
-                    obs.delivery,
-                    obs.body,
-                );
-            }
+            let asked = shared.envelopes.answered(id);
+            shared.envelopes.learn(&self.key, asked, &obs);
         }
         evidence.publish(self.session());
     }

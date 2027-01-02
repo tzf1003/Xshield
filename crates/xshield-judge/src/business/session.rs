@@ -103,6 +103,8 @@ struct Object {
     kind: Option<Digest16>,
     // Known only by a name or from a reference in another row.
     aside: bool,
+    /// No response was about it: others mention it, `"doctorId": 555`.
+    mentioned: bool,
     scope: Option<Scope>,
     first_observed: u128,
     editor: u128,
@@ -1200,8 +1202,9 @@ impl Evidence {
     /// A button above a table, on a detail page or in a menu works on what was
     /// selected, and the report names no record. It answers for records that
     /// this login was shown, unless one has a control of its own for this
-    /// action. The page's own code must have sent the request, and nobody may
-    /// have altered which rows that page has selected.
+    /// action, or was only mentioned and is not named as it was there. The
+    /// page's own code must have sent the request, and nobody may have altered
+    /// which rows that page has selected.
     fn clicked_beside(
         &self,
         report: &Report,
@@ -1225,7 +1228,9 @@ impl Evidence {
             return;
         }
         let shown = |target: &Target| {
-            let mut rows = self.rows(*target).filter(|row| row.latest.live(now));
+            let mut rows = self
+                .rows(*target)
+                .filter(|row| !row.mentioned && row.latest.live(now));
             let number = || self.number_right(*target, fields, now);
             (rows.next().map(|row| row.latest.request))
                 .or_else(|| number().map(|right| right.source.request))
@@ -1856,11 +1861,13 @@ impl Evidence {
                 self.gap = true;
             }
             object.aside &= row.aside() || restrict;
+            object.mentioned &= row.mentioned() || restrict;
             object.learn(row, source, restrict);
         } else if !restrict && rows.len() < KINDS {
             let mut object = Object {
                 kind: target.kind,
                 aside: row.aside(),
+                mentioned: row.mentioned(),
                 scope,
                 first_observed: source.request,
                 editor: 0,

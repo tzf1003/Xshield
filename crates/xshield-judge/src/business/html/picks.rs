@@ -10,6 +10,8 @@ use crate::context::Digest16;
 pub(super) struct Picks {
     form: Option<Digest16>,
     select: Option<Digest16>,
+    /// It is a list of records, with room for more than one line.
+    lines: bool,
     /// What the select calls its options.
     options: Option<String>,
 }
@@ -38,6 +40,10 @@ impl Picks {
             }
             "select" => {
                 self.select = named(self.form);
+                let size = tag
+                    .get("size")
+                    .and_then(|size| size.trim().parse::<u32>().ok());
+                self.lines = size.is_some_and(|size| size > 1) || tag.get("multiple").is_some();
                 return;
             }
             "option" => self.select,
@@ -51,7 +57,13 @@ impl Picks {
             _ => return,
         };
         if let (Some(kind), Some(id)) = (object, tag.get("value")) {
-            reader.refer(id, kind, Named::Reference);
+            let choice = tag.name == "option" && !self.lines;
+            let named = if choice {
+                Named::Mention
+            } else {
+                Named::Reference
+            };
+            reader.refer(id, kind, named);
             reader.hold(id);
         }
     }

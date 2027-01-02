@@ -3521,16 +3521,11 @@ impl<J: JevPort> Judge<J> {
             guard.business.kinds.learn(evidence.kinds());
             guard.business.columns.learn(evidence.numbers());
             let request = crate::context::request_number(observation.request_id);
-            if let Some(asked) = guard.business.envelopes.answered(request) {
-                guard.business.envelopes.learn(
-                    &self.key,
-                    asked,
-                    observation.status,
-                    observation.content_type,
-                    observation.delivery,
-                    observation.body,
-                );
-            }
+            let asked = guard.business.envelopes.answered(request);
+            guard
+                .business
+                .envelopes
+                .learn(&self.key, asked, observation);
         }
         // A JSON login answered to a client with no credential is held until the credential it
         // issues starts a session (docs/01 section 1.7). Values the request sent are left out, as

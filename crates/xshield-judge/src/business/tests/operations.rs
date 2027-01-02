@@ -346,10 +346,14 @@ fn call(params: &Value, id: u32) -> String {
     json!({"jsonrpc": "2.0", "method": "call", "params": params, "id": id}).to_string()
 }
 
-/// A call that changes something.
+/// A call that changes something, at `/rpc`.
 fn change(lab: &mut Lab, request: u128, id: u32) -> BusinessInput {
+    change_at(lab, request, "/rpc", id)
+}
+
+fn change_at(lab: &mut Lab, request: u128, path: &str, id: u32) -> BusinessInput {
     let body = json!({"jsonrpc": "2.0", "method": "record.delete", "params": {}, "id": id});
-    lab.request(request, "POST", "/rpc", &body.to_string(), None)
+    lab.request(request, "POST", path, &body.to_string(), None)
 }
 
 /// Whether a number that this login was never shown is asked about.
@@ -376,7 +380,7 @@ fn an_origin_that_answers_in_envelopes_numbers_its_messages() {
     let mut lab = lab();
     let none = json!({});
     // Nothing is known yet: a read goes on, a change counts as not read.
-    let first = lab.request(2, "POST", "/web/action/load", &call(&none, 901), None);
+    let first = lab.request(2, "POST", "/rpc", &call(&none, 901), None);
     assert!(!asks(&first), "{first:?}");
     let refused = change(&mut lab, 3, 902);
     assert!(refused.incomplete, "{refused:?}");
@@ -398,14 +402,86 @@ fn an_origin_that_answers_in_envelopes_numbers_its_messages() {
     let refused = change(&mut lab, 7, 902);
     assert!(refused.incomplete, "{refused:?}");
     let answer = r#"{"jsonrpc":"2.0","id":901,"result":{}}"#;
-    lab.response(2, "/web/action/load", answer);
+    lab.response(2, "/rpc", answer);
     let allowed = change(&mut lab, 8, 902);
     assert!(passes(&allowed), "{allowed:?}");
     // Anything beside the four names makes the id the number of a record.
     let mut more: Value = serde_json::from_str(&call(&none, 901)).unwrap();
     more["note"] = "x".into();
-    let input = lab.request(9, "POST", "/web/dataset/run", &more.to_string(), None);
+    let input = lab.request(9, "POST", "/rpc", &more.to_string(), None);
     assert!(asks(&input), "{input:?}");
+}
+
+/// The origin answers this read, with a `result` for its number or with `answer`.
+fn answered(lab: &mut Lab, request: u128, path: &str, answer: Option<&str>) {
+    if let Some(answer) = answer {
+        lab.request(request, "GET", path, "", None);
+        lab.response(request, path, answer);
+    } else {
+        lab.request(request, "POST", path, &call(&json!({}), 1), None);
+        lab.response(request, path, r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
+    }
+}
+
+#[test]
+fn the_nearest_address_that_answered_decides_about_envelopes() {
+    let mut lab = lab();
+    answered(&mut lab, 2, "/api/rpc", None);
+    // A word for records of this site says more than one neighbour.
+    let wrapped = change_at(&mut lab, 3, "/api/patients/delete", 901);
+    assert!(asks(&wrapped), "{wrapped:?}");
+    answered(
+        &mut lab,
+        4,
+        "/api/patients",
+        Some(r#"{"rows":[{"id":7001}]}"#),
+    );
+    let wrapped = change_at(&mut lab, 5, "/api/patients/delete", 901);
+    assert!(asks(&wrapped), "{wrapped:?}");
+    let unsure = change_at(&mut lab, 6, "/api/doDelete", 901);
+    assert!(unsure.incomplete, "{unsure:?}");
+    let message = change_at(&mut lab, 7, "/api/rpc", 901);
+    assert!(passes(&message), "{message:?}");
+}
+
+#[test]
+fn calls_with_an_address_for_every_method_number_their_messages() {
+    let mut lab = lab();
+    answered(&mut lab, 2, "/web/translations", Some(r#"{"lang":"zh"}"#));
+    answered(&mut lab, 3, "/web/call/users/read", None);
+    let button = change_at(&mut lab, 4, "/web/call/button", 901);
+    assert!(passes(&button), "{button:?}");
+    let named = change_at(&mut lab, 5, "/web/call/patients/delete", 901);
+    assert!(asks(&named), "{named:?}");
+    answered(&mut lab, 6, "/web/call/orders/read", None);
+    let named = change_at(&mut lab, 7, "/web/call/patients/delete", 901);
+    assert!(passes(&named), "{named:?}");
+    let other = change_at(&mut lab, 8, "/web/session/delete", 901);
+    assert!(other.incomplete, "{other:?}");
+}
+
+#[test]
+fn many_plain_addresses_do_not_end_what_is_known_about_calls() {
+    let mut lab = lab();
+    answered(&mut lab, 2, "/web/call/users/read", None);
+    for n in 0..1100u32 {
+        let name: String = (0..4)
+            .map(|at| char::from(b'a' + (n >> (3 * at) & 7) as u8))
+            .collect();
+        answered(
+            &mut lab,
+            3,
+            &format!("/files/{name}"),
+            Some(r#"{"ok":true}"#),
+        );
+    }
+    let button = change_at(&mut lab, 4, "/web/call/button", 901);
+    assert!(passes(&button), "{button:?}");
+    // An answer next to a call is still noticed.
+    answered(&mut lab, 5, "/api/rpc", None);
+    answered(&mut lab, 6, "/api/names", Some(r#"{"ok":true}"#));
+    let unsure = change_at(&mut lab, 7, "/api/doDelete", 901);
+    assert!(unsure.incomplete, "{unsure:?}");
 }
 
 #[test]
@@ -415,8 +491,6 @@ fn an_address_that_takes_plain_documents_keeps_its_ids() {
     lab.request(2, "POST", "/web/action/load", &call(&none, 1), None);
     let answer = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
     lab.response(2, "/web/action/load", answer);
-    let wrapped = lab.request(3, "POST", "/api/patients/delete", &call(&shown, 901), None);
-    assert!(!asks(&wrapped), "{wrapped:?}");
     lab.answers = "POST";
     lab.request(
         4,

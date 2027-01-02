@@ -483,3 +483,42 @@ fn the_states_of_picked_rows_are_honoured() {
         );
     }
 }
+
+#[test]
+fn a_button_beside_the_rows_does_not_speak_for_what_they_mention() {
+    let page = concat!(
+        r#"<table><tr><td><input type="checkbox" name="ids" value="101"></td></tr></table>"#,
+        r#"<select name="doctorId"><option value="777"></option></select>"#,
+        r#"<select name="nurseId" size="5"><option value="888"></option></select>"#,
+    );
+    let visits = r#"[{"visitId":9001,"patientId":5001,"doctorId":555}]"#;
+    for (shown, path, body, expected) in [
+        (page, "/api/patients/update", r#"{"id":101}"#, true),
+        (page, "/api/nurses/update", r#"{"id":888}"#, true),
+        (page, "/api/doctors/update", r#"{"id":777}"#, false),
+        (visits, "/api/visits/update", r#"{"id":9001}"#, true),
+        (visits, "/api/doctors/update", r#"{"id":555}"#, false),
+        (visits, "/api/patients/update", r#"{"id":5001}"#, false),
+        // The request calls it what the row did.
+        (
+            visits,
+            "/api/patients/update",
+            r#"{"patientId":5001}"#,
+            true,
+        ),
+    ] {
+        let mut lab = Lab {
+            site_wide: Some(crate::business::Shared::default()),
+            ..Lab::new()
+        };
+        let list = if shown == page {
+            "/patients"
+        } else {
+            "/visits"
+        };
+        lab.fetch(1, list, shown);
+        let click = beside(1, "edit", &[], &[]);
+        let input = lab.request(2, "POST", path, body, Some(&click));
+        assert_eq!(backed(&input), expected, "{path} {body}: {input:?}");
+    }
+}

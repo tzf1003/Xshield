@@ -982,7 +982,7 @@ impl<'a> RequestEvidence<'a> {
     /// its answer may teach about that.
     fn message_number(&mut self, req: &RequestFacts<'_>, document: Option<&Value>) -> bool {
         let Some(root) = document else { return false };
-        self.asked = Asked::new(self.key, req.method, req.path, root);
+        self.asked = Asked::new(self.key, req.method, root);
         let numbered = envelope::call_id(root).is_some() && self.stance != Stance::Object;
         if numbered && self.stance == Stance::Unsure {
             self.stance = Stance::Leaned;
