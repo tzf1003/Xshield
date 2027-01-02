@@ -356,6 +356,186 @@ const frame = `<!doctype html><html><head><meta charset=utf-8>
 <script src="/_xshield/visitor-v1.js" data-page="${page_}" data-business="1" data-xhr="self"></script>
 </head><body><button id=inner>审批</button></body></html>`;
 
+// A list page with a toolbar, for what the rows that a button works on have
+// greyed, and for what only the page itself may free. `#a,b` picks variants.
+const listApp = `addEventListener('DOMContentLoaded', () => {
+  // As a client library sends: from a promise, with no caller left on the stack.
+  window.sendSoon = () => Promise.resolve().then(() => {}).then(() => fetch('/api/x'));
+  const main = document.querySelector('main'), options = new Set(location.hash.slice(1).split(','));
+  const has = name => options.has(name), el = id => document.getElementById(id);
+  const may = id => id % 100 !== 5 && id % 100 !== 6;
+  const count = has('long') ? 300 : has('forty') ? 40 : 6;
+  const ids = has('forty') ? Array.from({length:40}, (_, i) => 101 + i) : Array.from({length:count}, (_, i) => 101 + i);
+  const grey = id => has('long') ? id === 350 : has('forty') ? id === 140 : !may(id);
+  const note = has('lib') ? ' data-row-key="name' : '';
+  const cell = id => {
+    const off = grey(id) ? has('soft') ? '' : ' disabled' : '', soft = grey(id) && has('soft') ? ' no' : '';
+    if (has('pair')) return '<button class=e' + off + '>编辑</button><button class=d>删除</button><button class=s' +
+      (id === 106 ? ' disabled' : '') + '>停用</button>';
+    if (has('inline')) return '<button class=e' + off + '>编辑</button><input class=cell' + (has('filling') ? '' : ' style="display:none"') +
+      '><button class=ok' + (has('filling') ? '' : ' style="display:none"') + '>确定</button>';
+    return '<input class=box value=1><button class="e' + soft + '"' + off + '>' + (has('spaced') ? '编 辑' : '编辑') + '</button>' +
+      '<span class="act' + (grey(id) && has('no') ? ' no' : '') + (grey(id) && has('stop') ? ' stop' : '') +
+      (grey(id) && has('gone') ? ' gone' : '') + '">改</span>' + (has('show') ? '<span class="act fade">看</span>' : '');
+  };
+  const number = id => has('nameless') ? '' : ' data-id="' + id + '"';
+  const line = id => '<tr class="r' + id + '"' + (has('key') ? ' data-row-key="' + (id === 105 ? 'zhangsan' : 'f3a9c1d2e4b5a6978877665544332211') + '"' : number(id)) +
+    '><td><input type=checkbox class=ck></td><td>' + (has('seq') || has('hashed') || has('counted') ? ids.indexOf(id) + 1 : has('nameless') ? 'n' + (id % 7) : id) + '</td><td>' + cell(id) + '</td></tr>';
+  const table = (rows, head = '<thead><tr><th></th><th>' + (has('seq') ? '序号' : has('hashed') ? '#' : '编号') + '</th><th>操作</th></tr></thead>') =>
+    '<table>' + head + '<tbody>' + rows.map(line).join('') + '</tbody></table>';
+  const bar = (id = '') => '<div class=bar><button id=tedit' + id + '>编辑</button><button id=tdel' + id +
+    '>批量删除</button><button id=tstop' + id + '>停用</button><button id=tsave' + id + '>保存</button></div>';
+  let list;
+  if (has('twin')) {
+    list = '<div style="display:flex"><table><thead><tr><th></th><th>编号</th></tr></thead><tbody>' +
+      ids.map(id => '<tr class="r' + id + '" data-id="' + id + '" style="height:30px"><td><input type=checkbox class=ck></td><td>' + id + '</td></tr>').join('') +
+      '</tbody></table><table><thead><tr><th>操作</th></tr></thead><tbody>' +
+      ids.map(id => '<tr data-id="' + id + '" style="height:30px"><td><button class=e' + (grey(id) ? ' disabled' : '') + '>编辑</button></td></tr>').join('') +
+      '</tbody></table></div>';
+  } else list = table(ids);
+  // Two lists of a kind: each in a section of its own, with its own toolbar.
+  const second = has('two') ? '</section><section>' + bar('2') + '<div id=orders>' +
+    table(has('equal') ? ids.map(id => id + 102) : [201, 202]) + '</div></section>' : '';
+  main.innerHTML = (second && '<section>') + bar() + '<button id=again>again</button><button id=own>own</button><button id=aside>-</button>' +
+    '<div id=wrap><div id=list class=list>' + list + '</div></div>' + second +
+    '<div id=dlg role=dialog style="display:none"><button id=other>校验</button><button id=save>保存</button><button id=cancel>取消</button></div>' +
+    '<ul id=menu role=menu><li id=panel>其他面板</li></ul><div id=page2 style="display:none"><button id=save2>保存</button></div>';
+  if (has('headed')) {
+    const cell = main.querySelector('thead').insertRow(0).appendChild(document.createElement('th'));
+    cell.colSpan = 3;
+    cell.append(main.querySelector('.bar'));
+  }
+  if (has('layout')) {
+    const grid = document.createElement('table'), bar = main.querySelector('.bar');
+    bar.before(grid);
+    grid.insertRow().insertCell().append(bar);
+    grid.insertRow().insertCell().append(el('wrap'));
+  }
+  const body = () => el('list').querySelector('tbody');
+  for (const button of main.querySelectorAll('.bar button')) button.onclick = () => {
+    if (button.id === 'tedit' && has('dialog')) el('dlg').style.display = 'block';
+    if (button.id === 'tedit' && has('push')) { history.pushState({}, '', '/w/edit'); el('list').remove(); el('dlg').style.display = 'block'; }
+    sendSoon();
+  };
+  el('save').onclick = el('save2').onclick = el('other').onclick = () => sendSoon();
+  el('cancel').onclick = () => { el('dlg').style.display = 'none'; };
+  addEventListener('keydown', event => { if (event.key === 'Escape') el('dlg').style.display = 'none'; });
+  el('panel').onclick = () => { el('page2').style.display = 'block'; };
+  const wire = () => {
+    for (const button of main.querySelectorAll('tbody button.e')) button.onclick = () => {
+      const row = button.closest('tr');
+      if (has('inline')) {
+        button.style.display = 'none';
+        row.querySelector('.cell').style.display = row.querySelector('.ok').style.display = '';
+      } else if (has('dialog')) el('dlg').style.display = 'block';
+      sendSoon();
+    };
+    for (const button of main.querySelectorAll('tbody button:not(.e)')) button.onclick = () => sendSoon();
+    for (const act of main.querySelectorAll('.act')) act.addEventListener('click', () => sendSoon());
+    for (const box of main.querySelectorAll('.box')) box.addEventListener('input', () => sendSoon());
+  };
+  const draw = window.draw = () => { body().innerHTML = ids.map(line).join(''); wire(); };
+  wire();
+  // The toolbar's own 编辑, greyed by the page while a protected row is ticked.
+  const picked = () => [...main.querySelectorAll('.ck:checked')].every(box => may(Number(box.closest('tr').dataset.id)));
+  const say = {off: ok => el('tedit').disabled = !ok, cls: ok => el('tedit').classList.toggle('is-disabled', !ok),
+    css: ok => el('tedit').style.display = ok ? '' : 'none', hid: ok => el('tedit').hidden = !ok};
+  const how = Object.keys(say).find(has);
+  if (how) body().addEventListener('click', event => {
+    if (event.target.matches('.ck')) { if (has('first')) { document.title = 'p'; main.tabIndex = -1; } say[how](picked()); }
+  });
+  if (has('select')) body().addEventListener('click', event => event.target.closest('tr').classList.add('selected'));
+  if (has('locked')) el('list').classList.add('locked');
+  if (has('read')) document.body.classList.add('read');
+  if (has('wrapped')) el('wrap').className = 'shut';
+  const aside = () => {
+    if (has('unlock')) el('list').classList.toggle('locked');
+    if (has('append')) { el('wrap').append(el('list')); body().append(body().firstElementChild); }
+    if (has('before')) body().insertBefore(body().lastElementChild, body().firstElementChild);
+    if (has('adopt')) el('wrap').append(document.adoptNode(el('list')));
+    if (has('fragment')) { const part = document.createDocumentFragment(); part.append(...body().children); body().append(part); }
+    if (has('detached')) { const box = document.createElement('div'); box.append(el('list')); box.className = 'new'; el('wrap').append(box); }
+    if (has('head')) main.querySelector('table').deleteTHead();
+    if (has('outer')) el('aside').outerText = '-';
+    if (has('tab')) { const table = window.kept ||= main.querySelector('table'); if (table.isConnected) table.remove(); else el('list').append(table); }
+    if (has('rebuild')) {
+      const table = main.querySelector('table'), box = document.createElement('div');
+      table.remove(); table.style.width = '90%'; table.className = 'grid'; box.append(table); el('list').append(box);
+    }
+    if (has('toggle')) el('list').classList.toggle('editing');
+  };
+  el('own').onclick = aside;
+  if (has('rebuild') && has('early')) aside();
+  el('again').onclick = draw;
+  // The page's own motion, drawing a button in.
+  if (has('show')) {
+    for (const act of main.querySelectorAll('.fade')) {
+      const motion = act.animate([{opacity:0}, {opacity:1}], {duration:50, fill:'forwards'});
+      motion.finished.then(() => { motion.commitStyles(); motion.cancel(); });
+    }
+    for (const button of main.querySelectorAll('tbody button.e')) {
+      button.style.opacity = '0';
+      button.style.transition = 'opacity 50ms';
+    }
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      for (const button of main.querySelectorAll('tbody button.e')) button.style.opacity = '1';
+    }));
+  }
+  if (has('overlay')) el('own').onclick = () => { el('wrap').inert = true; };
+  if (has('veil')) el('own').onclick = () => { el('wrap').style.pointerEvents = 'none'; };
+  if (has('form')) el('own').onclick = () => { el('list').style.display = 'none'; };
+  if (has('menus')) {
+    for (const button of main.querySelectorAll('tbody button.e')) {
+      const menu = document.createElement(has('folded') ? 'details' : 'div');
+      menu.className = 'dropdown';
+      if (has('folded')) menu.innerHTML = '<summary>更多</summary>';
+      else menu.style.visibility = has('faded') ? 'visible' : 'hidden';
+      if (has('faded')) menu.style.opacity = '0';
+      button.before(menu);
+      menu.append(button);
+      if (!has('folded') && !has('shut')) {
+        const more = document.createElement('button');
+        more.textContent = '更多';
+        menu.before(more);
+      }
+    }
+  }
+  fetch('/api/w').then(response => response.json()).then(() => document.body.classList.add('ready'));
+});`;
+const listPage = `<!doctype html><html><head><meta charset=utf-8>
+<script src="/_xshield/visitor-v1.js" data-page="${page_}" data-business="1" data-xhr="self"></script>
+<style id=w>.no{pointer-events:none}.stop{cursor:not-allowed}.gone{display:none}.locked .act{pointer-events:none}
+body.read .act{pointer-events:none}.shut .act{pointer-events:none}.is-disabled{pointer-events:none;opacity:.5}
+.fade{animation:come .1s}@keyframes come{from{opacity:0}to{opacity:1}}</style>
+<script src="/w.js"></script></head><body><main></main></body></html>`;
+
+// One list page, opened with its variants. \`early\` runs before the page does.
+async function openList(browser, variants, early) {
+  const tab = await open(browser);
+  if (early) await early(tab);
+  await tab.page.goto(origin + '/w#' + variants);
+  await tab.page.waitForFunction(() => document.body?.classList.contains('ready'));
+  await tab.page.waitForTimeout(100);
+  return tab;
+}
+// The report of the request that `act` makes the page send.
+async function sentBy(tab, act) {
+  const from = tab.reports.length;
+  const sent = tab.page.waitForResponse(origin + '/api/x');
+  await act(tab);
+  await sent;
+  await tab.page.waitForTimeout(50);
+  return tab.reports.slice(from).filter(report => report.button || report.items.some(item => item.clicked)).at(-1) ||
+    tab.reports.at(-1);
+}
+// An extension's own world: none of the page's code, and none of its hooks.
+async function outsider(tab, code) {
+  const frame = (await tab.cdp.send('Page.getFrameTree')).frameTree.frame.id;
+  const {executionContextId} = await tab.cdp.send('Page.createIsolatedWorld', {frameId:frame, worldName:'extension'});
+  const result = await tab.cdp.send('Runtime.evaluate', {expression:'{' + code + '}', contextId:executionContextId});
+  assert.equal(result.exceptionDetails, undefined, code);
+}
+
 async function open(browser) {
   const context = await browser.newContext({serviceWorkers:'block'});
   const page = await context.newPage();
@@ -376,6 +556,9 @@ async function open(browser) {
       : url.pathname === '/own1.css' ? ['text/css', '.none{}']
       : url.pathname === '/own2.css' ? ['text/css', '#e550{display:none}']
       : url.pathname === '/app.js' ? ['text/javascript', app]
+      : url.pathname === '/w' ? ['text/html', listPage]
+      : url.pathname === '/w.js' ? ['text/javascript', listApp]
+      : url.pathname === '/api/w' ? ['application/json', JSON.stringify(Array.from({length:360}, (_, i) => ({id:101 + i})).concat({id:3}))]
       : ['application/json', url.pathname === '/api/rows' ? '[{"id":502},{"id":503}]' : '{}'];
     return route.fulfill({contentType:type, body, headers:{'X-Xshield-Request-Id':'req_' + '2'.padStart(32, '0')}});
   });
@@ -417,6 +600,424 @@ async function marks(tab, act) {
     for (const item of report.items) if (item.tamper) found.add(item.tamper);
   }
   return [...found].sort();
+}
+
+// What only the page may free, and what the rows that a button works on have
+// greyed. Each case is a fresh tab.
+async function listCases(browser) {
+  let checks = 0;
+  const done = async (tab, name) => {
+    assert.deepEqual(tab.errors, [], name);
+    await tab.context.close();
+    checks++;
+  };
+  const click = (selector, options) => tab => tab.page.click(selector, options);
+  const ticked = id => click('.r' + id + ' .ck');
+  const press = selector => tab => sentBy(tab, click(selector));
+  const ask = tab => sentBy(tab, () => tab.page.evaluate(() => sendSoon()));
+  const found = (report, id, action = 'edit') => report.items.find(item => item.object === String(id) && item.action === action);
+  const greyedBy = report => report.button?.greyed || [];
+  // Nothing says of it that it may be used, unless the change is said as well.
+  const held = (reports, id, name) => {
+    const claims = reports.flatMap(report => [report.button, ...report.items.filter(item => item.object === String(id))]).filter(Boolean);
+    assert.ok(claims.length, 'nothing was said at all: ' + name);
+    for (const claim of claims) assert.ok(claim.state !== 'enabled' || claim.tamper, name + ' ' + JSON.stringify(claim));
+  };
+  const plain = (report, id, action, name) => {
+    const claim = found(report, id, action) || report.button;
+    assert.deepEqual([claim?.state, claim?.tamper || 'none'], ['enabled', 'none'], name);
+  };
+
+  // An answer in the same turn as the page's own change is not the page's.
+  const freeing = {off:["#tedit:disabled", 'e.disabled=false'], cls:['#tedit.is-disabled', "e.classList.remove('is-disabled')"],
+    css:["#tedit[style*=none]", "e.style.display=''"], hid:['#tedit[hidden]', 'e.hidden=false']};
+  const answering = how => 'new MutationObserver(()=>{for(const e of document.querySelectorAll("' + freeing[how][0].replace(/"/g, '\\"') +
+    '"))' + freeing[how][1] + '}).observe(document,{subtree:true,childList:true,attributes:true});';
+  const worlds = [
+    ['a world of its own', code => tab => tab.cdp.send('Page.enable').then(() =>
+      tab.cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:code, worldName:'extension'})), null],
+    ['the page\'s world', code => tab => tab.cdp.send('Page.enable').then(() => tab.cdp.send('Page.addScriptToEvaluateOnNewDocument',
+      {source:code + '\n//# sourceURL=chrome-extension://abc/answer.js'})), null],
+    ['the console', null, code => tab => tab.run(code)],
+  ];
+  for (const how of Object.keys(freeing)) {
+    for (const [at, [world, early, late]] of worlds.entries()) {
+      for (const first of at ? [''] : ['', ',first']) {
+        const tab = await openList(browser, how + first, early?.(answering(how)));
+        if (late) await late(answering(how))(tab);
+        await ticked(105)(tab);
+        const report = await press('#tedit')(tab);
+        assert.ok(report.button?.tamper, 'freed at once: ' + how + first + ' by ' + world);
+        await done(tab, how);
+      }
+    }
+  }
+  for (const undo of ["e.style.display='none'", 'e.remove()']) {
+    const code = 'new MutationObserver(()=>{for(const e of document.querySelectorAll("button.e:disabled"))if(e.style.display!=="none")' +
+      undo + '}).observe(document,{subtree:true,childList:true,attributes:true});';
+    const tab = await openList(browser, 'plain', worlds[0][1](code));
+    const report = await sentBy(tab, current => current.page.click('.r105 .box').then(() => current.page.keyboard.type('2')));
+    assert.ok(found(report, 105)?.tamper, 'a grey button got out of the way at once: ' + undo);
+    await done(tab, undo);
+  }
+
+  // The page taking its table apart and putting it back is no change of it.
+  for (const variants of ['rebuild', 'rebuild,early']) {
+    const tab = await openList(browser, variants);
+    if (variants === 'rebuild') await click('#own')(tab);
+    await tab.page.waitForTimeout(100);
+    const report = await press('#tedit')(tab);
+    assert.deepEqual([report.button.tamper, report.button.untouched], [undefined, true], variants);
+    await done(tab, variants);
+  }
+  {
+    const tab = await openList(browser, 'plain');
+    await tab.run("{ const table = document.querySelector('table'), box = document.createElement('div');" +
+      " table.remove(); table.style.width = '90%'; table.className = 'grid'; box.append(table); document.getElementById('list').append(box); }");
+    const report = await press('#tedit')(tab);
+    assert.notEqual(report.button.untouched, true, 'the same from the console is seen');
+    await done(tab, 'rebuilt from outside');
+  }
+
+  // Greyed by a style rule alone: only the page's own rules free it.
+  const lit = '.act,.is-disabled,button.no{pointer-events:auto!important;cursor:pointer!important;display:inline-block!important}';
+  const sheetOf = async tab => {
+    const sheets = [];
+    tab.cdp.on('CSS.styleSheetAdded', event => sheets.push(event.header));
+    await tab.cdp.send('DOM.enable');
+    await tab.cdp.send('CSS.enable');
+    await tab.page.waitForTimeout(100);
+    return sheets.find(header => header.startLine > 0).styleSheetId;
+  };
+  const ways = {
+    'a rule in the page\'s sheet': tab => tab.run('document.styleSheets[0].insertRule(' + JSON.stringify(lit) + ', 0)'),
+    'the page\'s sheet rewritten in the styles panel': async tab => tab.cdp.send('CSS.setStyleSheetText',
+      {styleSheetId:await sheetOf(tab), text:lit}),
+    'a rule added in the styles panel': async tab => {
+      await tab.cdp.send('DOM.enable');
+      await tab.cdp.send('CSS.enable');
+      const {frameTree} = await tab.cdp.send('Page.getFrameTree');
+      const {styleSheetId} = await tab.cdp.send('CSS.createStyleSheet', {frameId:frameTree.frame.id});
+      await tab.cdp.send('CSS.addRule', {styleSheetId, ruleText:lit.split('}')[0] + '}',
+        location:{startLine:0, startColumn:0, endLine:0, endColumn:0}});
+    },
+    'an adopted sheet': tab => tab.run('{ const sheet = new CSSStyleSheet(); sheet.replaceSync(' + JSON.stringify(lit) +
+      '); document.adoptedStyleSheets = [sheet]; }'),
+    'a style element of a tool': tab => outsider(tab, 'const e = document.createElement("style"); e.textContent = ' +
+      JSON.stringify(lit) + '; document.head.append(e);'),
+    'the page\'s sheet switched off': tab => tab.run('document.styleSheets[0].disabled = true'),
+    'the page\'s sheet taken away': tab => tab.run("document.getElementById('w').remove()"),
+  };
+  for (const [variants, target, way] of [
+    ['no', '.r105 .act', 'a rule in the page\'s sheet'], ['stop', '.r105 .act', 'the page\'s sheet rewritten in the styles panel'],
+    ['gone', '.r105 .act', 'an adopted sheet'], ['locked', '.r105 .act', 'a style element of a tool'],
+    ['read', '.r105 .act', 'the page\'s sheet switched off'], ['soft', '.r105 .e', 'the page\'s sheet taken away'],
+    ['cls', '#tedit', 'a rule in the page\'s sheet'], ['no', '.r105 .act', 'a rule added in the styles panel'],
+  ]) {
+    const tab = await openList(browser, variants);
+    if (variants === 'cls') await ticked(105)(tab);
+    await ways[way](tab);
+    await tab.page.waitForTimeout(100);
+    const from = tab.reports.length;
+    await tab.page.click(target, {force:true});
+    await tab.page.waitForTimeout(100);
+    await ask(tab);
+    held(tab.reports.slice(from), 105, variants + ', ' + way);
+    await done(tab, variants);
+  }
+  {
+    const tab = await openList(browser, 'no');
+    plain(await press('.r101 .act')(tab), 101, 'unknown', 'a text the page leaves usable');
+    await done(tab, 'control');
+  }
+
+  // Motion that is not the page's frees nothing; the page's own hides nothing.
+  const moved = "{pointerEvents:'auto'}";
+  for (const [name, act] of [
+    ['an animation from the console', tab => tab.run("document.querySelector('.r105 .act').animate([" + moved + ',' + moved + '], {duration:1e9})')],
+    ['an animation of a tool', tab => outsider(tab, "document.querySelector('.r105 .act').animate([" + moved + ',' + moved + '], {duration:1e9})')],
+    ['keyframes from the console', tab => tab.run("document.head.insertAdjacentHTML('beforeend', '<style>@keyframes zz{from,to{pointer-events:auto}}.act{animation:zz 1e6s}</style>')")],
+    ['an endless transition', async tab => {
+      await tab.run("document.head.insertAdjacentHTML('beforeend', '<style>.act{transition:all 1000000s allow-discrete}</style>')");
+      await tab.run("document.querySelector('.r105 .act').classList.remove('no')");
+      await tab.page.evaluate(() => document.querySelector('.r105 .act').classList.add('no'));
+    }],
+  ]) {
+    const tab = await openList(browser, 'no');
+    await act(tab);
+    await tab.page.waitForTimeout(100);
+    const from = tab.reports.length;
+    await tab.page.click('.r105 .act', {force:true});
+    await tab.page.waitForTimeout(100);
+    await ask(tab);
+    held(tab.reports.slice(from), 105, name);
+    await done(tab, name);
+  }
+  {
+    const tab = await openList(browser, 'show');
+    await tab.page.waitForTimeout(300);
+    plain(await press('.r101 .fade')(tab), 101, 'unknown', 'a text the page draws in with motion');
+    plain(await press('.r101 .e')(tab), 101, 'edit', 'a button the page fades in');
+    await done(tab, 'show');
+  }
+
+  // A lock taken off around the list: what the page draws there afterwards is
+  // free for no other reason.
+  for (const [variants, off] of [
+    ['locked', "document.getElementById('list').classList.remove('locked')"],
+    ['read', "document.body.classList.remove('read')"],
+    ['wrapped', "document.getElementById('wrap').after(document.getElementById('list'))"],
+  ]) {
+    const tab = await openList(browser, variants);
+    await tab.run(off);
+    await tab.page.evaluate(() => draw());
+    const from = tab.reports.length;
+    await tab.page.click('.r101 .act', {force:true});
+    await tab.page.waitForTimeout(100);
+    await ask(tab);
+    held(tab.reports.slice(from), 101, 'unlocked from outside: ' + variants);
+    await done(tab, variants);
+  }
+  {
+    const tab = await openList(browser, 'locked,unlock');
+    await click('#own')(tab);
+    plain(await press('.r101 .act')(tab), 101, 'unknown', 'unlocked by the page');
+    await done(tab, 'unlock');
+  }
+
+  // What a tool hides and shows again is as the page left it.
+  const calm = async (tab, name) => {
+    plain(await press('.r101 .e')(tab), 101, 'edit', name);
+    const report = await press('#tedit')(tab);
+    assert.deepEqual([report.button.tamper, report.button.untouched], [undefined, true], name);
+  };
+  const list = "document.getElementById('list')";
+  for (const [hide, restore] of [
+    [list + ".style.visibility='hidden'", list + ".style.visibility=''"],
+    [list + ".style.display='none'", list + ".style.display=''"],
+    ["window.veil=document.head.appendChild(document.createElement('style'));veil.textContent='#list{display:none}'", 'veil.remove()'],
+    [list + ".setAttribute('aria-hidden','true')", list + ".removeAttribute('aria-hidden')"],
+    [list + '.inert=true', list + '.inert=false'],
+  ]) {
+    const tab = await openList(browser, 'toggle');
+    await outsider(tab, hide + ';setTimeout(()=>{' + restore + '},300)');
+    await tab.page.waitForTimeout(100);
+    // Meanwhile the page marks the same box and draws its list again.
+    await click('#own', {force:true})(tab);
+    await click('#again', {force:true})(tab);
+    await tab.page.waitForTimeout(500);
+    await calm(tab, 'hidden for a moment: ' + hide);
+    await tab.run("document.querySelector('.r105 .e').disabled = false");
+    assert.ok(found(await press('.r105 .e')(tab), 105)?.tamper, 'freed after it was back: ' + hide);
+    await done(tab, hide);
+  }
+
+  // A tool's own boxes and marks are nothing of the page.
+  {
+    const tab = await openList(browser, 'plain');
+    await outsider(tab, "const box=document.createElement('div');box.id='bubble';box.style.cssText='position:fixed;right:0;bottom:0';" +
+      "box.innerHTML='<button>翻译</button><input>';document.body.append(box);box.style.bottom='20px';box.style.display='none';" +
+      "box.style.display='';const panel=document.createElement('div');panel.innerHTML='<button>+</button>'.repeat(300);" +
+      "document.body.append(panel);panel.remove();document.documentElement.setAttribute('data-darkreader-mode','dynamic');" +
+      "for(const e of document.querySelectorAll('.e')){e.setAttribute('data-darkreader-inline-color','');" +
+      "e.style.setProperty('--darkreader-inline-color','#ddd');e.style.userSelect='auto'}" +
+      "for(const e of document.querySelectorAll('.box'))e.style.backgroundImage='linear-gradient(#fff,#eee)'");
+    await tab.page.waitForTimeout(100);
+    await calm(tab, 'a tool\'s bubble, panel and marks');
+    await done(tab, 'tools');
+  }
+  for (const where of ["document.body.prepend(box)", "document.querySelector('.bar').append(box)",
+    "document.querySelector('.r101 td').append(box)"]) {
+    const tab = await openList(browser, 'plain');
+    await outsider(tab, "const box=document.createElement('input');box.type='checkbox';box.checked=true;box.value='105';" + where);
+    const report = await press('#tedit')(tab);
+    assert.notEqual(report.button.untouched, true, 'a ticked box from elsewhere: ' + where);
+    await done(tab, where);
+  }
+
+  // The page moving its own elements.
+  for (const variants of ['append', 'before', 'adopt', 'fragment', 'detached', 'head', 'outer']) {
+    const tab = await openList(browser, variants);
+    await click('#own')(tab);
+    plain(await press('.r101 .act')(tab), 101, 'unknown', 'moved by the page: ' + variants);
+    await done(tab, variants);
+  }
+
+  // A tab that is left and come back to shows the same table again.
+  {
+    const tab = await openList(browser, 'tab,locked');
+    await tab.run(list + ".classList.remove('locked')");
+    await click('#own')(tab);
+    await click('#aside')(tab);
+    await click('#own')(tab);
+    const from = tab.reports.length;
+    await tab.page.click('.r105 .act', {force:true});
+    await tab.page.waitForTimeout(100);
+    await ask(tab);
+    held(tab.reports.slice(from), 105, 'unlocked before the tab was left');
+    await done(tab, 'tab');
+  }
+  {
+    const tab = await openList(browser, 'tab');
+    await tab.run("window.mine = document.querySelector('.r105 .e')");
+    await click('#own')(tab);
+    await tab.run('mine.disabled = false');
+    await click('#own')(tab);
+    const report = await press('.r105 .e')(tab);
+    assert.equal(found(report, 105)?.tamper, 'script', 'a kept button changed while it was away');
+    await done(tab, 'kept');
+  }
+
+  // The selected rows travel, however far down they stand.
+  {
+    const tab = await openList(browser, 'long');
+    await ticked(350)(tab);
+    const report = await press('#tedit')(tab);
+    assert.equal(found(report, 350)?.state, 'disabled', 'the ticked row 250 of 300');
+    assert.deepEqual(greyedBy(report), ['edit'], 'the ticked row 250 of 300');
+    assert.equal(found(report, 101)?.state, 'enabled', 'and the first rows as before');
+    await done(tab, 'long');
+  }
+  {
+    const tab = await openList(browser, 'forty');
+    await tab.page.evaluate(() => { for (const box of document.querySelectorAll('.ck')) box.checked = true; });
+    const report = await press('#tedit')(tab);
+    assert.equal(found(report, 140)?.state, 'disabled', 'the greyed one of forty ticked rows');
+    assert.ok(report.items.length <= 32);
+    await done(tab, 'forty');
+  }
+  for (const [variants, pickIt] of [['long,select', click('.r350 td:nth-child(2)')],
+    ['long', click('.r350 td:nth-child(2)', {button:'right'})]]) {
+    const tab = await openList(browser, variants);
+    await pickIt(tab);
+    const report = await press('#tedit')(tab);
+    assert.equal(found(report, 350)?.state, 'disabled', 'a row marked or pointed at: ' + variants);
+    await done(tab, variants);
+  }
+
+  // The same operation by name, and only that one.
+  const toolbar = async (variants, rows, button, expected, name) => {
+    const tab = await openList(browser, variants);
+    for (const id of rows) await ticked(id)(tab);
+    const report = await press(button)(tab);
+    assert.deepEqual(greyedBy(report), expected, name);
+    await done(tab, name);
+  };
+  await toolbar('pair', [105], '#tedit', ['edit'], '编辑 greyed in the row');
+  await toolbar('pair', [105], '#tdel', [], '批量删除 beside a usable 删除');
+  await toolbar('pair', [105], '#tstop', [], '停用 beside a usable 停用');
+  await toolbar('pair', [106], '#tstop', ['edit'], '停用 greyed in the row');
+  await toolbar('pair', [101], '#tedit', [], 'a row with nothing greyed');
+  await toolbar('twin', [105], '#tedit', ['edit'], 'ticked in one part, greyed in the other');
+  await toolbar('nameless', [105], '#tedit', ['edit'], 'a row without a number');
+  await toolbar('nameless', [101], '#tedit', [], 'a usable row without a number');
+  await toolbar('key,nameless', [105], '#tedit', ['edit'], 'a key that is a name');
+  await toolbar('key,nameless', [101], '#tedit', [], 'a key that is a random mark');
+  await toolbar('spaced', [105], '#tedit', ['edit'], 'words spaced apart');
+  await toolbar('headed', [105], '#tedit', ['edit'], 'a toolbar in the head of the table');
+  await toolbar('headed', [101], '#tedit', [], 'the same with a usable row');
+  await toolbar('layout', [105], '#tedit', ['edit'], 'a toolbar in a row of a layout table');
+  await toolbar('layout', [101], '#tedit', [], 'the same with a usable row');
+  await toolbar('two', [105], '#tsave2', [], '保存 under the other table');
+  await toolbar('two', [105, 201], '#tedit2', [], 'the toolbar of the other table');
+  await toolbar('two', [105, 201], '#tedit', ['edit'], 'the toolbar of its own table');
+  await toolbar('two,equal', [101, 205], '#tedit', [], 'the upper of two tables of the same length');
+  await toolbar('two,equal', [207], '#tedit2', [], 'the same line of another table is not the same row');
+  await toolbar('two,equal', [205], '#tedit2', ['edit'], 'a greyed row of the lower table');
+
+  // What comes up after a press goes on with what that press asked for.
+  for (const [name, variants, steps] of [
+    ['its own dialog', 'dialog', ['#tedit', '#save']], ['after another button there', 'dialog', ['#tedit', '#other', '#save']],
+    ['saved twice', 'dialog', ['#tedit', '#save', '#save']], ['pressed twice', 'dialog', ['#tedit', '#tedit', '#save']],
+    ['a page of its own', 'dialog,push', ['#tedit', '#save']],
+  ]) {
+    const tab = await openList(browser, variants);
+    await ticked(105)(tab);
+    let report;
+    for (const step of steps) report = await press(step)(tab);
+    assert.deepEqual(greyedBy(report), ['edit'], name);
+    await done(tab, name);
+  }
+  {
+    const tab = await openList(browser, 'dialog');
+    await ticked(105)(tab);
+    await press('#tedit')(tab);
+    await tab.page.keyboard.press('Escape');
+    await click('#panel')(tab);
+    assert.deepEqual(greyedBy(await press('#save2')(tab)), [], 'another panel, opened by a menu');
+    await done(tab, 'menu');
+  }
+  {
+    const tab = await openList(browser, 'dialog');
+    await ticked(105)(tab);
+    await press('.r101 .e')(tab);
+    assert.deepEqual(greyedBy(await press('#save')(tab)), [], 'opened from a usable row of its own');
+    await done(tab, 'own');
+  }
+  {
+    const tab = await openList(browser, 'dialog');
+    await ticked(105)(tab);
+    await press('#tedit')(tab);
+    await click('#cancel')(tab);
+    await ticked(105)(tab);
+    await ticked(101)(tab);
+    await press('#tedit')(tab);
+    assert.deepEqual(greyedBy(await press('#save')(tab)), [], 'started over with a usable row');
+    await done(tab, 'over');
+  }
+
+  // Out of use for a reason that is not the record's.
+  for (const variants of ['overlay', 'veil', 'form']) {
+    const tab = await openList(browser, variants);
+    await click('#own')(tab);
+    const report = await ask(tab);
+    // A list that the page itself takes out of sight leaves its grey button hidden.
+    assert.deepEqual([found(report, 101)?.state, found(report, 105)?.state], ['unknown', variants === 'form' ? 'hidden' : 'disabled'], variants);
+    await done(tab, variants);
+  }
+  for (const [variants, state] of [['menus', 'unknown'], ['menus,faded', 'unknown'], ['menus,folded', 'unknown'], ['menus,shut', 'hidden']]) {
+    const tab = await openList(browser, variants);
+    const report = await ask(tab);
+    assert.equal(found(report, 101)?.state, state, variants);
+    await done(tab, variants);
+  }
+  {
+    const tab = await openList(browser, 'plain');
+    await ticked(105)(tab);
+    await tab.run(list + ".style.display = 'none'");
+    assert.deepEqual(greyedBy(await press('#tedit')(tab)), ['edit'], 'a table hidden from outside still counts');
+    await done(tab, 'covered from outside');
+  }
+
+  // A row that is edited in place.
+  {
+    const tab = await openList(browser, 'inline');
+    await press('.r101 .e')(tab);
+    await tab.page.fill('.r101 .cell', '2');
+    plain(await press('.r101 .ok')(tab), 101, 'edit', 'confirmed after typing in the row');
+    await done(tab, 'inline');
+  }
+  {
+    const tab = await openList(browser, 'inline');
+    await press('.r101 .e')(tab);
+    assert.notEqual(found(await press('.r101 .ok')(tab), 101)?.state, 'enabled', 'confirmed with nothing typed');
+    await done(tab, 'untyped');
+  }
+  {
+    const tab = await openList(browser, 'inline,filling');
+    await tab.page.fill('.r105 .cell', '2');
+    assert.notEqual(found(await press('.r105 .ok')(tab), 105)?.state, 'enabled', 'a grey 编辑 still says no');
+    await done(tab, 'grey inline');
+  }
+
+  // A column that counts the lines holds no number of a record.
+  for (const [variants, numbered] of [['seq,nameless', false], ['hashed,nameless', false], ['counted,nameless', true]]) {
+    const tab = await openList(browser, variants);
+    const report = await press('.r103 .e')(tab);
+    assert.equal(Boolean(found(report, 3)), numbered, variants);
+    await done(tab, variants);
+  }
+  return checks;
 }
 
 async function main() {
@@ -1259,6 +1860,7 @@ async function main() {
       await tab.cdp.send('CSS.setStyleSheetText',
         {styleSheetId:sheet.styleSheetId, text:text.replace('.off{display:none}', '.off{}')});
     });
+    checks += await listCases(browser);
   } finally {
     await browser.close();
   }

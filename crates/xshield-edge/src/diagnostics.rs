@@ -1366,6 +1366,26 @@ mod tests {
     }
 
     #[test]
+    fn greyed_actions_are_named_and_bounded() {
+        let report = |greyed: serde_json::Value| {
+            let mut button = json!({"action":"edit","state":"enabled"});
+            if !greyed.is_null() {
+                button["greyed"] = greyed;
+            }
+            parse_page(
+                &encoded(&json!({"page":id(1),"v":1,"seq":1,"items":[],"button":button})),
+                &[],
+            )
+        };
+        assert!(report(serde_json::Value::Null).is_some());
+        let all = ["view", "edit", "delete", "approve", "export", "create"];
+        assert!(report(json!(all)).is_some());
+        for greyed in [json!(["save"]), json!(["unknown"]), json!(vec!["edit"; 7])] {
+            assert!(report(greyed.clone()).is_none(), "{greyed}");
+        }
+    }
+
+    #[test]
     fn closed_option_requires_a_source_and_bounded_static_captions() {
         let choice = json!({"op":"op_0123456789abcdef","label":"确认","panel":"订单变更",
             "hint":"把选中的新日期保存到《原订单》，编号保持不变"});

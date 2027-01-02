@@ -412,6 +412,11 @@ async function standalone(browser) {
     assert.equal(chosen.items.filter(item => item.clicked).length, 1);
     checks += 1;
   }
+  // With no row ticked or pressed, a button has nothing greyed to report.
+  await library.page.click('#create');
+  const made = await after(() => library.page.getByRole('button', {name:'保存'}).click(), '/dialog');
+  assert.ok(made.button && !('greyed' in made.button), JSON.stringify(made.button));
+  checks += 1;
   // One click answers for all it sets off: a key fetched first, the write,
   // and what follows after a pause or a slow answer.
   await library.page.evaluate(() => {
