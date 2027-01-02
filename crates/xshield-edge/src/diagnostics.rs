@@ -267,14 +267,20 @@ fn parse_page(encoded: &str, site_words: &[String]) -> Option<PageReport> {
     {
         return None;
     }
-    if report.button.as_ref().is_some_and(|button| {
-        !matches!(
-            button.action.as_str(),
-            "view" | "edit" | "delete" | "approve" | "export" | "create" | "unknown"
-        ) || !matches!(
-            button.state.as_str(),
-            "enabled" | "disabled" | "hidden" | "unknown"
+    let named = |action: &str| {
+        matches!(
+            action,
+            "view" | "edit" | "delete" | "approve" | "export" | "create"
         )
+    };
+    if report.button.as_ref().is_some_and(|button| {
+        !(named(&button.action) || button.action == "unknown")
+            || button.greyed.len() > 6
+            || !button.greyed.iter().all(|action| named(action))
+            || !matches!(
+                button.state.as_str(),
+                "enabled" | "disabled" | "hidden" | "unknown"
+            )
     }) {
         return None;
     }
@@ -1357,6 +1363,26 @@ mod tests {
         twice["items"].as_array_mut().unwrap().push(second);
         check(page_request(&twice), "invalid");
         check(page_request(&valid), "valid");
+    }
+
+    #[test]
+    fn greyed_actions_are_named_and_bounded() {
+        let report = |greyed: serde_json::Value| {
+            let mut button = json!({"action":"edit","state":"enabled"});
+            if !greyed.is_null() {
+                button["greyed"] = greyed;
+            }
+            parse_page(
+                &encoded(&json!({"page":id(1),"v":1,"seq":1,"items":[],"button":button})),
+                &[],
+            )
+        };
+        assert!(report(serde_json::Value::Null).is_some());
+        let all = ["view", "edit", "delete", "approve", "export", "create"];
+        assert!(report(json!(all)).is_some());
+        for greyed in [json!(["save"]), json!(["unknown"]), json!(vec!["edit"; 7])] {
+            assert!(report(greyed.clone()).is_none(), "{greyed}");
+        }
     }
 
     #[test]

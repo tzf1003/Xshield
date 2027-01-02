@@ -47,6 +47,10 @@ pub struct PageButton {
     /// control itself and the address.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub untouched: bool,
+    /// What the rows that it works on have a control of their own for that
+    /// cannot be used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub greyed: Vec<String>,
 }
 
 /// An individual control. The object value is transient and must not be logged.
