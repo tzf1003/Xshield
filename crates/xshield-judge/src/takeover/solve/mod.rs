@@ -12,6 +12,7 @@ mod draft;
 mod eval;
 mod flow;
 mod keys;
+mod literal;
 mod text;
 
 use std::collections::BTreeMap;

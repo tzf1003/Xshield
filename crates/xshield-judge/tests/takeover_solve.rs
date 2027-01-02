@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use openssl::base64::decode_block;
+use openssl::base64::{decode_block, encode_block};
+use openssl::symm::{Cipher, encrypt, encrypt_aead};
 use serde_json::{Value, json};
 use xshield_core::context::takeover::Takeover;
 use xshield_judge::takeover::{
@@ -723,4 +724,172 @@ fn damaged_trials_do_not_stop_it() {
 #[ignore = "the full run of 10,000: cargo test --release ... -- --ignored"]
 fn ten_thousand_damaged_trials_do_not_stop_it() {
     damaged(10_000);
+}
+
+const KEY: &str = "Qx8zL2mN5pR7tY3w";
+const OTHER: &str = "aB4dE6fG8hJ1kM9n";
+const HEX_KEY: &str = "3f9a1c7be25d48069b1e7ac45d20f863";
+const LONG_KEY: &str = "Qx8zL2mN5pR7tY3wZc6Vb1Nm0As3Df5G";
+const GCM_IV: &str = "Qx8zL2mN5pR7";
+
+/// The key and the IV with which one side of a made-up application encrypts.
+type Pair<'a> = (&'a [u8], &'a [u8]);
+
+fn sealed((key, iv): Pair<'_>, gcm: bool, text: &str) -> String {
+    let out = if gcm {
+        let mut tag = [0; 16];
+        let cipher = Cipher::aes_128_gcm();
+        let mut out =
+            encrypt_aead(cipher, key, Some(iv), &[], text.as_bytes(), &mut tag).expect("encrypted");
+        out.extend_from_slice(&tag);
+        out
+    } else {
+        let cipher = if key.len() == 32 {
+            Cipher::aes_256_cbc()
+        } else {
+            Cipher::aes_128_cbc()
+        };
+        encrypt(cipher, key, Some(iv), text.as_bytes()).expect("encrypted")
+    };
+    encode_block(&out)
+}
+
+/// A trial of an application whose scripts hold `texts`.
+fn made(request: Pair<'_>, answer: Pair<'_>, gcm: bool, texts: &[&str]) -> Value {
+    let paths = [
+        "/api/login",
+        "/api/user/list",
+        "/api/user/detail",
+        "/api/order/list",
+    ];
+    let json_type = json!([["content-type", "application/json"]]);
+    let exchanges: Vec<Value> = (0..8)
+        .map(|n| {
+            let sent = json!({ "userId": 100 + n, "page": 1, "remark": "hello world" }).to_string();
+            let back = json!({ "code": 200, "msg": "ok", "data": { "id": 7 + n, "list": [1, 2] } })
+                .to_string();
+            json!({
+                "n": n + 1,
+                "request": {
+                    "method": "POST", "path": paths[n % 4], "query": "", "headers": json_type,
+                    "body": json!({ "data": sealed(request, gcm, &sent) }).to_string(),
+                },
+                "login": "",
+                "put": "",
+                "answer": {
+                    "status": 200, "headers": json_type,
+                    "body": json!({ "data": sealed(answer, gcm, &back) }).to_string(),
+                },
+            })
+        })
+        .collect();
+    let mut all = vec!["encrypt", "decrypt", "AES", "utf8"];
+    all.extend_from_slice(texts);
+    json!({
+        "exchanges": exchanges,
+        "strings": [{ "hot": true, "texts": all }],
+        "found": [], "swap": [], "page": [],
+    })
+}
+
+/// Every exchange is opened, and no piece of a key is in what is written, as text or as hex.
+fn opens_and_hides(name: &str, trial: &Value, start: &Value, keys: &[&str]) {
+    let (draft, _) = run(trial, start);
+    let verdicts: Vec<&str> = draft["exchanges"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(_, verdict)| verdict[0].as_str())
+        .collect();
+    assert_eq!(verdicts, ["opened"; 8], "{name}");
+    let written = draft["takeover"].to_string().to_ascii_lowercase();
+    for key in keys {
+        let text = key.to_ascii_lowercase();
+        let hex = key
+            .bytes()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .concat();
+        for (form, step) in [(text, 1), (hex, 2)] {
+            for at in (0..=form.len() - 8 * step).step_by(step) {
+                let piece = &form[at..at + 8 * step];
+                assert!(!written.contains(piece), "{name}: {piece} in {written}");
+            }
+        }
+    }
+    let mut held = draft["takeover"].clone();
+    for recipe in held["recipes"].as_array_mut().into_iter().flatten() {
+        recipe["name"] = json!("r");
+    }
+    let mut secrets = start["secrets"].as_object().cloned().unwrap_or_default();
+    secrets.extend(draft["secrets"].as_object().cloned().unwrap_or_default());
+    let texts = secrets
+        .iter()
+        .filter_map(|(name, text)| Some((name.clone(), Zeroizing::new(text.as_str()?.to_owned()))))
+        .collect();
+    let parsed = Takeover::from_json(&held.to_string()).expect("recipes that parse");
+    assert!(Engine::load(parsed, texts).is_ok(), "{name}");
+}
+
+#[test]
+fn an_iv_that_is_a_key_is_not_written() {
+    let (key, other) = (KEY.as_bytes(), OTHER.as_bytes());
+    let bytes = hex(HEX_KEY);
+    let long = LONG_KEY.as_bytes();
+    let gcm = GCM_IV.as_bytes();
+    let cases = [
+        (
+            "the answer swaps key and IV",
+            made((key, other), (other, key), false, &[KEY, OTHER]),
+            vec![KEY, OTHER],
+        ),
+        (
+            "the IV is what the key is the hex of",
+            made(
+                (HEX_KEY.as_bytes(), &bytes),
+                (HEX_KEY.as_bytes(), &bytes),
+                false,
+                &[HEX_KEY],
+            ),
+            vec![HEX_KEY],
+        ),
+        (
+            "the IV of the request is the key of the answer",
+            made((key, key), (other, key), false, &[KEY, OTHER]),
+            vec![KEY, OTHER],
+        ),
+        (
+            "the IV is the head of the key, and a text of its own",
+            made((long, key), (long, key), false, &[LONG_KEY, KEY]),
+            vec![LONG_KEY],
+        ),
+        (
+            "the IV of GCM is the head of the key",
+            made((key, gcm), (key, gcm), true, &[KEY, GCM_IV]),
+            vec![KEY],
+        ),
+    ];
+    for (name, trial, keys) in cases {
+        opens_and_hides(name, &trial, &Value::Null, &keys);
+    }
+    // A secret that the site has already is named, not copied.
+    let start = json!({ "takeover": { "recipes": [] }, "secrets": { "mine": KEY } });
+    let trial = made((other, key), (other, key), false, &[OTHER, KEY]);
+    opens_and_hides(
+        "the IV is a secret of the site",
+        &trial,
+        &start,
+        &[KEY, OTHER],
+    );
+    let (draft, _) = run(&trial, &start);
+    assert!(draft["takeover"].to_string().contains("iv=secret:mine"));
+}
+
+#[test]
+fn an_iv_that_shows_nothing_stays_a_text() {
+    let (key, other) = (KEY.as_bytes(), OTHER.as_bytes());
+    let trial = made((key, other), (key, other), false, &[KEY, OTHER]);
+    let (draft, _) = run(&trial, &Value::Null);
+    let written = draft["takeover"].to_string();
+    assert!(written.contains(&format!("iv='{OTHER}'")), "{written}");
 }

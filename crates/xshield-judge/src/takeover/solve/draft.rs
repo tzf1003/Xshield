@@ -11,6 +11,7 @@ use super::super::Answer;
 use super::eval::{Decided, Status, alone, places_read};
 use super::flow::{Exchange, Found, Solver, exact, wraps};
 use super::keys::digests;
+use super::literal::{hide_ivs, shows};
 use super::text::{hidden, is_common};
 use super::{Draft, GRACE, PageUsed, Replace, Secret};
 use crate::takeover::Reason;
@@ -299,6 +300,7 @@ impl Solver<'_> {
             .filter(|(index, _)| used.contains(index))
             .map(|(_, recipe)| recipe)
             .collect();
+        let (recipes, ivs, withheld) = self.no_secret_written(recipes);
         let kept: Vec<Value> = start
             .iter()
             .enumerate()
@@ -310,7 +312,42 @@ impl Solver<'_> {
         // Those that the site has already are not the ones to lose when there are too many.
         recipes.truncate(RECIPES_MAX.saturating_sub(kept.len()));
         recipes.extend(kept);
-        self.finish(recipes)
+        self.finish(recipes, &ivs, &withheld)
+    }
+
+    /// The new recipes with no secret in them: IVs that would show one are secrets, and a recipe
+    /// that still shows one is dropped. With them, the names of the secrets that only IVs are,
+    /// and the exchanges that a dropped recipe was for.
+    fn no_secret_written(
+        &self,
+        mut recipes: Vec<Value>,
+    ) -> (Vec<Value>, BTreeSet<String>, BTreeSet<usize>) {
+        let known: BTreeSet<String> = self.start.secrets.keys().cloned().collect();
+        let named = |recipes: &[Value]| secret_references(&Value::from(recipes).to_string());
+        let before: BTreeSet<String> = named(&recipes).into_iter().chain(known.clone()).collect();
+        let mut secrets = self.bench.secrets.borrow_mut();
+        hide_ivs(&mut recipes, &mut secrets, &known, named);
+        let mut all = known;
+        all.extend(named(&recipes));
+        let shown: BTreeSet<usize> = (0..recipes.len())
+            .filter(|&i| recipes.get(i).is_some_and(|r| shows(r, &secrets, &all)))
+            .collect();
+        drop(secrets);
+        let ivs = all.difference(&before).cloned().collect();
+        let withheld = if shown.is_empty() {
+            BTreeSet::new()
+        } else {
+            (0..self.list.len())
+                .filter(|&i| self.choose(&recipes, i).is_some_and(|r| shown.contains(&r)))
+                .collect()
+        };
+        let recipes = recipes
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| !shown.contains(index))
+            .map(|(_, recipe)| recipe)
+            .collect();
+        (recipes, ivs, withheld)
     }
 
     /// A recipe from before is dropped when it failed in this trial and the new ones open all it
@@ -487,6 +524,7 @@ impl Solver<'_> {
         recipes: &[Value],
         leave: &BTreeSet<String>,
         wanted: &BTreeSet<String>,
+        withheld: &BTreeSet<usize>,
     ) -> Statuses {
         let mut out = BTreeMap::new();
         let mut left = Vec::new();
@@ -519,7 +557,10 @@ impl Solver<'_> {
             let failed =
                 decided.is_some_and(|d| matches!(d.status, Status::Closed(_) | Status::Unread(_)));
             let swapped = opening.as_ref().is_some_and(|o| !o.swapped.is_empty());
-            let said = if (!big.is_empty() || closed) && self.early.contains(&index) {
+            let opened = decided.is_some_and(|d| d.status == Status::Opened);
+            let said = if withheld.contains(&index) && !opened {
+                "unopened" // its recipe is not written
+            } else if (!big.is_empty() || closed) && self.early.contains(&index) {
                 "reload"
             } else if failed {
                 "unopened"
@@ -568,11 +609,16 @@ impl Solver<'_> {
     }
 
     /// The whole draft from the recipes.
-    fn finish(mut self, recipes: Vec<Value>) -> Draft {
+    fn finish(
+        mut self,
+        recipes: Vec<Value>,
+        ivs: &BTreeSet<String>,
+        withheld: &BTreeSet<usize>,
+    ) -> Draft {
         let (used, leave, wanted) = self.public_keys(&recipes);
-        let (exchanges, left) = self.statuses(&recipes, &leave, &wanted);
+        let (exchanges, left) = self.statuses(&recipes, &leave, &wanted, withheld);
         let pages = self.page_used(&recipes);
-        let (recipes, secrets) = self.names(recipes);
+        let (recipes, secrets) = self.names(recipes, ivs);
         let mut swap: Vec<Replace> = Vec::new();
         for found in &self.trial.found {
             let entry = Replace {
@@ -616,7 +662,11 @@ impl Solver<'_> {
     }
 
     /// The secrets get names that say what they are. Only what is used is kept.
-    fn names(&mut self, recipes: Vec<Value>) -> (Vec<Value>, BTreeMap<String, Secret>) {
+    fn names(
+        &mut self,
+        recipes: Vec<Value>,
+        ivs: &BTreeSet<String>,
+    ) -> (Vec<Value>, BTreeMap<String, Secret>) {
         let text = Value::Array(recipes.clone()).to_string();
         let texts = self.bench.secrets.borrow().texts.clone();
         let mut taken: BTreeSet<String> = self.start.secrets.keys().cloned().collect();
@@ -632,7 +682,11 @@ impl Solver<'_> {
                 renamed.insert(name.clone(), name);
                 continue;
             }
-            let role = role(&text, &name);
+            let role = if ivs.contains(&name) {
+                "iv"
+            } else {
+                role(&text, &name)
+            };
             let mut number = 1;
             let new = loop {
                 let candidate = format!("{role}{number}");
