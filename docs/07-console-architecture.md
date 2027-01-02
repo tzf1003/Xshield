@@ -125,7 +125,7 @@ GET /api/patients ──响应里出现 id=7──┐
 | `decision_path` | 含义 | `outcome` | 记录级别 |
 |---|---|---|---|
 | `unknown_site` | Host 不属于任何站点，返回 404（新增） | `blocked` | 简记录 |
-| `body_not_inspectable` | 请求体超过 1 MiB 且站点设了 `on_body_over_limit: reject`，返回 413，不判定、不转发（默认的 `allow` 站点只判定前 1 MiB，不产生这个值）。旧版本的网关对超过 48 KiB 或没有 `Content-Length` 的请求体一律写这个值 | `blocked` | 简记录 |
+| `body_not_inspectable` | 请求体超过 1 MiB 且站点设了 `on_body_over_limit: reject`，返回 413，不判定、不转发（默认的 `allow` 站点只判定前 1 MiB，不产生这个值）。旧版本的网关对超过 48 KiB 或没有 `Content-Length` 的请求体一律写这个值。应用加密的请求没解开也是这个值（[03.2.4](03-admin-config-audit.md#324-加密流量接管)），返回 403，观察模式照常转发 | `blocked`；没解开的观察模式记 `would_block` | 简记录 |
 | `bypass` | 命中显式绕过，或逐次判定下通过检查的访客静态依赖 | `allowed` | 简记录 |
 | `no_session` | 没有会话凭证且不是入口 | `blocked` / `would_block` | 判定记录 |
 | `visitor_rejected` | 访客功能的结构、权限或完整性检查失败 | `blocked` / `would_block` | 判定记录 |
@@ -237,7 +237,8 @@ GET /api/patients ──响应里出现 id=7──┐
 | 字段 | 说明 |
 |---|---|
 | `entry` / `bypass` | 命中的入口、绕过模式原文（不止是布尔值，界面要显示“命中 `/share/*`”） |
-| `refused` | 网关自己回的错误码：`unauthenticated`（401）、`forbidden`（403）、`rate_limited`（429，Jev 调用限额用完）、`body_not_inspectable`（413，站点设了 `on_body_over_limit: reject` 且请求体超过 1 MiB；旧记录同）、`unknown_site`（404） |
+| `refused` | 网关自己回的错误码：`unauthenticated`（401）、`forbidden`（403）、`rate_limited`（429，Jev 调用限额用完）、`body_not_inspectable`（413，站点设了 `on_body_over_limit: reject` 且请求体超过 1 MiB；旧记录同。403：应用加密的请求没解开）、`unknown_site`（404） |
+| `takeover` | 请求对上[接管配方](03-admin-config-audit.md#324-加密流量接管)时写：`recipe` 是配方名，`request` 是 `opened`、`none` 或没解开的原因代码。没有配方或已暂停时不写 |
 | `values[]` | 请求里拆出的**全部**值，按提取顺序，含惰性值（`inert: true`），不设数量上限（[01 §1.3](01-request-flow.md#13-请求值)）；记录写出前按 7.4.4 裁剪 |
 | `values[].kind` | `reference` / `route` / `privilege` / `input` / `header`（请求头或 Cookie 的值，位置 `header.<名>` / `cookie.<名>`），与 `state` 里的 `kind` 同一函数（`values::value_kind`） |
 | `values[].at`、`key`、`slot` | 位置、键名和位置标识超过 256 字节（`TRACE_NAME_BYTES_MAX`）时截到 256 字节，不切断字符；`values[].at_len` 记截断前的 `at` 长度（字节），只用于显示“已裁剪”，判定不看它。来源的字段名和请求不截，因为 `seen_as` 要逐字相同 |
@@ -261,7 +262,7 @@ GET /api/patients ──响应里出现 id=7──┐
 | `cache_source` | 缓存放行复用的那次 Jev 放行的请求 ID |
 | `function` | 请求到达管理档条目，或它的功能未知时才有（见 7.9.18 的“在判定中的使用”）：`key` 是传输方法、一个空格和路由模板，凭证已脱敏；`entry` 是命中的管理档条目的键；`tier` 为 `admin`；`attempt` 为 `over_privilege`（非管理员会话，即尝试越权）；`known` 为 `false`（功能表没有这个功能）。不适用的 `entry`、`tier`、`attempt`、`known` 省略 |
 | `timing` | `total_ms` 从收到请求头到响应写完；`judge_ms` 是判定耗时（含 Jev）；`origin_ms` 从发出上游请求到收到响应头 |
-| `response.observed` | `json` / `html` / `skipped`；`skip` 给原因：`status`（非 2xx）、`content_type`、`compressed`、`too_large`（超过 1 MiB，[01.2](01-request-flow.md#12-会话与上下文) 要求日志注明）、`head`、`not_forwarded`、`would_block`（观察模式下本应拦截的请求，响应不学，[7.4.6](#746-观察模式下本应拦截请求的响应不学习)） |
+| `response.observed` | `json` / `html` / `skipped`；`skip` 给原因：`status`（非 2xx）、`content_type`、`compressed`、`sealed`（应用加密的返回没解开）、`too_large`（超过 1 MiB，[01.2](01-request-flow.md#12-会话与上下文) 要求日志注明）、`head`、`not_forwarded`、`would_block`（观察模式下本应拦截的请求，响应不学，[7.4.6](#746-观察模式下本应拦截请求的响应不学习)） |
 | `response.values` / `new_values` | 从响应里取出的值数、其中会话原先没有的值数 |
 | `response.fields` | 出现次数最多的 12 个字段名及次数，形如 `[{ "field": "id", "count": 3 }]`；不存值本身 |
 | `response.fingerprints` | 按响应位置记的值指纹，键是 `METHOD 路由 位置`（与 `values[].slot` 同格式），值是该位置至多 8 个指纹，取最小的。每个指纹是站点派生的键控哈希的前 8 字节，写成 16 位十六进制：同一站点里同一个值在任何会话里指纹相同，换一个站点就不同。位置至多 16 个，按响应里出现的顺序取前面的。不存值本身；没有可记的值时省略。控制面用它统计同一位置的值被多少用户共享，以学习接口档位 |
@@ -429,6 +430,7 @@ GET /api/patients ──响应里出现 id=7──┐
 | `JEV_RESPONSE_INVALID` | 响应结构不符合约定 | 有 | 按 `on_jev_unavailable` |
 | `JEV_UNKNOWN` | 无法判断 | 有 | 逐次判定取 `business_ai.on_unknown`，常规判定取 `on_jev_unavailable` |
 | `JEV_NOT_CONFIGURED` | 没有加载任何 Jev 配置：控制台没有保存密钥，环境变量也没有可用的配置。没有发出调用 | 无 | 按 `on_jev_unavailable` |
+| `JEV_EXTERNAL_REFUSED` | 站点开了加密流量接管，而模型地址是预设的外部地址。没有发出调用 | 无 | 按 `on_jev_unavailable` |
 | `JEV_STATE_TOO_LARGE` | 分批后仍有单个值放不进 8 KiB（级别 4 也放不下），或没核验的非输入值（含片段）在 16 批内装不完，或路由在 `objects.small_bodies` 里（平时正文较小，见 [02](02-jev.md) 2.4）且超出 16 批（`over_budget_bodies` 为 `refuse` 时没有发出调用；默认的 `observe` 下，送出的批次全部放行时只记 `WouldBlock`，请求照常转发）。正常不出现 | 无 | 403（`forbidden`），不论 `on_jev_unavailable`；观察模式下的超预算放行照常转发 |
 | `JEV_CALL_LIMIT` | 会话或地址每分钟调用次数用完（默认 60 / 30，站点可调）。没有发出调用 | 无 | 429（`rate_limited`），不论 `on_jev_unavailable` |
 
@@ -973,7 +975,7 @@ CREATE INDEX site_secrets_site_idx ON site_secrets (site);
 - `suggestions[]`：每条含 `id`、`kind`、`method`、`path`、`count`、`sample`（示例请求 ID）、`action`（应用后对配置的改动）、`reason`。规则：
   - `entry_candidate`：`no_session` 的路径，不像静态资源。默认推荐精确路径；同一父路径下 3 个以上时另给前缀模式，并标注“前缀入口会放大无会话可达的范围”。
   - `bypass_candidate`：被判定或因无会话被拒的静态资源路径（扩展名 `.js .css .map .png .jpg .jpeg .gif .svg .ico .woff .woff2 .ttf .webp .avif`，或位于 `/static/`、`/assets/`、`/public/`、`/fonts/`、`/images/` 下）。按目录合并为前缀；根目录下同前缀的打包文件（`/chunk-ABC.js`、`/chunk-DEF.js`）合并为 `/chunk-*`。
-  - `upload_candidate`：`body_not_inspectable` 的路径（站点设为超限即拒绝，或来自旧记录），推荐加入绕过并明确提示“绕过后该接口不做越权判定”。路径的第一条覆盖路由的 `name_from` 含 `body.*`（即体式路由）时，不给改动，只提示“体式路由不支持按路径绕过超限请求体”：超限的请求体读不到接口名，绕过不生效。该判断按站点已保存配置里的路由算出。
+  - `upload_candidate`：`body_not_inspectable` 的路径（站点设为超限即拒绝，或来自旧记录；应用加密没解开的不算），推荐加入绕过并明确提示“绕过后该接口不做越权判定”。路径的第一条覆盖路由的 `name_from` 含 `body.*`（即体式路由）时，不给改动，只提示“体式路由不支持按路径绕过超限请求体”：超限的请求体读不到接口名，绕过不生效。该判断按站点已保存配置里的路由算出。
   - `raise_jev_timeout`：本站点 `JEV_TIMEOUT` 占 Jev 调用 1% 以上，或 p95 超过所用超时的 80%。推荐值为 p99 的 1.5 倍向上取整到 500 ms，不超过 30000。
   - `raise_call_limit`：出现 `JEV_CALL_LIMIT`。推荐值为观察到的每分钟最高调用数加 20%，不超过 600；理由里提醒先看触发的是不是未登录页面的轮询，那种情况把接口登记为入口或绕过通常更合适（[04.5.2](04-deployment-testing.md#452-第二轮修复后重跑572-条记录)）。
   - `secret_field_candidate`：Jev 记录的 `state` 里出现未脱敏、字段名明显是敏感个人信息的输入值（含 `ssn`、`idcard`、`id_card`、`passport`、`cardnum`、`card_number`、`cvc`、`iban`、`bankaccount`），推荐加入 `secret_fields`，理由里说明被脱敏的值 Jev 无法判断越权。

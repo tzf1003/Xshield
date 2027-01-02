@@ -533,14 +533,23 @@ impl<'a> Reading<'a> {
                 extract_request("", query, content_type, &self.message.body)
             };
             let first = read(types.first());
-            let unread = first.truncated
-                && !types
-                    .first()
-                    .is_some_and(|value| media_kind(value).starts_with("multipart/"));
+            // Files are never read. A body without a part where the first one has to be is none.
+            let in_parts = |value: &String| {
+                media_kind(value).starts_with("multipart/") && self.message.body.starts_with(b"--")
+            };
+            let unread = first.truncated && !types.first().is_some_and(in_parts);
             let mut readings = vec![first];
             // Origins differ on which of two content types they take.
             if types.len() > 1 && types.last() != types.first() {
                 readings.push(read(types.last()));
+            }
+            // And an origin may read a body that is said to be in parts as a form.
+            if types
+                .iter()
+                .any(|value| media_kind(value).starts_with("multipart/"))
+            {
+                let form = "application/x-www-form-urlencoded".to_owned();
+                readings.push(read(Some(&form)));
             }
             Names::new(readings, unread, wanted)
         })

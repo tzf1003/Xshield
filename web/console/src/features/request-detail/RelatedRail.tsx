@@ -383,9 +383,8 @@ function operationsOf(detail: RequestDetail, requestId: string, site: string): O
     !unknownApi &&
     !trace.authorization &&
     summary.decision_path !== "authorization_denied" &&
-    (summary.status === 413 ||
-      summary.decision_path === "body_not_inspectable" ||
-      isStaticAsset(summary.path))
+    // A body over the limit is refused with 413; one that a takeover did not open is not offered.
+    (summary.status === 413 || isStaticAsset(summary.path))
   ) {
     operations.push({
       key: "bypass",

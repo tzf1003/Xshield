@@ -52,7 +52,7 @@ export const DECISION_INFO: Record<DecisionPath, { name: string; icon: string; d
   body_not_inspectable: {
     name: "请求体不可判定",
     icon: "⊟",
-    desc: "请求体超过 1 MiB 且站点设为超限即拒绝，返回 413（旧版本的记录：超过 48 KiB 或没有 Content-Length）",
+    desc: "请求体超过 1 MiB 且站点设为超限即拒绝（返回 413），或应用加密的内容没解开（拦截模式返回 403，观察模式照常转发）。旧版本的记录：超过 48 KiB 或没有 Content-Length 就返回 413",
   },
   unknown_site: { name: "未知站点", icon: "⊗", desc: "Host 不属于任何站点，返回 404" },
 };
@@ -175,6 +175,10 @@ export const HEALTH_LABEL: Record<JevHealth, { name: string; icon: string; tone:
 
 export const FAILURE_INFO: Record<JevFailure, { short: string; desc: string }> = {
   JEV_NOT_CONFIGURED: { short: "未配置模型", desc: "网关尚未加载可用的模型配置" },
+  JEV_EXTERNAL_REFUSED: {
+    short: "不发给外部模型",
+    desc: "站点开了应用加密接管，内容不发给外部模型，没有调用。把 Jev 地址改成自己部署的模型，或删掉接管配置",
+  },
   JEV_TIMEOUT: { short: "超时", desc: "超过所用超时仍未返回" },
   JEV_RATE_LIMITED: { short: "服务限流", desc: "模型服务返回 429" },
   JEV_TRANSPORT: { short: "连接失败", desc: "连接、TLS 或协议错误" },
@@ -194,6 +198,7 @@ export const SKIP_LABEL: Record<ResponseSkip, string> = {
   content_type: "类型不是 JSON 或 HTML",
   compressed: "响应被压缩",
   too_large: "超过 1 MiB",
+  sealed: "加密的返回没解开",
   head: "HEAD 请求",
   not_forwarded: "请求没有转发",
   would_block: "本应拦截，未学习",

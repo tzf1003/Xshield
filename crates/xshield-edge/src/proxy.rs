@@ -3,6 +3,7 @@
 
 mod bound;
 mod protected;
+pub(crate) mod takeover;
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,7 +16,7 @@ use pingora::proxy::FailToProxy;
 use pingora::{Error, ErrorSource, ErrorType, Result};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, oneshot};
 use xshield_core::context::risk::{Fetch, RiskLedger};
-use xshield_core::context::trace::{SafetyVerdict, TraceBusinessAi};
+use xshield_core::context::trace::{SafetyVerdict, TraceBusinessAi, TraceTakeover};
 use xshield_core::context::{
     Body, DecisionPath, DecisionRecord, Mode, ObservationSummary, OnBodyOverLimit, Outcome,
     RequestView, Resolved, SessionCredential, SiteSpec, Skip, header_names,
@@ -23,7 +24,7 @@ use xshield_core::context::{
 use xshield_judge::context::Digest16;
 use xshield_judge::engine::{Judge, RequestFacts, Visitor, refused_row};
 use xshield_judge::jev::JevPort;
-use xshield_judge::values::{RESPONSE_PARSE_MAX, is_json_media, media_kind};
+use xshield_judge::values::{RESPONSE_PARSE_MAX, is_json_media, media_kind, page_resource};
 
 use crate::diagnostics::{self, Report, Reports, Rewrite};
 use crate::judging::{Judging, ObservationAudit, OwnedFacts, OwnedObservation};
@@ -184,6 +185,10 @@ pub struct RequestContext {
     resolved: Option<Resolved>,
     /// The request was bypassed: forwarded as it arrived, never judged.
     bypass: bool,
+    /// The recipe the request matched on a site whose application encrypts its traffic.
+    sealed: Option<Box<takeover::Sealed>>,
+    /// The headers of a response the recipe opens before it is learned from.
+    sealed_headers: Option<Vec<(String, Vec<u8>)>>,
     /// The edge answered `100 Continue` itself, so the origin must not answer it again.
     continued: bool,
     /// Body bytes that passed the edge, counted only for a body that was over the read limit.
@@ -336,6 +341,19 @@ fn method_overrides(headers: &http::HeaderMap) -> Vec<String> {
 /// The interface name a route reads from the request, or the reason it has none.
 /// `body` is the request body when it was read, `None` when it was not.
 fn resolve_request(spec: &SiteSpec, header: &RequestHeader, body: Option<&[u8]>) -> Resolved {
+    let content_type = header_text(&header.headers, "content-type");
+    let query = header.uri.query();
+    resolve_message(spec, header, query, content_type, body)
+}
+
+/// [`resolve_request`] over a query, a media type and a body that may differ from what was sent.
+fn resolve_message(
+    spec: &SiteSpec,
+    header: &RequestHeader,
+    query: Option<&str>,
+    content_type: Option<&str>,
+    body: Option<&[u8]>,
+) -> Resolved {
     let headers: Vec<(&str, &str)> = header
         .headers
         .iter()
@@ -343,17 +361,33 @@ fn resolve_request(spec: &SiteSpec, header: &RequestHeader, body: Option<&[u8]>)
         .collect();
     let body = match body {
         Some(bytes) => Body::Read {
-            content_type: header_text(&header.headers, "content-type"),
+            content_type,
             bytes,
         },
         None => Body::Unread,
     };
     spec.resolve(&RequestView {
         path: header.uri.path(),
-        query: header.uri.query(),
+        query,
         headers: &headers,
         body,
     })
+}
+
+/// Whether the request is refused for a declared size over the limit: such a site does not read
+/// one, so the 413 goes out before any of the body, and nothing is judged or forwarded. A bypassed
+/// request is forwarded as it arrives, so it is exempt. A request whose route is named from the
+/// body is not known to be bypassed until that body is read, so it is refused too.
+fn declared_over_limit(
+    spec: &SiteSpec,
+    session: &mut Session,
+    unread: &Resolved,
+    (declared, chunked): (Option<usize>, bool),
+) -> bool {
+    spec.on_body_over_limit() == OnBodyOverLimit::Reject
+        && !chunked
+        && declared.is_some_and(|length| length > REQUEST_BODY_MAX)
+        && !bypassed(spec, session, unread)
 }
 
 fn bypassed(spec: &SiteSpec, session: &mut Session, route: &Resolved) -> bool {
@@ -644,9 +678,15 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
 
     /// The page script's settings for this site.
     fn configured(&self, site: &EdgeSite, rewrite: Rewrite) -> Rewrite {
-        rewrite
+        let rewrite = rewrite
             .with_local_context(self.judging.judge.local_context())
-            .with_reported_xhr(self.reports.may_report_xhr(site.spec().name()))
+            .with_reported_xhr(self.reports.may_report_xhr(site.spec().name()));
+        if takeover::engine(site).is_some_and(|engine| engine.opens_responses()) {
+            let tag = self.judging.judge.site_tag(site.spec().name());
+            rewrite.with_sealed(&format!("x-{tag}"))
+        } else {
+            rewrite
+        }
     }
 
     async fn evaluate(
@@ -661,51 +701,47 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         // Resolved before any body is read. A request whose route names it from the body is
         // resolved again once that body is read; every other request keeps this resolution.
         let unread = resolve_request(spec, session.req_header(), None);
-        // A site that refuses a body over the limit does not read one whose declared size is
-        // already over it: the 413 goes out before any of the body, and nothing is judged or
-        // forwarded. A bypassed request is forwarded as it arrives, so it is exempt. A request
-        // whose route is named from the body is not known to be bypassed until that body is
-        // read, so it is refused too.
         let (declared, chunked) = declared_body_framing(&session.req_header().headers);
-        if spec.on_body_over_limit() == OnBodyOverLimit::Reject
-            && !chunked
-            && declared.is_some_and(|length| length > REQUEST_BODY_MAX)
-            && !bypassed(spec, session, &unread)
-        {
+        if declared_over_limit(spec, session, &unread, (declared, chunked)) {
             self.refuse_over_limit(session, ctx, spec, unread, 0)
                 .await?;
             return Ok(true);
         }
-        let (resolved, buffered, bypass) =
-            self.resolve_and_read(session, ctx, spec, unread).await?;
+        let (resolved, buffered, mut bypass) =
+            self.resolve_and_read(session, ctx, site, unread).await?;
         let (body, over_limit) = (&buffered.bytes, buffered.over_limit);
-        if over_limit && spec.on_body_over_limit() == OnBodyOverLimit::Reject {
+        if over_limit && !bypass && spec.on_body_over_limit() == OnBodyOverLimit::Reject {
             self.refuse_over_limit(session, ctx, spec, resolved, body.len())
                 .await?;
             return Ok(true);
         }
+        ctx.credential = request_credential::<J>(spec, session.req_header());
+        let read = (body, over_limit);
+        let prepared = match self
+            .open_sealed(session, ctx, site, resolved, read, &mut bypass)
+            .await?
+        {
+            Ok(prepared) => prepared,
+            Err(answered) => return Ok(answered),
+        };
+        let (resolved, sealed, permit) = prepared.into_parts();
         let header = session.req_header();
-        ctx.credential = request_credential::<J>(spec, header);
         let bodyless = body.is_empty() && !chunked && declared.unwrap_or_default() == 0;
         ctx.origin.eligible &= resolved.api().is_none()
             && resolved.logical_path() == header.uri.path()
             && !over_limit
             && (header.method != http::Method::GET || bodyless);
         let mut facts = ctx.request_facts(header, visitor_cookie, &buffered, &resolved);
-        if !bypass
-            && spec.business_ai().is_some()
-            && let Some(inspect) = &self.inspector
-            && self.judging.judge.request_inspection_enabled()
-        {
-            facts.inspection = Some(if over_limit {
-                SafetyVerdict::Unknown
-            } else {
-                inspect(&facts.request_id, header, body)
-            });
+        if let Some(sealed) = &sealed {
+            sealed.apply(&mut facts);
+        }
+        if !bypass && spec.business_ai().is_some() {
+            facts.inspection = self.inspect(&facts, header, (body, over_limit), sealed.as_deref());
         }
         let inspected_attack = facts.inspection == Some(SafetyVerdict::Attack);
         let queued = Instant::now();
-        let Some((judgement, visitor, permit)) = self.judging.judge(Arc::clone(site), facts).await
+        let Some((judgement, visitor, permit)) =
+            self.judging.judge(Arc::clone(site), facts, permit).await
         else {
             self.refuse_unavailable(session, ctx, spec, &resolved, queued.elapsed())
                 .await?;
@@ -724,17 +760,16 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             && !judgement.password
             && (visitor.is_some_and(Visitor::asset)
                 || (!bypass && spec.is_exact_entry(header.uri.path())));
-        ctx.sent = judgement.sent;
-        ctx.typed = judgement.typed;
-        ctx.echo = judgement.echo;
         ctx.learning = Learning {
             skip: judgement.skip_learning,
             password: judgement.password,
             bound: judgement.bound,
         };
-        ctx.bypass = bypass;
-        ctx.resolved = Some(resolved);
+        (ctx.sent, ctx.typed, ctx.echo) = (judgement.sent, judgement.typed, judgement.echo);
+        (ctx.bypass, ctx.resolved) = (bypass, Some(resolved));
         let mut record = judgement.record;
+        record.trace.takeover = sealed.as_ref().map(|sealed| sealed.trace());
+        ctx.sealed = sealed;
         // Before the deferred analysis, which marks its own audit partial.
         self.score(session, spec, inspected_attack, &mut record);
         if let Some(job) = judgement.analysis {
@@ -987,14 +1022,16 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
     /// The interface name comes from the URL, the headers and the query, and from the body only when
     /// a route names the request from it. A bypassed request is forwarded as it arrives: its body is
     /// never read, so an upload of any size reaches the origin untouched, unless it had to be read to
-    /// be named. Returns the route, the body to judge, and whether the route is bypassed.
+    /// be named, or a takeover recipe may name it otherwise (see [`EdgeProxy::open_sealed`]). Returns
+    /// the route, the body to judge, and whether the route is bypassed.
     async fn resolve_and_read(
         &self,
         session: &mut Session,
         ctx: &mut RequestContext,
-        spec: &SiteSpec,
+        site: &EdgeSite,
         unread: Resolved,
     ) -> Result<(Resolved, Buffered, bool)> {
+        let spec = site.spec();
         let url_path = session.req_header().uri.path().to_owned();
         let read_first = if spec.names_from_body(&url_path) {
             Some(self.buffer_body(session, ctx).await?)
@@ -1011,15 +1048,170 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             None => unread,
         };
         let bypass = bypassed(spec, session, &resolved);
+        // A name the request itself states is not taken before a recipe had its turn: the
+        // recipe may read another one out of the ciphertext.
+        let named = resolved.api().is_some() && takeover::engine(site).is_some();
         let buffered = match read_first {
             Some(read) => read,
-            None if bypass => {
+            None if bypass && !named => {
                 answer_continue_without_reading(session, ctx).await?;
                 Buffered::whole(Bytes::new())
             }
             None => self.buffer_body(session, ctx).await?,
         };
         Ok((resolved, buffered, bypass))
+    }
+
+    /// Opens what the application encrypted itself, before anything reads the request. `Err`
+    /// holds what [`EdgeProxy::evaluate`] returns for a request that is settled here.
+    ///
+    /// `bypass` is settled here too. A path bypassed by its address is left alone. One bypassed
+    /// by a name the request states (`routes`) is opened first when a recipe is for it, and the
+    /// bypass is decided again by what was opened, so that a bypassed name written beside the
+    /// ciphertext releases nothing.
+    async fn open_sealed(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestContext,
+        site: &EdgeSite,
+        resolved: Resolved,
+        (body, over_limit): (&Bytes, bool),
+        bypass: &mut bool,
+    ) -> Result<std::result::Result<takeover::Prepared, bool>> {
+        let by_address = *bypass && resolved.api().is_none();
+        let Some(engine) = takeover::engine(site).filter(|_| !by_address) else {
+            return Ok(Ok(takeover::Prepared::plain(resolved)));
+        };
+        let spec = site.spec();
+        let sent = takeover::Sent::new(session.req_header(), body.clone(), over_limit);
+        let queued = Instant::now();
+        let Some((matched, permit)) = self.judging.prepare(move || sent.open(engine)).await else {
+            self.refuse_unavailable(session, ctx, spec, &resolved, queued.elapsed())
+                .await?;
+            return Ok(Err(true));
+        };
+        if let Some(trace) = matched.as_ref().and_then(takeover::Matched::failure) {
+            let read = (body.len(), over_limit);
+            let answered = self
+                .refuse_sealed(session, ctx, site, resolved, trace, read)
+                .await?;
+            return Ok(Err(answered));
+        }
+        let mut prepared = takeover::Prepared::plain(resolved);
+        prepared.permit = Some(permit);
+        if let Some(takeover::Matched::Opened(sealed)) = matched {
+            // The interface name is read from what the recipe opened.
+            let header = session.req_header();
+            if let Some(opened) = sealed.opened_request(header, body) {
+                prepared.resolved = resolve_message(
+                    spec,
+                    header,
+                    opened.query.as_deref(),
+                    opened.content_type.as_deref(),
+                    Some(&opened.body),
+                );
+            }
+            prepared.sealed = Some(sealed);
+            *bypass = bypassed(spec, session, &prepared.resolved);
+        }
+        Ok(Ok(prepared))
+    }
+
+    /// The optional request inspector's verdict, over what the judge reads.
+    fn inspect(
+        &self,
+        facts: &OwnedFacts,
+        header: &RequestHeader,
+        (body, over_limit): (&Bytes, bool),
+        sealed: Option<&takeover::Sealed>,
+    ) -> Option<SafetyVerdict> {
+        let inspect = self.inspector.as_ref()?;
+        if !self.judging.judge.request_inspection_enabled() {
+            return None;
+        }
+        Some(if over_limit {
+            SafetyVerdict::Unknown
+        } else if let Some(sealed) = sealed {
+            sealed.inspect(facts, header, inspect.as_ref())
+        } else {
+            inspect(&facts.request_id, header, body)
+        })
+    }
+
+    /// Marks a response the request's recipe opens, and keeps the headers it is opened with.
+    /// It is copied whatever type it declares: a page is read as one, and the parts of a page
+    /// hold no business rows.
+    fn mark_sealed(
+        &self,
+        site: &EdgeSite,
+        ctx: &mut RequestContext,
+        response: &mut ResponseHeader,
+        content_type: Option<&str>,
+        unread: Option<Skip>,
+    ) -> Result<bool> {
+        let open = ctx
+            .sealed
+            .as_ref()
+            .is_some_and(|sealed| sealed.opens_response())
+            && unread.is_none()
+            && (200..300).contains(&ctx.status)
+            && content_type.is_none_or(|mime| {
+                let media = media_kind(mime);
+                !media.starts_with("text/html") && !page_resource(&media)
+            });
+        if open {
+            let tag = self.judging.judge.site_tag(site.spec().name());
+            response.insert_header(format!("x-{tag}"), "+")?;
+            ctx.sealed_headers = Some(takeover::headers(&response.headers));
+        }
+        Ok(open)
+    }
+
+    /// A request a recipe is for, that does not open: nothing is judged and no model is asked.
+    /// An enforcing site answers as for any refusal; an observing one forwards it as it came
+    /// and learns nothing from the answer. Returns whether the request was answered here.
+    async fn refuse_sealed(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestContext,
+        site: &EdgeSite,
+        resolved: Resolved,
+        trace: TraceTakeover,
+        (read, over_limit): (usize, bool),
+    ) -> Result<bool> {
+        let spec = site.spec();
+        let mut record = self.refusal(
+            session,
+            ctx,
+            Some(spec),
+            DecisionPath::BodyNotInspectable,
+            403,
+            Some(&resolved),
+        );
+        record.session =
+            self.judging
+                .judge
+                .session_label(spec, ctx.credential.as_deref(), now_ms());
+        record.trace.takeover = Some(trace);
+        // An application may put its ciphertext in the query, and none of it is recorded.
+        record.query = None;
+        record.trace.body_over_limit = over_limit;
+        record.trace.body_bytes = read as u64;
+        ctx.resolved = Some(resolved);
+        ctx.origin.eligible = false;
+        if spec.mode() == Mode::Enforce {
+            ctx.record = Some(record);
+            refuse(session, 403, &ctx.request_id, "forbidden").await?;
+            return Ok(true);
+        }
+        record.outcome = Outcome::WouldBlock;
+        record.status = None;
+        record.trace.refused = None;
+        record.trace.response = None;
+        ctx.forwarded = over_limit.then_some(0);
+        ctx.learning.skip = true;
+        ctx.record = Some(record);
+        Ok(false)
     }
 
     /// A site that asked for it refuses what it cannot judge whole, as the gateway once did for
@@ -1109,7 +1301,8 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             request_headers: &names,
             headers: &[],
             method_overrides: &overrides,
-            body_over_limit: decision_path == DecisionPath::BodyNotInspectable,
+            // The 413 refusal alone is of a body that was not read.
+            body_over_limit: decision_path == DecisionPath::BodyNotInspectable && status == 413,
         };
         let mut record = refused_row(site, &facts, decision_path, status);
         record.site_version = ctx.site.as_ref().map(|site| site.version());
@@ -1254,6 +1447,11 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             .record
             .as_ref()
             .is_some_and(|record| record.outcome == Outcome::WouldBlock);
+        let sealed = ctx
+            .sealed_headers
+            .take()
+            .zip(ctx.sealed.take())
+            .map(|(headers, sealed)| sealed.answered(headers));
         let request = session.req_header();
         ctx.learned = Some(self.judging.observe(
             site,
@@ -1280,6 +1478,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
                 echo: ctx.echo.clone(),
                 skip_learning: ctx.learning.skip,
                 password: ctx.learning.password,
+                sealed,
             },
         ));
     }
@@ -1320,6 +1519,8 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
             learning: Learning::default(),
             resolved: None,
             bypass: false,
+            sealed: None,
+            sealed_headers: None,
             continued: false,
             forwarded: None,
             learned: None,
@@ -1600,7 +1801,8 @@ impl<J: JevPort + 'static> ProxyHttp for EdgeProxy<J> {
         if ctx.visit.collect && asset {
             visitor::private_cache(response)?;
         }
-        if readable || ctx.visit.collect {
+        let open = self.mark_sealed(&site, ctx, response, content_type.as_deref(), unread)?;
+        if readable || ctx.visit.collect || open {
             let rewrite = ctx
                 .rewrite(site.spec(), request, response, readable, asset, sized)
                 .map(|rewrite| self.configured(&site, rewrite));

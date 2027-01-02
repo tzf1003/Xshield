@@ -2,10 +2,10 @@
 //! wire input. It has no session handle, forwarded request, or learning hook.
 
 use super::{
-    Batched, BusinessInput, Conclusion, DecisionPath, DecisionRecord, Digest16, Duration, Instant,
-    JevPort, JevRecord, Judge, OnJevUnavailable, Ordering, Outcome, Prompt, RequestFacts, SiteSpec,
-    StateInput, Trace, TraceBusinessAi, Tuning, Turn, Verdict, apply_policy,
-    build_states_with_business, business, elapsed_millis, millis_u32, redacted_path,
+    Batched, BusinessInput, Conclusion, DecisionPath, DecisionRecord, Digest16, Duration,
+    EXTERNAL_REFUSED, Instant, JevPort, JevRecord, Judge, OnJevUnavailable, Ordering, Outcome,
+    Prompt, RequestFacts, SiteSpec, StateInput, Trace, TraceBusinessAi, Tuning, Turn, Verdict,
+    apply_policy, build_states_with_business, business, elapsed_millis, millis_u32, redacted_path,
 };
 use std::sync::atomic::{AtomicU32, AtomicU64};
 use xshield_core::context::log::BusinessAiEvent;
@@ -41,6 +41,9 @@ pub(super) struct CallScope<'a> {
     pub(super) typed: Option<&'a crate::state::typed::Frame>,
     pub(super) timeout: Duration,
     pub(super) request_id: Option<&'a str>,
+    /// The request id of a call that must reach the configuration that was checked, also
+    /// where `request_id` is not sent.
+    pub(super) pinned: Option<&'a str>,
     pub(super) sent: AtomicU64,
     attempts: AtomicU32,
     started_batches: AtomicU32,
@@ -60,6 +63,7 @@ impl<'a> CallScope<'a> {
             template,
             timeout,
             request_id,
+            pinned: None,
             generation,
             sent: AtomicU64::new(0),
             attempts: AtomicU32::new(0),
@@ -168,6 +172,9 @@ impl<J: JevPort> Judge<J> {
             if template.model.is_empty() {
                 return Err("JEV_NOT_CONFIGURED");
             }
+            if self.refuses_external(turn.spec) {
+                return Err(EXTERNAL_REFUSED);
+            }
             let key = self.budget_key(request, turn.session_id.is_some());
             let snapshot = self.admit(turn, turn.session_id, &[key], None)?;
             // Do not copy a denied payload into a background job. Candidate
@@ -232,6 +239,8 @@ impl<J: JevPort> Judge<J> {
         };
         let result = if template.model.is_empty() {
             Err("JEV_NOT_CONFIGURED")
+        } else if self.refuses_external(site) {
+            Err(EXTERNAL_REFUSED)
         } else if !allowed() {
             Err("JEV_CALL_LIMIT")
         } else {
