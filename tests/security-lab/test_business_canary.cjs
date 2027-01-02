@@ -354,7 +354,8 @@ tr.hov button{visibility:hidden}tr.hov:hover button{visibility:visible}</style>
 
 const frame = `<!doctype html><html><head><meta charset=utf-8>
 <script src="/_xshield/visitor-v1.js" data-page="${page_}" data-business="1" data-xhr="self"></script>
-</head><body><button id=inner>审批</button></body></html>`;
+</head><body><button id=inner>审批</button>
+<button id=once onclick="setTimeout(() => { this.disabled = true; }, 50)">删除</button></body></html>`;
 
 // A list page with a toolbar, for what the rows that a button works on have
 // greyed, and for what only the page itself may free. `#a,b` picks variants.
@@ -1929,6 +1930,37 @@ async function main() {
       assert.equal(tab.reports.at(-1).button, undefined, 'a borrowed click expires as it would at home');
       await tab.context.close();
       checks++;
+    }
+    // What the other frame asks for first keeps the borrowed click alive, as it
+    // would at home; and a button the page has greyed since is still greyed for
+    // a request that is not the page's own.
+    {
+      const tab = await open(browser);
+      await tab.page.waitForTimeout(3000);
+      await tab.page.evaluate(() => {
+        const frame = document.createElement('iframe');
+        frame.id = 'child';
+        frame.src = '/frame';
+        document.body.append(frame);
+      });
+      const ask = async (wait, send = () => tab.page.evaluate(() => sendSoon())) => {
+        await tab.page.waitForTimeout(wait);
+        const from = tab.reports.length;
+        await send();
+        await tab.page.waitForTimeout(50);
+        return tab.reports[from];
+      };
+      const child = tab.page.frameLocator('#child');
+      await child.locator('#inner').click();
+      await ask(1500);
+      await ask(450);
+      assert.equal((await ask(450)).button?.action, 'approve', 'a borrowed click lasts while it is answered');
+      assert.equal((await ask(1600)).button, undefined, 'and ends when nothing answers it any more');
+      await child.locator('#once').click();
+      const report = await ask(200, () => tab.run("fetch('/api/x')"));
+      assert.equal(report.button?.state, 'disabled', 'the button of the other frame is greyed by now');
+      await tab.context.close();
+      checks += 2;
     }
     // The first style element of the document holds the .off rule.
     await expect('elements panel removes a style', ['dom_edit'], async tab =>

@@ -2638,8 +2638,11 @@
   // A same-origin sibling frame of this tab, asking for this document's most
   // recent click. Only reachable through the frame tree, never across tabs.
   try { window.__xshieldClick = () => {
-    const now = performance.now();
-    return interaction && now < interaction.until ? report(false) : undefined;
+    const act = live();
+    if (!act) return;
+    // Both frames keep the click alive by the clock of the one that has it.
+    act.clock ||= () => performance.now();
+    return report(false);
   }; } catch {}
   // The report of a request. Without a click of its own, the nearest click of
   // another frame of this tab travels instead; what the answer shows is still
@@ -2647,7 +2650,7 @@
   function reported(prefetch, outside, act = live()) {
     const lent = act ? undefined : borrowedClick();
     const event = report(prefetch, outside, !!lent, act);
-    return event && lent ? {...event, encoded:lent.encoded} : event;
+    return event && lent ? {...event, encoded:lent.encoded, click:lent.click} : event;
   }
   function borrowedClick() {
     const seen = new Set(), queue = [window.top];
@@ -2657,7 +2660,7 @@
       seen.add(view);
       try {
         const lent = view !== window && view.__xshieldClick?.();
-        if (lent) return {encoded: lent.encoded};
+        if (lent) return {encoded: lent.encoded, click: lent.click};
       } catch {}
       try { for (let j = 0; j < view.frames.length && j < 8; j++) queue.push(view.frames[j]); } catch {}
     }
