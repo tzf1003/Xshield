@@ -3089,6 +3089,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "http",
+ "openssl",
  "pingora",
  "serde",
  "serde_json",

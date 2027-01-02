@@ -156,6 +156,17 @@ impl Reads {
             || self.boxes.iter().any(|boxed| boxed.location == *location)
     }
 
+    /// The names of the headers the recipe opens or takes apart.
+    pub(super) fn opened_headers(&self) -> impl Iterator<Item = &str> {
+        self.decrypted
+            .iter()
+            .chain(self.boxes.iter().map(|boxed| &boxed.location))
+            .filter_map(|location| match location {
+                Location::Header(name) => Some(name.as_str()),
+                _ => None,
+            })
+    }
+
     /// Whether a field is one the recipe reads at all.
     fn covers(&self, location: &Location) -> bool {
         self.opened(location) || self.judged.contains(location)
@@ -273,6 +284,14 @@ fn field_present(reading: &Reading<'_>, location: &Location) -> Result<bool, Rea
         Location::Form(name) => named(reading.form()?, name),
         Location::Query(name) => named(reading.query()?, name),
         _ => Ok(false),
+    }
+}
+
+/// The positions that hold the ciphertext of a half.
+pub(super) fn sealed_at(half: &Half) -> Vec<&Location> {
+    match &half.content {
+        Content::Data(pipeline) => pipeline.location().into_iter().collect(),
+        Content::Fields(fields) => fields.iter().map(|(location, _)| location).collect(),
     }
 }
 

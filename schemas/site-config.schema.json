@@ -180,7 +180,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["recipes"],
-      "description": "加密流量接管配方（docs/03 3.2）：应用自己加密请求和返回时，网关按它读出明文。现在只保存和载入，还不解开任何请求。步骤的写法以网关代码为准。",
+      "description": "加密流量接管配方（docs/03 3.2）：应用自己加密请求和返回时，网关按它读出明文。网关解开对得上配方的请求和返回，按明文判断和学习，转发的内容不改。开了这一节的站点，内容不发给外部模型。步骤的写法以网关代码为准。",
       "properties": {
         "recipes": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/takeover_recipe"}},
         "secrets": {
@@ -189,7 +189,8 @@
           "propertyNames": {"$ref": "#/$defs/takeover_name"},
           "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
           "description": "配方里 secret:名字 对应的钥匙编号。编号由控制面生成，钥匙的内容不在配置里。"
-        }
+        },
+        "paused": {"type": "boolean", "default": false, "description": "为 true 时不找配方、不解开，和没写一样；内容仍不发给外部模型。"}
       }
     },
     "takeover_name": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},

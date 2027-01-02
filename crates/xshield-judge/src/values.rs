@@ -532,6 +532,23 @@ pub fn media_kind(content_type: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Styles, scripts and pictures of a page. They return no business rows, so
+/// leaving them unread hides none.
+#[must_use]
+pub fn page_resource(media: &str) -> bool {
+    ["image/", "font/", "audio/", "video/"]
+        .iter()
+        .any(|family| media.starts_with(family))
+        || matches!(
+            media,
+            "text/css"
+                | "text/javascript"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "application/wasm"
+        )
+}
+
 /// Whether a media type (parameters already removed, lower case) is a JSON document:
 /// `application/json` or a structured-syntax suffix type such as `application/vnd.api+json`.
 #[must_use]
