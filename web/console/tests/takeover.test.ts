@@ -194,6 +194,17 @@ test("a change of the swapped keys is named, and a re-wrapped key is said on the
   const unjudged = { recipe: "api", request: "not_judged", rewrapped: true };
   assert.equal(sealedFailure(unjudged), false);
   assert.match(takeoverOutcome(unjudged), /只换了钥匙/);
+  const unlisted = { rewrapped: true, unlisted: ["json:password", "header:x-key"] };
+  assert.equal(sealedFailure(unlisted), false);
+  assert.equal(
+    takeoverOutcome(unlisted),
+    "password、请求头 x-key 用换过的公钥加密，已解开，转发时已换回用源站的公钥包。这个接口没有配方",
+  );
+  assert.match(takeoverOutcome({ ...unjudged, unlisted: ["query:p"] }), /配方之外还解开了 p$/);
+  assert.equal(
+    takeoverOutcome({ unlisted: ["body/0", "header:x-key/1", "json:a.b/2"] }),
+    "正文的第 1 段、请求头 x-key 的第 2 段、a.b 的第 3 段 用换过的公钥加密，已解开。这个接口没有配方",
+  );
   const broken = { ...plain, takeover: { ...takeover, swap: [{ in: 1 }] } } as unknown as SiteSpec;
   assert.equal(normalizeSpec(broken).ok, false);
 });

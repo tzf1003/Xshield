@@ -397,11 +397,14 @@ export interface Trace {
 }
 
 export interface TraceTakeover {
-  recipe: string;
+  /** The recipe's name; absent when no recipe was for the request. */
+  recipe?: string;
   /** `opened`, `none` (nothing to open), `not_judged` (keys only), or the code of why it did not open. */
-  request: string;
+  request?: string;
   /** A key wrapped for the gateway was wrapped again for the origin when forwarding. */
   rewrapped?: boolean;
+  /** The positions opened that no recipe says, names only, at most eight. */
+  unlisted?: string[];
 }
 
 export interface TraceRisk {

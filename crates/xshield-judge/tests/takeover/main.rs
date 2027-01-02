@@ -5,6 +5,7 @@
 mod clients;
 mod steps;
 mod strict;
+mod unlisted;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

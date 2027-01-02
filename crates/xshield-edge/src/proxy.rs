@@ -24,6 +24,7 @@ use xshield_core::context::{
 use xshield_judge::context::Digest16;
 use xshield_judge::engine::{Judge, RequestFacts, Visitor, refused_row};
 use xshield_judge::jev::JevPort;
+use xshield_judge::takeover::Engine;
 use xshield_judge::values::{RESPONSE_PARSE_MAX, is_json_media, media_kind, page_resource};
 
 use crate::diagnostics::{self, Report, Reports, Rewrite};
@@ -701,10 +702,11 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         let rewrite = rewrite
             .with_local_context(self.judging.judge.local_context())
             .with_reported_xhr(self.reports.may_report_xhr(site.spec().name()));
-        if !takeover::paused(site)
+        if takeover::judges(site)
             && site
                 .takeover()
-                .is_some_and(|opener| opener.engine().opens_responses())
+                .and_then(|opener| opener.engine())
+                .is_some_and(Engine::opens_responses)
         {
             let tag = self.judging.judge.site_tag(site.spec().name());
             rewrite.with_sealed(&format!("x-{tag}"))
@@ -1058,9 +1060,6 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
     ) -> Result<(Resolved, Buffered, bool)> {
         let spec = site.spec();
         let url_path = session.req_header().uri.path().to_owned();
-        let swaps = site
-            .takeover()
-            .is_some_and(|opener| opener.engine().path_swaps(&url_path));
         let read_first = if spec.names_from_body(&url_path) {
             Some(self.buffer_body(session, ctx).await?)
         } else {
@@ -1076,13 +1075,18 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             None => unread,
         };
         let bypass = bypassed(spec, session, &resolved);
+        // A key the page wrapped for the gateway has to be wrapped again, bypassed or not.
+        let wrapped = takeover::reads_body(site, session.req_header());
         // A name the request itself states is not taken before a recipe had its turn: the
         // recipe may read another one out of the ciphertext.
-        let named =
-            resolved.api().is_some() && site.takeover().is_some() && !takeover::paused(site);
+        let named = resolved.api().is_some()
+            && takeover::judges(site)
+            && site
+                .takeover()
+                .is_some_and(|opener| opener.engine().is_some());
         let buffered = match read_first {
             Some(read) => read,
-            None if bypass && !named && !swaps => {
+            None if bypass && !named && !wrapped => {
                 answer_continue_without_reading(session, ctx).await?;
                 Buffered::whole(Bytes::new())
             }
@@ -1109,11 +1113,10 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
         bypass: &mut bool,
     ) -> Result<std::result::Result<takeover::Prepared, bool>> {
         let by_address = *bypass && resolved.api().is_none();
-        let judged = !by_address && !takeover::paused(site);
-        let path = session.req_header().uri.path();
+        let judged = !by_address && takeover::judges(site);
         let Some(opener) = site
             .takeover()
-            .filter(|opener| judged || opener.engine().path_swaps(path))
+            .filter(|opener| judged || !opener.keys().swap.is_empty())
         else {
             return Ok(Ok(takeover::Prepared::plain(resolved)));
         };

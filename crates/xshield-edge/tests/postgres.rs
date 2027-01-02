@@ -1052,4 +1052,15 @@ async fn every_key_pair_of_a_site_is_loaded_and_a_listed_key_without_one_is_not_
     loader.refresh().await.expect("refresh");
     assert_eq!(table.statuses()["emr"].error, None);
     assert_eq!(pairs(&table), 2);
+
+    // Taking the takeover out keeps the keys: open pages still wrap with them.
+    sqlx::query("UPDATE site_configs SET spec = spec - 'takeover', version = 3")
+        .execute(&pool)
+        .await
+        .expect("no takeover");
+    loader.refresh().await.expect("refresh");
+    assert_eq!(table.statuses()["emr"].error, None);
+    let site = table.find("a.test").expect("served");
+    assert!(site.takeover().expect("keys").engine().is_none());
+    assert_eq!(pairs(&table), 2);
 }

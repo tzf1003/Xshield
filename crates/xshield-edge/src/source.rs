@@ -187,7 +187,18 @@ impl SiteLoader {
             detail: error.to_string(),
         })?;
         let Some(section) = site.spec().takeover() else {
-            return Ok(site);
+            // A page that is open still wraps with the gateway's keys after the takeover was
+            // removed, so they stay until the site goes.
+            let pairs = self
+                .stored_pairs(site.spec().name())
+                .await
+                .and_then(|pairs| swap_of(&pairs))
+                .map_err(|why| unreadable(&why))?;
+            return Ok(if pairs.is_empty() {
+                site
+            } else {
+                site.with_takeover(Arc::new(Opener::keys_only(pairs)))
+            });
         };
         let opener = self.load_takeover(site.spec().name(), section).await?;
         Ok(site.with_takeover(Arc::new(opener)))
@@ -195,20 +206,16 @@ impl SiteLoader {
 
     /// The recipes with their secrets and keys. The rejection names them, never their text.
     async fn load_takeover(&self, site: &str, section: &SiteTakeover) -> Result<Opener, Rejection> {
-        let unreadable = |why: String| Rejection {
-            code: SECRET_UNREADABLE.to_owned(),
-            detail: format!("{SECRET_UNREADABLE}: {why}"),
-        };
-        let file = self.secrets_file(section).map_err(unreadable)?;
+        let file = self.secrets_file(section).map_err(|why| unreadable(&why))?;
         let texts = self
             .secrets(site, section, file.as_ref())
             .await
-            .map_err(unreadable)?;
+            .map_err(|why| unreadable(&why))?;
         let swap = self
             .swap_keys(site, section, file.as_ref())
             .await
-            .map_err(unreadable)?;
-        let page = page_keys(section, &texts).map_err(unreadable)?;
+            .map_err(|why| unreadable(&why))?;
+        let page = page_keys(section, &texts).map_err(|why| unreadable(&why))?;
         let takeover = section.takeover().clone();
         let invalid = |why: String| Rejection {
             code: TAKEOVER_INVALID.to_owned(),
@@ -288,6 +295,35 @@ impl SiteLoader {
         Ok(texts)
     }
 
+    /// The pairs the store holds for the site: none for a file, which holds no more than the
+    /// site lists. One that does not open is left out with a message.
+    async fn stored_pairs(&self, site: &str) -> Result<Vec<SwapPair>, String> {
+        let SiteSource::Postgres(pool) = &self.source else {
+            return Ok(Vec::new());
+        };
+        let rows = site_swap_store::load(pool, site)
+            .await
+            .map_err(|error| error.to_string())?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys = self.sealer.as_deref().ok_or("no context secret")?;
+        let mut pairs = Vec::new();
+        for row in rows {
+            let pair = site_swap_store::open(keys, site, &row)
+                .ok()
+                .and_then(|text| SwapPair::decode(&text).ok());
+            match pair {
+                Some(pair) => pairs.push(pair),
+                None => eprintln!(
+                    "xshield-edge: site {site}: key pair {} is not usable",
+                    row.id
+                ),
+            }
+        }
+        Ok(pairs)
+    }
+
     /// Every key pair the site has, each listed origin key among them. A pair the store holds for
     /// a key that is no longer listed is kept, and one that does not open is left out with a
     /// message: a listed key without a pair that opens is what fails the load.
@@ -299,28 +335,7 @@ impl SiteLoader {
     ) -> Result<Vec<SwapKey>, String> {
         let mut pairs = Vec::new();
         match &self.source {
-            SiteSource::Postgres(pool) => {
-                let rows = site_swap_store::load(pool, site)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if !rows.is_empty() {
-                    let keys = self.sealer.as_deref().ok_or("no context secret")?;
-                    for row in rows {
-                        let pair = site_swap_store::open(keys, site, &row)
-                            .ok()
-                            .and_then(|text| SwapPair::decode(&text).ok());
-                        match pair {
-                            Some(pair) => pairs.push(pair),
-                            None => {
-                                eprintln!(
-                                    "xshield-edge: site {site}: key pair {} is not usable",
-                                    row.id
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            SiteSource::Postgres(_) => pairs = self.stored_pairs(site).await?,
             SiteSource::File(_) => {
                 for entry in section.swap() {
                     let origin = OriginKey::parse(&entry.key)
@@ -346,13 +361,7 @@ impl SiteLoader {
                 return Err(format!("no key pair for {fingerprint}"));
             }
         }
-        pairs
-            .iter()
-            .map(|pair| {
-                pair.key()
-                    .map_err(|_| "a key pair does not load".to_owned())
-            })
-            .collect()
+        swap_of(&pairs)
     }
 
     /// Refreshes forever at [`REFRESH_INTERVAL`], reporting failures on stderr.
@@ -363,6 +372,23 @@ impl SiteLoader {
             }
             tokio::time::sleep(REFRESH_INTERVAL).await;
         }
+    }
+}
+
+fn swap_of(pairs: &[SwapPair]) -> Result<Vec<SwapKey>, String> {
+    pairs
+        .iter()
+        .map(|pair| {
+            pair.key()
+                .map_err(|_| "a key pair does not load".to_owned())
+        })
+        .collect()
+}
+
+fn unreadable(why: &str) -> Rejection {
+    Rejection {
+        code: SECRET_UNREADABLE.to_owned(),
+        detail: format!("{SECRET_UNREADABLE}: {why}"),
     }
 }
 

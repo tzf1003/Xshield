@@ -238,7 +238,7 @@ GET /api/patients ──响应里出现 id=7──┐
 |---|---|
 | `entry` / `bypass` | 命中的入口、绕过模式原文（不止是布尔值，界面要显示“命中 `/share/*`”） |
 | `refused` | 网关自己回的错误码：`unauthenticated`（401）、`forbidden`（403）、`rate_limited`（429，Jev 调用限额用完）、`body_not_inspectable`（413，站点设了 `on_body_over_limit: reject` 且请求体超过 1 MiB；旧记录同。403：应用加密的请求没解开）、`unknown_site`（404） |
-| `takeover` | 请求对上[接管配方](03-admin-config-audit.md#324-加密流量接管)时写：`recipe` 是配方名，`request` 是 `opened`、`none`、`not_judged` 或没解开的原因代码，`rewrapped` 表示转发时把钥匙换回了源站的。没有配方时不写；放行路径和暂停的站点只在换回钥匙时写 |
+| `takeover` | 请求对上[接管配方](03-admin-config-audit.md#324-加密流量接管)时写：`recipe` 是配方名，`request` 是 `opened`、`none`、`not_judged` 或没解开的原因代码，`rewrapped` 表示转发时把钥匙换回了源站的，`unlisted` 是没有配方说到而打开了的位置名（最多 8 个，有它而没有配方时 `recipe`、`request` 不写）。没有可写的时不写；放行路径和暂停的站点只在换回钥匙时写 |
 | `values[]` | 请求里拆出的**全部**值，按提取顺序，含惰性值（`inert: true`），不设数量上限（[01 §1.3](01-request-flow.md#13-请求值)）；记录写出前按 7.4.4 裁剪 |
 | `values[].kind` | `reference` / `route` / `privilege` / `input` / `header`（请求头或 Cookie 的值，位置 `header.<名>` / `cookie.<名>`），与 `state` 里的 `kind` 同一函数（`values::value_kind`） |
 | `values[].at`、`key`、`slot` | 位置、键名和位置标识超过 256 字节（`TRACE_NAME_BYTES_MAX`）时截到 256 字节，不切断字符；`values[].at_len` 记截断前的 `at` 长度（字节），只用于显示“已裁剪”，判定不看它。来源的字段名和请求不截，因为 `seen_as` 要逐字相同 |

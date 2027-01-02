@@ -637,18 +637,49 @@ pub struct TraceAuthorization {
     pub source: Option<String>,
 }
 
-/// The recipe a request matched, and what came of opening it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The recipe a request matched, and what came of opening it; or, where no recipe says so, what
+/// was opened with a key the gateway swapped into the site's pages.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceTakeover {
-    /// The recipe's name.
+    /// The recipe's name; empty when no recipe was for the request.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub recipe: String,
     /// `opened`, `none` (nothing was encrypted), the code of why it did not open, or
-    /// `not_judged` (a bypassed path or a paused takeover, where only keys are handled).
+    /// `not_judged` (a bypassed path or a paused takeover, where only keys are handled); empty
+    /// when no recipe was for the request.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub request: String,
     /// A key the page wrapped for the gateway was wrapped again for the origin.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rewrapped: bool,
+    /// The positions opened with no recipe saying so, names only, such as `json:password`: at
+    /// most eight, each at most 64 bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlisted: Vec<String>,
 }
+
+impl TraceTakeover {
+    /// The first positions of `places`, each cut to the bytes a row holds.
+    #[must_use]
+    pub fn unlisted_names(places: &[String]) -> Vec<String> {
+        places
+            .iter()
+            .take(UNLISTED_MAX)
+            .map(|place| {
+                let mut end = place.len().min(UNLISTED_NAME_MAX);
+                while !place.is_char_boundary(end) {
+                    end -= 1;
+                }
+                place[..end].to_owned()
+            })
+            .collect()
+    }
+}
+
+/// The positions [`TraceTakeover::unlisted`] holds.
+const UNLISTED_MAX: usize = 8;
+/// The bytes of one name in [`TraceTakeover::unlisted`].
+const UNLISTED_NAME_MAX: usize = 64;
 
 /// The trace of one decision.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
