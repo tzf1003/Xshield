@@ -14,6 +14,7 @@ mod load;
 mod message;
 mod pair;
 mod run;
+mod solve;
 mod unlisted;
 
 use std::collections::BTreeMap;
@@ -26,6 +27,7 @@ use zeroize::Zeroizing;
 pub use crypto::{KeyError, PageKey, SwapKey};
 pub use load::{LoadError, LoadReason};
 pub use pair::{OriginKey, SwapPair};
+pub use solve::{Draft, Start, Trial, solve};
 pub use unlisted::Unlisted;
 
 use crypto::Bytes;
@@ -276,6 +278,8 @@ struct Ran {
     lets: run::Lets,
     /// What was unwrapped with a key of the gateway.
     used: Vec<Bytes>,
+    /// The gateway keys that opened a value.
+    swapped: Vec<usize>,
 }
 
 impl Engine {
@@ -492,6 +496,7 @@ impl Engine {
             forward,
             lets,
             used,
+            ..
         } = self.run_request(recipe, chosen, half, &original, names, keys);
         if ambiguous {
             outcome = Outcome::Failed(Reason::Ambiguous);
@@ -564,11 +569,17 @@ impl Engine {
             (None, Some(judged)) => Outcome::Opened(judged),
             (None, None) => Outcome::Nothing,
         };
+        let swapped = run
+            .rewraps
+            .iter()
+            .filter_map(run::Rewrap::opened_by)
+            .collect();
         Ran {
             outcome,
             forward,
             used: run.rewraps.iter().map(run::Rewrap::plain).collect(),
             lets: run.lets,
+            swapped,
         }
     }
 

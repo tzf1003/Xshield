@@ -53,6 +53,11 @@ impl Rewrap {
     pub(super) fn plain(&self) -> Bytes {
         self.plain.clone()
     }
+
+    /// The gateway key that opened the value, if one did.
+    pub(super) fn opened_by(&self) -> Option<usize> {
+        (!self.discard).then_some(self.key)
+    }
 }
 
 pub(super) struct Run<'r> {

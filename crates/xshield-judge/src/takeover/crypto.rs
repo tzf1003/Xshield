@@ -195,7 +195,7 @@ pub(super) fn hex_encode(data: &[u8]) -> String {
         .collect()
 }
 
-fn message_digest(digest: Digest) -> Result<MessageDigest, Reason> {
+pub(super) fn message_digest(digest: Digest) -> Result<MessageDigest, Reason> {
     Ok(match digest {
         Digest::Md5 => MessageDigest::md5(),
         Digest::Sha1 => MessageDigest::sha1(),
@@ -258,7 +258,7 @@ pub(super) fn block_size(cipher: Cipher) -> usize {
     }
 }
 
-fn evp(cipher: Cipher, mode: CipherMode, key: usize) -> Option<Evp> {
+pub(super) fn evp(cipher: Cipher, mode: CipherMode, key: usize) -> Option<Evp> {
     use CipherMode::{Cbc, Cfb, Ctr, Ecb, Gcm};
     Some(match (cipher, mode, key) {
         (Cipher::Aes, Ecb, 16) => Evp::aes_128_ecb(),
