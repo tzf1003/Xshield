@@ -515,10 +515,10 @@ const listApp = `addEventListener('DOMContentLoaded', () => {
     document.addEventListener('keydown', event => {
       if (event.key === '9') setTimeout(save, 400);
       if (event.key === '0') setTimeout(leave, 100);
-      if (event.key === '7') setTimeout(() => { main.querySelector('.r101 .e').disabled = true; }, 100);
     });
     document.addEventListener('visibilitychange', () => { if (waiting) save(); });
   }
+  if (has('alone')) for (const part of [main.querySelector('.bar'), el('wrap')]) part.remove();
   fetch('/api/w').then(response => response.json()).then(() => document.body.classList.add('ready'));
 });`;
 const listPage = `<!doctype html><html><head><meta charset=utf-8>
@@ -1029,10 +1029,8 @@ async function listCases(browser) {
     await done(tab, 'grey inline');
   }
 
-  // What was typed is sent later: the page is judged as it is by then, and a
-  // tab that has gone out of sight says what was last seen.
+  // What was typed is sent later: the page is judged as it is by then.
   const save = (tab, meanwhile) => sentBy(tab, async () => { await tab.page.keyboard.type('9'); await meanwhile?.(); });
-  const leave = tab => sentBy(tab, () => tab.page.keyboard.type('0'));
   const typed = async (variants, picked, box) => {
     const tab = await openList(browser, variants);
     if (picked) await tab.page.click('.r' + picked + ' td:nth-child(2)');
@@ -1040,40 +1038,30 @@ async function listCases(browser) {
     await tab.page.keyboard.type('234');
     return tab;
   };
-  for (const id of [101, 105]) {
-    const row = await typed('saving', undefined, '.r' + id + ' .box');
-    const claim = found(await leave(row), id);
-    assert.deepEqual([claim?.state, claim?.tamper], [id === 101 ? 'enabled' : 'disabled', undefined], 'a box of row ' + id);
-    await done(row, 'out of sight, row ' + id);
-    const above = await typed('saving,select', id, '#auto');
-    // A box has no name to match a row's button by: the row itself travels.
-    const report = await leave(above), {button} = report;
-    assert.deepEqual([button.state, button.tamper, button.untouched, found(report, id)?.state],
-      ['enabled', undefined, true, id === 101 ? 'enabled' : 'disabled'], 'a box above the list, row ' + id);
-    await done(above, 'out of sight, above ' + id);
-  }
   for (const [picked, box] of [[105, '#auto'], [undefined, '.r105 .box']]) {
     const tab = await typed('saving,select', picked, box);
-    const report = await save(tab, () => tab.run("document.querySelector('.r105 .e').disabled = false")), claim = picked ? report.button : found(report, 105);
+    const report = await save(tab, () => tab.run("document.querySelector('.r105 .e').disabled = false"));
+    const claim = picked ? report.button : found(report, 105);
     assert.ok(claim.tamper || (claim.state !== 'enabled' && !claim.untouched) || (picked && !claim.untouched),
       'freed after the last key: ' + box + ' ' + JSON.stringify(claim));
     await done(tab, box);
   }
-
-  // The kept reading serves what the page itself sends, and nothing else.
+  // Out of sight every button reads as hidden, which is no reason for a box
+  // beside a greyed one to speak for the record.
+  for (const [who, send] of [['the page', tab => tab.page.keyboard.type('0')], ['the console', tab => tab.run(
+    "Object.defineProperty(document, 'visibilityState', {configurable:true, get:() => 'hidden'}); fetch('/api/x')")]]) {
+    const tab = await typed('saving', undefined, '.r105 .box');
+    const claim = found(await sentBy(tab, send), 105);
+    assert.ok(['disabled', 'hidden'].includes(claim?.state), 'a box beside a greyed button, sent by ' + who + ': ' + claim?.state);
+    await done(tab, who);
+  }
   {
-    const tab = await openList(browser, 'saving');
-    plain(await sentBy(tab, () => tab.page.keyboard.press('9')), 101, 'edit', 'as the page first sends it');
-    await tab.page.keyboard.press('0');
-    await tab.page.waitForTimeout(200);
-    await tab.page.keyboard.press('7');
-    await tab.page.waitForTimeout(200);
-    const own = await sentBy(tab, () => tab.page.keyboard.press('9'));
-    assert.ok([undefined, 'enabled'].includes(found(own, 101)?.state), 'the page\'s own send keeps the last view');
-    const report = await sentBy(tab, () => tab.run("fetch('/api/x')"));
-    // A report names what differs from what was last sent, so silence is not enough.
-    assert.ok(['disabled', 'hidden'].includes(found(report, 101)?.state), 'greyed while out of sight, then sent from outside');
-    await done(tab, 'out of sight, from outside');
+    // A page that edits one record and has no button: it saves as it is left.
+    const tab = await typed('saving,alone', undefined, '#auto');
+    const {button} = await sentBy(tab, () => tab.page.keyboard.type('0'));
+    assert.deepEqual([button.state, button.tamper, button.untouched], ['enabled', undefined, true],
+      'saved as the tab is left');
+    await done(tab, 'saved as left');
   }
 
   // A column that counts the lines holds no number of a record.

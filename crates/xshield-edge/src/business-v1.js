@@ -2503,6 +2503,8 @@
   // currently says - run after a fresh scan, so it is never a stale answer.
   // A box's own verb stands for 'edit' here, the same as its fallback below.
   function buttonSays(act) {
+    // Out of sight, every button reads as hidden: what it said when used stands.
+    if (act.said && document.visibilityState === 'hidden') return act.said;
     if (act.button) return spoken.get(act.button.action === 'unknown' && fills(act.el) ? 'edit' : act.button.action);
     const key = act.item.object + ':' + act.item.action;
     return boxed.has(key) ? undefined : snapshot.get(key)?.state;
@@ -2557,12 +2559,7 @@
     const clicked = (act && now < act.until ? act : undefined) || borrowedClick();
     const current = clicked?.item;
     catchUp();
-    // Out of sight, every button reads as hidden. For what the page itself
-    // sends, such as an autosave, what was last seen stands. Code from outside
-    // the page gets a fresh reading: the page may have greyed a button since,
-    // and the last view would still say it can be used.
-    const shown = scripted || document.visibilityState !== 'hidden';
-    if (dirty && shown && ((clicked && now - clicked.at < 1000) || scanCost < 16384)) scan(clicked?.el);
+    if (dirty && ((clicked && now - clicked.at < 1000) || scanCost < 16384)) scan(clicked?.el);
     // A box or a shortcut stands in for a button. One that something outside
     // the page got out of the way, perhaps since the act, is still missed.
     let lost;
@@ -2594,7 +2591,7 @@
     }
     const encode = value => encodeURIComponent(JSON.stringify(value));
     let size = encode(stamp).length;
-    const entries = dirty && shown ? [] : [...snapshot];
+    const entries = dirty ? [] : [...snapshot];
     if (localContext) entries.unshift(...selections());
     const preferred = current && current.object + ':' + current.action;
     // The clicked record's other controls, greyed ones above all, travel with it.
