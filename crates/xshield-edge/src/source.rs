@@ -11,13 +11,13 @@ use std::time::Duration;
 use sqlx::{PgPool, Row};
 use xshield_core::context::SiteSpec;
 use xshield_core::context::takeover::SiteTakeover;
-use xshield_judge::takeover::Engine;
+use xshield_judge::takeover::{Engine, OriginKey, PageKey, SwapKey, SwapPair};
 use xshield_postgres::key_seal::KeySealer;
-use xshield_postgres::site_secret_store;
+use xshield_postgres::{site_secret_store, site_swap_store};
 use zeroize::Zeroizing;
 
 use crate::sites::{
-    EdgeSite, HOST_TAKEN, ORIGIN_INVALID, SECRET_UNREADABLE, SiteStatus, SiteTable,
+    EdgeSite, HOST_TAKEN, ORIGIN_INVALID, Opener, SECRET_UNREADABLE, SiteStatus, SiteTable,
     TAKEOVER_INVALID,
 };
 
@@ -30,7 +30,9 @@ pub enum SiteSource {
     /// `SELECT name, spec, version FROM site_configs`.
     Postgres(PgPool),
     /// A JSON array of site specs, re-read when the file changes. The takeover secrets they name
-    /// are read from the file beside it, `<name>.secrets.json`: `{"<id>": "<text>"}`.
+    /// are read from the file beside it, `<name>.secrets.json`: `{"<id>": "<text>"}`. The
+    /// gateway's private key for each origin key it swaps is in the same file, under the origin
+    /// key's fingerprint.
     File(PathBuf),
 }
 
@@ -187,26 +189,60 @@ impl SiteLoader {
         let Some(section) = site.spec().takeover() else {
             return Ok(site);
         };
-        let engine = self.load_takeover(site.spec().name(), section).await?;
-        Ok(site.with_takeover(Arc::new(engine)))
+        let opener = self.load_takeover(site.spec().name(), section).await?;
+        Ok(site.with_takeover(Arc::new(opener)))
     }
 
-    /// The recipes with their secrets. The rejection names the secret, never its text.
-    async fn load_takeover(&self, site: &str, section: &SiteTakeover) -> Result<Engine, Rejection> {
-        let texts = self.secrets(site, section).await.map_err(|why| Rejection {
+    /// The recipes with their secrets and keys. The rejection names them, never their text.
+    async fn load_takeover(&self, site: &str, section: &SiteTakeover) -> Result<Opener, Rejection> {
+        let unreadable = |why: String| Rejection {
             code: SECRET_UNREADABLE.to_owned(),
             detail: format!("{SECRET_UNREADABLE}: {why}"),
-        })?;
+        };
+        let file = self.secrets_file(section).map_err(unreadable)?;
+        let texts = self
+            .secrets(site, section, file.as_ref())
+            .await
+            .map_err(unreadable)?;
+        let swap = self
+            .swap_keys(site, section, file.as_ref())
+            .await
+            .map_err(unreadable)?;
+        let page = page_keys(section, &texts).map_err(unreadable)?;
         let takeover = section.takeover().clone();
         let invalid = |why: String| Rejection {
             code: TAKEOVER_INVALID.to_owned(),
             detail: format!("{TAKEOVER_INVALID}: {why}"),
         };
         // Loading derives keys from passwords, which can take a while.
-        tokio::task::spawn_blocking(move || Engine::load(takeover, texts))
+        let engine = tokio::task::spawn_blocking(move || Engine::load(takeover, texts))
             .await
             .map_err(|error| invalid(error.to_string()))?
-            .map_err(|error| invalid(error.to_string()))
+            .map_err(|error| invalid(error.to_string()))?;
+        Ok(Opener::with_keys(engine, swap, page))
+    }
+
+    /// The secrets file of the file source, when the section names anything kept there.
+    fn secrets_file(&self, section: &SiteTakeover) -> Result<Option<SecretsFile>, String> {
+        let SiteSource::File(path) = &self.source else {
+            return Ok(None);
+        };
+        if section.secrets().is_empty() && section.swap().is_empty() {
+            return Ok(None);
+        }
+        let path = path.with_extension("secrets.json");
+        let file = Zeroizing::new(
+            std::fs::read_to_string(&path)
+                .map_err(|error| format!("{}: {error}", path.display()))?,
+        );
+        // A parse error may quote what it read, so only the fact is reported.
+        let stored: BTreeMap<String, String> = serde_json::from_str(&file)
+            .map_err(|_| format!("{}: not an object of texts", path.display()))?;
+        let texts = stored
+            .into_iter()
+            .map(|(id, text)| (id, Zeroizing::new(text)))
+            .collect();
+        Ok(Some(SecretsFile { path, texts }))
     }
 
     /// The text of every secret the section lists, by name.
@@ -214,6 +250,7 @@ impl SiteLoader {
         &self,
         site: &str,
         section: &SiteTakeover,
+        file: Option<&SecretsFile>,
     ) -> Result<BTreeMap<String, Zeroizing<String>>, String> {
         let listed = section.secrets();
         if listed.is_empty() {
@@ -236,29 +273,86 @@ impl SiteLoader {
                     texts.insert(name.clone(), text);
                 }
             }
-            SiteSource::File(path) => {
-                let path = path.with_extension("secrets.json");
-                let file = Zeroizing::new(
-                    std::fs::read_to_string(&path)
-                        .map_err(|error| format!("{}: {error}", path.display()))?,
-                );
-                // A parse error may quote what it read, so only the fact is reported.
-                let stored: BTreeMap<String, String> = serde_json::from_str(&file)
-                    .map_err(|_| format!("{}: not an object of texts", path.display()))?;
-                let stored: BTreeMap<String, Zeroizing<String>> = stored
-                    .into_iter()
-                    .map(|(id, text)| (id, Zeroizing::new(text)))
-                    .collect();
+            SiteSource::File(_) => {
+                let file = file.ok_or("no secrets file")?;
                 // Two names may hold one id.
                 for (name, id) in listed {
-                    let text = stored
+                    let text = file
+                        .texts
                         .get(id)
-                        .ok_or_else(|| format!("{name} is not in {}", path.display()))?;
+                        .ok_or_else(|| format!("{name} is not in {}", file.path.display()))?;
                     texts.insert(name.clone(), text.clone());
                 }
             }
         }
         Ok(texts)
+    }
+
+    /// Every key pair the site has, each listed origin key among them. A pair the store holds for
+    /// a key that is no longer listed is kept, and one that does not open is left out with a
+    /// message: a listed key without a pair that opens is what fails the load.
+    async fn swap_keys(
+        &self,
+        site: &str,
+        section: &SiteTakeover,
+        file: Option<&SecretsFile>,
+    ) -> Result<Vec<SwapKey>, String> {
+        let mut pairs = Vec::new();
+        match &self.source {
+            SiteSource::Postgres(pool) => {
+                let rows = site_swap_store::load(pool, site)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if !rows.is_empty() {
+                    let keys = self.sealer.as_deref().ok_or("no context secret")?;
+                    for row in rows {
+                        let pair = site_swap_store::open(keys, site, &row)
+                            .ok()
+                            .and_then(|text| SwapPair::decode(&text).ok());
+                        match pair {
+                            Some(pair) => pairs.push(pair),
+                            None => {
+                                eprintln!(
+                                    "xshield-edge: site {site}: key pair {} is not usable",
+                                    row.id
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            SiteSource::File(_) => {
+                for entry in section.swap() {
+                    let origin = OriginKey::parse(&entry.key)
+                        .map_err(|_| "a swapped key is not a public key")?;
+                    let fingerprint = origin.fingerprint();
+                    let text = file
+                        .and_then(|file| file.texts.get(&fingerprint))
+                        .ok_or_else(|| format!("no gateway key for {fingerprint}"))?;
+                    let pair = SwapPair::from_text(origin, text, entry.place.written())
+                        .map_err(|_| format!("the gateway key for {fingerprint} does not fit"))?;
+                    pairs.push(pair);
+                }
+            }
+        }
+        for entry in section.swap() {
+            let origin =
+                OriginKey::parse(&entry.key).map_err(|_| "a swapped key is not a public key")?;
+            let fingerprint = origin.fingerprint();
+            if !pairs
+                .iter()
+                .any(|pair| pair.origin().fingerprint() == fingerprint)
+            {
+                return Err(format!("no key pair for {fingerprint}"));
+            }
+        }
+        pairs
+            .iter()
+            .map(|pair| {
+                pair.key()
+                    .map_err(|_| "a key pair does not load".to_owned())
+            })
+            .collect()
     }
 
     /// Refreshes forever at [`REFRESH_INTERVAL`], reporting failures on stderr.
@@ -270,6 +364,29 @@ impl SiteLoader {
             tokio::time::sleep(REFRESH_INTERVAL).await;
         }
     }
+}
+
+/// `<name>.secrets.json` as read.
+struct SecretsFile {
+    path: PathBuf,
+    texts: BTreeMap<String, Zeroizing<String>>,
+}
+
+/// The private keys of the section's page entries.
+fn page_keys(
+    section: &SiteTakeover,
+    texts: &BTreeMap<String, Zeroizing<String>>,
+) -> Result<Vec<PageKey>, String> {
+    section
+        .page()
+        .iter()
+        .map(|entry| {
+            texts
+                .get(&entry.key)
+                .and_then(|text| PageKey::from_text(text).ok())
+                .ok_or_else(|| format!("{} is not a private key", entry.key))
+        })
+        .collect()
 }
 
 type Rows = Vec<(String, i64, serde_json::Value)>;
@@ -316,6 +433,7 @@ fn read_file(path: &PathBuf, previous: Option<&str>) -> Result<Option<(String, R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xshield_core::context::takeover::PublicKey;
 
     fn spec(name: &str, host: &str) -> String {
         format!(
@@ -575,6 +693,63 @@ mod tests {
             table.statuses()["a"].error.as_deref(),
             Some(SECRET_UNREADABLE)
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn the_file_source_reads_the_gateways_key_under_the_origin_keys_fingerprint() {
+        let data: serde_json::Value = serde_json::from_str(include_str!(
+            "../../xshield-judge/tests/data/takeover/b1.json"
+        ))
+        .expect("test data");
+        let pair = &data["keys"]["swap"][0];
+        let (origin, private) = (
+            pair["origin"].as_str().expect("key"),
+            pair["gateway"].as_str().expect("key"),
+        );
+        let fingerprint = OriginKey::parse(&PublicKey::Rsa(origin.to_owned()))
+            .expect("the origin's key")
+            .fingerprint();
+        let dir = std::env::temp_dir().join(format!("xshield-edge-swap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("sites.json");
+        let secrets = dir.join("sites.secrets.json");
+        let site = serde_json::json!([{
+            "name": "a", "hosts": ["a.test"], "origin": "http://127.0.0.1:9",
+            "session": {"cookie": "sid"}, "entries": ["/login"],
+            "takeover": {
+                "recipes": [{"name": "login", "when": {"path": ["/login"]},
+                    "request": {"data": "body | base64 | rsa-pkcs1 swap"}}],
+                "swap": [{"in": "html", "key": origin}],
+            },
+        }]);
+        std::fs::write(&path, site.to_string()).expect("write");
+        let table = Arc::new(SiteTable::new());
+        let mut loader = SiteLoader::new(SiteSource::File(path.clone()), Arc::clone(&table));
+
+        // Without the key the site is not served, whether the file is missing or lacks it.
+        for contents in [None, Some("{}".to_owned())] {
+            if let Some(contents) = contents {
+                std::fs::write(&secrets, contents).expect("write");
+                std::fs::write(&path, format!("{site}\n")).expect("write");
+            }
+            loader.refresh().await.expect("refresh");
+            assert!(table.find("a.test").is_none());
+            assert_eq!(
+                table.statuses()["a"].error.as_deref(),
+                Some(SECRET_UNREADABLE)
+            );
+        }
+
+        std::fs::write(
+            &secrets,
+            serde_json::json!({ fingerprint: private }).to_string(),
+        )
+        .expect("write");
+        std::fs::write(&path, format!("{site}\n\n")).expect("write");
+        loader.refresh().await.expect("with the key");
+        let served = table.find("a.test").expect("served");
+        assert_eq!(served.takeover().expect("loaded").keys().swap.len(), 1);
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -12,6 +12,7 @@ mod content;
 mod crypto;
 mod load;
 mod message;
+mod pair;
 mod run;
 
 use std::collections::BTreeMap;
@@ -23,6 +24,7 @@ use zeroize::Zeroizing;
 
 pub use crypto::{KeyError, PageKey, SwapKey};
 pub use load::{LoadError, LoadReason};
+pub use pair::{OriginKey, SwapPair};
 
 use crypto::Bytes;
 use message::{Message, Names, Reading, Wanted};
@@ -286,6 +288,46 @@ impl Engine {
     pub fn opens_response(&self, request: &Opened) -> bool {
         self.recipe(request.recipe)
             .is_some_and(|recipe| recipe.response.is_some())
+    }
+
+    /// Whether a recipe for `path` unwraps with the gateway's key, so that a request to it has
+    /// to be forwarded with the origin's.
+    #[must_use]
+    pub fn path_swaps(&self, path: &str) -> bool {
+        self.takeover.recipes().iter().any(|recipe| {
+            recipe
+                .when
+                .paths
+                .iter()
+                .any(|pattern| content::path_matches(pattern, path))
+                && recipe.request.iter().any(|half| {
+                    half.items()
+                        .iter()
+                        .flat_map(|item| item.steps.iter())
+                        .any(|step| step.is_swap())
+                })
+        })
+    }
+
+    /// What to forward of a request whose body was not read whole: the keys wrapped for the
+    /// gateway in its headers and address are wrapped again for the origin, and its body goes on
+    /// as it comes.
+    #[must_use]
+    pub fn forward_unread(&self, chosen: &Chosen<'_>, keys: &Keys<'_>) -> Forward {
+        let request = chosen.request;
+        let original = message(request.query, request.headers, &[]);
+        let Some((index, half)) = self
+            .recipe(chosen.recipe)
+            .and_then(|recipe| Some((chosen.recipe, recipe.request.as_ref()?)))
+        else {
+            return Forward::default();
+        };
+        let fixed = &self.fixed[index][REQUEST];
+        let mut run = Run::new(self, keys, &original, None, fixed);
+        run.unwrap_rest(half);
+        let mut forward = self.forward(half, &original, &mut run, false, fixed, keys);
+        forward.body = None;
+        forward
     }
 
     /// Whether any recipe opens responses.

@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- 写了 `takeover` 的站点，网关现在按解开的内容判断请求、从解开的返回里学习，转发的内容一个字节都不改（[docs/03](docs/03-admin-config-audit.md#324-加密流量接管)，#421）。解不开的请求在拦截模式回 403、观察模式记“本应拦截”后照常转发，都不调用模型；请求详情写明用了哪条配方、为什么没解开。这样的站点内容只发给自己部署的模型：模型地址是预设的外部地址时记 `JEV_EXTERNAL_REFUSED`，按 `on_jev_unavailable` 处理，所以还在用外部模型的站点，写 `takeover` 前要先换成自部署的模型。`takeover.paused` 可暂停解开。判定记录多出 `trace.takeover`、响应跳过原因 `sealed`、`body_not_inspectable` 可以是 `would_block`，先升级控制面再升级网关。
+- 加密流量接管可以写 `swap` 和 `page` 了（[docs/03](docs/03-admin-config-audit.md#324-加密流量接管)，#423）：保存站点时网关为每一把源站公钥做好自己的钥匙对（迁移 `0018_site_swap_keys.sql`），能打开用自己公钥包的钥匙、读出内容，转发前用源站的公钥包回去；观察模式、超过 1 MiB 的正文、绕过路径和暂停时钥匙也照换。判定记录多出 `trace.takeover.rewrapped`。页面里的公钥换成网关的还没做（#424），所以现有页面看不出变化，拦截模式的站点先不要写 `swap`。先升级控制面，再升级网关。
+
+- 写了 `takeover` 的站点，网关现在按解开的内容判断请求、从解开的返回里学习，除换钥匙外转发的内容一个字节都不改（[docs/03](docs/03-admin-config-audit.md#324-加密流量接管)，#421）。解不开的请求在拦截模式回 403、观察模式记“本应拦截”后照常转发，都不调用模型；请求详情写明用了哪条配方、为什么没解开。这样的站点内容只发给自己部署的模型：模型地址是预设的外部地址时记 `JEV_EXTERNAL_REFUSED`，按 `on_jev_unavailable` 处理，所以还在用外部模型的站点，写 `takeover` 前要先换成自部署的模型。`takeover.paused` 可暂停解开。判定记录多出 `trace.takeover`、响应跳过原因 `sealed`、`body_not_inspectable` 可以是 `would_block`，先升级控制面再升级网关。
 
 - 站点配置可以写加密流量接管的配方和钥匙了（`takeover`，见 [docs/03](docs/03-admin-config-audit.md#324-加密流量接管)，#420）。钥匙通过站点写接口的 `takeover_secrets` 填写，加密存库（迁移 `0017_site_secrets.sql`），接口、历史和日志里只有编号；控制台的 YAML 页可查看和修改配方，改别的设置再保存不会丢掉它。先升级控制面，再升级网关，然后写 `takeover`。
 

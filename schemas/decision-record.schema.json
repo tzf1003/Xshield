@@ -119,10 +119,11 @@
         "response": {"type": ["object", "null"], "description": "源站响应教给会话的内容（只有字段名和计数，没有值）。skip 为 sealed 表示应用加密的返回没解开，这次没有学到东西。"},
         "takeover": {
           "type": "object", "additionalProperties": false, "required": ["recipe", "request"],
-          "description": "加密流量接管（docs/03 3.2）：请求对上了哪条配方。没有配方或已暂停时不写。",
+          "description": "加密流量接管（docs/03 3.2）：请求对上了哪条配方。没有配方时不写；放行路径和暂停的站点只在换回钥匙时写。",
           "properties": {
             "recipe": {"type": "string", "description": "配方名。"},
-            "request": {"type": "string", "description": "opened（已解开）、none（请求里没有要解的内容），或没解开的原因代码（如 key、cipher、signature、unknown_field、too_large、ambiguous）。"}
+            "request": {"type": "string", "description": "opened（已解开）、none（请求里没有要解的内容）、not_judged（放行路径或已暂停，只换了钥匙），或没解开的原因代码（如 key、cipher、signature、unknown_field、too_large、ambiguous）。"},
+            "rewrapped": {"type": "boolean", "description": "转发时把页面用网关公钥包的钥匙换回用源站公钥包。只在为真时写。"}
           }
         },
         "upstream_error": {"type": ["string", "null"], "description": "源站无法应答时的失败类别。"},
