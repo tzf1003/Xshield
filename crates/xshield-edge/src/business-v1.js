@@ -2557,8 +2557,11 @@
     const clicked = (act && now < act.until ? act : undefined) || borrowedClick();
     const current = clicked?.item;
     catchUp();
-    // Out of sight, every button reads as hidden: what was last seen stands.
-    const shown = document.visibilityState !== 'hidden';
+    // Out of sight, every button reads as hidden. For what the page itself
+    // sends, such as an autosave, what was last seen stands. Code from outside
+    // the page gets a fresh reading: the page may have greyed a button since,
+    // and the last view would still say it can be used.
+    const shown = scripted || document.visibilityState !== 'hidden';
     if (dirty && shown && ((clicked && now - clicked.at < 1000) || scanCost < 16384)) scan(clicked?.el);
     // A box or a shortcut stands in for a button. One that something outside
     // the page got out of the way, perhaps since the act, is still missed.

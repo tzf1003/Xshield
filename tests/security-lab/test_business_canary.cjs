@@ -515,6 +515,7 @@ const listApp = `addEventListener('DOMContentLoaded', () => {
     document.addEventListener('keydown', event => {
       if (event.key === '9') setTimeout(save, 400);
       if (event.key === '0') setTimeout(leave, 100);
+      if (event.key === '7') setTimeout(() => { main.querySelector('.r101 .e').disabled = true; }, 100);
     });
     document.addEventListener('visibilitychange', () => { if (waiting) save(); });
   }
@@ -1057,6 +1058,22 @@ async function listCases(browser) {
     assert.ok(claim.tamper || (claim.state !== 'enabled' && !claim.untouched) || (picked && !claim.untouched),
       'freed after the last key: ' + box + ' ' + JSON.stringify(claim));
     await done(tab, box);
+  }
+
+  // The kept reading serves what the page itself sends, and nothing else.
+  {
+    const tab = await openList(browser, 'saving');
+    plain(await sentBy(tab, () => tab.page.keyboard.press('9')), 101, 'edit', 'as the page first sends it');
+    await tab.page.keyboard.press('0');
+    await tab.page.waitForTimeout(200);
+    await tab.page.keyboard.press('7');
+    await tab.page.waitForTimeout(200);
+    const own = await sentBy(tab, () => tab.page.keyboard.press('9'));
+    assert.ok([undefined, 'enabled'].includes(found(own, 101)?.state), 'the page\'s own send keeps the last view');
+    const report = await sentBy(tab, () => tab.run("fetch('/api/x')"));
+    // A report names what differs from what was last sent, so silence is not enough.
+    assert.ok(['disabled', 'hidden'].includes(found(report, 101)?.state), 'greyed while out of sight, then sent from outside');
+    await done(tab, 'out of sight, from outside');
   }
 
   // A column that counts the lines holds no number of a record.
