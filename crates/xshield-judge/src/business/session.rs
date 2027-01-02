@@ -1131,6 +1131,18 @@ impl Evidence {
         }
     }
 
+    /// Whether this page shows a control of that record for the action, and none
+    /// that can be used. Then no other control may speak for the record.
+    fn closed(&self, page: u128, id: Digest16, action: Option<Action>) -> bool {
+        let Some(action) = action else { return false };
+        let mut own = (self.objects.get(&id).into_iter().flatten())
+            .filter_map(|row| row.rights.get(&action)?.ui)
+            .filter(|ui| ui.document == page)
+            .peekable();
+        own.peek().is_some()
+            && own.all(|ui| matches!(ui.control, Control::Disabled | Control::Hidden))
+    }
+
     /// The row that a clicked control belongs to answers for the request, also
     /// if one of the two has no known action. `clear` is the one that the
     /// request names, perhaps beside a word that is not known. A request from
@@ -1157,8 +1169,10 @@ impl Evidence {
         // `inpNo` is a number of the row that was clicked.
         let clicked =
             |row: &Target| row.id == click.id && self.returned(click, *row, report.page, now);
+        let asked = clear.or(click.action);
         for (evidence, (target, proof)) in input.targets.iter_mut().zip(checks) {
             if !answerable(evidence)
+                || self.closed(report.page, target.id, asked)
                 || !(clicked(target) || self.row_has(clicked, *target, fields, now))
             {
                 continue;
@@ -1216,13 +1230,18 @@ impl Evidence {
             (rows.next().map(|row| row.latest.request))
                 .or_else(|| number().map(|right| right.source.request))
         };
+        let asked = clear.or_else(|| Action::parse(&button.action));
+        if asked.is_some_and(|asked| button.greyed.iter().any(|name| name == asked.name())) {
+            return;
+        }
         let mut found = Vec::new();
         for (index, (evidence, (target, _))) in input.targets.iter().zip(checks).enumerate() {
             if evidence.detail.part != Part::Operated || evidence.page == "enabled" {
                 continue;
             }
             // One record that the button cannot answer for refuses them all.
-            let Some(source) = shown(target).filter(|_| answerable(evidence)) else {
+            let free = answerable(evidence) && !self.closed(report.page, target.id, asked);
+            let Some(source) = shown(target).filter(|_| free) else {
                 return;
             };
             found.push((index, source));
@@ -1329,7 +1348,7 @@ impl Evidence {
                 action: click.action.map_or("unknown", Action::name).into(),
                 state: click.state.name().into(),
                 tamper: click.tamper,
-                untouched: false,
+                ..PageButton::default()
             });
         if input.targets.is_empty()
             && let Some(button) = report.button.clone().or(row)

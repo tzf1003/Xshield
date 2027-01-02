@@ -230,6 +230,25 @@ impl<'a> Tag<'a> {
         Some((operation(name), Some(id.to_owned())))
     }
 
+    /// Greyed or put away by its own class or style.
+    fn faded(&self) -> bool {
+        let class = self.get("class").unwrap_or_default();
+        let style = self.get("style").unwrap_or_default().to_ascii_lowercase();
+        let hides = |rule: &str| {
+            let (name, value) = rule.split_once(':').unwrap_or_default();
+            let value = value.split('!').next().unwrap_or_default().trim();
+            matches!(
+                (name.trim(), value),
+                ("display", "none") | ("visibility", "hidden")
+            )
+        };
+        style.split(';').any(hides)
+            || class.split_ascii_whitespace().any(|word| {
+                let last = word.rsplit(['-', '_']).next();
+                last.is_some_and(|last| last.eq_ignore_ascii_case("disabled"))
+            })
+    }
+
     fn control(&self, reader: &mut Reader<'_>, owner: Option<forms::Owner<'_>>, caption: &str) {
         let row = owner.map(|row| row.id);
         let url = self
@@ -269,6 +288,7 @@ impl<'a> Tag<'a> {
             && self.get("hidden").is_none()
             && self.get("aria-disabled") != Some("true")
             && self.get("aria-hidden") != Some("true")
+            && !(scripted && self.faded())
         {
             let op = self
                 .get("data-action")
@@ -303,12 +323,16 @@ impl<'a> Tag<'a> {
             },
             |row| row.kind,
         );
-        // A bare number needs the page to say what it is.
-        let page = || route_kind(reader.key, reader.document);
-        let collection = collection.or_else(|| page().filter(|_| scripted));
-        if scripted && row.is_none() && collection.is_none() {
-            return;
-        }
+        // A bare number needs the page to say what it is, unless a row does.
+        let collection = if scripted && row.is_none() {
+            let Some(page) = route_kind(reader.key, reader.document) else {
+                return;
+            };
+            reader.guess(id, page);
+            Some(page)
+        } else {
+            collection
+        };
         let place = url
             .filter(|_| target.is_some())
             .and_then(|url| Place::link(reader.key, url, id));

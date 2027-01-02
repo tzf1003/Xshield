@@ -25,8 +25,7 @@ fn button(seq: u32, action: &str, state: &str) -> PageReport {
         button: Some(PageButton {
             action: action.into(),
             state: state.into(),
-            tamper: None,
-            untouched: false,
+            ..PageButton::default()
         }),
         ..click(seq, "101", "edit", state)
     }
@@ -398,4 +397,89 @@ fn a_click_answers_for_a_row_whose_kind_the_page_does_not_say() {
     let mut above = button(1, "unknown", "enabled");
     above.button.as_mut().unwrap().untouched = true;
     assert_eq!(send(&above), ("enabled".into(), true));
+}
+
+/// A click of a button beside the list that names `action`, on a page that
+/// also reports these controls in its rows.
+fn beside(seq: u32, action: &str, rows: &[(&str, &str, &str)], greyed: &[&str]) -> PageReport {
+    let mut page = button(seq, action, "enabled");
+    let own = page.button.as_mut().unwrap();
+    own.untouched = true;
+    own.greyed = greyed.iter().map(|&name| name.to_owned()).collect();
+    for &(id, action, state) in rows {
+        let mut item = report(1, seq, 2, id, state).items.remove(0);
+        item.action = action.into();
+        page.items.push(item);
+    }
+    page
+}
+
+/// Whether the control stands behind every record of the request.
+fn backed(input: &BusinessInput) -> bool {
+    !input.incomplete
+        && !input.targets.is_empty()
+        && input.targets.iter().all(|t| t.page == "enabled")
+}
+
+#[test]
+fn toolbar_clicks_follow_the_buttons_of_the_rows() {
+    for (state, own, expected) in [
+        ("disabled", "edit", false),
+        ("hidden", "edit", false),
+        ("unknown", "edit", true),
+        ("enabled", "edit", true),
+        ("disabled", "delete", true),
+    ] {
+        let page = beside(1, "edit", &[("101", own, state)], &[]);
+        let input = lab().request(3, "PUT", "/patients/101", "{}", Some(&page));
+        assert_eq!(backed(&input), expected, "{own} {state}: {input:?}");
+    }
+    // One record of two is greyed, and neither is backed.
+    let page = beside(1, "delete", &[("101", "delete", "disabled")], &[]);
+    let input = lab().request(3, "DELETE", "/patients/101,102", "", Some(&page));
+    assert!(
+        input.targets.iter().all(|t| t.page != "enabled"),
+        "{input:?}"
+    );
+}
+
+#[test]
+fn row_states_are_kept_for_their_own_page() {
+    // Reported with an earlier request, not again with this one.
+    let mut lab = lab();
+    let earlier = beside(1, "view", &[("101", "edit", "disabled")], &[]);
+    lab.request(3, "GET", "/patients/102", "", Some(&earlier));
+    let page = beside(2, "edit", &[], &[]);
+    let input = lab.request(4, "PUT", "/patients/101", "{}", Some(&page));
+    assert!(!backed(&input), "{input:?}");
+    // Another tab says nothing about this one.
+    let mut lab = self::lab();
+    lab.fetch(5, "/", "<html></html>");
+    let mut other = report(5, 1, 2, "101", "disabled");
+    other.items[0].action = "edit".into();
+    lab.request(6, "GET", "/patients/102", "", Some(&other));
+    let page = beside(1, "edit", &[], &[]);
+    let input = lab.request(7, "PUT", "/patients/101", "{}", Some(&page));
+    assert!(backed(&input), "{input:?}");
+}
+
+#[test]
+fn the_states_of_picked_rows_are_honoured() {
+    for (button, greyed, method, path, expected) in [
+        ("edit", "edit", "PUT", "/patients/101", false),
+        ("edit", "delete", "PUT", "/patients/101", true),
+        // The button's word is not known; the request says what it does.
+        ("unknown", "edit", "PUT", "/patients/101", false),
+        // Neither says what it does.
+        ("unknown", "edit", "POST", "/patients/101/discharge", true),
+    ] {
+        let page = beside(1, button, &[], &[greyed]);
+        let input = lab().request(3, method, path, "{}", Some(&page));
+        let got = input.targets.iter().all(|t| t.page == "enabled")
+            && (input.clicked || input.action != "unknown");
+        assert_eq!(
+            got, expected,
+            "{button} {greyed} {method} {path}: {input:?}"
+        );
+    }
 }

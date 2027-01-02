@@ -34,8 +34,7 @@ fn toolbar(action: &str) -> PageReport {
         button: Some(PageButton {
             action: action.into(),
             state: "enabled".into(),
-            tamper: None,
-            untouched: false,
+            ..PageButton::default()
         }),
         ..report(1, 1, 1, "7001", "enabled")
     }

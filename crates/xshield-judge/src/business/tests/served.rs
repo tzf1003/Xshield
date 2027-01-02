@@ -1,6 +1,6 @@
 //! Links with parameters and forms that the origin wrote into its pages.
 use super::*;
-use xshield_core::context::business::Shown;
+use xshield_core::context::business::{PageButton, Shown};
 
 const MEDIA: &str = "application/x-www-form-urlencoded";
 
@@ -267,5 +267,92 @@ fn a_page_that_repeats_the_request_offers_nothing() {
             led(&mut lab, 7, "GET", "/patient.do?act=close&id=103", ""),
             "{first}"
         );
+    }
+}
+
+/// The page at `/visit/index`, whose address and API name its records
+/// differently, and a click of the edit button in its row 101.
+fn edit_in_a_rendered_table(page: &str, method: &str, path: &str) -> BusinessInput {
+    let mut lab = Lab {
+        site_wide: Some(crate::business::Shared::default()),
+        ..Lab::new()
+    };
+    lab.fetch(1, "/visit/index", &format!("<html>{page}</html>"));
+    let mut click = report(1, 1, 1, "101", "enabled");
+    click.items[0].clicked = true;
+    lab.request(2, method, path, "{}", Some(&click))
+}
+
+#[test]
+fn a_row_of_a_rendered_table_and_its_controls_are_one_record() {
+    let page = r#"<table><tr data-id="101">
+        <td><input type="checkbox" name="patientIds" value="101"></td>
+        <td><button onclick="edit(101)">编辑</button></td></tr></table>
+        <form action="/api/patients"><select name="patientId">
+        <option value="101">a</option></select></form>"#;
+    let input = edit_in_a_rendered_table(page, "PUT", "/api/patients/101");
+    assert!(!input.incomplete, "{input:?}");
+    assert_eq!(input.targets.len(), 1, "{input:?}");
+    assert_eq!(input.targets[0].origin, "allow", "{input:?}");
+}
+
+#[test]
+fn rows_that_share_a_number_are_not_merged_and_a_typed_row_keeps_its_boxes() {
+    // Two rows with one number: the button outside keeps the page's own kind.
+    let two = r#"<table><tr data-patient-id="101"><td>a</td></tr>
+        <tr data-order-id="101"><td>b</td></tr></table>
+        <button onclick="edit(101)">编辑</button>"#;
+    let input = edit_in_a_rendered_table(two, "PUT", "/api/visit/101");
+    assert_eq!(input.targets[0].origin, "allow", "{input:?}");
+    // The row says what it is: the box still refers to a patient.
+    let typed = r#"<table><tr data-order-id="101">
+        <td><input type="checkbox" name="patientIds" value="101"></td></tr></table>"#;
+    let input = edit_in_a_rendered_table(typed, "GET", "/api/patients/101");
+    assert_eq!(input.targets[0].detail.shown, Shown::SameKind, "{input:?}");
+}
+
+#[test]
+fn classes_and_styles_of_script_buttons_are_read() {
+    for (attribute, granted) in [
+        (r#"class="btn disabled""#, false),
+        (r#"class="l-btn l-btn-disabled""#, false),
+        (r#"class="is-disabled""#, false),
+        (r#"style="display: none""#, false),
+        (r#"style="visibility:hidden !important""#, false),
+        (r#"class="disabled-hint-text""#, true),
+        (r#"style="display:inline""#, true),
+    ] {
+        let page = format!(r#"<a {attribute} onclick="edit(101)">编辑</a>"#);
+        let mut lab = lab(&page);
+        let input = lab.send(2, "POST", "/patient/101/edit", "", MEDIA, None);
+        assert_eq!(
+            input.targets[0].origin == "allow",
+            granted,
+            "{attribute}: {input:?}"
+        );
+    }
+}
+
+#[test]
+fn a_row_state_applies_to_the_record_that_its_box_names() {
+    // The row says it is an order; its box names a patient by the same number.
+    let page = r#"<table><tr data-order-id="101">
+        <td><input type="checkbox" name="patientIds" value="101"></td></tr></table>"#;
+    for (state, expected) in [("disabled", false), ("enabled", true)] {
+        let mut lab = Lab {
+            site_wide: Some(crate::business::Shared::default()),
+            ..Lab::new()
+        };
+        lab.fetch(1, "/visit/index", &format!("<html>{page}</html>"));
+        let mut sent = report(1, 1, 1, "101", state);
+        sent.button = Some(PageButton {
+            action: "edit".into(),
+            state: "enabled".into(),
+            untouched: true,
+            ..PageButton::default()
+        });
+        let input = lab.request(2, "PUT", "/api/patients/101", "{}", Some(&sent));
+        let backed = input.targets.iter().all(|t| t.page == "enabled");
+        assert_eq!(backed, expected, "{state}: {input:?}");
     }
 }

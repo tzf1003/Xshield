@@ -487,6 +487,8 @@ pub(super) struct Reader<'a> {
     pub context: Option<Context>,
     /// Table rows that only their tick box numbers.
     pub ticked: Vec<(String, Context)>,
+    /// Numbers whose type only the address of the page suggests.
+    guessed: HashSet<Target>,
     data: &'a mut OriginEvidence,
 }
 
@@ -508,6 +510,7 @@ impl<'a> Reader<'a> {
             place: None,
             context: None,
             ticked: Vec::new(),
+            guessed: HashSet::new(),
             data,
         }
     }
@@ -640,6 +643,59 @@ impl Reader<'_> {
         } else {
             self.data.styles.clear();
         }
+        self.settle_names();
+    }
+
+    pub(super) fn guess(&mut self, id: &str, kind: Digest16) {
+        let target = Target {
+            id: self.key.mac("value", id.as_bytes()),
+            kind: Some(kind),
+        };
+        // Something on this page may have named it so before.
+        if !self.positions.contains_key(&target) {
+            self.guessed.insert(target);
+        }
+    }
+
+    /// A page that names a record by a row of its own, `<tr data-id="101">`,
+    /// means that one with `onclick="edit(101)"` and, unless the row says what
+    /// it is, with a box called `patientIds` or an option of a form too.
+    fn settle_names(&mut self) {
+        let guessed = std::mem::take(&mut self.guessed);
+        let mut own = HashMap::<Digest16, Option<usize>>::new();
+        for (index, row) in self.data.rows.iter().enumerate() {
+            if !row.aside() && !guessed.contains(&row.target) {
+                // Two rows with one number leave open which one is meant.
+                own.entry(row.target.id)
+                    .and_modify(|index| *index = None)
+                    .or_insert(Some(index));
+            }
+        }
+        let mut gone = HashSet::new();
+        for index in 0..self.data.rows.len() {
+            let row = &self.data.rows[index];
+            let Some(Some(to)) = own.get(&row.target.id).copied() else {
+                continue;
+            };
+            if row.aside() {
+                let alias = matches!(row.named, Named::Alias);
+                if !alias && self.data.rows[to].target.kind.is_none() {
+                    gone.insert(row.target);
+                }
+            } else if guessed.contains(&row.target) {
+                gone.insert(row.target);
+                let row = &mut self.data.rows[index];
+                let (actions, links) = (
+                    std::mem::take(&mut row.actions),
+                    std::mem::take(&mut row.links),
+                );
+                let row = &mut self.data.rows[to];
+                row.merge(None, actions);
+                let room = PLACES.saturating_sub(row.links.len());
+                row.links.extend(links.into_iter().take(room));
+            }
+        }
+        self.data.rows.retain(|row| !gone.contains(&row.target));
     }
 
     /// A page below `/issues` that names `/issues/7` lists issues. The page of
