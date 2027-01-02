@@ -405,7 +405,8 @@ fn path_changes(current: &SiteSpec, proposed: &SiteSpec, groups: &[PathGroup]) -
         } else if let Some((kind, outcome)) = mode
             && after != Route::Bypass
             && group.outcome == outcome
-            && group.decision_path != "body_not_inspectable"
+            // A body over the limit is refused in either mode; a sealed one is not.
+            && (group.decision_path != "body_not_inspectable" || group.sealed)
         {
             changes.changed.entry(kind).or_default().add(group);
         }
@@ -735,6 +736,7 @@ mod tests {
             has_session,
             decision_path: decision.to_owned(),
             outcome: outcome.to_owned(),
+            sealed: false,
             count,
             sample: format!("req_{count}"),
         }
@@ -907,6 +909,11 @@ mod tests {
                 .changed
                 .is_empty()
         );
+        // A body that a takeover recipe did not open is forwarded once the site only observes.
+        let mut sealed = groups[0].clone();
+        sealed.sealed = true;
+        let changes = path_changes(&enforce, &observe, &[sealed]);
+        assert_eq!(changes.changed[BLOCKED_TO_WOULD_BLOCK].count, 10);
     }
 
     #[test]

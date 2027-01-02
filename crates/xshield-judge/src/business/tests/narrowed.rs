@@ -398,3 +398,26 @@ fn a_selection_that_looks_like_a_short_query_is_a_condition() {
     let input = clicked("POST", "/api/patients/zzz", &body, &row("unknown"));
     assert!(!explained(&input), "{input:?}");
 }
+
+#[test]
+fn a_record_code_with_its_kind_in_it_is_one_record() {
+    let mut lab = Lab {
+        site_wide: Some(crate::business::Shared::default()),
+        ..Lab::new()
+    };
+    lab.fetch(
+        1,
+        "/patients",
+        r#"[{"patientId":"patient-7"},{"patientId":"patient-8"}]"#,
+    );
+    for query in ["patientId=patient-7", "id=patient-7", "uid=patient-7"] {
+        let path = format!("/api/patient/detail?{query}");
+        let input = lab.request(2, "GET", &path, "", None);
+        assert_eq!(input.targets.len(), 1, "{query}: {input:?}");
+        assert_ne!(input.targets[0].origin, "absent", "{query}: {input:?}");
+        let other = path.replace("patient-7", "patient-99");
+        let input = lab.request(2, "GET", &other, "", None);
+        assert_eq!(input.targets.len(), 1, "{query}: {input:?}");
+        assert_eq!(input.targets[0].origin, "absent", "{query}: {input:?}");
+    }
+}

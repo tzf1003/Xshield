@@ -666,6 +666,8 @@ pub struct Rewrite {
     local_context: bool,
     /// The `data-xhr` attribute that asks the script to report on XHR.
     xhr: &'static str,
+    /// The `data-sealed` attribute naming the header that marks the responses the gateway opens.
+    sealed: String,
     /// This request's own Host, so an absolute `<base href>` naming it is
     /// still the site's own.
     host: String,
@@ -1032,6 +1034,7 @@ impl Rewrite {
             sha256: String::new(),
             targets: String::new(),
             xhr: xhr_attribute(&allowed),
+            sealed: String::new(),
             allowed,
             declared: media.to_ascii_lowercase().contains("charset"),
             business: true,
@@ -1050,6 +1053,16 @@ impl Rewrite {
     pub fn with_reported_xhr(mut self, enabled: bool) -> Self {
         if enabled && self.business && self.xhr.is_empty() {
             self.xhr = " data-xhr=\"report\"";
+        }
+        self
+    }
+
+    /// Tell the business script which response header marks what the gateway opens. It does
+    /// nothing with it yet; `header` holds only letters, digits and `-`.
+    #[must_use]
+    pub fn with_sealed(mut self, header: &str) -> Self {
+        if self.business {
+            self.sealed = format!(r#" data-sealed="{header}""#);
         }
         self
     }
@@ -1092,6 +1105,7 @@ impl Rewrite {
             sha256: rule.from.html_sha256.clone(),
             targets,
             xhr: xhr_attribute(&allowed),
+            sealed: String::new(),
             allowed,
             declared: false,
             business: Self::business(site, request, response).is_some(),
@@ -1216,8 +1230,8 @@ impl Rewrite {
             .as_ref()
             .map_or_else(String::new, |nonce| format!(r#" nonce="{nonce}""#));
         let tag = format!(
-            r#"<script src="{SCRIPT}"{nonce} data-page="{id}" data-targets="{targets}"{}{mode}></script>"#,
-            self.xhr
+            r#"<script src="{SCRIPT}"{nonce} data-page="{id}" data-targets="{targets}"{}{mode}{}></script>"#,
+            self.xhr, self.sealed
         );
         // Keep encoding declarations in the browser's initial 1024 bytes.
         // Bound each scan even for malformed documents with no closing '>'.

@@ -23,6 +23,7 @@ import {
 import { clip, FUNCTION_KEY_MAX } from "./format.ts";
 import { AUTH_ACTIONS, isAction } from "./authorization.ts";
 import { shortRequestId } from "./ids.ts";
+import { sealedFailure, takeoverOutcome } from "./takeover.ts";
 import { actionText, noSessionReason } from "./visitor-trace.ts";
 import { authorizationReason, authorizationResponse, FUNCTION_VIEW } from "./vocab.ts";
 
@@ -150,6 +151,9 @@ function reasonOf(input: ExplainInput): string {
     case "unknown_site":
       return `Host ${input.host} 不属于任何站点。`;
     case "body_not_inspectable":
+      if (trace.takeover && sealedFailure(trace.takeover)) {
+        return `${takeoverOutcome(trace.takeover)}。拦截模式返回 403，观察模式照常转发；都不调用 Jev。`;
+      }
       return "请求体超过 1 MiB，且站点的 on_body_over_limit 设为 reject，返回 413，不调用 Jev。默认的 allow 站点只判定前 1 MiB。旧版本的记录：当时超过 48 KiB 或没有 Content-Length 就返回 413。";
     case "no_session":
       return noSessionReason(trace, jev);

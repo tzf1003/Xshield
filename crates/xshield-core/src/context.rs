@@ -37,5 +37,5 @@ pub use trace::{
     ExposureBasis, ExposureKind, FINGERPRINT_SLOTS_MAX, FINGERPRINTS_PER_SLOT_MAX, FieldCount,
     Fresh, LoginUnbound, ObjectFrom, ObservationSummary, Observed, PublicAccess,
     RESPONSE_VALUES_MAX, SHAPE_FIELDS_MAX, ShapeField, Skip, Timing, Trace, TraceEntry,
-    TraceIdentity, TraceRecent, TraceSession, TraceSource, TraceValue,
+    TraceIdentity, TraceRecent, TraceSession, TraceSource, TraceTakeover, TraceValue,
 };

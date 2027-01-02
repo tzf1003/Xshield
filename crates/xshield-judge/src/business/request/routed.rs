@@ -5,7 +5,7 @@
 //! Whatever a server may still read as an address is brought into one form
 //! first. What only might be one is marked as such.
 use super::{dated, identifier, leaf, plain_digits, words};
-use crate::business::{kind_words, operation};
+use crate::business::{id_field, kind_words, operation};
 use crate::values::percent_decode;
 
 /// Words in a name that say where to go afterwards.
@@ -149,6 +149,12 @@ pub(in crate::business) fn read(name: &str, value: &str) -> Option<Address> {
             .split(['-', '.', ':', ','])
             .filter(|p| !p.is_empty())
             .collect();
+        // `?patientId=patient-7` is the code of a record, and the code is checked as
+        // it stands. Nothing in it says what to do with a record.
+        let tells = |part: &&str| operation(part).is_some() || words::commands(part);
+        if id_field(leaf(name)) && !parts.iter().any(tells) {
+            return None;
+        }
         Sure::Perhaps
     };
     if parts.is_empty() || sure == Sure::Perhaps && (parts.len() < 2 || number(parts[0])) {

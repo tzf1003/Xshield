@@ -9,6 +9,7 @@ use xshield_core::context::takeover::{
 use xshield_core::hex::decode_hex;
 use zeroize::Zeroizing;
 
+use super::content;
 use super::crypto::{self, Bytes, block_size, key_sizes};
 use super::message::Message;
 use super::message::Wanted;
@@ -70,7 +71,8 @@ impl Engine {
         };
         let recipes = engine.takeover.recipes().to_vec();
         for (index, recipe) in recipes.iter().enumerate() {
-            for name in recipe.when.has.iter().filter_map(Location::first_name) {
+            let sealed = recipe.request.iter().flat_map(content::sealed_at);
+            for name in (recipe.when.has.iter().chain(sealed)).filter_map(Location::first_name) {
                 engine.wanted.add(name);
             }
             let mut fixed = [BTreeMap::new(), BTreeMap::new()];

@@ -557,6 +557,7 @@ fn is_business_failure(code: &str) -> bool {
         "JEV_CALL_LIMIT"
             | "JEV_HTTP_ERROR"
             | "JEV_NOT_CONFIGURED"
+            | "JEV_EXTERNAL_REFUSED"
             | "JEV_RATE_LIMITED"
             | "JEV_RESPONSE_INVALID"
             | "JEV_RESPONSE_TOO_LARGE"
@@ -639,6 +640,15 @@ pub struct TraceAuthorization {
     pub source: Option<String>,
 }
 
+/// The recipe a request matched, and what came of opening it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceTakeover {
+    /// The recipe's name.
+    pub recipe: String,
+    /// `opened`, `none` (nothing was encrypted), or the code of why it did not open.
+    pub request: String,
+}
+
 /// The trace of one decision.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -665,6 +675,9 @@ pub struct Trace {
         serialize_with = "TraceBusinessAi::serialize_sanitized"
     )]
     pub business_ai: Option<TraceBusinessAi>,
+    /// Which recipe the request matched on a site that opens its application's own encryption.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub takeover: Option<TraceTakeover>,
     /// What this refused request added to the attacker scores (docs/01 section 1.9).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub risk: Option<TraceRisk>,
@@ -1294,6 +1307,9 @@ pub enum Skip {
     /// Observe mode forwarded a request the gateway would refuse. Its response teaches nothing
     /// (docs/07 section 7.4.6).
     WouldBlock,
+    /// The response is encrypted by the application and the recipe did not open it
+    /// (docs/03 section 3.2.4).
+    Sealed,
 }
 
 /// How often a field name occurred in a response.

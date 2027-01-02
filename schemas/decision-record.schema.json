@@ -93,7 +93,7 @@
         },
         "entry": {"type": ["string", "null"], "description": "覆盖该路径的入口模式，原样记录。"},
         "bypass": {"type": ["string", "null"], "description": "覆盖该路径的绕过模式，原样记录。"},
-        "refused": {"type": ["string", "null"], "enum": ["unauthenticated", "forbidden", "rate_limited", "judging_unavailable", "body_not_inspectable", "unknown_site", null], "description": "网关自己给出的拒绝原因。rate_limited 表示 Jev 调用限额用完，回 429。judging_unavailable 表示业务判定排队超时或服务不可用，回 503。body_not_inspectable 表示请求体超限且站点要求拒绝，回 413。业务模式下可另行分析不完整的请求摘要。"},
+        "refused": {"type": ["string", "null"], "enum": ["unauthenticated", "forbidden", "rate_limited", "judging_unavailable", "body_not_inspectable", "unknown_site", null], "description": "网关自己给出的拒绝原因。rate_limited 表示 Jev 调用限额用完，回 429。judging_unavailable 表示业务判定排队超时或服务不可用，回 503。body_not_inspectable 表示请求体超限且站点要求拒绝（回 413），或应用加密的请求没解开（回 403，见 takeover；观察模式照常转发，这里不写）。业务模式下可另行分析不完整的请求摘要。"},
         "values_truncated": {"type": "boolean", "description": "请求没有被完整拆成请求值（请求体不是结构化数据，整段作为一个文本判定；或 multipart 含文件部分，文件内容不拆值）。"},
         "body_over_limit": {"type": "boolean", "description": "请求体比网关读取的 1 MiB 更长，只判定了前 1 MiB，其余原样转发（同时 values_truncated 为真，这次放行不进缓存）。没有超过时不写。"},
         "body_bytes": {"type": "integer", "minimum": 0, "description": "网关看到的请求体字节数：读完整的请求体是它的长度；超过上限的请求是实际转发的总字节数（转发前就被拒绝的只有读到的前缀）。没有请求体时不写。"},
@@ -116,7 +116,15 @@
             "origin_ms": {"type": ["integer", "null"], "minimum": 0}
           }
         },
-        "response": {"type": ["object", "null"], "description": "源站响应教给会话的内容（只有字段名和计数，没有值）。"},
+        "response": {"type": ["object", "null"], "description": "源站响应教给会话的内容（只有字段名和计数，没有值）。skip 为 sealed 表示应用加密的返回没解开，这次没有学到东西。"},
+        "takeover": {
+          "type": "object", "additionalProperties": false, "required": ["recipe", "request"],
+          "description": "加密流量接管（docs/03 3.2）：请求对上了哪条配方。没有配方或已暂停时不写。",
+          "properties": {
+            "recipe": {"type": "string", "description": "配方名。"},
+            "request": {"type": "string", "description": "opened（已解开）、none（请求里没有要解的内容），或没解开的原因代码（如 key、cipher、signature、unknown_field、too_large、ambiguous）。"}
+          }
+        },
         "upstream_error": {"type": ["string", "null"], "description": "源站无法应答时的失败类别。"},
         "trimmed": {"type": "boolean", "description": "为了控制在大小上限内，去掉了部分细节。"}
       }
@@ -179,7 +187,7 @@
           "description": "独立核验协议的同步访问、安全及回执范围。仅完整匹配的全部批次可以记为 benign。缺省表示没有该类记录。"
         },
         "model": {"enum": ["allow", "deny", "unknown"]},
-        "failure": {"enum": ["JEV_CALL_LIMIT", "JEV_HTTP_ERROR", "JEV_NOT_CONFIGURED", "JEV_RATE_LIMITED", "JEV_RESPONSE_INVALID", "JEV_RESPONSE_TOO_LARGE", "JEV_STATE_TOO_LARGE", "JEV_TIMEOUT", "JEV_TRANSPORT", "JEV_UNKNOWN", "JEV_NOT_SENT", "JEV_QUEUE_FULL", "JEV_QUEUE_TIMEOUT", "JEV_QUEUE_CLOSED", "JEV_CHANGED"]},
+        "failure": {"enum": ["JEV_CALL_LIMIT", "JEV_HTTP_ERROR", "JEV_NOT_CONFIGURED", "JEV_EXTERNAL_REFUSED", "JEV_RATE_LIMITED", "JEV_RESPONSE_INVALID", "JEV_RESPONSE_TOO_LARGE", "JEV_STATE_TOO_LARGE", "JEV_TIMEOUT", "JEV_TRANSPORT", "JEV_UNKNOWN", "JEV_NOT_SENT", "JEV_QUEUE_FULL", "JEV_QUEUE_TIMEOUT", "JEV_QUEUE_CLOSED", "JEV_CHANGED"]},
         "reason_source": {"enum": ["gateway", "reported", "inferred"]},
         "reason": {"enum": ["entry", "list", "create", "origin_allow", "page_enabled", "origin_deny", "revoked", "expired", "absent", "prefetch", "missing_action", "conflict", "incomplete", "unknown_action", "privilege", "mixed_allow"]},
         "references_supported": {"type": "boolean"},

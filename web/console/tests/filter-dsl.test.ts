@@ -14,9 +14,11 @@ test("keys in one term are alternatives, separate terms are combined", () => {
 
 test("the refused-body condition names one method and path exactly, or nothing", () => {
   const text = refusedBodyCondition("POST", "/api/files");
-  assert.equal(text, "decision:body_not_inspectable path:/api/files method:POST");
+  // A body that a takeover did not open has the same decision and another status.
+  assert.equal(text, "decision:body_not_inspectable path:/api/files method:POST status:413");
   assert.deepEqual(parseFilter(text ?? "").params, {
     decision_path: "body_not_inspectable",
+    status: "413",
     method: "POST",
     path: "/api/files",
   });

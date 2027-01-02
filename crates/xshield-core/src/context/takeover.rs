@@ -698,6 +698,7 @@ impl Takeover {
 pub struct SiteTakeover {
     takeover: Takeover,
     secrets: BTreeMap<String, String>,
+    paused: bool,
 }
 
 impl Serialize for SiteTakeover {
@@ -707,12 +708,16 @@ impl Serialize for SiteTakeover {
         if !self.secrets.is_empty() {
             section.serialize_entry("secrets", &self.secrets)?;
         }
+        if self.paused {
+            section.serialize_entry("paused", &true)?;
+        }
         section.end()
     }
 }
 
 impl SiteTakeover {
-    /// Parses and validates a section: `{"recipes": [...], "secrets": {"name": "id"}}`.
+    /// Parses and validates a section:
+    /// `{"recipes": [...], "secrets": {"name": "id"}, "paused": false}`.
     ///
     /// # Errors
     /// [`TakeoverError`] names the first invalid item.
@@ -722,6 +727,11 @@ impl SiteTakeover {
         let mut section = members(&raw, "section")?;
         let list = section.require("recipes")?;
         let listed = section.take("secrets");
+        let paused = match section.take("paused") {
+            Some(raw) => serde_json::from_str(raw.get())
+                .map_err(|_| error("paused", TakeoverReason::Shape))?,
+            None => false,
+        };
         section.finish()?;
         let takeover = Takeover::from_recipes(&list)?;
         let mut secrets = BTreeMap::new();
@@ -735,7 +745,11 @@ impl SiteTakeover {
                 secrets.insert(name, id);
             }
         }
-        let section = Self { takeover, secrets };
+        let section = Self {
+            takeover,
+            secrets,
+            paused,
+        };
         section.check_secrets()?;
         Ok(section)
     }
@@ -778,6 +792,13 @@ impl SiteTakeover {
     #[must_use]
     pub fn takeover(&self) -> &Takeover {
         &self.takeover
+    }
+
+    /// Whether opening is switched off. The section still keeps the site away from external
+    /// models.
+    #[must_use]
+    pub fn paused(&self) -> bool {
+        self.paused
     }
 
     /// The id of the stored secret behind each name.

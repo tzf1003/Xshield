@@ -17,7 +17,8 @@ mod run;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use xshield_core::context::takeover::{Half, Recipe, Takeover};
+use xshield_core::context::config::is_plain_path;
+use xshield_core::context::takeover::{Half, Location, Recipe, Takeover};
 use zeroize::Zeroizing;
 
 pub use crypto::{KeyError, PageKey, SwapKey};
@@ -54,6 +55,8 @@ pub enum Reason {
     Conflict,
     /// Too much to decrypt.
     TooLarge,
+    /// The path can be read in more than one way, and more than one recipe has something to open.
+    Ambiguous,
 }
 
 impl Reason {
@@ -73,6 +76,7 @@ impl Reason {
             Self::UnknownField => "unknown_field",
             Self::Conflict => "conflict",
             Self::TooLarge => "too_large",
+            Self::Ambiguous => "ambiguous",
         }
     }
 }
@@ -96,6 +100,8 @@ pub struct Chosen<'a> {
     recipe: usize,
     request: Request<'a>,
     names: Option<Names>,
+    /// Another recipe could be meant just as well.
+    ambiguous: bool,
 }
 
 impl fmt::Debug for Chosen<'_> {
@@ -263,6 +269,34 @@ impl Engine {
             .map(|recipe| recipe.name.as_str())
     }
 
+    /// Whether the recipe that opened `request` opens the header `name`: its value is
+    /// ciphertext, so it is not judged.
+    #[must_use]
+    pub fn opens_header(&self, request: &Opened, name: &str) -> bool {
+        let name = message::header_name(name);
+        self.recipe(request.recipe).is_some_and(|recipe| {
+            content::reads(recipe)
+                .opened_headers()
+                .any(|opened| message::header_name(opened) == name)
+        })
+    }
+
+    /// Whether the recipe that opened `request` also opens its response.
+    #[must_use]
+    pub fn opens_response(&self, request: &Opened) -> bool {
+        self.recipe(request.recipe)
+            .is_some_and(|recipe| recipe.response.is_some())
+    }
+
+    /// Whether any recipe opens responses.
+    #[must_use]
+    pub fn opens_responses(&self) -> bool {
+        self.takeover
+            .recipes()
+            .iter()
+            .any(|recipe| recipe.response.is_some())
+    }
+
     fn secret(&self, name: &str) -> Result<Bytes, Reason> {
         self.secrets
             .get(name)
@@ -290,24 +324,61 @@ impl Engine {
     /// reach its recipe, which refuses it, rather than pass for a plain request.
     #[must_use]
     pub fn recipe_for<'a>(&self, request: &Request<'a>) -> Option<Chosen<'a>> {
+        self.choose(request, false)
+    }
+
+    /// [`Engine::recipe_for`] for a request whose body is only the start of a longer one. A field
+    /// may be in the part that was not read, so every one counts as there. Such a request is never
+    /// opened; the recipe only says that it is one for a recipe.
+    #[must_use]
+    pub fn recipe_for_start<'a>(&self, request: &Request<'a>) -> Option<Chosen<'a>> {
+        self.choose(request, true)
+    }
+
+    fn choose<'a>(&self, request: &Request<'a>, cut: bool) -> Option<Chosen<'a>> {
         let message = message(request.query, request.headers, request.body);
         let reading = Reading::new(&message);
-        let recipe = self.takeover.recipes().iter().position(|recipe| {
+        let there = |location: &Location| {
+            let beyond = match location {
+                Location::Form(_) => cut,
+                // No origin reads JSON from a body in parts, as a large upload is.
+                Location::Json(_) => cut && !request.body.starts_with(b"--"),
+                _ => false,
+            };
+            beyond || content::seems_to_have(&reading, &self.wanted, location)
+        };
+        let fits = |recipe: &Recipe| {
             recipe
                 .when
                 .paths
                 .iter()
                 .any(|path| content::path_matches(path, request.path))
-                && recipe
-                    .when
-                    .has
-                    .iter()
-                    .all(|location| content::seems_to_have(&reading, &self.wanted, location))
-        })?;
+                && recipe.when.has.iter().all(there)
+        };
+        let opens = |recipe: &Recipe| {
+            recipe.request.as_ref().is_some_and(|half| {
+                content::sealed_at(half).into_iter().any(there)
+                    && !matches!(
+                        content::bare(&reading, half, &content::reads(recipe)),
+                        Ok(true)
+                    )
+            })
+        };
+        // A path with more than one spelling fits every recipe, so the first one may find nothing
+        // in a request that another one opens.
+        let fitting: Vec<(usize, &Recipe)> = (self.takeover.recipes().iter().enumerate())
+            .filter(|(_, recipe)| fits(recipe))
+            .collect();
+        let mut opening = fitting.iter().filter(|(_, recipe)| opens(recipe));
+        let &(index, recipe) = opening.next().or_else(|| fitting.first())?;
+        // Nor does such a path tell which of two recipes the origin would have used.
+        let ambiguous = !is_plain_path(request.path)
+            && opening.any(|(_, other)| other.request != recipe.request);
         Some(Chosen {
-            recipe,
+            recipe: index,
             request: *request,
             names: reading.into_names(),
+            ambiguous,
         })
     }
 
@@ -318,6 +389,7 @@ impl Engine {
             recipe,
             request,
             names,
+            ambiguous,
         } = chosen;
         let original = message(request.query, request.headers, request.body);
         let chosen = self.recipe(recipe);
@@ -338,8 +410,11 @@ impl Engine {
                 },
             };
         };
-        let (outcome, forward, lets) =
+        let (mut outcome, forward, lets) =
             self.run_request(recipe, chosen, half, &original, names, keys);
+        if ambiguous {
+            outcome = Outcome::Failed(Reason::Ambiguous);
+        }
         Opened {
             recipe,
             outcome,

@@ -30,7 +30,7 @@ OUTCOMES_BY_PATH = {
     'fast_allow': {'allowed'},
     'cached_allow': {'allowed'},
     'jev_allow': {'allowed'},
-    'body_not_inspectable': {'blocked'},
+    'body_not_inspectable': {'blocked', 'would_block'},
     'unknown_site': {'blocked'},
     'jev_deny': {'blocked', 'would_block'},
     'jev_unavailable': {'blocked', 'would_block', 'unjudged'},
@@ -96,7 +96,8 @@ SITE_NEGATIVES = [
 TAKEOVER_NEGATIVES = [
     ('takeover_without_recipes', lambda section: section.update(recipes=[])),
     ('takeover_secret_in_clear', lambda section: section.update(secrets={'app_key': '0123456789abcdef'})),
-    ('takeover_unknown_key', lambda section: section.update(paused=True)),
+    ('takeover_unknown_key', lambda section: section.update(enabled=False)),
+    ('takeover_paused_as_text', lambda section: section.update(paused='yes')),
     ('takeover_without_halves', lambda section: [section['recipes'][0].pop(side) for side in ('request', 'response')]),
     ('takeover_data_and_fields', lambda section: section['recipes'][0]['request'].update(fields={'json:a': 'base64'})),
     ('takeover_request_when', lambda section: section['recipes'][0]['request'].update(when={'has': ['json:data']})),

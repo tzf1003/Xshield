@@ -33,6 +33,7 @@ use xshield_core::context::{
     Skip, Tier, Trace, TraceSession, TraceValue,
 };
 use xshield_core::kind::{Rules, Shown, Used, declares};
+use xshield_core::model::{DIRECT_JEV_ENDPOINT, GATEWAY_JEV_ENDPOINT};
 use xshield_core::path_template::is_templatable;
 
 use crate::context::{
@@ -80,6 +81,8 @@ pub const JEV_PARALLEL_MAX: usize = 8;
 /// Attempts at one Jev call while it times out: a timed out call is sent again once, and a second
 /// timeout fails it (docs/02 section 2.5).
 const JEV_TIMEOUT_ATTEMPTS: usize = 2;
+/// The failure of a call that was not made because the site's content may not leave.
+const EXTERNAL_REFUSED: &str = "JEV_EXTERNAL_REFUSED";
 /// Most distinct tokens tracked for a truncated request's echo check. Beyond this, the response
 /// to that request learns nothing rather than letting untracked tokens be echoed back.
 const TOKENS_MAX: usize = 5_000;
@@ -809,6 +812,29 @@ impl<J: JevPort> Judge<J> {
     #[must_use]
     pub fn local_context(&self) -> bool {
         business::local::generation(&self.jev).is_some()
+    }
+
+    /// The label of the session a credential belongs to on `site`, for a row of a request that
+    /// is not judged. Empty when no live session holds it; nothing is marked active.
+    #[must_use]
+    pub fn session_label(&self, site: &SiteSpec, credential: Option<&str>, now_ms: u64) -> String {
+        let Some(credential) = credential else {
+            return String::new();
+        };
+        let id = self.session_key(site.policy_scope(), credential);
+        let entry = self.site(site.name());
+        let owner = entry.lock().store.owner_of(&id, now_ms);
+        owner.map(|id| label(&id)).unwrap_or_default()
+    }
+
+    /// A site's own name for the response header that marks what the gateway opens, and for
+    /// the page script's path: the same on every instance and after a restart, and nothing in
+    /// it names the product.
+    #[must_use]
+    pub fn site_tag(&self, site: &str) -> String {
+        let mut tag = label(&self.key.mac("xshield/takeover-tag/v1", site.as_bytes()));
+        tag.truncate(12);
+        tag
     }
 
     /// The additional request inspector is specific to the checked model.
@@ -2161,6 +2187,11 @@ impl<J: JevPort> Judge<J> {
         if turn.business.is_some() && row.model.is_empty() {
             return unjudged(row, "JEV_NOT_CONFIGURED");
         }
+        // Checked after `generation` was read: the call is made with that configuration or not
+        // at all.
+        if self.refuses_external(turn.spec) {
+            return unjudged(row, EXTERNAL_REFUSED);
+        }
         let snapshot = match self.admit(turn, session_id, limit_keys, trace.action.as_ref()) {
             Ok(snapshot) => snapshot,
             Err(reason) if reason != "JEV_CALL_LIMIT" => {
@@ -2228,6 +2259,7 @@ impl<J: JevPort> Judge<J> {
             turn.business.map(|_| request.request_id),
             generation,
         );
+        scope.pinned = turn.spec.takeover().map(|_| request.request_id);
         scope.local = turn.local;
         scope.typed = typed.as_deref();
         scope.inspection = turn.inspection;
@@ -2415,6 +2447,14 @@ impl<J: JevPort> Judge<J> {
         }
     }
 
+    /// Whether nothing of this site may go to the model in use: the site opens its
+    /// application's own encryption, and the model is a hosted one. A changed address is a
+    /// model someone deployed themselves.
+    fn refuses_external(&self, spec: &SiteSpec) -> bool {
+        spec.takeover().is_some()
+            && [GATEWAY_JEV_ENDPOINT, DIRECT_JEV_ENDPOINT].contains(&self.jev.endpoint().as_str())
+    }
+
     async fn transmit_batch(
         &self,
         body: &[u8],
@@ -2429,7 +2469,7 @@ impl<J: JevPort> Judge<J> {
                 scope.sent.fetch_add(body_bytes, Ordering::Relaxed);
                 scope.attempt(attempts == 1);
             };
-            let result = if let Some(request_id) = scope.request_id {
+            let result = if let Some(request_id) = scope.request_id.or(scope.pinned) {
                 self.jev
                     .ask_current(
                         body.to_vec(),

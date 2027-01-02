@@ -283,7 +283,9 @@ export function RequestsPage() {
       !row.authorization_reason &&
       row.decision_path !== "authorization_denied" &&
       row.site !== null &&
-      (isStaticAsset(row.path) || row.decision_path === "body_not_inspectable")
+      // A body over the limit is refused with 413; one that a takeover did not open is not offered.
+      (isStaticAsset(row.path) ||
+        (row.decision_path === "body_not_inspectable" && row.status === 413))
     ) {
       items.push({
         key: "bypass",

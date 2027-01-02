@@ -79,3 +79,53 @@ fn every_step_opens_as_the_libraries_wrote_it() {
     }
     assert!(as_pem > 0);
 }
+
+/// Two recipes on one path, one opening the body and one the address. A path written another way
+/// fits every recipe, so the choice is by what there is to open.
+#[test]
+fn of_several_recipes_that_fit_the_one_with_something_to_open_is_used() {
+    let key = "0123456789abcdef";
+    let recipe = |name: &str, data: &str| {
+        json!({"name": name, "when": {"path": ["/query/detail"]},
+               "request": {"data": format!("{data} | base64 | aes-ecb secret:k")}})
+    };
+    let engine = engine(
+        &json!({"recipes": [recipe("posted", "json:data"), recipe("asked", "query:d")]}),
+        BTreeMap::from([("k".to_owned(), Zeroizing::new(key.to_owned()))]),
+    );
+    let chosen = |path: &str, query: &str, body: &[u8]| {
+        let request = Request {
+            path,
+            query,
+            headers: &[("content-type", b"application/json")],
+            body,
+        };
+        let chosen = engine.recipe_for(&request).expect("a recipe");
+        engine.recipe_name(&chosen).expect("a name").to_owned()
+    };
+    for path in [
+        "/query/detail",
+        "//query/detail",
+        "/query//detail",
+        "/query/detail;x=1",
+        "/./query/detail",
+    ] {
+        assert_eq!(chosen(path, "d=c2VhbGVk", b""), "asked", "{path}");
+        // A body that holds nothing of the first recipe's does not make it one for it.
+        assert_eq!(
+            chosen(path, "d=c2VhbGVk", br#"{"note":1}"#),
+            "asked",
+            "{path}"
+        );
+        assert_eq!(
+            chosen(path, "", br#"{"data":"c2VhbGVk"}"#),
+            "posted",
+            "{path}"
+        );
+        assert_eq!(
+            chosen(path, "page=1", b""),
+            "posted",
+            "{path}: nothing to open"
+        );
+    }
+}

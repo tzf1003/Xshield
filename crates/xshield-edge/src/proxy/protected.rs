@@ -72,6 +72,16 @@ enum Inspection {
 }
 
 impl Inspection {
+    /// The fields a rule forbids cannot be looked for inside a response the application
+    /// encrypted, and their absence from its wrapping proves nothing.
+    fn unless_sealed(self, ctx: &RequestContext) -> Self {
+        if ctx.sealed.as_ref().is_some_and(|s| s.opens_response()) {
+            Self::Uninspectable
+        } else {
+            self
+        }
+    }
+
     /// This result is written only after dispatch. A request-side refusal has
     /// no response result, even when both refusals have the same client status.
     fn record(self, ctx: &mut RequestContext, mode: Mode) -> bool {
@@ -461,6 +471,7 @@ impl<J: JevPort + 'static> EdgeProxy<J> {
             Inspection::Uninspectable
         };
         packet.record_usage(ctx, inspection);
+        let result = result.unless_sealed(ctx);
         if result != Inspection::Allowed
             || ctx
                 .record

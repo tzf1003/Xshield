@@ -19,6 +19,7 @@ use crate::sink::DecisionSink;
 use bytes::Bytes;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
+use xshield_core::context::SiteSpec;
 use xshield_core::context::business::PageReport;
 use xshield_core::context::log::BusinessAiEvent;
 use xshield_core::context::{DecisionRecord, ObservationSummary, Outcome, Resolved, Skip};
@@ -27,7 +28,10 @@ use xshield_judge::engine::DeferredAnalysis;
 use xshield_judge::engine::files::FileRead;
 use xshield_judge::engine::{Judge, Judgement, Observation, RequestFacts, Visitor};
 use xshield_judge::jev::JevPort;
+use xshield_judge::takeover::Answer;
 
+use crate::proxy::renewed_credential;
+use crate::proxy::takeover::SealedResponse;
 use crate::sites::EdgeSite;
 
 /// Threads that run judgements. Fixed rather than configured: judging needs no more cores than this at
@@ -227,9 +231,42 @@ pub struct OwnedObservation {
     pub skip_learning: bool,
     pub password: bool,
     pub delivery: xshield_judge::engine::Delivery,
+    /// How to open the response the application encrypted, before it is learned from.
+    pub sealed: Option<SealedResponse>,
 }
 
 impl OwnedObservation {
+    /// Replaces an encrypted response by its content. One that does not open is a response that
+    /// was not read, whatever its type.
+    fn unseal(&mut self) {
+        let Some(sealed) = self.sealed.take() else {
+            return;
+        };
+        if self.unread.is_some() {
+            return;
+        }
+        match sealed.open(&self.body) {
+            Answer::NotEncrypted => {}
+            Answer::Opened(content) => {
+                self.body = content.to_vec();
+                self.content_type = Some("application/json".to_owned());
+            }
+            Answer::Failed(_) => {
+                self.unread = Some(Skip::Sealed);
+                self.body = Vec::new();
+            }
+        }
+    }
+
+    /// A token the origin renewed in the body of its answer. Read once the body is the content,
+    /// so a response the application encrypted is read like any other.
+    fn take_renewed_credential(&mut self, site: &SiteSpec) {
+        if self.issued_credential.is_none() {
+            let credential = self.credential.as_deref();
+            self.issued_credential = renewed_credential(site, &self.path, credential, &self.body);
+        }
+    }
+
     #[must_use]
     pub fn view(&self) -> Observation<'_> {
         Observation {
@@ -300,6 +337,28 @@ impl<J: JevPort + 'static> Judging<J> {
         &self.learners[usize::try_from(index).unwrap_or_default()]
     }
 
+    /// A place among the judgements, waited for at most one second.
+    async fn admit(&self) -> Option<OwnedSemaphorePermit> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            Arc::clone(&self.admission).acquire_owned(),
+        )
+        .await
+        .ok()?
+        .ok()
+    }
+
+    /// Runs the work a request needs before it can be judged, on a judge thread and under the
+    /// same budget; the permit goes on to [`Judging::judge`]. `None` as there.
+    pub async fn prepare<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<(T, OwnedSemaphorePermit)> {
+        let permit = self.admit().await?;
+        let task = self.runtime.as_ref()?.spawn(async move { work() });
+        Some((task.await.ok()?, permit))
+    }
+
     /// Judges `facts` for `site` on a judge thread, once every response handed to the learner before this
     /// call has been learned. `None` when judging has stopped: a judgement panicked, or the learner did not
     /// run, or no capacity freed up within one second. A client that goes away does not
@@ -309,15 +368,13 @@ impl<J: JevPort + 'static> Judging<J> {
         &self,
         site: Arc<EdgeSite>,
         facts: OwnedFacts,
+        permit: Option<OwnedSemaphorePermit>,
     ) -> Option<(Judgement, Option<Visitor>, OwnedSemaphorePermit)> {
         let queued = std::time::Instant::now();
-        let permit = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            Arc::clone(&self.admission).acquire_owned(),
-        )
-        .await
-        .ok()?
-        .ok()?;
+        let permit = match permit {
+            Some(permit) => permit,
+            None => self.admit().await?,
+        };
         let fence = self.learner(site.spec().name()).fence();
         let judge = Arc::clone(&self.judge);
         let task = self.runtime.as_ref()?.spawn(async move {
@@ -403,10 +460,14 @@ impl<J: JevPort + 'static> Judging<J> {
     pub fn observe(
         &self,
         site: Arc<EdgeSite>,
-        observation: OwnedObservation,
+        mut observation: OwnedObservation,
     ) -> oneshot::Receiver<ObservationSummary> {
         let (summary, learned) = oneshot::channel();
         self.learner(site.spec().name()).submit(move |judge| {
+            // Opened on the learner, so the client's next request waits for it like for the
+            // rest of the learning.
+            observation.unseal();
+            observation.take_renewed_credential(site.spec());
             if observation.file == Some(FileRead::Unread) {
                 judge.observe_file(
                     site.spec(),

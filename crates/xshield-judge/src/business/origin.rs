@@ -9,8 +9,8 @@ use crate::context::{ContextKey, Digest16, SessionContext, request_number};
 use crate::engine::Observation;
 use crate::trace::carries_credential;
 use crate::values::{
-    RESPONSE_PARSE_MAX, RESPONSE_VALUES_MAX, is_data_media, is_json_media, is_script_media,
-    media_kind, without_path_sessions,
+    RESPONSE_PARSE_MAX, RESPONSE_VALUES_MAX, is_data_media, is_json_media, media_kind,
+    without_path_sessions,
 };
 use serde_json::{Map, Value};
 use xshield_core::context::SiteSpec;
@@ -260,7 +260,7 @@ impl OriginEvidence {
         let page = page_media(&media);
         let text = contents(obs, &media).filter(|_| !moved && whole);
         let root = (text.as_deref()).and_then(|text| formats::document(obs.content_type, text));
-        let resource = page_resource(&media) || is_script_media(&media);
+        let resource = crate::values::page_resource(&media) || stored_document(&media);
         if !moved && !option_list && resource && root.is_none() {
             return data;
         }
@@ -453,24 +453,20 @@ fn page_media(media: &str) -> bool {
     matches!(media, "text/html" | "application/xhtml+xml")
 }
 
-/// Styles, scripts, pictures and stored documents. They return no business rows, so
-/// leaving them unread hides none.
-fn page_resource(media: &str) -> bool {
-    ["image/", "font/", "audio/", "video/"]
-        .iter()
-        .any(|family| media.starts_with(family))
+/// Documents an application stores and hands out again. Like the resources of a
+/// page they return no business rows.
+fn stored_document(media: &str) -> bool {
+    media.starts_with("application/vnd.openxmlformats-officedocument.")
         || matches!(
             media,
-            "text/css"
-                | "application/wasm"
-                | "application/pdf"
+            "application/pdf"
                 | "application/msword"
                 | "application/vnd.ms-excel"
                 | "application/vnd.ms-powerpoint"
                 | "application/zip"
+                | "application/x-zip-compressed"
+                | "application/ofd"
         )
-        || media.starts_with("application/vnd.openxmlformats-officedocument.")
-        || matches!(media, "application/x-zip-compressed" | "application/ofd")
 }
 
 pub(super) struct Reader<'a> {

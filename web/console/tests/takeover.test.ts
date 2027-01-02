@@ -3,11 +3,14 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { SiteSpec, TakeoverSpec } from "../src/api/types.ts";
+import type { RequestRow, SiteSpec, TakeoverSpec, Trace } from "../src/api/types.ts";
+import { deliveryText } from "../src/features/request-detail/business-ai.ts";
+import { pipelineSteps } from "../src/features/request-detail/detail-model.ts";
 import { normalizeSpec, rebaseSpec, valueText } from "../src/features/sites/spec-model.ts";
 import { canonical, semanticChanges } from "../src/lib/diff.ts";
 import { shapeIssues } from "../src/lib/site-validate.ts";
 import { parseSiteText, specToYaml } from "../src/lib/yaml.ts";
+import { requestDetails } from "./helpers/fixtures.ts";
 
 const ID = "0123456789abcdef0123456789abcdef";
 const NEXT = "fedcba9876543210fedcba9876543210";
@@ -95,6 +98,10 @@ test("a change names the recipes and secrets, and no id or key", () => {
   assert.deepEqual(semanticChanges({ ...site, takeover: odd }, site), [
     "加密接管 钥匙删除 constructor",
   ]);
+  const paused = { ...site, takeover: { ...takeover, paused: true } };
+  assert.deepEqual(semanticChanges(site, paused), ["加密接管 暂停"]);
+  assert.deepEqual(semanticChanges(paused, site), ["加密接管 恢复"]);
+  assert.equal(valueText("takeover", paused.takeover), "已暂停；配方 api；钥匙 k（012345…）");
   assert.equal(valueText("takeover", takeover), "配方 api；钥匙 k（012345…）");
   assert.equal(valueText("takeover", undefined), "未开启");
 });
@@ -120,4 +127,38 @@ test("two edits of the section are one conflict to choose", () => {
   );
   assert.equal(merged.spec.takeover?.secrets?.k, NEXT);
   assert.equal(rebaseSpec(site, plain, theirs, { takeover: "mine" }).spec.takeover, undefined);
+});
+
+test("a request's detail says which recipe opened it, and why one did not", () => {
+  const sample = requestDetails[0];
+  assert.ok(sample);
+  const summary: RequestRow = {
+    ...sample.summary,
+    decision_path: "body_not_inspectable",
+    outcome: "blocked",
+    status: 403,
+  };
+  const sealed: Trace = {
+    v: 1,
+    refused: "body_not_inspectable",
+    takeover: { recipe: "login", request: "signature" },
+  };
+  const body = pipelineSteps(summary, sealed, null).find((step) => step.id === "body");
+  assert.equal(body?.reason, "加密内容没解开（配方 login）：签名对不上");
+  assert.equal(body?.warn, true);
+  assert.equal(
+    deliveryText({ summary, trace: sealed }),
+    "加密内容没解开，网关返回 403，未转发请求",
+  );
+
+  // A body over the limit has no recipe, and keeps its own words.
+  const large: Trace = { v: 1, refused: "body_not_inspectable" };
+  assert.match(deliveryText({ summary, trace: large }), /413/);
+
+  const opened = pipelineSteps(
+    { ...summary, decision_path: "jev_allow", outcome: "allowed", status: 200 },
+    { v: 1, takeover: { recipe: "login", request: "opened" } },
+    null,
+  ).find((step) => step.id === "takeover");
+  assert.equal(opened?.reason, "已用配方 login 解开");
 });
