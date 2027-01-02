@@ -26,7 +26,9 @@ pub const TAKEOVER_INVALID: &str = "SITE_CONFIG_TAKEOVER_INVALID";
 
 /// The takeover recipes of a site and the keys they are run with.
 pub struct Opener {
-    engine: Engine,
+    /// `None` for a site whose takeover was removed: pages that are open still wrap with the
+    /// gateway's keys.
+    engine: Option<Engine>,
     /// Every pair the gateway holds for the site, those of keys no longer listed too: a page
     /// that is open still wraps with them.
     swap: Vec<SwapKey>,
@@ -44,13 +46,27 @@ impl Opener {
     /// Recipes with the gateway's key pairs and the page private keys.
     #[must_use]
     pub fn with_keys(engine: Engine, swap: Vec<SwapKey>, page: Vec<PageKey>) -> Self {
-        Self { engine, swap, page }
+        Self {
+            engine: Some(engine),
+            swap,
+            page,
+        }
+    }
+
+    /// The gateway's key pairs of a site that has no recipes.
+    #[must_use]
+    pub fn keys_only(swap: Vec<SwapKey>) -> Self {
+        Self {
+            engine: None,
+            swap,
+            page: Vec::new(),
+        }
     }
 
     /// The loaded recipes.
     #[must_use]
-    pub fn engine(&self) -> &Engine {
-        &self.engine
+    pub fn engine(&self) -> Option<&Engine> {
+        self.engine.as_ref()
     }
 
     /// The keys to open and wrap back with.

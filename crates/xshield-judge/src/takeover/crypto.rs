@@ -387,28 +387,73 @@ pub(super) fn dummy() -> Bytes {
     Zeroizing::new(vec![b'A'; 32])
 }
 
-/// One RSA block with no padding check by the library: OpenSSL 3.2 and later answer a wrong key
-/// with random bytes, so PKCS#1 v1.5 is checked here.
-fn pkcs1_block(key: &PKey<Private>, block: &[u8]) -> Option<Bytes> {
+/// One RSA block as the key gives it, with no padding checked: OpenSSL 3.2 and later answer a
+/// wrong key with random bytes where it checks PKCS#1 v1.5 itself.
+pub(super) fn rsa_raw(key: &PKey<Private>, block: &[u8]) -> Option<Bytes> {
     let mut decrypter = Decrypter::new(key).ok()?;
     decrypter.set_rsa_padding(Padding::NONE).ok()?;
     let mut out = Zeroizing::new(vec![0; decrypter.decrypt_len(block).ok()?]);
     let length = decrypter.decrypt(block, &mut out).ok()?;
-    if length != block.len() || length < 11 {
-        return None;
-    }
-    // 00 02, at least eight non-zero bytes, 00, then the message.
-    let head_wrong = out[0] | (out[1] ^ 2);
+    (length == block.len() && length >= 11).then(|| {
+        out.truncate(length);
+        out
+    })
+}
+
+/// The message of a raw block padded by PKCS#1 v1.5: 00 02, at least eight non-zero bytes, 00,
+/// then the message.
+fn pkcs1_unpad(block: &[u8]) -> Option<&[u8]> {
+    let head_wrong = block.first()? | (block.get(1)? ^ 2);
     let mut end = 0_usize;
-    for (index, byte) in out[2..].iter().enumerate() {
+    for (index, byte) in block.get(2..)?.iter().enumerate() {
         if *byte == 0 && end == 0 {
             end = index + 2;
         }
     }
-    if head_wrong != 0 || end < 10 {
+    (head_wrong == 0 && end >= 10)
+        .then(|| block.get(end + 1..))
+        .flatten()
+}
+
+/// The message of a raw block padded by OAEP with an empty label (RFC 8017, section 7.1.2).
+fn oaep_unpad(block: &[u8], digest: MessageDigest) -> Option<Bytes> {
+    let size = digest.size();
+    if block.len() < 2 * size + 2 {
         return None;
     }
-    Some(Zeroizing::new(out[end + 1..length].to_vec()))
+    let (head, rest) = block.split_first()?;
+    let (seed, data) = rest.split_at(size);
+    let seed = unmask(seed, data, digest)?;
+    let data = unmask(data, &seed, digest)?;
+    let label = hash(digest, b"").ok()?;
+    let (found, message) = data.split_at(size);
+    let start = message.iter().position(|&byte| byte != 0)?;
+    (*head == 0 && found == &*label && message.get(start) == Some(&1))
+        .then(|| Zeroizing::new(message[start + 1..].to_vec()))
+}
+
+/// `data` with the MGF1 mask of `seed` taken off.
+fn unmask(data: &[u8], seed: &[u8], digest: MessageDigest) -> Option<Bytes> {
+    let mut out = Zeroizing::new(data.to_vec());
+    let mut counter = 0_u32;
+    for chunk in out.chunks_mut(digest.size()) {
+        let input = Zeroizing::new([seed, &counter.to_be_bytes()].concat());
+        let mask = hash(digest, &input).ok()?;
+        for (byte, mask) in chunk.iter_mut().zip(mask.iter()) {
+            *byte ^= mask;
+        }
+        counter = counter.checked_add(1)?;
+    }
+    Some(out)
+}
+
+/// The message of a raw block under one padding.
+pub(super) fn rsa_unpad(block: &[u8], padding: RsaPadding) -> Option<Bytes> {
+    match padding {
+        RsaPadding::Pkcs1 => pkcs1_unpad(block).map(|found| Zeroizing::new(found.to_vec())),
+        RsaPadding::Oaep => oaep_unpad(block, MessageDigest::sha1()),
+        RsaPadding::OaepSha256 => oaep_unpad(block, MessageDigest::sha256()),
+    }
 }
 
 fn oaep_block(key: &PKey<Private>, block: &[u8], padding: RsaPadding) -> Option<Bytes> {
@@ -445,7 +490,7 @@ pub(super) fn rsa_decrypt(key: &PKey<Private>, data: &[u8], padding: RsaPadding)
     let mut good = true;
     for block in data.chunks(key.size()) {
         let plain = match padding {
-            RsaPadding::Pkcs1 => pkcs1_block(key, block),
+            RsaPadding::Pkcs1 => rsa_raw(key, block).and_then(|raw| rsa_unpad(&raw, padding)),
             RsaPadding::Oaep | RsaPadding::OaepSha256 => oaep_block(key, block, padding),
         };
         match plain {
@@ -605,6 +650,28 @@ fn sm2_from_der(der: &[u8], order: Sm2Order) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// Whether 64 bytes are a point of the SM2 curve, as every SM2 ciphertext starts.
+pub(super) fn sm2_point(bytes: &[u8]) -> bool {
+    let check = || -> Result<(), ErrorStack> {
+        let group = EcGroup::from_curve_name(Nid::SM2)?;
+        let mut context = BigNumContext::new()?;
+        let mut encoded = vec![4];
+        encoded.extend_from_slice(bytes);
+        EcPoint::from_bytes(&group, &encoded, &mut context).map(|_| ())
+    };
+    bytes.len() == 64 && check().is_ok()
+}
+
+/// Decrypts a raw SM2 ciphertext that may start with the byte 04 some libraries write before it.
+/// The second value says whether it did.
+pub(super) fn sm2_open(key: &PKey<Private>, raw: &[u8], order: Sm2Order) -> Option<(Bytes, bool)> {
+    if let Some(plain) = sm2_decrypt(key, raw, order) {
+        return Some((plain, false));
+    }
+    let rest = raw.strip_prefix(&[4])?;
+    sm2_decrypt(key, rest, order).map(|plain| (plain, true))
 }
 
 /// Decrypts a raw SM2 ciphertext. `OpenSSL` checks the point and C3.

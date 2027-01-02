@@ -10,22 +10,32 @@ use pingora::http::RequestHeader;
 use pingora::{ErrorType::InternalError, OrErr as _, Result};
 use tokio::sync::OwnedSemaphorePermit;
 use xshield_core::context::Resolved;
-use xshield_core::context::takeover::SiteTakeover;
 use xshield_core::context::trace::{SafetyVerdict, TraceTakeover};
 use xshield_judge::takeover::{
-    Answer, Forward, Judged, Opened, Outcome as Opening, Request, Response,
+    Answer, Forward, Judged, Opened, Outcome as Opening, Request, Response, Unlisted, open_unlisted,
 };
 
 use super::Inspector;
 use crate::judging::OwnedFacts;
 use crate::sites::{EdgeSite, Opener};
+use xshield_judge::values::{is_json_media, media_kind};
 
-/// A request that matched a recipe, kept until its response has been opened with the same
-/// engine: a configuration that changes in between does not change the one in hand.
+/// A request something was opened in. One a recipe matched is kept until its response has been
+/// opened with the same engine: a configuration that changes in between does not change the one
+/// in hand.
 pub struct Sealed {
     opener: Arc<Opener>,
-    opened: Opened,
-    recipe: String,
+    found: Found,
+}
+
+enum Found {
+    /// A recipe was for the request.
+    Recipe { name: String, opened: Box<Opened> },
+    /// No recipe was, and values wrapped with the gateway's key were opened.
+    Unlisted {
+        forward: Forward,
+        unlisted: Box<Unlisted>,
+    },
 }
 
 /// What of a response is opened, with the headers the recipe may read from it.
@@ -34,10 +44,36 @@ pub struct SealedResponse {
     headers: Vec<(String, Vec<u8>)>,
 }
 
-/// Whether the site has stopped opening its traffic. Keys are still wrapped again: pages that
-/// are open keep sending keys wrapped for the gateway.
-pub(super) fn paused(site: &EdgeSite) -> bool {
-    (site.spec().takeover()).is_some_and(SiteTakeover::paused)
+/// Whether the site judges what it opens: its takeover is there and not paused. Keys are wrapped
+/// again either way, as pages that are open keep sending them wrapped for the gateway.
+pub(super) fn judges(site: &EdgeSite) -> bool {
+    (site.spec().takeover()).is_some_and(|takeover| !takeover.paused())
+}
+
+/// Whether the body of a bypassed request is read: a recipe for its path wraps a key again, or
+/// the site's pages wrap with the gateway's keys and the body is of a kind that may hold such a
+/// value. An upload of another kind goes on as it arrives.
+pub(super) fn reads_body(site: &EdgeSite, header: &RequestHeader) -> bool {
+    let Some(opener) = site.takeover() else {
+        return false;
+    };
+    if opener
+        .engine()
+        .is_some_and(|engine| engine.path_swaps(header.uri.path()))
+    {
+        return true;
+    }
+    let kind = header
+        .headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .map(media_kind)
+        .unwrap_or_default();
+    !opener.keys().swap.is_empty()
+        && (kind.is_empty()
+            || kind == "text/plain"
+            || kind == "application/x-www-form-urlencoded"
+            || is_json_media(&kind))
 }
 
 /// What goes on to the origin in place of what came: a key wrapped for the gateway, wrapped
@@ -148,32 +184,53 @@ impl Sent {
         }
     }
 
-    /// Finds the recipe for the request and opens it; `None` when no recipe is for it. A body
-    /// over the limit is never opened in part, though the keys beside it are still wrapped again.
+    /// Finds the recipe for the request and opens it, or, where none is for it, opens what is
+    /// wrapped with the gateway's keys; `None` when there is neither. A body over the limit is
+    /// never opened in part, though the keys beside it are still wrapped again.
     pub(super) fn open(&self, opener: Arc<Opener>) -> Option<Matched> {
         let headers = borrowed(&self.headers);
-        let engine = opener.engine();
         let request = Request {
             path: &self.path,
             query: &self.query,
             headers: &headers,
             body: &self.body,
         };
-        let chosen = if self.over_limit {
-            engine.recipe_for_start(&request)
-        } else {
-            engine.recipe_for(&request)
-        }?;
-        let recipe = engine.recipe_name(&chosen).unwrap_or_default().to_owned();
-        if self.over_limit {
-            let forward = engine.forward_unread(&chosen, &opener.keys());
-            return Some(Matched::TooLarge(recipe, Rewrapped::new(&forward)));
+        if let Some(engine) = opener.engine()
+            && let Some(chosen) = if self.over_limit {
+                engine.recipe_for_start(&request)
+            } else {
+                engine.recipe_for(&request)
+            }
+        {
+            let recipe = engine.recipe_name(&chosen).unwrap_or_default().to_owned();
+            if self.over_limit {
+                let (forward, places) = engine.forward_unread(&chosen, &opener.keys());
+                return Some(Matched::TooLarge {
+                    recipe,
+                    rewrapped: Rewrapped::new(&forward),
+                    unlisted: TraceTakeover::unlisted_names(&places),
+                });
+            }
+            let result = Box::new(engine.open_request(chosen, &opener.keys()));
+            return Some(Matched::Opened(Box::new(Sealed {
+                opener,
+                found: Found::Recipe {
+                    name: recipe,
+                    opened: result,
+                },
+            })));
         }
-        let result = engine.open_request(chosen, &opener.keys());
+        let unread = Request {
+            body: if self.over_limit { &[] } else { &self.body },
+            ..request
+        };
+        let (forward, unlisted) = open_unlisted(&unread, &opener.keys());
         Some(Matched::Opened(Box::new(Sealed {
             opener,
-            opened: result,
-            recipe,
+            found: Found::Unlisted {
+                forward,
+                unlisted: Box::new(unlisted?),
+            },
         })))
     }
 }
@@ -204,11 +261,15 @@ impl Prepared {
     }
 }
 
-/// A request a recipe is for.
+/// What was opened in a request.
 pub(super) enum Matched {
-    /// The body is larger than the gateway reads, so the recipe's name and the keys beside the
-    /// body are all there is.
-    TooLarge(String, Option<Box<Rewrapped>>),
+    /// A recipe is for the request, and its body is larger than the gateway reads: the recipe's
+    /// name and the keys beside the body are all there is.
+    TooLarge {
+        recipe: String,
+        rewrapped: Option<Box<Rewrapped>>,
+        unlisted: Vec<String>,
+    },
     Opened(Box<Sealed>),
 }
 
@@ -216,37 +277,52 @@ impl Matched {
     /// What the row says when the request does not open.
     pub(super) fn failure(&self) -> Option<TraceTakeover> {
         match self {
-            Self::TooLarge(recipe, _) => Some(TraceTakeover {
+            Self::TooLarge {
+                recipe, unlisted, ..
+            } => Some(TraceTakeover {
                 recipe: recipe.clone(),
                 request: "too_large".to_owned(),
                 rewrapped: false,
+                unlisted: unlisted.clone(),
             }),
-            Self::Opened(sealed) => {
-                matches!(sealed.opened.outcome, Opening::Failed(_)).then(|| sealed.trace())
-            }
+            Self::Opened(sealed) => match &sealed.found {
+                Found::Recipe { opened, .. } => {
+                    matches!(opened.outcome, Opening::Failed(_)).then(|| sealed.trace())
+                }
+                Found::Unlisted { .. } => None,
+            },
         }
     }
 
     /// What to forward instead of what came, when a key has to be wrapped again.
     pub(super) fn rewrapped(&self) -> Option<Box<Rewrapped>> {
         match self {
-            Self::TooLarge(_, rewrapped) => rewrapped.clone(),
-            Self::Opened(sealed) => Rewrapped::new(sealed.opened.forward()),
+            Self::TooLarge { rewrapped, .. } => rewrapped.clone(),
+            Self::Opened(sealed) => Rewrapped::new(match &sealed.found {
+                Found::Recipe { opened, .. } => opened.forward(),
+                Found::Unlisted { forward, .. } => forward,
+            }),
         }
     }
 
-    /// The row of a request that is not judged by what the recipe reads: a bypassed path, or a
-    /// takeover that is paused. Only a key that was wrapped again is worth a row.
+    /// The row of a request that is not judged by what was opened: a bypassed path, or a
+    /// takeover that is paused or gone. Only a key that was wrapped again is worth a row.
     pub(super) fn not_judged(&self) -> TraceTakeover {
-        let recipe = match self {
-            Self::TooLarge(recipe, _) => recipe.clone(),
-            Self::Opened(sealed) => sealed.recipe.clone(),
+        let mut trace = match self {
+            Self::TooLarge {
+                recipe, unlisted, ..
+            } => TraceTakeover {
+                recipe: recipe.clone(),
+                unlisted: unlisted.clone(),
+                ..TraceTakeover::default()
+            },
+            Self::Opened(sealed) => sealed.trace(),
         };
-        TraceTakeover {
-            recipe,
-            request: "not_judged".to_owned(),
-            rewrapped: true,
+        if !trace.recipe.is_empty() {
+            "not_judged".clone_into(&mut trace.request);
         }
+        trace.rewrapped = true;
+        trace
     }
 }
 
@@ -258,91 +334,127 @@ pub(super) struct OpenedRequest {
 }
 
 impl Sealed {
-    /// What the row says: the recipe, and `opened`, `none` or why it did not open.
-    pub(super) fn trace(&self) -> TraceTakeover {
-        let request = match &self.opened.outcome {
-            Opening::Opened(_) => "opened",
-            Opening::Nothing => "none",
-            Opening::Failed(reason) => reason.code(),
-        };
-        TraceTakeover {
-            recipe: self.recipe.clone(),
-            request: request.to_owned(),
-            rewrapped: false,
+    fn recipe(&self) -> Option<&Opened> {
+        match &self.found {
+            Found::Recipe { opened, .. } => Some(opened),
+            Found::Unlisted { .. } => None,
         }
     }
 
-    fn judged(&self) -> Option<&Judged> {
-        match &self.opened.outcome {
+    fn unlisted(&self) -> Option<&Unlisted> {
+        match &self.found {
+            Found::Recipe { opened, .. } => opened.unlisted(),
+            Found::Unlisted { unlisted, .. } => Some(unlisted),
+        }
+    }
+
+    /// What the row says: the recipe, and `opened`, `none` or why it did not open, with the
+    /// positions opened that no recipe reads.
+    pub(super) fn trace(&self) -> TraceTakeover {
+        let mut trace = TraceTakeover::default();
+        if let Found::Recipe { name, opened } = &self.found {
+            trace.recipe.clone_from(name);
+            let request = match &opened.outcome {
+                Opening::Opened(_) => "opened",
+                Opening::Nothing => "none",
+                Opening::Failed(reason) => reason.code(),
+            };
+            request.clone_into(&mut trace.request);
+        }
+        if let Some(unlisted) = self.unlisted() {
+            trace.unlisted = TraceTakeover::unlisted_names(&unlisted.places);
+        }
+        trace
+    }
+
+    /// What to judge in place of what was sent, the recipe's view first and then what was
+    /// opened beside it, which is read over that view.
+    fn views(&self) -> impl Iterator<Item = &Judged> {
+        let recipe = self.recipe().and_then(|opened| match &opened.outcome {
             Opening::Opened(judged) => Some(judged),
             Opening::Nothing | Opening::Failed(_) => None,
-        }
+        });
+        recipe
+            .into_iter()
+            .chain(self.unlisted().map(|unlisted| &unlisted.judged))
     }
 
-    /// The query, media type and body to read the request by, when the recipe opened something.
+    /// The query, media type and body to read the request by, when something was opened.
     pub(super) fn opened_request(
         &self,
         header: &RequestHeader,
         sent: &Bytes,
     ) -> Option<OpenedRequest> {
-        let judged = self.judged()?;
-        let query = judged
-            .query
-            .clone()
-            .or_else(|| header.uri.query().map(str::to_owned));
-        let content_type = judged.content_type.map(str::to_owned).or_else(|| {
-            header
-                .headers
-                .get("content-type")
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned)
-        });
-        let body = judged
-            .body
-            .as_ref()
-            .map_or_else(|| sent.clone(), |body| Bytes::copy_from_slice(body));
+        let (mut query, mut content_type, mut body) = (None, None, None);
+        for view in self.views() {
+            query = view.query.clone().or(query);
+            content_type = view.content_type.map(str::to_owned).or(content_type);
+            body = view
+                .body
+                .as_deref()
+                .map(|body| Bytes::copy_from_slice(body))
+                .or(body);
+        }
+        if query.is_none() && content_type.is_none() && body.is_none() {
+            return None;
+        }
         Some(OpenedRequest {
-            query,
-            content_type,
-            body,
+            query: query.or_else(|| header.uri.query().map(str::to_owned)),
+            content_type: content_type.or_else(|| {
+                header
+                    .headers
+                    .get("content-type")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned)
+            }),
+            body: body.unwrap_or_else(|| sent.clone()),
         })
     }
 
-    /// Puts what the recipe opened in place of what was sent, for the judge alone.
+    /// Puts what was opened in place of what was sent, for the judge alone.
     pub(super) fn apply(&self, facts: &mut OwnedFacts) {
-        facts
-            .headers
-            .retain(|(name, _)| !self.opener.engine().opens_header(&self.opened, name));
-        let Some(judged) = self.judged() else {
-            return;
-        };
-        if let Some(body) = &judged.body {
-            facts.body = Bytes::copy_from_slice(body);
+        if let (Some(engine), Some(opened)) = (self.opener.engine(), self.recipe()) {
+            facts
+                .headers
+                .retain(|(name, _)| !engine.opens_header(opened, name));
         }
-        if let Some(content_type) = judged.content_type {
-            facts.content_type = Some(content_type.to_owned());
+        for view in self.views() {
+            if let Some(body) = &view.body {
+                facts.body = Bytes::copy_from_slice(body);
+            }
+            if let Some(content_type) = view.content_type {
+                facts.content_type = Some(content_type.to_owned());
+            }
+            if let Some(query) = &view.query {
+                facts.query = Some(query.clone());
+            }
         }
-        if let Some(query) = &judged.query {
-            facts.query = Some(query.clone());
+        let headers = self.unlisted().map(|unlisted| unlisted.headers.as_slice());
+        for (name, value) in headers.unwrap_or_default() {
+            for header in &mut facts.headers {
+                if header.0.eq_ignore_ascii_case(name) {
+                    header.1 = value.to_string();
+                }
+            }
         }
     }
 
-    /// The request inspector over the opened body. It reads the query from the request line,
-    /// so a query the recipe changed is one it cannot see whole.
+    /// The request inspector over the opened request. It reads the query and the headers from
+    /// the request line, so one whose query or headers changed is one it cannot see whole.
     pub(super) fn inspect(
         &self,
         facts: &OwnedFacts,
         header: &RequestHeader,
         inspect: &Inspector,
     ) -> SafetyVerdict {
-        let Some(judged) = self.judged() else {
-            return inspect(&facts.request_id, header, &facts.body);
-        };
-        if judged.query.is_some() {
+        let headers = self
+            .unlisted()
+            .is_some_and(|found| !found.headers.is_empty());
+        if headers || self.views().any(|view| view.query.is_some()) {
             return SafetyVerdict::Unknown;
         }
         let mut header = header.clone();
-        if let Some(content_type) = judged.content_type
+        if let Some(content_type) = self.views().filter_map(|view| view.content_type).last()
             && header.insert_header("content-type", content_type).is_err()
         {
             return SafetyVerdict::Unknown;
@@ -352,7 +464,10 @@ impl Sealed {
 
     /// Whether the recipe opens the response too.
     pub(super) fn opens_response(&self) -> bool {
-        self.opener.engine().opens_response(&self.opened)
+        match (self.opener.engine(), self.recipe()) {
+            (Some(engine), Some(opened)) => engine.opens_response(opened),
+            _ => false,
+        }
     }
 
     pub(super) fn answered(self: Box<Self>, headers: Vec<(String, Vec<u8>)>) -> SealedResponse {
@@ -368,8 +483,11 @@ impl SealedResponse {
     pub fn open(&self, body: &[u8]) -> Answer {
         let headers = borrowed(&self.headers);
         let opener = &self.request.opener;
-        opener.engine().open_response(
-            &self.request.opened,
+        let (Some(engine), Some(request)) = (opener.engine(), self.request.recipe()) else {
+            return Answer::NotEncrypted;
+        };
+        engine.open_response(
+            request,
             &Response {
                 headers: &headers,
                 body,

@@ -269,6 +269,13 @@ def check_assessment(schema: dict, sample: dict) -> None:
                   tamper='dom_edit')
     marked = dict(audit, targets=[target], sent_by='script', session_tamper='other')
     check('decision_log:page_tamper', valid(schema, dict(allowed, trace=dict(trace, business_ai=marked))))
+    unlisted = {'unlisted': ['json:password'], 'rewrapped': True}
+    check('decision_log:takeover_unlisted', valid(schema, dict(allowed, trace=dict(trace, takeover=unlisted))))
+    # A request that is refused is not forwarded, so nothing was wrapped again.
+    refused = {'unlisted': ['json:password']}
+    check('decision_log:takeover_unlisted_refused', valid(schema, dict(allowed, trace=dict(trace, takeover=refused))))
+    check('negative:takeover_row_of_nothing',
+          not valid(schema, dict(allowed, trace=dict(trace, takeover={'rewrapped': True}))))
     for reason, change in (
         ('missing', dict(assessment=None)),
         ('unverified', dict(assessment=dict(receipt, scope='unverified'))),
