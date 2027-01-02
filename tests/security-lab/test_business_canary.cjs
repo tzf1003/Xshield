@@ -469,7 +469,11 @@ async function main() {
       const kept = tab.reports.length;
       await tab.page.evaluate(() => { window.way = window.ways[7]; });
       await ping(tab.page);
-      await tab.page.evaluate(() => document.getElementById('del').setAttribute('disabled', ''));
+      // The page greys it again itself: what something else greys and frees
+      // is as the page left it.
+      await tab.page.evaluate(() => { window.way = () => document.getElementById('del').setAttribute('disabled', ''); });
+      await ping(tab.page);
+      await tab.page.evaluate(() => { window.way = undefined; });
       await tab.page.waitForTimeout(50);
       tab.reports.length = kept;
       await ping(tab.page);
