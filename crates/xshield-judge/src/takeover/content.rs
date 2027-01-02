@@ -129,7 +129,7 @@ impl Reads {
         }
     }
 
-    fn half(&mut self, half: &Half) {
+    pub(super) fn half(&mut self, half: &Half) {
         for item in &half.lets {
             self.pipeline(&item.pipeline, Use::Read);
         }
@@ -170,6 +170,14 @@ impl Reads {
     /// Whether a field is one the recipe reads at all.
     fn covers(&self, location: &Location) -> bool {
         self.opened(location) || self.judged.contains(location)
+    }
+
+    /// Every position named: decrypted, judged, or taken apart.
+    pub(super) fn positions(&self) -> impl Iterator<Item = &Location> {
+        self.decrypted
+            .iter()
+            .chain(&self.judged)
+            .chain(self.boxes.iter().map(|boxed| &boxed.location))
     }
 }
 
@@ -467,6 +475,123 @@ fn parameter(name: &str, value: &str) -> String {
         percent_encode(name.as_bytes()),
         percent_encode(value.as_bytes())
     )
+}
+
+/// A position as a recipe writes it, headers in small letters.
+pub(super) fn written(location: &Location) -> String {
+    match location {
+        Location::Body => "body".to_owned(),
+        Location::Json(path) => format!("json:{}", name_of(path)),
+        Location::Form(name) => format!("form:{name}"),
+        Location::Query(name) => format!("query:{name}"),
+        Location::EveryQuery => "query:*".to_owned(),
+        Location::Header(name) => format!("header:{}", name.to_ascii_lowercase()),
+    }
+}
+
+/// A step that only changes how bytes are written, as a recipe writes it.
+fn written_step(step: &Step) -> Option<String> {
+    Some(match step {
+        Step::Base64 => "base64".to_owned(),
+        Step::Hex => "hex".to_owned(),
+        Step::Url => "url".to_owned(),
+        Step::Drop(prefix) => format!("drop '{prefix}'"),
+        Step::Part {
+            index,
+            count,
+            separator,
+        } => format!("part {index}/{count} '{separator}'"),
+        Step::Field(name) => format!("field {name}"),
+        _ => return None,
+    })
+}
+
+/// What of a request `request` would refuse as unknown: the fields next to the ciphertext that
+/// the recipe neither reads nor lists, each as `beside` writes it, the highest place first that
+/// holds nothing the recipe reads. For a recipe that is being written. `None` when the request
+/// cannot be read for them.
+pub(super) fn unlisted(run: &mut Run<'_>, half: &Half, reads: &Reads) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    if let Content::Data(pipeline) = &half.content {
+        match pipeline.location() {
+            Some(Location::Json(_)) if !run.reading.message.body.is_empty() => {
+                let root = run.reading.json().ok()?;
+                unlisted_members(root, &mut Vec::new(), reads, &mut out);
+            }
+            Some(Location::Form(_)) => out.extend(
+                run.reading
+                    .form()
+                    .ok()?
+                    .iter()
+                    .map(|pair| Location::Form(pair.name.clone()))
+                    .filter(|location| !reads.covers(location))
+                    .map(|location| written(&location)),
+            ),
+            Some(Location::Query(_)) => out.extend(
+                run.reading
+                    .query()
+                    .ok()?
+                    .iter()
+                    .map(|pair| Location::Query(pair.name.clone()))
+                    .filter(|location| !reads.covers(location))
+                    .map(|location| written(&location)),
+            ),
+            _ => {}
+        }
+    }
+    for boxed in &reads.boxes {
+        let pipeline = Pipeline {
+            source: Source::At(boxed.location.clone()),
+            steps: boxed.steps.clone(),
+        };
+        let whole = run.eval(&pipeline, false).ok()?;
+        let mut start = written(&boxed.location);
+        for step in &boxed.steps {
+            start.push_str(" | ");
+            start.push_str(&written_step(step)?);
+        }
+        let known = |inner: &Inner| boxed.decrypted.contains(inner) || boxed.judged.contains(inner);
+        if let Some((separator, count)) = &boxed.parts {
+            out.extend(
+                (0..*count)
+                    .filter(|&index| !known(&Inner::Part(index)))
+                    .map(|index| format!("{start} | part {index}/{count} '{separator}'")),
+            );
+        } else {
+            let node = parse_json(&whole).ok()?;
+            let Kind::Object(members) = &node.kind else {
+                return None;
+            };
+            out.extend(
+                members
+                    .iter()
+                    .filter(|(name, _)| !known(&Inner::Field(name.clone())))
+                    .map(|(name, _)| format!("{start} | field {name}")),
+            );
+        }
+    }
+    Some(out)
+}
+
+fn unlisted_members(node: &Node<'_>, at: &mut Vec<Segment>, reads: &Reads, out: &mut Vec<String>) {
+    let Kind::Object(members) = &node.kind else {
+        return;
+    };
+    for (name, member) in members {
+        at.push(Segment::Key(name.clone()));
+        let location = Location::Json(at.clone());
+        if !reads.covers(&location) {
+            let below = reads
+                .positions()
+                .any(|position| matches!(position, Location::Json(path) if path.starts_with(at)));
+            if below && matches!(member.kind, Kind::Object(_)) {
+                unlisted_members(member, at, reads, out);
+            } else {
+                out.push(written(&location));
+            }
+        }
+        at.pop();
+    }
 }
 
 /// A single value as a parameter: a string's text, a number or boolean as it is written, and
