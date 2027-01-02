@@ -717,7 +717,7 @@ fn fields_opened(run: &mut Run<'_>, fields: &[(Location, Vec<Step>)]) -> Result<
 }
 
 /// `text` with each range replaced.
-fn spliced(
+pub(super) fn spliced(
     text: &[u8],
     mut changes: Vec<(std::ops::Range<usize>, Vec<u8>)>,
 ) -> Result<Vec<u8>, Reason> {

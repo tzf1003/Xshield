@@ -1142,7 +1142,7 @@ impl Swapping {
             "name": name, "hosts": [format!("{name}.test")], "mode": mode,
             "origin": format!("http://127.0.0.1:{port}"),
             "session": {"header": "x-session"}, "entries": ["/b1/*", "/b2/*", "/b3/*", "/b4/*",
-            "/d1/*", "/f2/*", "/f4/*"], "takeover": self.takeover,
+            "/d1/*", "/f2/*", "/f4/*", "/account"], "takeover": self.takeover,
         });
         for (key, value) in extra.as_object().expect("extra") {
             if key == "paused" {
@@ -1540,6 +1540,49 @@ fn a_body_with_a_wrapped_key_goes_on_over_http2() {
             "{sized}"
         );
     }
+    // A value no recipe reads is wrapped back over HTTP/2 as well.
+    let pair = &swapping.data["keys"]["swap"][0];
+    let public = PKey::private_key_from_der(
+        &openssl::base64::decode_block(text(&pair["gateway"])).expect("base64"),
+    )
+    .expect("gateway key")
+    .rsa()
+    .expect("rsa");
+    let mut sealed = vec![0; public.size() as usize];
+    public
+        .public_encrypt(b"correct horse", &mut sealed, openssl::rsa::Padding::PKCS1)
+        .expect("wraps");
+    let body = json!({"password": openssl::base64::encode_block(&sealed)}).to_string();
+    let url = format!("https://d1.test:{}/account", gate.port);
+    let out = std::process::Command::new("curl")
+        .args(["--silent", "--http2", "--insecure", "--resolve", &resolve])
+        .args(["--noproxy", "d1.test", "--max-time", "20"])
+        .args(["--header", "content-type: application/json"])
+        .args([
+            "--write-out",
+            "\n%{http_version} %{http_code}",
+            "--data",
+            &body,
+            &url,
+        ])
+        .output()
+        .expect("curl");
+    let printed = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(printed.ends_with("\n2 200"), "{printed}");
+    let forwarded = gate.seen.recv_timeout(TIMEOUT).expect("reached the origin");
+    let sent: Value = serde_json::from_slice(&forwarded.body).expect("json");
+    let private = PKey::private_key_from_der(
+        &openssl::base64::decode_block(text(&pair["originPrivate"])).expect("base64"),
+    )
+    .expect("origin key")
+    .rsa()
+    .expect("rsa");
+    let mut plain = vec![0; private.size() as usize];
+    let sealed = openssl::base64::decode_block(text(&sent["password"])).expect("base64");
+    let length = private
+        .private_decrypt(&sealed, &mut plain, openssl::rsa::Padding::PKCS1)
+        .expect("the origin opens it");
+    assert_eq!(&plain[..length], b"correct horse");
 }
 
 #[test]
@@ -1893,4 +1936,262 @@ fn a_broad_recipe_lets_an_upload_through_and_still_reads_a_form() {
                   \u{89}PNG =&=&\r\n--b--\r\n";
     let done = send("/form/put", upload.as_bytes());
     assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+}
+
+// ---- values wrapped with the gateway's key where no recipe says so ----
+
+/// A page that holds the gateway's public key, and the origin that holds its own private one.
+struct Wrapping {
+    written: String,
+    origin: PKey<openssl::pkey::Private>,
+    pair: SwapPair,
+}
+
+impl Wrapping {
+    fn new() -> Self {
+        let origin =
+            PKey::from_rsa(openssl::rsa::Rsa::generate(2048).expect("rsa")).expect("origin key");
+        let written = openssl::base64::encode_block(&origin.public_key_to_der().expect("der"));
+        let parsed = OriginKey::parse(&PublicKey::Rsa(written.clone())).expect("a public key");
+        Self {
+            pair: SwapPair::generate(parsed, "html".to_owned()).expect("a pair"),
+            written,
+            origin,
+        }
+    }
+
+    /// A value as the page wraps it.
+    fn wrap(&self, plain: &str) -> String {
+        let public = PKey::public_key_from_der(self.pair.public())
+            .expect("public")
+            .rsa()
+            .expect("rsa");
+        let mut sealed = vec![0; public.size() as usize];
+        public
+            .public_encrypt(plain.as_bytes(), &mut sealed, openssl::rsa::Padding::PKCS1)
+            .expect("wraps");
+        openssl::base64::encode_block(&sealed)
+    }
+
+    /// What the origin reads of a value that reached it.
+    fn read(&self, sealed: &str) -> String {
+        let sealed = openssl::base64::decode_block(sealed).expect("base64");
+        let key = self.origin.rsa().expect("rsa");
+        let mut plain = vec![0; key.size() as usize];
+        let length = key
+            .private_decrypt(&sealed, &mut plain, openssl::rsa::Padding::PKCS1)
+            .expect("the origin opens it");
+        String::from_utf8(plain[..length].to_vec()).expect("text")
+    }
+
+    /// A site whose only recipe is for a path nothing here uses.
+    fn site(&self, host: &str, extra: &Value, port: u16) -> Arc<EdgeSite> {
+        let mut config = json!({
+            "name": host.trim_end_matches(".test"), "hosts": [host], "mode": "enforce",
+            "origin": format!("http://127.0.0.1:{port}"),
+            "session": {"cookie": "SID"}, "entries": ["/login", "/auth/login"],
+            "bypass": ["/auth/*", "/upload"],
+            "takeover": {
+                "recipes": [{"name": "unused", "when": {"path": ["/never"]},
+                    "request": {"fields": {"json:p": "base64 | rsa-pkcs1 swap"}}}],
+                "swap": [{"in": "html", "key": self.written}],
+            },
+        });
+        let mut paused = false;
+        let mut removed = false;
+        for (key, value) in extra.as_object().expect("extra") {
+            match key.as_str() {
+                "paused" => paused = value.as_bool().expect("a flag"),
+                "removed" => removed = value.as_bool().expect("a flag"),
+                _ => config[key] = value.clone(),
+            }
+        }
+        if paused {
+            config["takeover"]["paused"] = json!(true);
+        }
+        if removed {
+            config.as_object_mut().expect("config").remove("takeover");
+        }
+        let spec = SiteSpec::from_value(&config).expect("spec");
+        let keys = vec![self.pair.key().expect("key")];
+        let opener = if removed {
+            Opener::keys_only(keys)
+        } else {
+            Opener::with_keys(engine(&spec, &[]), keys, Vec::new())
+        };
+        let site = EdgeSite::new(spec, 1, 1_700).expect("site");
+        Arc::new(site.with_takeover(Arc::new(opener)))
+    }
+}
+
+/// Logs in on the application that is shown `patient-7` and nothing else.
+fn shop() -> Arc<Reply> {
+    Arc::new(|message: &Message| {
+        let target = message.start.split(' ').nth(1).unwrap();
+        match target {
+            "/login" | "/auth/login" => {
+                Answer::json(r#"{"ok":true}"#).with("set-cookie", "SID=s1; Path=/")
+            }
+            "/api/list" => Answer::json(r#"{"rows":[{"patientId":"patient-7"}]}"#),
+            _ => Answer::json(r#"{"ok":true}"#),
+        }
+    })
+}
+
+/// The value of a member of the JSON body the origin received.
+fn received(exchange: &Exchange, pointer: &str) -> String {
+    let forwarded = exchange.forwarded.as_ref().expect("reached the origin");
+    let body: Value = serde_json::from_slice(&forwarded.body).expect("json");
+    text(body.pointer(pointer).expect("the member")).to_owned()
+}
+
+#[test]
+fn a_value_wrapped_outside_every_recipe_is_read_and_reaches_the_origin_openable() {
+    let page = Wrapping::new();
+    let gate = gateway(Model::at(OWN_MODEL), shop(), |port| {
+        vec![page.site("shop.test", &json!({}), port)]
+    });
+    // A login that wraps the password alone.
+    let body = json!({"user": "ann", "password": page.wrap("correct horse")}).to_string();
+    let done = post(&gate, "shop.test", "/login", "SID=none", &body);
+    assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+    assert_eq!(page.read(&received(&done, "/password")), "correct horse");
+    let taken = done.record.trace.takeover.as_ref().expect("a row of it");
+    assert_eq!(taken.unlisted, ["json:password"]);
+    assert_eq!((taken.recipe.as_str(), taken.request.as_str()), ("", ""));
+    assert!(taken.rewrapped);
+    let row = serde_json::to_string(&done.record).expect("json");
+    assert!(!row.contains("correct horse"), "{row}");
+
+    // A page no recipe was written for, and numbers in a list.
+    let cookie = login(&gate, "shop.test");
+    list_plain(&gate, &cookie);
+    let body = json!({
+        "oldPassword": page.wrap("old-secret"), "newPassword": page.wrap("new-secret"),
+    })
+    .to_string();
+    let done = post(&gate, "shop.test", "/account/password", &cookie, &body);
+    assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+    assert_eq!(page.read(&received(&done, "/oldPassword")), "old-secret");
+    assert_eq!(page.read(&received(&done, "/newPassword")), "new-secret");
+
+    // A wrapped number is judged by what it holds: the one shown passes, another does not.
+    for (patient, status) in [("patient-7", 200), ("patient-99", 403)] {
+        let body = json!({"patientId": page.wrap(patient)}).to_string();
+        let done = post(&gate, "shop.test", "/api/open", &cookie, &body);
+        assert_eq!(done.reply.status(), status, "{patient} {:?}", done.record);
+        assert_eq!(done.forwarded.is_some(), status == 200);
+        let row = serde_json::to_string(&done.record).expect("json");
+        assert!(row.contains(patient), "{row}");
+        if status == 200 {
+            assert_eq!(page.read(&received(&done, "/patientId")), patient);
+        }
+    }
+    let body = json!({"ids": [page.wrap("patient-7"), page.wrap("patient-99")]}).to_string();
+    let done = post(&gate, "shop.test", "/api/open", &cookie, &body);
+    assert_eq!(done.reply.status(), 403, "{:?}", done.record);
+
+    // The same in chunks.
+    let body = json!({"password": page.wrap("correct horse")}).to_string();
+    let headers = [("content-type", "application/json")];
+    let done = gate.exchange(
+        "shop.test",
+        "POST",
+        "/login",
+        &headers,
+        (body.as_bytes(), true),
+    );
+    assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+    assert_eq!(page.read(&received(&done, "/password")), "correct horse");
+}
+
+fn list_plain(gate: &Gateway, cookie: &str) {
+    let done = post(gate, "shop.test", "/api/list", cookie, "{}");
+    assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+}
+
+#[test]
+fn a_key_wrapped_for_the_gateway_is_wrapped_back_where_nothing_is_judged() {
+    let page = Wrapping::new();
+    let gate = gateway(Model::at(OWN_MODEL), shop(), |port| {
+        vec![
+            page.site("shop.test", &json!({}), port),
+            page.site("paused.test", &json!({"paused": true}), port),
+            page.site("removed.test", &json!({"removed": true}), port),
+        ]
+    });
+    let body = json!({"password": page.wrap("correct horse")}).to_string();
+    // A bypassed login, a paused takeover and one that was taken out.
+    for (host, path) in [
+        ("shop.test", "/auth/login"),
+        ("paused.test", "/login"),
+        ("removed.test", "/login"),
+    ] {
+        let done = post(&gate, host, path, "SID=none", &body);
+        assert_eq!(done.reply.status(), 200, "{host} {:?}", done.record);
+        assert_eq!(page.read(&received(&done, "/password")), "correct horse");
+        let bypassed = done.record.decision_path == DecisionPath::Bypass;
+        assert_eq!(bypassed, path.starts_with("/auth/"), "{host}");
+        let taken = done.record.trace.takeover.expect("a row of it");
+        assert_eq!(taken.unlisted, ["json:password"], "{host}");
+        assert!(taken.rewrapped, "{host}");
+    }
+
+    // An upload of another kind on a bypassed path goes on as it arrives, whatever its size.
+    let large = vec![b'A'; 100 * 1024 * 1024];
+    let headers = [("content-type", "application/octet-stream")];
+    let done = gate.send("shop.test", "POST", "/upload", &headers, &large);
+    assert_eq!(done.reply.status(), 200);
+    let unchanged = done.forwarded.expect("forwarded").body == large;
+    assert!(unchanged, "the upload changed");
+    assert!(done.record.trace.takeover.is_none());
+
+    // A body over the read limit keeps its bytes; the key in a header is still wrapped back.
+    let large = format!(r#"{{"note":"{}"}}"#, "a".repeat(2 * 1024 * 1024));
+    let key = page.wrap("0123456789abcdef");
+    let headers = [("content-type", "application/json"), ("encrypt-key", &key)];
+    let done = gate.send(
+        "shop.test",
+        "POST",
+        "/auth/login",
+        &headers,
+        large.as_bytes(),
+    );
+    assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+    let forwarded = done.forwarded.expect("reached the origin");
+    let unchanged = forwarded.body == large.as_bytes();
+    assert!(unchanged, "the body changed");
+    let sent = forwarded.header("encrypt-key").expect("the header");
+    assert_eq!(page.read(sent), "0123456789abcdef");
+}
+
+#[test]
+fn a_retry_and_a_flood_of_values_cost_no_more_than_a_request_may() {
+    let page = Wrapping::new();
+    let reply: Arc<Reply> = Arc::new(|_: &Message| Answer::json("{}").with("x-stale", "1"));
+    let gate = gateway(Model::at(OWN_MODEL), reply, |port| {
+        vec![page.site("shop.test", &json!({}), port)]
+    });
+    let body = json!({"password": page.wrap("correct horse")}).to_string();
+    // The first leaves a connection the origin has closed; the next is sent again on a new one.
+    for _ in 0..3 {
+        let done = post(&gate, "shop.test", "/auth/login", "SID=none", &body);
+        assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+        assert_eq!(page.read(&received(&done, "/password")), "correct horse");
+    }
+
+    // A body full of values of a ciphertext's length, none of which opens: only so many are
+    // tried, and it still goes on as it came.
+    let fake = openssl::base64::encode_block(&[7; 256]);
+    let body = format!("[{}]", vec![format!(r#""{fake}""#); 2000].join(","));
+    let started = Instant::now();
+    let done = post(&gate, "shop.test", "/auth/login", "SID=none", &body);
+    assert_eq!(done.reply.status(), 200, "{:?}", done.record);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let unchanged = done.forwarded.expect("forwarded").body == body.as_bytes();
+    assert!(unchanged, "the body changed");
 }

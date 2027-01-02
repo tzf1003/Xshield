@@ -194,15 +194,38 @@ const OPEN_FAILURES: Record<string, string> = {
 
 /** Whether a recipe matched the request and could not open it. */
 export function sealedFailure(takeover: TraceTakeover | undefined): boolean {
-  return takeover !== undefined && !["opened", "none", "not_judged"].includes(takeover.request);
+  return (
+    takeover?.request !== undefined && !["opened", "none", "not_judged"].includes(takeover.request)
+  );
+}
+
+/** The name of an opened position, as a person would say it. */
+function position(name: string): string {
+  // One piece of a value that a protocol joins with a separator, counted from 0.
+  const piece = /^(.*)\/(\d+)$/.exec(name);
+  if (piece) {
+    const [, whole = "", index = ""] = piece;
+    const of = whole === "body" ? "正文" : `${position(whole)} `;
+    return `${of}的第 ${Number(index) + 1} 段`;
+  }
+  if (name === "body") return "整个正文";
+  if (name.startsWith("header:")) return `请求头 ${name.slice("header:".length)}`;
+  return name.replace(/^(json|form|query):/, "");
 }
 
 /** Which recipe was used and what came of it, in one line. */
-export function takeoverOutcome({ recipe, request, rewrapped }: TraceTakeover): string {
+export function takeoverOutcome({ recipe, request, rewrapped, unlisted }: TraceTakeover): string {
+  const names = (unlisted ?? []).map(position).join("、");
+  if (recipe === undefined || request === undefined) {
+    const back = rewrapped ? "，转发时已换回用源站的公钥包" : "";
+    return `${names} 用换过的公钥加密，已解开${back}。这个接口没有配方`;
+  }
   const swapped = rewrapped ? "；转发时把钥匙换回用源站的公钥包" : "";
-  if (request === "opened") return `已用配方 ${recipe} 解开${swapped}`;
-  if (request === "none") return `配方 ${recipe}：请求里没有要解的内容${swapped}`;
-  if (request === "not_judged") return `配方 ${recipe}：没有按配方判定，只换了钥匙${swapped}`;
+  const beside = names ? `；配方之外还解开了 ${names}` : "";
+  const end = `${swapped}${beside}`;
+  if (request === "opened") return `已用配方 ${recipe} 解开${end}`;
+  if (request === "none") return `配方 ${recipe}：请求里没有要解的内容${end}`;
+  if (request === "not_judged") return `配方 ${recipe}：没有按配方判定，只换了钥匙${end}`;
   const why = OPEN_FAILURES[request] ?? `原因代码 ${request}`;
-  return `加密内容没解开（配方 ${recipe}）：${why}${swapped}`;
+  return `加密内容没解开（配方 ${recipe}）：${why}${end}`;
 }
